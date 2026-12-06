@@ -1,0 +1,111 @@
+{{!
+    This file is part of Moodle - http://moodle.org/
+
+    Moodle is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+
+    Moodle is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with Moodle.  If not, see <http://www.gnu.org/licenses/>.
+}}
+{{!
+    @template mod_smoothlingua/lesson
+
+    Оглавление и материал выбранной страницы опубликованного урока.
+
+    Classes required for JS:
+    * none
+
+    Data attributes required for JS:
+    * none
+
+    Context variables required for this template:
+    * title Заголовок урока.
+    * hassubtitle Признак наличия подзаголовка.
+    * subtitle Текст подзаголовка.
+    * haspages Признак наличия опубликованных страниц.
+    * pages Оглавление в исходном порядке. У каждой страницы есть label,
+      current и url, построенный Moodle и переданный через out(false).
+    * pagetitle Заголовок выбранной страницы при haspages.
+    * hasitems Признак наличия материала на выбранной странице.
+    * items Последовательность элементов в порядке обхода дерева.
+      Парные opengroup и closegroup образуют вложенные блоки узлов и коллекций.
+      Элемент при наличии содержит role и поддерживает hastext с text,
+      hashint с hint и fileurl с filename. Ссылка fileurl получена из Moodle File API
+      и передана через out(false).
+
+    Example context (json):
+    {
+        "title": "At the station",
+        "hassubtitle": true,
+        "subtitle": "Asking for directions",
+        "haspages": true,
+        "pages": [
+            {
+                "label": "The dialogue",
+                "current": true,
+                "url": "/mod/smoothlingua/view.php?id=42&page=ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb"
+            }
+        ],
+        "pagetitle": "The dialogue",
+        "hasitems": true,
+        "items": [
+            {"opengroup": true},
+            {"role": "Transcript", "hastext": true, "text": "Excuse me.\nWhere is the station?"},
+            {"filename": "dialogue.mp3", "fileurl": "/pluginfile.php/73/mod_smoothlingua/lessonasset/8/dialogue.mp3"},
+            {"closegroup": true}
+        ]
+    }
+}}
+<h3 class="text-break">{{title}}</h3>
+{{#hassubtitle}}
+    <p class="text-break">{{subtitle}}</p>
+{{/hassubtitle}}
+{{#haspages}}
+    <nav aria-label="{{#str}}lessonpages, mod_smoothlingua{{/str}}">
+        <ul class="nav nav-pills flex-wrap mb-3">
+            {{#pages}}
+                <li class="nav-item mw-100">
+                    <a class="nav-link text-break{{#current}} active{{/current}}"
+                        href="{{url}}"{{#current}} aria-current="page"{{/current}}>
+                        {{label}}
+                    </a>
+                </li>
+            {{/pages}}
+        </ul>
+    </nav>
+    <h4 class="text-break">{{pagetitle}}</h4>
+    {{#items}}
+        {{#opengroup}}
+            <div class="mb-3">
+        {{/opengroup}}
+        {{#role}}
+            <div class="fw-semibold mb-1">{{role}}</div>
+        {{/role}}
+        {{#hastext}}
+            <pre class="mb-2"><span>{{text}}</span></pre>
+        {{/hastext}}
+        {{#fileurl}}
+            <p class="mb-2 text-break"><a href="{{fileurl}}">{{filename}}</a></p>
+        {{/fileurl}}
+        {{#hashint}}
+            <div class="fw-semibold mb-1">{{#str}}datarole_hint, mod_smoothlingua{{/str}}</div>
+            <pre class="mb-2"><span>{{hint}}</span></pre>
+        {{/hashint}}
+        {{#closegroup}}
+            </div>
+        {{/closegroup}}
+    {{/items}}
+    {{^hasitems}}
+        <p class="alert alert-info">{{#str}}lessonemptypage, mod_smoothlingua{{/str}}</p>
+    {{/hasitems}}
+{{/haspages}}
+{{^haspages}}
+    <p class="alert alert-info">{{#str}}lessonemptypages, mod_smoothlingua{{/str}}</p>
+{{/haspages}}

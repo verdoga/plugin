@@ -1,0 +1,508 @@
+<?php
+// This file is part of Moodle - http://moodle.org/
+//
+// Moodle is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Moodle is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with Moodle.  If not, see <http://www.gnu.org/licenses/>.
+
+declare(strict_types=1);
+
+namespace mod_smoothlingua\local\content;
+
+use advanced_testcase;
+use PHPUnit\Framework\Attributes\CoversNothing;
+use PHPUnit\Framework\Attributes\DataProvider;
+
+/**
+ * Проверяет контракт первого релиза в установленной Moodle и его объявленные внешние связи.
+ *
+ * @package    mod_smoothlingua
+ * @copyright  2026 SmoothLingua
+ * @license    http://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
+ */
+#[CoversNothing]
+final class install_schema_test extends advanced_testcase {
+    /**
+     * @var array Поля из раздела 6 ТЗ и дополнений импорта. Для каждого поля указаны тип DML,
+     *     длина XMLDB, обязательность и объявленное значение по умолчанию.
+     */
+    private const array FIELDS = [
+        'smoothlingua' => [
+            'course' => ['I', 10, true, null],
+            'lessonid' => ['I', 10, true, null],
+            'name' => ['C', 255, true, null],
+            'intro' => ['X', null, false, null],
+            'introformat' => ['I', 10, true, '0'],
+            'timecreated' => ['I', 10, true, null],
+            'timemodified' => ['I', 10, true, null],
+        ],
+        'smoothlingua_coursecfg' => [
+            'courseid' => ['I', 10, true, null],
+            'peerreviewenabled' => ['I', 1, true, '0'],
+            'teacherreviewenabled' => ['I', 1, true, '0'],
+        ],
+        'smoothlingua_scope' => [
+            'courseid' => ['I', 10, true, null],
+            'parentid' => ['I', 10, false, null],
+            'kind' => ['C', 12, true, null],
+            'sourcetitle' => ['X', null, true, null],
+            'scopekey' => ['C', 64, true, null],
+            'sectionid' => ['I', 10, true, null],
+        ],
+        'smoothlingua_lesson' => [
+            'courseid' => ['I', 10, true, null],
+            'scopeid' => ['I', 10, false, null],
+            'sourceid' => ['X', null, true, null],
+            'sourcekey' => ['C', 64, true, null],
+            'ordertext' => ['X', null, false, null],
+            'currentcontentid' => ['I', 10, false, null],
+        ],
+        'smoothlingua_node' => [
+            'lessonid' => ['I', 10, true, null],
+            'sourceid' => ['X', null, true, null],
+            'sourcekey' => ['C', 64, true, null],
+        ],
+        'smoothlingua_content' => [
+            'lessonid' => ['I', 10, true, null],
+            'importlessonid' => ['I', 10, true, null],
+            'version' => ['I', 10, true, null],
+            'formatversion' => ['C', 16, true, null],
+            'title' => ['X', null, true, null],
+            'subtitle' => ['X', null, false, null],
+            'linecount' => ['I', 10, true, null],
+            'sourcecreatedat' => ['C', 20, true, null],
+            'status' => ['C', 16, true, null],
+        ],
+        'smoothlingua_page' => [
+            'contentid' => ['I', 10, true, null],
+            'sourceid' => ['X', null, true, null],
+            'sourcekey' => ['C', 64, true, null],
+            'title' => ['X', null, false, null],
+            'sortindex' => ['I', 10, true, null],
+        ],
+        'smoothlingua_nodecontent' => [
+            'nodeid' => ['I', 10, true, null],
+            'contentid' => ['I', 10, true, null],
+            'pageid' => ['I', 10, true, null],
+            'parentid' => ['I', 10, false, null],
+            'nodetype' => ['C', 24, true, null],
+            'sortindex' => ['I', 10, true, null],
+            'speaking' => ['I', 1, false, null],
+            'stepped' => ['I', 1, false, null],
+            'checkable' => ['I', 1, false, null],
+        ],
+        'smoothlingua_data' => [
+            'nodecontentid' => ['I', 10, true, null],
+            'parentid' => ['I', 10, false, null],
+            'sortindex' => ['I', 10, true, null],
+            'datatype' => ['C', 12, true, null],
+            'datarole' => ['C', 24, false, null],
+            'textvalue' => ['X', null, false, null],
+            'hint' => ['X', null, true, null],
+        ],
+        'smoothlingua_answerkey' => [
+            'dataid' => ['I', 10, true, null],
+            'sortindex' => ['I', 10, true, null],
+            'answertext' => ['X', null, true, null],
+        ],
+        'smoothlingua_asset' => [
+            'dataid' => ['I', 10, true, null],
+            'sourcefilename' => ['X', null, true, null],
+            'filename' => ['C', 255, true, null],
+            'mimetype' => ['X', null, true, null],
+            'filesize' => ['I', 10, false, null],
+            'contenthash' => ['C', 40, false, null],
+        ],
+        'smoothlingua_speaking' => [
+            'nodeid' => ['I', 10, true, null],
+            'mode' => ['C', 12, true, 'individual'],
+            'assignedby' => ['I', 10, false, null],
+            'timeassigned' => ['I', 10, false, null],
+        ],
+        'smoothlingua_attempt' => [
+            'nodeid' => ['I', 10, true, null],
+            'userid' => ['I', 10, true, null],
+            'attemptno' => ['I', 10, true, null],
+            'iscomplete' => ['I', 1, true, '0'],
+            'ispeerreviewed' => ['I', 1, true, '0'],
+            'isteacherreviewed' => ['I', 1, true, '0'],
+            'timecreated' => ['I', 10, true, null],
+            'timemodified' => ['I', 10, true, null],
+            'timesubmitted' => ['I', 10, false, null],
+        ],
+        'smoothlingua_response' => [
+            'attemptid' => ['I', 10, true, null],
+            'nodeid' => ['I', 10, true, null],
+            'inputkind' => ['C', 24, true, null],
+            'correctunits' => ['I', 10, false, null],
+            'totalunits' => ['I', 10, false, null],
+            'timechecked' => ['I', 10, false, null],
+            'timecreated' => ['I', 10, true, null],
+            'timemodified' => ['I', 10, true, null],
+        ],
+        'smoothlingua_responsevalue' => [
+            'responseid' => ['I', 10, true, null],
+            'sortindex' => ['I', 10, true, null],
+            'inputindex' => ['I', 10, true, null],
+            'choiceindex' => ['I', 10, false, null],
+            'placeindex' => ['I', 10, false, null],
+            'textvalue' => ['X', null, false, null],
+            'itemlabel' => ['X', null, false, null],
+            'choicelabel' => ['X', null, false, null],
+            'iscorrect' => ['I', 1, false, null],
+        ],
+        'smoothlingua_import' => [
+            'userid' => ['I', 10, true, null],
+            'courseid' => ['I', 10, false, null],
+            'coursetitle' => ['X', null, false, null],
+            'newcategoryid' => ['I', 10, false, null],
+            'newshortname' => ['C', 255, false, null],
+            'createdcourse' => ['I', 1, true, '0'],
+            'coursevisible' => ['I', 1, false, null],
+            'zipname' => ['X', null, true, null],
+            'zipbytes' => ['I', 10, true, null],
+            'mode' => ['C', 12, false, null],
+            'phase' => ['C', 24, true, null],
+            'status' => ['C', 24, true, null],
+            'errorcode' => ['C', 48, false, null],
+            'errormessage' => ['X', null, false, null],
+            'timecreated' => ['I', 10, true, null],
+            'timemodified' => ['I', 10, true, null],
+            'timefinished' => ['I', 10, false, null],
+            'timecleaned' => ['I', 10, false, null],
+            'draftitemid' => ['I', 10, true, null],
+            'activepieceid' => ['I', 10, false, null],
+            'pendingaction' => ['C', 16, false, null],
+            'choicescopeid' => ['I', 10, false, null],
+            'terminaltarget' => ['C', 8, false, null],
+            'nextcheck' => ['I', 10, false, null],
+            'choiceversion' => ['I', 10, true, '0'],
+            'lastchoice' => ['X', null, false, null],
+            'errorparams' => ['X', null, false, null],
+        ],
+        'smoothlingua_imp_scope' => [
+            'importid' => ['I', 10, true, null],
+            'parentid' => ['I', 10, false, null],
+            'kind' => ['C', 12, true, null],
+            'title' => ['X', null, false, null],
+            'sortindex' => ['I', 10, true, null],
+            'sectionid' => ['I', 10, false, null],
+            'scopeid' => ['I', 10, false, null],
+            'status' => ['C', 16, true, null],
+            'created' => ['I', 1, true, '0'],
+            'orderplan' => ['X', null, false, null],
+        ],
+        'smoothlingua_imp_lesson' => [
+            'importid' => ['I', 10, true, null],
+            'planscopeid' => ['I', 10, true, null],
+            'lessonid' => ['I', 10, false, null],
+            'sourceid' => ['X', null, true, null],
+            'sourcekey' => ['C', 64, true, null],
+            'entryname' => ['C', 255, true, null],
+            'version' => ['I', 10, true, null],
+            'expectedversion' => ['I', 10, false, null],
+            'ordertext' => ['X', null, false, null],
+            'title' => ['X', null, true, null],
+            'subtitle' => ['X', null, false, null],
+            'linecount' => ['I', 10, true, null],
+            'sourcecreatedat' => ['C', 20, true, null],
+            'sortindex' => ['I', 10, true, null],
+            'status' => ['C', 16, true, null],
+            'cmid' => ['I', 10, false, null],
+            'createdcm' => ['I', 1, true, '0'],
+            'timeprepared' => ['I', 10, false, null],
+            'timepublished' => ['I', 10, false, null],
+            'previouscontentid' => ['I', 10, false, null],
+        ],
+        'smoothlingua_imp_piece' => [
+            'importid' => ['I', 10, true, null],
+            'planscopeid' => ['I', 10, false, null],
+            'importlessonid' => ['I', 10, false, null],
+            'nodecontentid' => ['I', 10, false, null],
+            'dataid' => ['I', 10, false, null],
+            'sortindex' => ['I', 10, true, null],
+            'phase' => ['C', 24, true, null],
+            'status' => ['C', 16, true, null],
+            'inputoffset' => ['I', 10, true, '0'],
+            'outputoffset' => ['I', 10, true, '0'],
+            'cursorstate' => ['C', 24, false, null],
+            'attempts' => ['I', 10, true, '0'],
+            'timemodified' => ['I', 10, true, null],
+            'errorcode' => ['C', 48, false, null],
+            'taskid' => ['I', 10, false, null],
+            'assetid' => ['I', 10, false, null],
+            'snapshotpieceid' => ['I', 10, false, null],
+            'assetstart' => ['I', 10, false, null],
+            'assetend' => ['I', 10, false, null],
+            'operationstarted' => ['I', 1, true, '0'],
+            'interruptions' => ['I', 10, true, '0'],
+            'budgetdeferrals' => ['I', 1, true, '0'],
+            'reservationwaitsince' => ['I', 10, false, null],
+            'failures' => ['I', 10, true, '0'],
+            'errorparams' => ['X', null, false, null],
+        ],
+    ];
+
+    /** @var array Списки полей уникальных индексов в порядке ключа. */
+    private const array UNIQUE_INDEXES = [
+        'smoothlingua' => ['lessonid'],
+        'smoothlingua_coursecfg' => ['courseid'],
+        'smoothlingua_scope' => ['courseid,scopekey'],
+        'smoothlingua_lesson' => ['sourcekey'],
+        'smoothlingua_node' => ['lessonid,sourcekey'],
+        'smoothlingua_content' => ['lessonid,version', 'importlessonid'],
+        'smoothlingua_page' => ['contentid,sourcekey', 'contentid,sortindex'],
+        'smoothlingua_nodecontent' => ['contentid,nodeid', 'pageid,sortindex'],
+        'smoothlingua_data' => ['nodecontentid,sortindex'],
+        'smoothlingua_answerkey' => ['dataid,sortindex'],
+        'smoothlingua_asset' => ['dataid'],
+        'smoothlingua_speaking' => ['nodeid'],
+        'smoothlingua_attempt' => ['nodeid,userid,attemptno'],
+        'smoothlingua_response' => ['attemptid,nodeid'],
+        'smoothlingua_responsevalue' => ['responseid,sortindex'],
+        'smoothlingua_import' => ['userid,draftitemid'],
+        'smoothlingua_imp_scope' => ['importid,sortindex'],
+        'smoothlingua_imp_lesson' => ['importid,sourcekey', 'importid,entryname', 'planscopeid,sortindex'],
+        'smoothlingua_imp_piece' => ['importid,sortindex'],
+    ];
+
+    /** @var array Составные индексы чтения, отбора для очереди и восстановления. */
+    private const array SEARCH_INDEXES = [
+        'smoothlingua_nodecontent' => [
+            'pageid,parentid,sortindex',
+        ],
+        'smoothlingua_data' => [
+            'nodecontentid,parentid,sortindex',
+        ],
+        'smoothlingua_response' => [
+            'nodeid,attemptid',
+        ],
+        'smoothlingua_import' => [
+            'courseid,timecreated',
+            'status,timemodified',
+            'nextcheck,id',
+            'userid,timecreated',
+        ],
+        'smoothlingua_imp_piece' => [
+            'importid,status,sortindex',
+            'importlessonid,phase,assetid',
+        ],
+    ];
+
+    /** @var array Внешние ключи XMLDB по исходному полю и целевой таблице, везде ссылка на id. */
+    private const array FOREIGN_KEYS = [
+        'smoothlingua' => [
+            'course' => 'course',
+            'lessonid' => 'smoothlingua_lesson',
+        ],
+        'smoothlingua_coursecfg' => [
+            'courseid' => 'course',
+        ],
+        'smoothlingua_scope' => [
+            'courseid' => 'course',
+            'parentid' => 'smoothlingua_scope',
+            'sectionid' => 'course_sections',
+        ],
+        'smoothlingua_lesson' => [
+            'courseid' => 'course',
+            'scopeid' => 'smoothlingua_scope',
+            'currentcontentid' => 'smoothlingua_content',
+        ],
+        'smoothlingua_node' => [
+            'lessonid' => 'smoothlingua_lesson',
+        ],
+        'smoothlingua_content' => [
+            'lessonid' => 'smoothlingua_lesson',
+            'importlessonid' => 'smoothlingua_imp_lesson',
+        ],
+        'smoothlingua_page' => [
+            'contentid' => 'smoothlingua_content',
+        ],
+        'smoothlingua_nodecontent' => [
+            'nodeid' => 'smoothlingua_node',
+            'contentid' => 'smoothlingua_content',
+            'pageid' => 'smoothlingua_page',
+            'parentid' => 'smoothlingua_nodecontent',
+        ],
+        'smoothlingua_data' => [
+            'nodecontentid' => 'smoothlingua_nodecontent',
+            'parentid' => 'smoothlingua_data',
+        ],
+        'smoothlingua_answerkey' => [
+            'dataid' => 'smoothlingua_data',
+        ],
+        'smoothlingua_asset' => [
+            'dataid' => 'smoothlingua_data',
+        ],
+        'smoothlingua_speaking' => [
+            'nodeid' => 'smoothlingua_node',
+            'assignedby' => 'user',
+        ],
+        'smoothlingua_attempt' => [
+            'nodeid' => 'smoothlingua_node',
+            'userid' => 'user',
+        ],
+        'smoothlingua_response' => [
+            'attemptid' => 'smoothlingua_attempt',
+            'nodeid' => 'smoothlingua_node',
+        ],
+        'smoothlingua_responsevalue' => [
+            'responseid' => 'smoothlingua_response',
+        ],
+        'smoothlingua_import' => [
+            'userid' => 'user',
+            'courseid' => 'course',
+            'newcategoryid' => 'course_categories',
+        ],
+        'smoothlingua_imp_scope' => [
+            'importid' => 'smoothlingua_import',
+            'parentid' => 'smoothlingua_imp_scope',
+            'sectionid' => 'course_sections',
+            'scopeid' => 'smoothlingua_scope',
+        ],
+        'smoothlingua_imp_lesson' => [
+            'importid' => 'smoothlingua_import',
+            'planscopeid' => 'smoothlingua_imp_scope',
+            'lessonid' => 'smoothlingua_lesson',
+        ],
+        'smoothlingua_imp_piece' => [
+            'importid' => 'smoothlingua_import',
+            'planscopeid' => 'smoothlingua_imp_scope',
+            'importlessonid' => 'smoothlingua_imp_lesson',
+            'nodecontentid' => 'smoothlingua_nodecontent',
+            'dataid' => 'smoothlingua_data',
+        ],
+    ];
+
+    /** Набор установленного компонента включает ровно таблицы договора. */
+    public function test_registered_tables(): void {
+        global $DB;
+
+        self::assertTrue($DB->record_exists('modules', ['name' => 'smoothlingua']));
+        $tables = array_filter(
+            $DB->get_tables(false),
+            static fn(string $name): bool => $name === 'smoothlingua' || str_starts_with($name, 'smoothlingua_'),
+        );
+        self::assertEqualsCanonicalizing(array_keys(self::FIELDS), array_values($tables));
+    }
+
+    /**
+     * Имена наборов позволяют запускать проверки отдельной таблицы.
+     *
+     * @return \Generator<string, array{string}>
+     */
+    public static function table_names(): \Generator {
+        foreach (array_keys(self::FIELDS) as $table) {
+            yield $table => [$table];
+        }
+    }
+
+    /**
+     * Проверяет имена и физические свойства полей после установки.
+     *
+     * @param string $table Имя таблицы без префикса БД.
+     */
+    #[DataProvider('table_names')]
+    public function test_installed_columns(string $table): void {
+        global $DB;
+
+        $expected = ['id' => ['R', 10, true, null]] + self::FIELDS[$table];
+        $columns = $DB->get_columns($table, false);
+        self::assertEqualsCanonicalizing(array_keys($expected), array_keys($columns), $table);
+        self::assertTrue($columns['id']->primary_key, "$table.id — первичный ключ");
+        self::assertTrue($columns['id']->auto_increment, "$table.id — автоинкремент");
+        foreach ($expected as $name => [$type, $length, $required, $default]) {
+            $column = $columns[$name];
+            $path = "$table.$name";
+            self::assertSame($type, $column->meta_type, "$path — тип");
+            self::assertSame($required, $column->not_null, "$path — NOT NULL");
+            if ($type === 'C') {
+                self::assertSame($length, (int) $column->max_length, "$path — длина строки");
+                // Moodle задаёт пустую строку обязательному char без явного DEFAULT.
+                if ($required && $default === null) {
+                    $default = '';
+                }
+            } else if ($length !== null) {
+                self::assertGreaterThanOrEqual($length, (int) $column->max_length, "$path — разрядность");
+            }
+            self::assertSame($default !== null, $column->has_default, "$path — наличие DEFAULT");
+            $actualdefault = $column->default_value;
+            self::assertSame($default, $actualdefault === null ? null : (string) $actualdefault, "$path — DEFAULT");
+        }
+    }
+
+    /**
+     * Уникальность, порядок полей и индексы внешних связей проверяются через метаданные СУБД.
+     *
+     * @param string $table Имя таблицы без префикса БД.
+     */
+    #[DataProvider('table_names')]
+    public function test_installed_indexes(string $table): void {
+        global $DB;
+
+        $unique = [];
+        $search = [];
+        foreach ($DB->get_indexes($table) as $index) {
+            $columns = $index['columns'];
+            ksort($columns, SORT_NUMERIC);
+            $fields = implode(',', $columns);
+            if ($index['unique']) {
+                $unique[] = $fields;
+            } else {
+                $search[] = $fields;
+            }
+        }
+        self::assertEqualsCanonicalizing(self::UNIQUE_INDEXES[$table], $unique, "$table — уникальные индексы");
+        $foreign = array_diff(array_keys(self::FOREIGN_KEYS[$table]), self::UNIQUE_INDEXES[$table]);
+        foreach (array_merge($foreign, self::SEARCH_INDEXES[$table] ?? []) as $fields) {
+            self::assertContains($fields, $search, "$table — индекс поиска ($fields)");
+        }
+    }
+
+    /** Проверяет длины XMLDB и конечные точки связей, которые DML не раскрывает в физической схеме. */
+    public function test_declared_columns_and_references(): void {
+        global $CFG;
+        require_once($CFG->libdir . '/ddllib.php');
+
+        $path = \core\component::get_component_directory('mod_smoothlingua') . '/db/install.xml';
+        $file = new \xmldb_file($path);
+        self::assertTrue($file->fileExists(), $path);
+        self::assertTrue($file->loadXMLStructure(), $path);
+        $schema = $file->getStructure();
+        $types = ['R' => XMLDB_TYPE_INTEGER, 'I' => XMLDB_TYPE_INTEGER, 'C' => XMLDB_TYPE_CHAR, 'X' => XMLDB_TYPE_TEXT];
+        foreach (self::FIELDS as $name => $fields) {
+            $table = $schema->getTable($name);
+            self::assertInstanceOf(\xmldb_table::class, $table, $name);
+            $expected = ['id' => ['R', 10, true, null]] + $fields;
+            foreach ($expected as $fieldname => [$type, $length, $required, $default]) {
+                $field = $table->getField($fieldname);
+                $path = "$name.$fieldname";
+                self::assertInstanceOf(\xmldb_field::class, $field, $path);
+                self::assertSame($types[$type], $field->getType(), "$path — тип XMLDB");
+                self::assertSame($required, (bool) $field->getNotNull(), "$path — NOT NULL XMLDB");
+                self::assertSame($fieldname === 'id', (bool) $field->getSequence(), "$path — SEQUENCE XMLDB");
+                if ($length !== null) {
+                    self::assertSame($length, (int) $field->getLength(), "$path — длина XMLDB");
+                }
+                self::assertSame($default, $field->getDefault(), "$path — DEFAULT XMLDB");
+            }
+            $references = [];
+            foreach ($table->getKeys() as $key) {
+                if (in_array($key->getType(), [XMLDB_KEY_FOREIGN, XMLDB_KEY_FOREIGN_UNIQUE], true)) {
+                    self::assertSame(['id'], $key->getRefFields(), "$name — ссылка на id");
+                    $references[implode(',', $key->getFields())] = $key->getRefTable();
+                }
+            }
+            self::assertEquals(self::FOREIGN_KEYS[$name], $references, "$name — внешние ключи XMLDB");
+        }
+    }
+}
