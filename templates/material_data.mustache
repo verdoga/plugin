@@ -1,0 +1,97 @@
+{{!
+    This file is part of Moodle - http://moodle.org/
+
+    Moodle is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+
+    Moodle is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with Moodle.  If not, see <http://www.gnu.org/licenses/>.
+}}
+{{!
+    @template mod_smoothlingua/material_data
+
+    Одна пассивная часть материала или упражнения с собственной подсказкой.
+
+    Classes required for JS:
+    * none
+
+    Data attributes required for JS:
+    * data-sl-media, data-sl-media-name — область медиа или расшифровки и её имя.
+    * data-sl-media-error — сообщение об ошибке источника медиа.
+    * data-sl-script-toggle, data-sl-script-panel — кнопка и панель расшифровки.
+
+    Context variables required for this template:
+    * hintparagraphs, textparagraphs — списки абзацев с литеральным texthtml.
+    * label — подпись роли или пустая строка.
+    * formattedhtml — результат форматтера Moodle или пустая строка.
+    * table — контекст material_table или false.
+    * collection — вложенные parts с тем же контекстом или false.
+    * media — domid, литеральное namehtml, готовые playerhtml и menuhtml,
+      литеральное errorhtml и script либо false для отсутствующего медиа.
+    * media.script — toggle, panelid, литеральное labelhtml и paragraphs с texthtml либо false.
+    * error — литеральное messagehtml или false.
+
+    Example context (json):
+    {
+        "hintparagraphs": [{"texthtml": "Read both sentences."}],
+        "label": "Before",
+        "textparagraphs": [{"texthtml": "First &amp; second."}, {"texthtml": "0"}],
+        "formattedhtml": "",
+        "table": false,
+        "collection": false,
+        "media": false,
+        "error": false
+    }
+}}
+<div>
+    {{#label}}
+        <p class="fw-semibold mb-1">{{label}}</p>
+    {{/label}}
+    {{#textparagraphs}}
+        <p>{{{texthtml}}}</p>
+    {{/textparagraphs}}
+    {{{formattedhtml}}}
+    {{#table}}
+        {{> mod_smoothlingua/material_table }}
+    {{/table}}
+    {{#collection}}
+        {{#parts}}
+            {{> mod_smoothlingua/material_data }}
+        {{/parts}}
+    {{/collection}}
+    {{#media}}
+        <div id="{{domid}}" data-sl-media data-sl-media-name="{{{namehtml}}}">
+            {{{playerhtml}}}
+            {{{menuhtml}}}
+            {{#errorhtml}}
+                <p class="text-danger" data-sl-media-error hidden>{{{errorhtml}}}</p>
+            {{/errorhtml}}
+            {{#script}}
+                {{#toggle}}
+                    <button type="button" class="btn btn-secondary mb-2" data-sl-script-toggle
+                            aria-controls="{{panelid}}" aria-expanded="false" aria-label="{{{labelhtml}}}">
+                        {{#str}}materialscript, mod_smoothlingua{{/str}}
+                    </button>
+                {{/toggle}}
+                <div id="{{panelid}}" data-sl-script-panel{{#toggle}} hidden{{/toggle}}>
+                    {{#paragraphs}}
+                        <p>{{{texthtml}}}</p>
+                    {{/paragraphs}}
+                </div>
+            {{/script}}
+        </div>
+    {{/media}}
+    {{#error}}
+        <p class="text-danger">{{{messagehtml}}}</p>
+    {{/error}}
+    {{#hintparagraphs}}
+        <p class="fst-italic">{{{texthtml}}}</p>
+    {{/hintparagraphs}}
+</div>

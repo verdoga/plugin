@@ -411,9 +411,9 @@ final class install_schema_test extends advanced_testcase {
     public function test_installed_release(): void {
         $plugin = \core\plugin_manager::instance()->get_present_plugins('mod')['smoothlingua'];
         self::assertSame('mod_smoothlingua', $plugin->component);
-        self::assertSame('0.1.2', $plugin->release);
+        self::assertSame('0.2.0', $plugin->release);
         self::assertSame(2026100500, $plugin->requires);
-        self::assertSame(2026120701, $plugin->version);
+        self::assertSame(2026120702, $plugin->version);
         self::assertSame((string) $plugin->version, get_config('mod_smoothlingua', 'version'));
     }
 

@@ -20,6 +20,7 @@ namespace mod_smoothlingua\local\content;
 
 use cm_info;
 use context_module;
+use moodle_database;
 use moodle_exception;
 use stdClass;
 use UnexpectedValueException;
@@ -32,6 +33,18 @@ use UnexpectedValueException;
  * @license http://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
  */
 final class reader {
+    /** @var string Связи данных с зафиксированной публикацией. */
+    private const string DISPLAY_DATA_SOURCE = "FROM {smoothlingua_data} d
+        JOIN {smoothlingua_nodecontent} nc ON nc.id = d.nodecontentid
+        JOIN {smoothlingua_content} c ON c.id = nc.contentid
+        JOIN {smoothlingua_lesson} l ON l.id = c.lessonid
+        JOIN {smoothlingua_page} p ON p.id = nc.pageid AND p.contentid = c.id
+        JOIN {smoothlingua_node} n ON n.id = nc.nodeid AND n.lessonid = l.id";
+
+    /** @var string Условия чтения зафиксированной публикации, в том числе после переключения указателя. */
+    private const string DISPLAY_DATA_BINDING = "WHERE c.id = :contentid AND l.id = :lessonid AND l.courseid = :courseid
+        AND c.status = :status AND c.version > 0";
+
     /**
      * Возвращает метаданные опубликованного урока с оглавлением в порядке страниц.
      *
@@ -42,16 +55,8 @@ final class reader {
      */
     public static function read_lesson(int $cmid): array {
         return self::read_current($cmid, static function (stdClass $snapshot): array {
-            global $DB;
-
             $pages = [];
-            $records = $DB->get_records(
-                'smoothlingua_page',
-                ['contentid' => $snapshot->contentid],
-                'sortindex',
-                'id, sourceid, sourcekey, title, sortindex',
-            );
-            foreach ($records as $page) {
+            foreach (self::page_records((int) $snapshot->contentid) as $page) {
                 $pages[] = [
                     'sourceid' => self::page_source_id($page),
                     'locator' => $page->sourcekey,
@@ -155,6 +160,202 @@ final class reader {
     }
 
     /**
+     * Фиксирует публикацию разрешённого элемента курса и проверяет её авторскую топологию.
+     *
+     * @internal Для снимка плеера после проверки доступа к элементу курса.
+     * @param cm_info $cm Авторизованный элемент курса.
+     * @return array{cmid:int,courseid:int,instanceid:int,contextid:int,lessonid:int,contentid:int,sourceid:string,
+     *     title:string,subtitle:?string,instancename:string,format:revision_format,
+     *     pages:list<array{pageid:int,sourceid:string,locator:string,title:?string,sortindex:int}>,
+     *     placements:list<array{placementid:int,parentplacementid:?int,pageid:int,nodeid:int,sourceid:string,
+     *     locator:string,nodetype:string,sortindex:int,speaking:?bool,stepped:?bool,checkable:?bool,speakingmode:?string,
+     *     altcandidate:?int}>}|null Зафиксированный набор в авторском порядке.
+     */
+    public static function read_display_publication(cm_info $cm): ?array {
+        $snapshot = self::published_snapshot($cm);
+        if ($snapshot === false || (int) $snapshot->version <= 0) {
+            return null;
+        }
+
+        $format = revision_format::tryFrom($snapshot->renderformat);
+        $sourceid = self::decode($snapshot->sourceid);
+        $title = self::decode($snapshot->title);
+        if ($format === null || $sourceid === null || $sourceid === '' || !mb_check_encoding($sourceid, 'UTF-8')
+                || identity::lesson_key($sourceid) !== $snapshot->sourcekey || $title === null) {
+            throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');
+        }
+
+        $contentid = (int) $snapshot->contentid;
+        $lessonid = (int) $snapshot->lessonid;
+        try {
+            $pages = self::read_display_pages($contentid);
+            $placements = self::read_display_placements($contentid, $lessonid, $pages);
+        } catch (moodle_exception $exception) {
+            if ($exception->module === 'mod_smoothlingua' && !self::is_display_publication_current($cm, $contentid)) {
+                throw new moodle_exception('lessonchanged', 'mod_smoothlingua');
+            }
+            throw $exception;
+        }
+        return [
+            'cmid' => (int) $cm->id,
+            'courseid' => (int) $cm->course,
+            'instanceid' => (int) $cm->instance,
+            'contextid' => (int) $cm->context->id,
+            'lessonid' => $lessonid,
+            'contentid' => $contentid,
+            'sourceid' => $sourceid,
+            'title' => $title,
+            'subtitle' => self::decode($snapshot->subtitle),
+            'instancename' => $snapshot->instancename,
+            'format' => $format,
+            'pages' => array_values($pages),
+            'placements' => $placements,
+        ];
+    }
+
+    /**
+     * Читает учебные данные только допущенных размещений зафиксированного урока.
+     *
+     * @internal Для снимка плеера, уже проверившего допуск каждого размещения.
+     * @param array $publication Зафиксированная публикация из read_display_publication().
+     * @param list<int> $placementids Допущенные ID размещений.
+     * @param int $contextid ID контекста того же элемента курса.
+     * @return array<int,array{data:list<array{sortindex:int,datatype:'text'|'media'|'collection',datarole:?string,
+     *     hint:?string,value:string|array|null}>,gaps:list<array{sortindex:int,inputindex:int,byteoffset:int}>,widgeterror:bool}>
+     *     Учебные данные и координаты полей по ID размещений.
+     */
+    public static function read_display_data(array $publication, array $placementids, int $contextid): array {
+        if ($placementids === [] || $contextid !== $publication['contextid']) {
+            return [];
+        }
+
+        $requested = array_fill_keys($placementids, true);
+        $placements = [];
+        foreach ($publication['placements'] as $placement) {
+            $id = $placement['placementid'];
+            if (isset($requested[$id])) {
+                $placements[$id] = $placement;
+            }
+        }
+
+        $rows = self::read_display_rows($publication, $placements);
+        $result = [];
+        foreach ($placements as $id => $placement) {
+            $result[$id] = self::project_display_rows($rows[$id] ?? [], $placement, $publication['format'], $contextid);
+        }
+        return $result;
+    }
+
+    /**
+     * Читает первые собственные прямые заголовки допущенных вариантов в авторском порядке.
+     *
+     * @internal Для снимка плеера после проверки допуска к ветвям селектора.
+     * @param array $publication Зафиксированная публикация из read_display_publication().
+     * @param list<int> $placementids Допущенные ID размещений вариантов.
+     * @return array<int,?string> Заголовки по ID размещений.
+     * @throws moodle_exception При повреждённой кодировке заголовка.
+     */
+    public static function read_display_node_titles(array $publication, array $placementids): array {
+        global $DB;
+
+        $requested = array_fill_keys(array_filter($placementids, static fn(mixed $id): bool => is_int($id) && $id > 0), true);
+        if ($requested === []) {
+            return [];
+        }
+
+        $placements = [];
+        foreach ($publication['placements'] as $placement) {
+            $id = $placement['placementid'];
+            if ($placement['nodetype'] === 'variant' && isset($requested[$id])) {
+                $placements[$id] = $placement;
+            }
+        }
+        if ($placements === []) {
+            return [];
+        }
+
+        $titles = array_fill_keys(array_keys($placements), null);
+        // Суффикс делает завершающие пробелы значимыми при сравнении строк в SQL.
+        $binding = self::display_data_params($publication) + ['datatype' => 'text|', 'datarole' => 'title|'];
+        $typewithsuffix = $DB->sql_concat('d.datatype', "'|'");
+        $rolewithsuffix = $DB->sql_concat('d.datarole', "'|'");
+        $datatype = self::sql_equal_title_token($DB, $typewithsuffix, ':datatype');
+        $datarole = self::sql_equal_title_token($DB, $rolewithsuffix, ':datarole');
+        $earliertype = self::sql_equal_title_token($DB, $DB->sql_concat('earlier.datatype', "'|'"), $typewithsuffix);
+        $earlierrole = self::sql_equal_title_token($DB, $DB->sql_concat('earlier.datarole', "'|'"), $rolewithsuffix);
+        foreach (array_chunk(array_keys($placements), 500) as $ids) {
+            [$insql, $params] = $DB->get_in_or_equal($ids, SQL_PARAMS_NAMED, 'placement');
+            $sql = "SELECT d.id, d.nodecontentid, d.textvalue, nc.nodeid, nc.pageid, nc.nodetype,
+                           nc.parentid AS parentplacementid
+                      " . self::DISPLAY_DATA_SOURCE . "
+                      " . self::DISPLAY_DATA_BINDING . " AND nc.id $insql
+                       AND d.parentid IS NULL AND $datatype AND $datarole
+                       AND NOT EXISTS (
+                           SELECT 1
+                             FROM {smoothlingua_data} earlier
+                            WHERE earlier.nodecontentid = d.nodecontentid AND earlier.parentid IS NULL
+                              AND $earliertype AND $earlierrole
+                              AND (earlier.sortindex < d.sortindex OR (earlier.sortindex = d.sortindex AND earlier.id < d.id))
+                       )";
+            foreach ($DB->get_records_sql($sql, $binding + $params) as $row) {
+                $id = (int) $row->nodecontentid;
+                if (self::matches_display_placement($row, $placements[$id])) {
+                    $titles[$id] = self::decode($row->textvalue);
+                }
+            }
+        }
+        return $titles;
+    }
+
+    /**
+     * Читает метаданные вложения и подтверждает его принадлежность цепочке зафиксированных данных.
+     *
+     * @internal Перед выдачей снимок плеера проверяет допуск к найденному размещению.
+     * @param array $publication Зафиксированная публикация из read_display_publication().
+     * @param int $assetid ID вложения.
+     * @return array{assetid:int,placementid:int,filename:string,sourcefilename:string,datarole:?string,mimetype:string,
+     *     filesize:?int,contenthash:?string}|null Метаданные для сервера или отсутствие вложения.
+     */
+    public static function read_display_asset(array $publication, int $assetid): ?array {
+        global $DB;
+
+        if ($assetid <= 0) {
+            return null;
+        }
+
+        $sql = "SELECT d.id, d.nodecontentid, d.parentid, d.sortindex, d.datarole, nc.nodeid, nc.pageid, nc.nodetype,
+                       nc.parentid AS parentplacementid, a.id AS assetid, a.filename, a.sourcefilename,
+                       a.mimetype, a.filesize, a.contenthash
+                  " . self::DISPLAY_DATA_SOURCE . "
+             LEFT JOIN {smoothlingua_asset} a ON a.dataid = d.id
+                  " . self::DISPLAY_DATA_BINDING . " AND d.datatype = :datatype AND a.id = :assetid";
+        $row = $DB->get_record_sql($sql, self::display_data_params($publication) + ['datatype' => 'media', 'assetid' => $assetid]);
+        if ($row === false || self::is_preparation_role($row->datarole)) {
+            return null;
+        }
+
+        foreach ($publication['placements'] as $placement) {
+            if ((int) $row->nodecontentid === $placement['placementid'] && self::matches_display_placement($row, $placement)) {
+                return self::has_display_data_ancestry($row) ? self::display_asset_metadata($row) : null;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Сверяет активную публикацию с зафиксированной непосредственно перед выдачей.
+     *
+     * @internal Для снимка плеера после последнего чтения данных.
+     * @param cm_info $cm Авторизованный элемент курса.
+     * @param int $contentid ID зафиксированной публикации.
+     * @return bool Активная связь указывает на тот же опубликованный набор.
+     */
+    public static function is_display_publication_current(cm_info $cm, int $contentid): bool {
+        $snapshot = self::published_snapshot($cm);
+        return $snapshot !== false && (int) $snapshot->version > 0 && (int) $snapshot->contentid === $contentid;
+    }
+
+    /**
      * Проверяет доступ и возвращает чтение, подтверждённое тем же указателем публикации.
      *
      * @template T
@@ -211,8 +412,8 @@ final class reader {
     private static function published_snapshot(cm_info $cm): stdClass|false {
         global $DB;
 
-        $sql = "SELECT l.id AS lessonid, l.sourceid, c.id AS contentid, c.version, c.formatversion,
-                       c.renderformat, c.title, c.subtitle, c.linecount, c.sourcecreatedat
+        $sql = "SELECT l.id AS lessonid, l.sourceid, l.sourcekey, s.name AS instancename, c.id AS contentid, c.version,
+                       c.formatversion, c.renderformat, c.title, c.subtitle, c.linecount, c.sourcecreatedat
                   FROM {course_modules} cm
                   JOIN {modules} m ON m.id = cm.module
                   JOIN {smoothlingua} s ON s.id = cm.instance AND s.course = cm.course
@@ -227,6 +428,421 @@ final class reader {
             'modname' => 'smoothlingua',
             'status' => 'published',
         ]);
+    }
+
+    /**
+     * Читает записи страниц в авторском порядке одного набора.
+     *
+     * @param int $contentid ID опубликованного набора.
+     * @return array<int,stdClass> Записи страниц по ID.
+     */
+    private static function page_records(int $contentid): array {
+        global $DB;
+
+        return $DB->get_records(
+            'smoothlingua_page',
+            ['contentid' => $contentid],
+            'sortindex',
+            'id, sourceid, sourcekey, title, sortindex',
+        );
+    }
+
+    /**
+     * Подтверждает точные селекторы и оглавление зафиксированного набора.
+     *
+     * @param int $contentid ID зафиксированной публикации.
+     * @return array<int,array{pageid:int,sourceid:string,locator:string,title:?string,sortindex:int}> Страницы по ID.
+     */
+    private static function read_display_pages(int $contentid): array {
+        $pages = [];
+        foreach (self::page_records($contentid) as $row) {
+            $sourceid = self::page_source_id($row);
+            if (!mb_check_encoding($sourceid, 'UTF-8')) {
+                throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');
+            }
+            $id = (int) $row->id;
+            $pages[$id] = [
+                'pageid' => $id,
+                'sourceid' => $sourceid,
+                'locator' => $row->sourcekey,
+                'title' => self::decode($row->title),
+                'sortindex' => (int) $row->sortindex,
+            ];
+        }
+        return $pages;
+    }
+
+    /**
+     * Читает топологию и маркер изображения без загрузки тел или файлов недопущенных нод.
+     *
+     * @param int $contentid ID зафиксированной публикации.
+     * @param int $lessonid ID её урока.
+     * @param array<int,array> $pages Уже проверенные страницы по ID.
+     * @return list<array> Размещения в порядке страниц и авторских позиций.
+     */
+    private static function read_display_placements(int $contentid, int $lessonid, array $pages): array {
+        global $DB;
+
+        $sql = "SELECT nc.id, nc.parentid, nc.pageid, nc.nodeid, nc.nodetype, nc.sortindex, p.id AS publicationpageid,
+                       nc.speaking, nc.stepped, nc.checkable, n.sourceid, n.sourcekey, s.mode
+                  FROM {smoothlingua_nodecontent} nc
+             LEFT JOIN {smoothlingua_page} p ON p.id = nc.pageid AND p.contentid = nc.contentid
+             LEFT JOIN {smoothlingua_node} n ON n.id = nc.nodeid AND n.lessonid = :lessonid
+             LEFT JOIN {smoothlingua_speaking} s ON s.nodeid = n.id
+                 WHERE nc.contentid = :contentid
+              ORDER BY p.sortindex, nc.sortindex";
+        $records = $DB->get_records_sql($sql, [
+            'lessonid' => $lessonid, 'contentid' => $contentid,
+        ]);
+        return self::display_topology($records, $pages, self::read_display_image_candidates($contentid));
+    }
+
+    /**
+     * Определяет возможных владельцев alt по объявленному MIME до фильтрации размещений.
+     *
+     * @param int $contentid ID зафиксированной публикации.
+     * @return array<int,true> Потенциальные изображения по ID размещений.
+     */
+    private static function read_display_image_candidates(int $contentid): array {
+        global $DB;
+
+        $sql = "SELECT nc.id AS placementid, a.mimetype
+                  FROM {smoothlingua_nodecontent} nc
+                  JOIN {smoothlingua_data} d ON d.nodecontentid = nc.id
+                  JOIN {smoothlingua_asset} a ON a.dataid = d.id
+                 WHERE nc.contentid = :contentid AND nc.nodetype = :medianode
+                   AND d.parentid IS NULL AND d.datatype = :mediadata AND d.datarole = :bodyrole";
+        $records = $DB->get_recordset_sql($sql, [
+            'contentid' => $contentid, 'medianode' => 'media', 'mediadata' => 'media', 'bodyrole' => 'body',
+        ]);
+        $images = [];
+        try {
+            foreach ($records as $row) {
+                try {
+                    $mimetype = text_storage::decode($row->mimetype);
+                } catch (UnexpectedValueException) {
+                    continue;
+                }
+                // Используем ту же нормализацию объявления, что и при подготовке растровых изображений.
+                if ($mimetype !== null && str_starts_with(strtolower(trim($mimetype)), 'image/')) {
+                    $images[(int) $row->placementid] = true;
+                }
+            }
+        } finally {
+            $records->close();
+        }
+        return $images;
+    }
+
+    /**
+     * Подтверждает иерархию по предшествующим размещениям той же страницы.
+     *
+     * @param array<int,stdClass> $records Записи в исходном порядке страниц и размещений.
+     * @param array<int,array> $pages Уже проверенные страницы по ID.
+     * @param array<int,true> $images Потенциальные изображения по ID размещений.
+     * @return list<array> Зафиксированная топология с кандидатами alt.
+     */
+    private static function display_topology(array $records, array $pages, array $images): array {
+        $placements = [];
+        $siblings = [];
+        foreach ($records as $row) {
+            $id = (int) $row->id;
+            $pageid = (int) $row->pageid;
+            $parentid = self::nullable_int($row->parentid);
+            if (!isset($pages[$pageid]) || (int) $row->publicationpageid !== $pageid
+                    || ($parentid !== null && ($placements[$parentid]['pageid'] ?? null) !== $pageid)) {
+                throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');
+            }
+            $placements[$id] = self::display_placement($row, $parentid);
+            $siblings[$pageid][$parentid ?? 0][] = $id;
+        }
+
+        foreach ($siblings as $parents) {
+            foreach ($parents as $ids) {
+                self::link_display_alts($placements, $ids, $images);
+            }
+        }
+        return array_values($placements);
+    }
+
+    /**
+     * Сверяет точные байты постоянной ноды и возвращает её проекцию размещения.
+     *
+     * @param stdClass $row Запись размещения и его постоянной ноды.
+     * @param int|null $parentid Уже проверенный ID родительского размещения.
+     * @return array Проекция размещения без тел данных.
+     */
+    private static function display_placement(stdClass $row, ?int $parentid): array {
+        $sourceid = self::decode($row->sourceid);
+        if ($sourceid === null || $sourceid === '' || !mb_check_encoding($sourceid, 'UTF-8')
+                || hash('sha256', $sourceid) !== $row->sourcekey) {
+            throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');
+        }
+
+        $speaking = self::flag($row->speaking);
+        return [
+            'placementid' => (int) $row->id,
+            'parentplacementid' => $parentid,
+            'pageid' => (int) $row->pageid,
+            'nodeid' => (int) $row->nodeid,
+            'sourceid' => $sourceid,
+            'locator' => $row->sourcekey,
+            'nodetype' => $row->nodetype,
+            'sortindex' => (int) $row->sortindex,
+            'speaking' => $speaking,
+            'stepped' => self::flag($row->stepped),
+            'checkable' => self::flag($row->checkable),
+            'speakingmode' => $speaking === true ? ($row->mode ?? 'individual') : null,
+            'altcandidate' => null,
+        ];
+    }
+
+    /**
+     * Связывает только однозначную пару соседей до применения допусков к нодам.
+     *
+     * @param array<int,array> $placements Топология с полем для стабильного ID описания.
+     * @param list<int> $ids Исходный порядок соседей одной страницы и родителя.
+     * @param array<int,true> $images Потенциальные изображения по ID размещений.
+     */
+    private static function link_display_alts(array &$placements, array $ids, array $images): void {
+        $candidates = [];
+        foreach ($ids as $index => $id) {
+            if ($placements[$id]['nodetype'] !== 'alt') {
+                continue;
+            }
+            $before = $ids[$index - 1] ?? 0;
+            $after = $ids[$index + 1] ?? 0;
+            if (isset($images[$before]) !== isset($images[$after])) {
+                $image = isset($images[$before]) ? $before : $after;
+                $candidates[$image][] = $placements[$id]['nodeid'];
+            }
+        }
+
+        foreach ($candidates as $image => $alts) {
+            if (count($alts) === 1) {
+                $placements[$image]['altcandidate'] = $alts[0];
+            }
+        }
+    }
+
+    /**
+     * Читает разрешённые данные ограниченными пакетами параметров Moodle DML.
+     *
+     * @param array $publication Зафиксированная публикация.
+     * @param array<int,array> $placements Допущенные размещения по ID.
+     * @return array<int,list<stdClass>> Данные по размещениям в обратном порядке позиций.
+     */
+    private static function read_display_rows(array $publication, array $placements): array {
+        global $DB;
+
+        $data = [];
+        $binding = self::display_data_params($publication);
+        foreach (array_chunk(array_keys($placements), 500) as $ids) {
+            [$insql, $params] = $DB->get_in_or_equal($ids, SQL_PARAMS_NAMED, 'placement');
+            $sql = "SELECT d.id, d.nodecontentid, d.parentid, d.sortindex, d.datatype, d.datarole, d.textvalue, d.hint,
+                           nc.nodeid, nc.pageid, nc.nodetype, nc.parentid AS parentplacementid, a.id AS assetid,
+                           a.sourcefilename, a.filename, a.mimetype, a.filesize, a.contenthash
+                      " . self::DISPLAY_DATA_SOURCE . "
+                 LEFT JOIN {smoothlingua_asset} a ON a.dataid = d.id
+                      " . self::DISPLAY_DATA_BINDING . " AND nc.id $insql
+                  ORDER BY nc.id, d.sortindex DESC";
+            foreach ($DB->get_records_sql($sql, $binding + $params) as $row) {
+                $id = (int) $row->nodecontentid;
+                if (self::matches_display_placement($row, $placements[$id])) {
+                    $data[$id][] = $row;
+                }
+            }
+        }
+        return $data;
+    }
+
+    /**
+     * Сравнивает тип или роль заголовка с учётом ширины символов в SQL Server.
+     *
+     * @param moodle_database $db Драйвер Moodle DML.
+     * @param string $left SQL-выражение для токена с завершающим суффиксом.
+     * @param string $right SQL-выражение или параметр для второго токена с тем же суффиксом.
+     * @return string Условие точного равенства токенов.
+     */
+    private static function sql_equal_title_token(moodle_database $db, string $left, string $right): string {
+        if ($db->get_dbfamily() === 'mssql') {
+            return "($left) COLLATE Latin1_General_100_BIN2 = $right";
+        }
+        return $db->sql_equal($left, $right);
+    }
+
+    /**
+     * Привязывает выборку данных к уроку и ревизии без повторной подстановки активного указателя.
+     *
+     * @param array $publication Зафиксированная публикация.
+     * @return array{contentid:int,lessonid:int,courseid:int,status:string} Параметры Moodle DML.
+     */
+    private static function display_data_params(array $publication): array {
+        return [
+            'contentid' => $publication['contentid'],
+            'lessonid' => $publication['lessonid'],
+            'courseid' => $publication['courseid'],
+            'status' => 'published',
+        ];
+    }
+
+    /**
+     * Сверяет связи данных с уже проверенным размещением.
+     *
+     * @param stdClass $row Связи из запроса данных.
+     * @param array $placement Зафиксированное размещение.
+     * @return bool Запись по-прежнему принадлежит тому же размещению.
+     */
+    private static function matches_display_placement(stdClass $row, array $placement): bool {
+        return (int) $row->nodeid === $placement['nodeid'] && (int) $row->pageid === $placement['pageid']
+            && self::nullable_int($row->parentplacementid) === $placement['parentplacementid']
+            && $row->nodetype === $placement['nodetype'];
+    }
+
+    /**
+     * Подтверждает путь файла через родительские коллекции того же размещения.
+     *
+     * @param stdClass $row Принадлежность медиа-поля из зафиксированной ревизии.
+     * @return bool Связи ведут к корню собственных данных и сохраняют порядок.
+     */
+    private static function has_display_data_ancestry(stdClass $row): bool {
+        global $DB;
+
+        $ownership = ['nodecontentid' => $row->nodecontentid];
+        if ($DB->record_exists('smoothlingua_data', $ownership + ['parentid' => $row->id])) {
+            return false;
+        }
+        if ($row->parentid === null) {
+            return true;
+        }
+
+        $parents = $DB->get_records('smoothlingua_data', $ownership, '', 'id, parentid, sortindex, datatype, datarole');
+        while ($row->parentid !== null) {
+            $parent = $parents[(int) $row->parentid] ?? null;
+            if ($parent === null || $parent->datatype !== 'collection' || self::is_preparation_role($parent->datarole)
+                    || (int) $parent->sortindex >= (int) $row->sortindex) {
+                return false;
+            }
+            $row = $parent;
+        }
+        return true;
+    }
+
+    /**
+     * Проецирует собственные данные и локализует повреждение узла до выдачи его текста.
+     *
+     * @param list<stdClass> $rows Данные размещения в обратном порядке позиций.
+     * @param array $placement Допущенное размещение.
+     * @param revision_format $format Хранимый формат публикации.
+     * @param int $contextid ID модульного контекста.
+     * @return array{data:list<array>,gaps:list<array{sortindex:int,inputindex:int,byteoffset:int}>,widgeterror:bool}
+     *     Безопасные данные и координаты отображаемых полей.
+     */
+    private static function project_display_rows(array $rows, array $placement, revision_format $format, int $contextid): array {
+        $multifill = $placement['nodetype'] === 'multifill';
+        try {
+            foreach ($rows as $row) {
+                if (self::is_preparation_role($row->datarole) && (!$multifill || $row->parentid !== null)) {
+                    throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');
+                }
+            }
+            $data = self::data_tree($rows, static fn(stdClass $row): array => self::display_asset_value($row, $contextid));
+            $projected = $multifill ? multifill_markup::project_display($format, $placement['checkable'], $data)
+                : ['data' => $data, 'gaps' => []];
+            return $projected + ['widgeterror' => false];
+        } catch (moodle_exception | UnexpectedValueException $exception) {
+            if ($exception instanceof moodle_exception
+                    && ($exception->module !== 'mod_smoothlingua' || $exception->errorcode !== 'invalidcontentlink')) {
+                throw $exception;
+            }
+            return ['data' => [], 'gaps' => [], 'widgeterror' => true];
+        }
+    }
+
+    /**
+     * Опознаёт внутренние роли подготовки multifill.
+     *
+     * @param string|null $role Роль опубликованного элемента данных.
+     * @return bool Роль предназначена только для подготовки проекции.
+     */
+    private static function is_preparation_role(?string $role): bool {
+        return $role === 'gap' || $role === 'multifillpart';
+    }
+
+    /**
+     * Возвращает подтверждённый File API источник или локальную запись недоступного файла.
+     *
+     * @param stdClass $row Разрешённое медиа-поле и метаданные вложения.
+     * @param int $contextid ID модульного контекста.
+     * @return array{assetid:?int,sourcefilename:?string,mimetype:?string,filesize:?int,file:?\stored_file,
+     *     url:?\moodle_url,downloadurl:?\moodle_url} Метаданные медиа-поля для плеера.
+     */
+    private static function display_asset_value(stdClass $row, int $contextid): array {
+        $asset = self::display_asset_metadata($row);
+        $file = $asset === null ? null : asset_file::resolve($contextid, $asset);
+        $mimetype = $file?->get_mimetype();
+        return [
+            'assetid' => self::nullable_int($row->assetid),
+            'sourcefilename' => $asset['sourcefilename'] ?? self::display_sourcefilename($row->sourcefilename),
+            'mimetype' => $mimetype,
+            'filesize' => $asset['filesize'] ?? null,
+            'file' => $file,
+            'url' => $file === null || $mimetype === 'application/octet-stream' ? null
+                : asset_file::url($contextid, $asset['assetid'], $asset['filename']),
+            'downloadurl' => $file === null ? null : asset_file::download_url($contextid, $asset['assetid'], $asset['filename']),
+        ];
+    }
+
+    /**
+     * Декодирует именованные поля вложения для File API, сохраняя различие между NULL и нулём.
+     *
+     * @param stdClass $row Разрешённое медиа-поле и прикреплённая метастрока.
+     * @return array{assetid:int,placementid:int,filename:string,sourcefilename:string,datarole:?string,mimetype:string,
+     *     filesize:?int,contenthash:?string}|null Метаданные или отсутствие пригодной записи.
+     */
+    private static function display_asset_metadata(stdClass $row): ?array {
+        if ($row->assetid === null) {
+            return null;
+        }
+
+        $sourcefilename = self::display_sourcefilename($row->sourcefilename);
+        try {
+            $mimetype = text_storage::decode($row->mimetype);
+        } catch (UnexpectedValueException) {
+            return null;
+        }
+        if ($sourcefilename === null || $mimetype === null) {
+            return null;
+        }
+        return [
+            'assetid' => (int) $row->assetid,
+            'placementid' => (int) $row->nodecontentid,
+            'filename' => $row->filename,
+            'sourcefilename' => $sourcefilename,
+            'datarole' => $row->datarole,
+            'mimetype' => $mimetype,
+            'filesize' => self::nullable_int($row->filesize),
+            'contenthash' => $row->contenthash,
+        ];
+    }
+
+    /**
+     * Сохраняет пригодное исходное имя для сообщения о недоступном вложении.
+     *
+     * @param string|null $storedname Имя из XMLDB text.
+     * @return string|null Точное имя файла или отсутствие пригодной подписи.
+     */
+    private static function display_sourcefilename(?string $storedname): ?string {
+        try {
+            $filename = text_storage::decode($storedname);
+        } catch (UnexpectedValueException) {
+            return null;
+        }
+        if ($filename === null || in_array($filename, ['', '.', '..'], true) || strpbrk($filename, '/\\') !== false
+                || preg_match('/\p{Cc}/u', $filename) !== 0) {
+            return null;
+        }
+        return $filename;
     }
 
     /**
@@ -340,6 +956,7 @@ final class reader {
         $projected = $projectmultifill && $row->nodetype === 'multifill'
             ? self::multifill_data($data, $contextid, $checkable === true)
             : null;
+        $readasset = static fn(stdClass $row): array => self::asset_value($row, $contextid);
         $node = [
             'sourceid' => $sourceid,
             'nodeid' => (int) $row->nodeid,
@@ -349,7 +966,7 @@ final class reader {
             'stepped' => self::flag($row->stepped),
             'checkable' => $checkable,
             'speakingmode' => $speaking === true ? ($row->mode ?? 'individual') : null,
-            'data' => $projected['data'] ?? self::data_tree($data, $contextid),
+            'data' => $projected['data'] ?? self::data_tree($data, $readasset),
             'nodes' => $nodes,
         ];
         if ($projected !== null && $projected['gaps'] !== []) {
@@ -385,7 +1002,8 @@ final class reader {
             }
             $visible[] = $row;
         }
-        return self::project_multifill_bodies(self::data_tree($visible, $contextid), array_reverse($gaps));
+        $data = self::data_tree($visible, static fn(stdClass $row): array => self::asset_value($row, $contextid));
+        return self::project_multifill_bodies($data, array_reverse($gaps));
     }
 
     /**
@@ -475,10 +1093,10 @@ final class reader {
      * Собирает вложенные коллекции с сохранением позиций и связи с родителем.
      *
      * @param list<stdClass> $rows Данные одного размещения, потомки раньше родителей.
-     * @param int $contextid ID модульного контекста.
+     * @param callable(stdClass): array $readasset Проекция доступного медиа-элемента для вызывающей стороны.
      * @return list<array{sortindex:int,datatype:string,datarole:?string,hint:string,value:string|array}> Данные ноды.
      */
-    private static function data_tree(array $rows, int $contextid): array {
+    private static function data_tree(array $rows, callable $readasset): array {
         $children = [];
         foreach ($rows as $row) {
             $id = (int) $row->id;
@@ -494,7 +1112,7 @@ final class reader {
                 'hint' => self::decode($row->hint),
                 'value' => match ($row->datatype) {
                     'text' => self::decode($row->textvalue),
-                    'media' => self::asset_value($row, $contextid),
+                    'media' => $readasset($row),
                     'collection' => array_reverse($nested),
                     default => throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua'),
                 },

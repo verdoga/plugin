@@ -1,0 +1,639 @@
+<?php
+// This file is part of Moodle - http://moodle.org/
+//
+// Moodle is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Moodle is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with Moodle.  If not, see <http://www.gnu.org/licenses/>.
+
+declare(strict_types=1);
+
+namespace mod_smoothlingua\local\player;
+
+use context_course;
+use context_module;
+use core\exception\moodle_exception;
+use mod_smoothlingua\local\content\identity;
+use mod_smoothlingua\local\content\text_storage;
+use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
+use stdClass;
+
+/**
+ * Проверяет общую область чтения страницы, авторской карточки и размещения файла.
+ *
+ * @package    mod_smoothlingua
+ * @copyright  2026 SmoothLingua
+ * @license    http://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
+ */
+#[CoversClass(snapshot::class)]
+final class snapshot_test extends \advanced_testcase {
+    /** @var int Курс с реальным зачислением. */
+    private int $courseid;
+    /** @var int Элемент курса, связанный с уроком. */
+    private int $cmid;
+    /** @var int Постоянный урок. */
+    private int $lessonid;
+    /** @var int Ревизия, в которую добавляются страницы фикстуры. */
+    private int $contentid;
+    /** @var stdClass Автор личной работы. */
+    private stdClass $student;
+
+    /** Создаёт связь CM → экземпляр → урок, как у восстановленного опубликованного урока без плана импорта. */
+    protected function setUp(): void {
+        global $CFG, $DB;
+        parent::setUp();
+        $this->resetAfterTest();
+        $this->setAdminUser();
+        require_once($CFG->dirroot . '/course/lib.php');
+        $this->courseid = (int) $this->getDataGenerator()->create_course()->id;
+        $this->student = $this->enrolled('student');
+        $this->lessonid = (int) $DB->insert_record('smoothlingua_lesson', [
+            'courseid' => $this->courseid, 'sourceid' => 'Lesson', 'sourcekey' => identity::lesson_key('Lesson'),
+        ]);
+        $instanceid = $DB->insert_record('smoothlingua', [
+            'course' => $this->courseid, 'lessonid' => $this->lessonid, 'name' => 'Activity',
+            'intro' => '', 'introformat' => FORMAT_HTML, 'timecreated' => 1, 'timemodified' => 1,
+        ]);
+        $this->cmid = (int) add_course_module((object) [
+            'course' => $this->courseid, 'instance' => $instanceid,
+            'module' => $DB->get_field('modules', 'id', ['name' => 'smoothlingua'], MUST_EXIST),
+        ]);
+        course_add_cm_to_section($this->courseid, $this->cmid, 0);
+        $this->contentid = $this->revision(1);
+        $this->publish($this->contentid);
+        $this->setUser($this->student);
+    }
+
+    /** Зачисляет отдельного участника с указанной штатной ролью. */
+    private function enrolled(string $role): stdClass {
+        $generator = $this->getDataGenerator();
+        $user = $generator->create_user();
+        $generator->enrol_user($user->id, $this->courseid, $role);
+        return $user;
+    }
+
+    /** Создаёт дерево без переключения указателя публикации. */
+    private function revision(int $version): int {
+        global $DB;
+        return (int) $DB->insert_record('smoothlingua_content', [
+            'lessonid' => $this->lessonid, 'version' => $version, 'formatversion' => '1.0',
+            'renderformat' => 'multifill', 'title' => 'Revision ' . $version, 'subtitle' => 'Subtitle',
+            'linecount' => 10, 'sourcecreatedat' => '2026-01-01T00:00:00Z', 'status' => 'published',
+        ]);
+    }
+
+    /** Меняет действующую публикацию, оставляя прежние строки доступными в БД. */
+    private function publish(int $contentid): void {
+        global $DB;
+        $DB->set_field('smoothlingua_lesson', 'currentcontentid', $contentid, ['id' => $this->lessonid]);
+    }
+
+    /** Сохраняет точный исходный идентификатор страницы независимо от физического порядка строк. */
+    private function page(string $sourceid, int $index): int {
+        global $DB;
+        return (int) $DB->insert_record('smoothlingua_page', [
+            'contentid' => $this->contentid, 'sourceid' => text_storage::encode($sourceid),
+            'sourcekey' => hash('sha256', $sourceid), 'sortindex' => $index, 'title' => 'Page ' . $index,
+        ]);
+    }
+
+    /** Размещает постоянную ноду на странице в том же порядке и с тем же родителем, что и при импорте. */
+    private function node(
+        int $pageid,
+        string $sourceid,
+        string $type,
+        int $index,
+        ?stdClass $parent = null,
+        array $flags = [],
+    ): stdClass {
+        global $DB;
+        $key = ['lessonid' => $this->lessonid, 'sourcekey' => hash('sha256', $sourceid)];
+        $nodeid = $DB->get_field('smoothlingua_node', 'id', $key);
+        if ($nodeid === false) {
+            $nodeid = $DB->insert_record('smoothlingua_node', $key + ['sourceid' => text_storage::encode($sourceid)]);
+        }
+        $placementid = $DB->insert_record('smoothlingua_nodecontent', [
+            'nodeid' => $nodeid, 'contentid' => $this->contentid, 'pageid' => $pageid, 'parentid' => $parent?->placementid,
+            'nodetype' => $type, 'sortindex' => $index,
+        ] + $flags);
+        return (object) ['id' => (int) $nodeid, 'placementid' => (int) $placementid, 'sourceid' => $sourceid];
+    }
+
+    /** Записывает видимую текстовую часть либо заголовок варианта. */
+    private function node_text(stdClass $node, string $value, string $role = 'body'): int {
+        global $DB;
+        return (int) $DB->insert_record('smoothlingua_data', [
+            'nodecontentid' => $node->placementid, 'sortindex' => 0, 'datatype' => 'text',
+            'datarole' => $role, 'textvalue' => text_storage::encode($value), 'hint' => '',
+        ]);
+    }
+
+    /** Сохраняет одинаковые байты за отдельными assetid внутри собственных вложенных коллекций. */
+    private function attachment(stdClass $node): int {
+        global $DB;
+        $fields = ['nodecontentid' => $node->placementid, 'hint' => ''];
+        $collectionid = $DB->insert_record('smoothlingua_data', $fields + [
+            'sortindex' => 1, 'datatype' => 'collection', 'datarole' => 'body',
+        ]);
+        $dataid = $DB->insert_record('smoothlingua_data', $fields + [
+            'parentid' => $collectionid, 'sortindex' => 2, 'datatype' => 'media',
+        ]);
+        return $this->store_asset($dataid, 'A lesson file.txt', 'asset.txt', 'text/plain', "One published file\n");
+    }
+
+    /** Публикует однозначный основной PNG непосредственно в media/body. */
+    private function image(stdClass $node): void {
+        global $DB;
+        $dataid = (int) $DB->insert_record('smoothlingua_data', [
+            'nodecontentid' => $node->placementid, 'sortindex' => 0, 'datatype' => 'media', 'datarole' => 'body', 'hint' => '',
+        ]);
+        $encoded = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMwCJgAAAHEARH9ZWaTAAAAAElFTkSuQmCC';
+        $this->store_asset($dataid, 'Picture.png', 'asset.png', 'image/png', base64_decode($encoded));
+    }
+
+    /** Связывает метаданные конкретного размещения с настоящим файлом Moodle. */
+    private function store_asset(int $dataid, string $original, string $filename, string $mime, string $bytes): int {
+        global $DB;
+        $assetid = (int) $DB->insert_record('smoothlingua_asset', [
+            'dataid' => $dataid, 'sourcefilename' => $original, 'filename' => $filename,
+            'mimetype' => $mime, 'filesize' => strlen($bytes), 'contenthash' => sha1($bytes),
+        ]);
+        get_file_storage()->create_file_from_string([
+            'contextid' => context_module::instance($this->cmid)->id, 'component' => 'mod_smoothlingua',
+            'filearea' => 'lessonasset', 'itemid' => $assetid, 'filepath' => '/', 'filename' => $filename,
+            'mimetype' => $mime,
+        ], $bytes);
+        return $assetid;
+    }
+
+    /** Открывает снимок с действующими пользователем Moodle и модульным контекстом. */
+    private function read(): snapshot {
+        global $USER;
+        [, $cm] = get_course_and_cm_from_cmid($this->cmid, 'smoothlingua');
+        return snapshot::read($cm, context_module::instance($this->cmid), (int) $USER->id);
+    }
+
+    /** Возвращает стабильные идентификаторы только выданного дерева. */
+    private function sources(array $nodes): array {
+        $sources = [];
+        foreach ($nodes as $node) {
+            $sources[] = $node['sourceid'];
+            array_push($sources, ...$this->sources($node['nodes']));
+        }
+        return $sources;
+    }
+
+    /** Проверяет конкретный публичный исход запроса. */
+    private function assert_read_error(string $code, callable $read): void {
+        try {
+            $read();
+            $this->fail('A protected read unexpectedly succeeded.');
+        } catch (moodle_exception $exception) {
+            $this->assertSame($code, $exception->errorcode);
+        }
+    }
+
+    /** Нативная установка определяет тип, контекст и действующие исходные полномочия каждой роли. */
+    public function test_installed_preview_capability(): void {
+        $capability = 'mod/smoothlingua:viewallvariants';
+        $info = get_capability_info($capability);
+        $this->assertNotNull($info);
+        $this->assertSame('read', $info->captype);
+        $this->assertSame(CONTEXT_MODULE, (int) $info->contextlevel);
+        $context = context_module::instance($this->cmid);
+        foreach (['student' => false, 'teacher' => true, 'editingteacher' => true, 'manager' => true] as $role => $allowed) {
+            $user = $role === 'student' ? $this->student : $this->enrolled($role);
+            $this->setUser($user);
+            $this->assertSame($allowed, has_capability($capability, $context), $role);
+            $this->assertTrue(has_capability('mod/smoothlingua:view', $context), $role);
+        }
+        $this->setGuestUser();
+        $this->assertFalse(has_capability($capability, $context));
+    }
+
+    /** Пустая страница и разные байтовые идентичности разрешаются независимо от селектора и порядка вставки. */
+    public function test_exact_selectors_and_navigation(): void {
+        $exact = " É+%2B\0\u{FFFE}\u{FFFF} ";
+        $literalhash = hash('sha256', $exact);
+        $this->page('', 2);
+        $this->page($literalhash, 1);
+        $pageid = $this->page($exact, 0);
+        $cardid = " e\u{0301}+%2B\0 ";
+        $other = $this->node($pageid, hash('sha256', $cardid), 'note', 1);
+        $card = $this->node($pageid, $cardid, 'text', 0);
+        $this->node_text($card, 'First');
+        $this->node_text($other, 'Second');
+        $read = $this->read();
+        $this->assertSame($this->lessonid, $read->lesson()['lessonid']);
+        $this->assertSame($this->contentid, $read->lesson()['contentid']);
+        $this->assertSame('Activity', $read->lesson()['instancename']);
+        $pages = $read->pages();
+        $this->assertSame([$exact, $literalhash, ''], array_column($pages, 'sourceid'));
+        $this->assertSame([false, false, false], array_column($pages, 'required'));
+        $this->assertSame([false, false, false], array_column($pages, 'completed'));
+        $this->assertSame($exact, $read->page()['sourceid']);
+        foreach ($pages as $page) {
+            $this->assertSame(hash('sha256', $page['sourceid']), $page['locator']);
+            $this->assertSame($page['sourceid'], $read->page($page['sourceid'])['sourceid']);
+            $this->assertSame($page['sourceid'], $read->page(locator: $page['locator'])['sourceid']);
+        }
+        $this->assertSame([], $read->page('')['nodes']);
+        $this->assertSame($card->id, $read->card($cardid)['node']['nodeid']);
+        $this->assertSame($other->id, $read->card(hash('sha256', $cardid))['node']['nodeid']);
+        $this->assertSame($card->id, $read->card(locator: hash('sha256', $cardid))['node']['nodeid']);
+        $this->assertNull($read->card(trim($cardid)));
+        $this->assert_read_error('lessonpagenotfound', fn() => $read->page(trim($exact)));
+        $read->assert_current();
+    }
+
+    /** Чтение опубликованного пустого урока имеет отдельный результат для неявного входа. */
+    public function test_published_lesson_without_pages(): void {
+        $read = $this->read();
+        $this->assertSame([], $read->pages());
+        $this->assertNull($read->page());
+        $this->assert_read_error('lessonpagenotfound', fn() => $read->page(''));
+        $read->assert_current();
+    }
+
+    /** Свободные ветви сохраняют авторский порядок, а общий и закрытый лист различаются при сбое назначения. */
+    public function test_free_branches_and_fresh_direct_reads_after_provider_change(): void {
+        $mixed = $this->page('mixed', 1);
+        $public = $this->node($mixed, 'public', 'text', 0);
+        $this->node_text($public, 'Common');
+        $publicfile = $this->attachment($public);
+        $only = $this->page('branches', 0);
+        $block = $this->node($only, 'block', 'variants', 0);
+        $second = $this->node($only, 'second', 'variant', 4, $block);
+        $this->node_text($second, 'Second choice', 'title');
+        $this->node($only, 'second-task', 'task', 5, $second);
+        $first = $this->node($only, 'first', 'variant', 1, $block);
+        $this->node_text($first, 'First choice', 'title');
+        $exercise = $this->node($only, 'first-task', 'task', 2, $first);
+        $deep = $this->node($only, 'deep', 'example', 3, $exercise);
+        $this->node_text($deep, 'Only inside first');
+        $privatefile = $this->attachment($deep);
+        $outer = $this->node($mixed, 'outer', 'variants', 1);
+        $branch = $this->node($mixed, 'outer-option', 'variant', 2, $outer);
+        $nested = $this->node($mixed, 'inner', 'variants', 3, $branch);
+        $innerbranch = $this->node($mixed, 'inner-option', 'variant', 4, $nested);
+        $innercard = $this->node($mixed, 'inner-text', 'text', 5, $innerbranch);
+        $this->node_text($innercard, 'Nested');
+        $this->page('empty', 2);
+        $this->attempt($exercise, $this->student, 1, 100, true);
+
+        $read = $this->read();
+        $page = $read->page();
+        $this->assertSame('branches', $page['sourceid']);
+        $this->assertTrue($page['required']);
+        $this->assertTrue($page['completed']);
+        $this->assertSame([true, false, false], array_column($read->pages(), 'completed'));
+        $this->assertSame([], $page['selectedchoices']);
+        $this->assertSame([], $page['viewkeys']);
+        $choices = $page['nodes'][0];
+        $this->assertSame('free', $choices['variantmode']);
+        $this->assertSame('free', $choices['assignmentstate']);
+        $this->assertNull($choices['selectedbranch']);
+        $this->assertSame([$first->id, $second->id], array_column($choices['choices'], 'nodeid'));
+        $this->assertSame(['First choice', 'Second choice'], array_column($choices['choices'], 'title'));
+        $this->assertSame(['first', 'second'], array_column($choices['nodes'], 'sourceid'));
+        $deepcard = $this->read()->card('deep')['node'];
+        $this->assertSame($deep->id, $deepcard['nodeid']);
+        $media = $deepcard['data'][1]['value'][0]['value'];
+        $this->assertSame($privatefile, $media['assetid']);
+        $this->assertInstanceOf(\stored_file::class, $media['file']);
+        $this->assertInstanceOf(\moodle_url::class, $media['url']);
+        $this->assertInstanceOf(\moodle_url::class, $media['downloadurl']);
+        $this->assertSame($deep->placementid, $this->read()->asset($privatefile)['placementid']);
+        $this->assertSame($innercard->id, $this->read()->card('inner-text')['node']['nodeid']);
+        $this->assertNull($this->read()->card('first-task'));
+        $this->assert_read_error('lessonvariantunavailable', fn() => $read->page('branches', choices: [$block->id => $first->id]));
+        $read->assert_current();
+
+        set_config('assignmentsprovider', 'local_smoothlingua_missing', 'mod_smoothlingua');
+        $closed = $this->read();
+        $this->assertSame(['mixed', 'empty'], array_column($closed->pages(), 'sourceid'));
+        $this->assertSame('mixed', $closed->page()['sourceid']);
+        $mixedsources = $this->sources($closed->page()['nodes']);
+        $this->assertContains('public', $mixedsources);
+        $this->assertNotContains('outer-option', $mixedsources);
+        $this->assertNotContains('inner-text', $mixedsources);
+        $this->assertSame([], $closed->page()['viewkeys']);
+        $this->assert_read_error('lessonpagenotfound', fn() => $closed->page('branches'));
+        $this->assert_read_error('lessonpagenotfound', fn() => $closed->page(locator: hash('sha256', 'branches')));
+        $this->assertNull($this->read()->card(locator: hash('sha256', 'deep')));
+        $this->assertNull($this->read()->card('inner-text'));
+        $this->assertNull($this->read()->asset($privatefile));
+        $this->assertSame($publicfile, $this->read()->asset($publicfile)['assetid']);
+        $closed->assert_current();
+
+        unset_config('assignmentsprovider', 'mod_smoothlingua');
+        $this->assertSame($deep->id, $this->read()->card('deep')['node']['nodeid']);
+        $this->assertSame($privatefile, $this->read()->asset($privatefile)['assetid']);
+    }
+
+    /** Preview открывает материал преподавателю, а role switch немедленно убирает это право. */
+    public function test_preview_and_role_switch_keep_personal_work_separate(): void {
+        global $DB;
+        $teacher = $this->enrolled('editingteacher');
+        $pageid = $this->page('p', 0);
+        $this->node($pageid, 'public', 'text', 0);
+        $block = $this->node($pageid, 'block', 'variants', 1);
+        $branch = $this->node($pageid, 'branch', 'variant', 2, $block);
+        $owner = $this->node($pageid, 'owner', 'task', 3, $branch);
+        $card = $this->node($pageid, 'card', 'note', 4, $owner);
+        $file = $this->attachment($card);
+        $this->node($pageid, 'answers', 'answerKey', 5, $owner);
+        $this->attempt($owner, $this->student, 1, 100, true);
+        set_config('assignmentsprovider', 'local_smoothlingua_missing', 'mod_smoothlingua');
+
+        $this->setUser($teacher);
+        $this->assertSame($card->id, $this->read()->card('card')['node']['nodeid']);
+        $this->assertSame($file, $this->read()->asset($file)['assetid']);
+        $this->assertNull($this->read()->card('answers'));
+        $studentrole = $DB->get_field('role', 'id', ['shortname' => 'student'], MUST_EXIST);
+        $coursecontext = context_course::instance($this->courseid);
+        role_switch($studentrole, $coursecontext);
+        try {
+            $this->assertTrue(is_role_switched($this->courseid));
+            $this->assertFalse(has_capability('mod/smoothlingua:viewallvariants', context_module::instance($this->cmid)));
+            $this->assertNull($this->read()->card('card'));
+            $this->assertNull($this->read()->asset($file));
+            $this->assertNotContains('card', $this->sources($this->read()->page('p')['nodes']));
+        } finally {
+            role_switch(0, $coursecontext);
+        }
+        $this->assertSame($file, $this->read()->asset($file)['assetid']);
+        $this->assertNull($this->read()->card('answers'));
+    }
+
+    /** Контекст другого CM и идентификатор другого действительного участника не расширяют область снимка. */
+    #[DataProvider('invalid_bindings')]
+    public function test_actor_and_module_binding(string $binding): void {
+        global $DB;
+        $other = $this->enrolled('student');
+        $pageid = $this->page('owned', 0);
+        $this->node($pageid, 'owned-card', 'text', 0);
+        $this->setAdminUser();
+        $resource = $this->getDataGenerator()->create_module('page', ['course' => $this->courseid]);
+        $this->setUser($this->student);
+        [, $cm] = get_course_and_cm_from_cmid($this->cmid, 'smoothlingua');
+        $context = context_module::instance($binding === 'context' ? $resource->cmid : $this->cmid);
+        $userid = (int) ($binding === 'actor' ? $other->id : $this->student->id);
+        if ($binding === 'view') {
+            $studentrole = $DB->get_field('role', 'id', ['shortname' => 'student'], MUST_EXIST);
+            assign_capability('mod/smoothlingua:view', CAP_PROHIBIT, $studentrole, $context->id);
+            $this->setUser($this->student);
+        }
+        $this->expectException(moodle_exception::class);
+        snapshot::read($cm, $context, $userid)->page('owned');
+    }
+
+    /** @return array<string,array{string}> Несогласованные нативные контексты чтения. */
+    public static function invalid_bindings(): array {
+        return ['actor' => ['actor'], 'context' => ['context'], 'module capability' => ['view']];
+    }
+
+    /** Создаёт индивидуальную попытку, включая черновик с заполненными флагами. */
+    private function attempt(stdClass $owner, stdClass $actor, int $number, ?int $submitted, bool $complete): int {
+        global $DB;
+        return (int) $DB->insert_record('smoothlingua_attempt', [
+            'nodeid' => $owner->id, 'userid' => $actor->id, 'attemptno' => $number, 'timesubmitted' => $submitted,
+            'iscomplete' => (int) $complete, 'timecreated' => 1, 'timemodified' => $submitted ?? 1,
+        ]);
+    }
+
+    /** Подтверждённая строка дочерней ноды относится ровно к одной попытке владельца. */
+    private function response(int $attemptid, stdClass $question): void {
+        global $DB;
+        $DB->insert_record('smoothlingua_response', [
+            'attemptid' => $attemptid, 'nodeid' => $question->id, 'inputkind' => 'question',
+            'correctunits' => 0, 'totalunits' => 1, 'timecreated' => 1, 'timemodified' => 1,
+        ]);
+    }
+
+    /** Создаёт авторский Answers с отдельной дочерней карточкой и файлом глубже её первой части. */
+    private function answers(int $pageid, stdClass $owner, int $index): array {
+        $key = $this->node($pageid, $owner->sourceid . '-key', 'answerKey', $index, $owner);
+        $card = $this->node($pageid, $owner->sourceid . '-note', 'note', $index + 1, $key);
+        $body = $this->node($pageid, $owner->sourceid . '-text', 'text', $index + 2, $card);
+        $this->node_text($body, 'Author material ' . $owner->sourceid);
+        return [$key, $body, $this->attachment($body)];
+    }
+
+    /** Сверяет один и тот же доступ через страницу, отдельную карточку и новое чтение размещения. */
+    private function assert_answers(bool $visible, array $answers): void {
+        [$key, $body, $file] = $answers;
+        $read = $this->read();
+        $nodes = $this->sources($read->page('work')['nodes']);
+        $this->assertSame($visible, in_array($key->sourceid, $nodes, true), $key->sourceid);
+        $this->assertSame($visible, in_array($body->sourceid, $nodes, true), $body->sourceid);
+        $read->assert_current();
+        foreach ([$key, $body] as $node) {
+            $direct = $this->read();
+            $found = $direct->card(locator: hash('sha256', $node->sourceid));
+            if ($visible) {
+                $this->assertSame($node->id, $found['node']['nodeid'], $node->sourceid);
+            } else {
+                $this->assertNull($found, $node->sourceid);
+            }
+            $direct->assert_current();
+        }
+        $direct = $this->read();
+        $asset = $direct->asset($file);
+        if ($visible) {
+            $this->assertSame($file, $asset['assetid']);
+            $this->assertSame($body->placementid, $asset['placementid']);
+        } else {
+            $this->assertNull($asset, $body->sourceid);
+        }
+        $direct->assert_current();
+    }
+
+    /** Итоговая сдача, строка дочернего ответа и подтверждение шага имеют разные области доказательства. */
+    public function test_answers_use_the_current_owners_latest_accepted_attempt(): void {
+        global $DB;
+        $pageid = $this->page('work', 0);
+        $task = $this->node($pageid, 'task', 'task', 0, flags: ['stepped' => 1]);
+        $taskkey = $this->answers($pageid, $task, 1);
+        $child = $this->node($pageid, 'question', 'question', 4, $task, ['checkable' => 1]);
+        $dataid = $this->node_text($child, 'A visible question');
+        $DB->insert_record('smoothlingua_answerkey', [
+            'dataid' => $dataid, 'sortindex' => 0, 'answertext' => 'PRIVATE EXPECTED VALUE',
+        ]);
+        $childkey = $this->answers($pageid, $child, 5);
+        $step = $this->node($pageid, 'step', 'step', 8, $task);
+        $stepkey = $this->answers($pageid, $step, 9);
+        $peer = $this->enrolled('student');
+        $this->response($this->attempt($task, $peer, 1, 200, true), $child);
+        $this->response($this->attempt($task, $this->student, 1, null, true), $child);
+        $this->assert_answers(false, $taskkey);
+        $this->assert_answers(false, $childkey);
+
+        $this->response($this->attempt($task, $this->student, 2, 100, false), $child);
+        $this->assert_answers(true, $taskkey);
+        $this->assert_answers(true, $childkey);
+        $this->assert_answers(false, $stepkey);
+        $read = $this->read();
+        $page = $read->page('work');
+        $this->assertContains('step', $this->sources($page['nodes']));
+        $this->assertFalse($page['completed']);
+        $this->assertSame([false], array_column($read->pages(), 'completed'));
+        $this->assertStringNotContainsString('PRIVATE EXPECTED VALUE', json_encode($page, JSON_THROW_ON_ERROR));
+
+        $this->attempt($task, $this->student, 3, 100, true);
+        $this->assert_answers(true, $taskkey);
+        $this->assert_answers(false, $childkey);
+        $this->assert_answers(false, $stepkey);
+        $this->assertTrue($this->read()->page('work')['completed']);
+        $this->setUser($peer);
+        $this->assert_answers(true, $childkey);
+    }
+
+    /** Локальная принятая попытка говорения не удостоверяет текущую персональную сдачу поставщика. */
+    public function test_speaking_attempt_cannot_unlock_answers_without_confirmation(): void {
+        global $DB;
+        $pageid = $this->page('work', 0);
+        $task = $this->node($pageid, 'speech', 'task', 0, flags: ['speaking' => 1, 'stepped' => 1]);
+        $DB->insert_record('smoothlingua_speaking', ['nodeid' => $task->id, 'mode' => 'individual']);
+        $key = $this->answers($pageid, $task, 1);
+        $step = $this->node($pageid, 'step', 'step', 4, $task);
+        $stepkey = $this->answers($pageid, $step, 5);
+        $question = $this->node($pageid, 'question', 'question', 8, $step, ['checkable' => 1]);
+        $this->node_text($question, 'Prompt');
+        $questionkey = $this->answers($pageid, $question, 9);
+        $this->response($this->attempt($task, $this->student, 1, 100, true), $question);
+
+        foreach ([$key, $stepkey, $questionkey] as $answers) {
+            $this->assert_answers(false, $answers);
+        }
+        $read = $this->read();
+        $page = $read->page('work');
+        $this->assertContains('step', $this->sources($page['nodes']));
+        $this->assertFalse($page['completed']);
+        $this->assertFalse($page['nodes'][0]['completed']);
+        $this->assertSame([false], array_column($read->pages(), 'completed'));
+    }
+
+    /** Описание принадлежит единственному соседнему изображению в исходном полном порядке. */
+    #[DataProvider('image_neighbours')]
+    public function test_card_and_page_use_canonical_image_neighbours(string $layout): void {
+        $pageid = $this->page('images', 0);
+        $task = $this->node($pageid, 'task', 'task', 0);
+        $image = $this->node($pageid, 'picture', 'media', 1, $task);
+        $this->image($image);
+        if ($layout === 'hidden-between') {
+            $hidden = $this->node($pageid, 'closed-key', 'answerKey', 2, $task);
+            $this->node_text($hidden, 'Closed');
+        }
+        $description = $this->node($pageid, 'description', 'alt', 3, $task);
+        $this->node_text($description, 'Picture description');
+        if ($layout === 'two-images') {
+            $this->image($this->node($pageid, 'competing-picture', 'media', 4, $task));
+        }
+        $read = $this->read();
+        $nodes = $read->page('images')['nodes'][0]['nodes'];
+        $this->assertNotContains('closed-key', array_column($nodes, 'sourceid'));
+        $this->assertSame('picture', $nodes[0]['sourceid']);
+        $expected = $layout === 'adjacent' ? $description->id : null;
+        $this->assertSame($expected, $nodes[0]['altcandidate']);
+        $card = $read->card('picture');
+        $this->assertSame($expected, $card['node']['altcandidate']);
+        if ($layout === 'hidden-between') {
+            $this->assertSame([], $card['siblings']);
+        } else if ($layout === 'adjacent') {
+            $this->assertSame(['description'], array_column($card['siblings'], 'sourceid'));
+        }
+        $this->assertSame($description->id, $read->card('description')['node']['nodeid']);
+        $read->assert_current();
+    }
+
+    /** @return array<string,array{string}> Канонические исходные окрестности описания. */
+    public static function image_neighbours(): array {
+        return ['adjacent' => ['adjacent'], 'hidden separator' => ['hidden-between'], 'ambiguous' => ['two-images']];
+    }
+
+    /** Старый снимок сначала действителен, затем отклоняет выдачу; повтор читает только данные нового дерева. */
+    public function test_stale_publication_after_page_card_and_asset_read(): void {
+        $pageid = $this->page('same', 0);
+        $old = $this->node($pageid, 'same-node', 'text', 0);
+        $this->node_text($old, 'Old body');
+        $oldfile = $this->attachment($old);
+        $this->node($pageid, 'retired', 'text', 1);
+        $read = $this->read();
+        $this->assertSame('Old body', $read->page('same')['nodes'][0]['data'][0]['value']);
+        $this->assertSame($old->id, $read->card('same-node')['node']['nodeid']);
+        $this->assertSame($old->placementid, $read->asset($oldfile)['placementid']);
+        $read->assert_current();
+
+        $this->contentid = $this->revision(2);
+        $newpage = $this->page('same', 1);
+        $this->page('now-first', 0);
+        $new = $this->node($newpage, 'same-node', 'text', 0);
+        $this->node_text($new, 'New body');
+        $newfile = $this->attachment($new);
+        $this->assertSame($old->id, $new->id);
+        $this->assertNotSame($old->placementid, $new->placementid);
+        $this->assertNull($this->read()->asset($newfile));
+        $read->assert_current();
+
+        $this->publish($this->contentid);
+        $this->assert_read_error('lessonchanged', fn() => $read->assert_current());
+        $fresh = $this->read();
+        $this->assertSame($this->contentid, $fresh->lesson()['contentid']);
+        $this->assertSame('Revision 2', $fresh->lesson()['title']);
+        $this->assertSame(['now-first', 'same'], array_column($fresh->pages(), 'sourceid'));
+        $this->assertSame('New body', $fresh->page(locator: hash('sha256', 'same'))['nodes'][0]['data'][0]['value']);
+        $this->assertSame('New body', $fresh->card('same-node')['node']['data'][0]['value']);
+        $this->assertNull($fresh->card('retired'));
+        $this->assertSame($new->placementid, $fresh->asset($newfile)['placementid']);
+        $this->assertNull($fresh->asset($oldfile));
+        $fresh->assert_current();
+    }
+
+    /** Безопасная диагностика относится к конкретному повреждённому материалу и не регистрирует событие при чтении. */
+    public function test_read_failure_is_local_and_is_not_an_event(): void {
+        $pageid = $this->page('readable', 0);
+        $good = $this->node($pageid, 'good', 'text', 0);
+        $this->node_text($good, 'Unaffected');
+        $bad = $this->node($pageid, 'bad', 'multifill', 1, flags: ['checkable' => 1]);
+        $this->node_text($bad, "_____\n@answer PRIVATE_EXPECTED_VALUE");
+        $sink = $this->redirectEvents();
+        try {
+            $read = $this->read();
+            $page = $read->page('readable');
+            $read->pages();
+            $read->assert_current();
+            $this->assertSame('Unaffected', $page['nodes'][0]['data'][0]['value']);
+            $this->assertTrue($page['nodes'][1]['widgeterror']);
+            $this->assertSame([], $page['nodes'][1]['data']);
+            $this->assertSame([], $page['nodes'][1]['gaps']);
+            $failures = $read->failures();
+            $this->assertCount(1, $failures);
+            $failure = $failures[0];
+            $this->assertSame('page', $failure['action']);
+            $this->assertSame('contentreadfailure', $failure['category']);
+            $this->assertSame('invalidwidget', $failure['reason']);
+            $this->assertSame('learner', $failure['mode']);
+            if (array_key_exists('nodeid', $failure)) {
+                $this->assertSame($bad->id, $failure['nodeid']);
+            }
+            $this->assertSame([], array_diff(array_keys($failure), ['action', 'category', 'reason', 'mode', 'nodeid']));
+            $this->assertStringNotContainsString('PRIVATE_EXPECTED_VALUE', json_encode([$page, $failures], JSON_THROW_ON_ERROR));
+            $this->assertSame($failures, $read->failures());
+            foreach ($sink->get_events() as $event) {
+                $this->assertNotSame('mod_smoothlingua', $event->component);
+            }
+        } finally {
+            $sink->close();
+        }
+    }
+}

@@ -1,0 +1,157 @@
+{{!
+    This file is part of Moodle - http://moodle.org/
+
+    Moodle is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+
+    Moodle is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with Moodle.  If not, see <http://www.gnu.org/licenses/>.
+}}
+{{!
+    @template mod_smoothlingua/ordering
+
+    Банк экземпляров и места назначения сортировки или группировки.
+
+    Classes required for JS:
+    * none
+
+    Data attributes required for JS:
+    * data-sl-ordering, data-sl-ordering-editable, data-sl-ordering-mode — экземпляр, допуск и режим.
+    * data-sl-ordering-bank, data-sl-ordering-destination, data-sl-ordering-items — контейнеры размещений.
+    * data-sl-ordering-item, data-sl-ordering-name — исходный номер экземпляра и имя места.
+    * data-sl-ordering-select, data-sl-ordering-target, data-sl-ordering-return, data-sl-ordering-reset — действия.
+    * data-sl-ordering-status, data-sl-ordering-help — счётчик и инструкция.
+
+    Context variables required for this template:
+    * domid — неизменяемый ID виджета в документе.
+    * editable, groupsmode — разрешение локального редактирования и режим именованных групп.
+    * help, status, banklabel, destinationslabel — локализованная инструкция, счётчик и заголовки колонок.
+    * bank — список экземпляров с inputindex, литеральными label, accessiblelabel и hint, флагом hashint и mark.
+    * destinations — места с choiceindex, литеральными label, accessiblelabel, actionlabel и hint,
+      флагом hashint, mark и списком items той же формы, что и bank.
+
+    Example context (json):
+    {
+        "domid": "lesson-example-ordering",
+        "editable": true,
+        "groupsmode": false,
+        "help": "Select an item, then select where to move it. Press Escape to cancel the selection.",
+        "status": "Unassigned items: 2",
+        "banklabel": "Unassigned",
+        "destinationslabel": "Positions",
+        "bank": [
+            {"inputindex": 2, "label": "Leave", "accessiblelabel": "Leave", "hint": "", "hashint": false, "mark": null},
+            {"inputindex": 1, "label": "Arrive", "accessiblelabel": "Arrive", "hint": "", "hashint": false, "mark": null}
+        ],
+        "destinations": [
+            {"choiceindex": 1, "label": "Position 1", "accessiblelabel": "Position 1", "actionlabel": "Move to Position 1",
+             "hint": "", "hashint": false, "mark": null, "items": []},
+            {"choiceindex": 2, "label": "Position 2", "accessiblelabel": "Position 2", "actionlabel": "Move to Position 2",
+             "hint": "", "hashint": false, "mark": null, "items": []}
+        ]
+    }
+}}
+<div id="{{domid}}" class="mb-3" data-sl-ordering
+        data-sl-ordering-editable="{{#editable}}true{{/editable}}{{^editable}}false{{/editable}}"
+        data-sl-ordering-mode="{{#groupsmode}}groups{{/groupsmode}}{{^groupsmode}}positions{{/groupsmode}}">
+    {{#editable}}
+        <p data-sl-ordering-help>{{help}}</p>
+    {{/editable}}
+    <div class="row g-3">
+        <div class="col-12 col-md-6">
+            <h6 id="{{domid}}-bank-heading">{{banklabel}}</h6>
+            <ul class="list-unstyled mb-2" role="list" aria-labelledby="{{domid}}-bank-heading" data-sl-ordering-bank>
+                {{#bank}}
+                    <li class="mb-2" data-sl-ordering-item="{{inputindex}}">
+                        {{#editable}}
+                            <button type="button" class="btn btn-outline-secondary text-start text-break"
+                                    id="{{domid}}-input-{{inputindex}}" data-sl-ordering-select aria-pressed="false"
+                                    aria-label="{{{accessiblelabel}}}"
+                                    {{#hashint}}aria-describedby="{{domid}}-input-{{inputindex}}-hint"{{/hashint}}>
+                                {{{label}}}
+                            </button>
+                        {{/editable}}
+                        {{^editable}}
+                            <span class="text-break">{{{accessiblelabel}}}</span>
+                        {{/editable}}
+                        {{#hashint}}
+                            <small class="d-block fst-italic text-break" id="{{domid}}-input-{{inputindex}}-hint">{{{hint}}}</small>
+                        {{/hashint}}
+                        {{#mark}}
+                            <small class="d-block">{{mark}}</small>
+                        {{/mark}}
+                    </li>
+                {{/bank}}
+            </ul>
+            <p class="mb-2" data-sl-ordering-status>{{status}}</p>
+            {{#editable}}
+                <button type="button" class="btn btn-secondary" id="{{domid}}-return" data-sl-ordering-return>
+                    {{#str}}orderingreturn, mod_smoothlingua{{/str}}
+                </button>
+            {{/editable}}
+        </div>
+        <div class="col-12 col-md-6">
+            <h6 id="{{domid}}-destinations-heading">{{destinationslabel}}</h6>
+            <ul class="list-unstyled mb-0" role="list" aria-labelledby="{{domid}}-destinations-heading">
+                {{#destinations}}
+                    <li class="border rounded p-2 mb-2" data-sl-ordering-destination="{{choiceindex}}"
+                            data-sl-ordering-name="{{{accessiblelabel}}}">
+                        <p class="fw-semibold mb-1 text-break" id="{{domid}}-choice-{{choiceindex}}-heading">
+                            {{#editable}}{{{label}}}{{/editable}}{{^editable}}{{{accessiblelabel}}}{{/editable}}
+                        </p>
+                        {{#hashint}}
+                            <p class="small fst-italic mb-1 text-break" id="{{domid}}-choice-{{choiceindex}}-hint">{{{hint}}}</p>
+                        {{/hashint}}
+                        {{#mark}}
+                            <p class="small mb-1">{{mark}}</p>
+                        {{/mark}}
+                        {{#editable}}
+                            <button type="button" class="btn btn-secondary text-start text-break mb-2"
+                                    id="{{domid}}-choice-{{choiceindex}}" data-sl-ordering-target
+                                    {{#hashint}}aria-describedby="{{domid}}-choice-{{choiceindex}}-hint"{{/hashint}}>
+                                {{{actionlabel}}}
+                            </button>
+                        {{/editable}}
+                        <ul class="list-unstyled mb-0" role="list" aria-labelledby="{{domid}}-choice-{{choiceindex}}-heading"
+                                data-sl-ordering-items>
+                            {{#items}}
+                                <li class="mb-2" data-sl-ordering-item="{{inputindex}}">
+                                    {{#editable}}
+                                        <button type="button" class="btn btn-outline-secondary text-start text-break"
+                                                id="{{domid}}-input-{{inputindex}}" data-sl-ordering-select aria-pressed="false"
+                                                aria-label="{{{accessiblelabel}}}"
+                                                {{#hashint}}aria-describedby="{{domid}}-input-{{inputindex}}-hint"{{/hashint}}>
+                                            {{{label}}}
+                                        </button>
+                                    {{/editable}}
+                                    {{^editable}}
+                                        <span class="text-break">{{{accessiblelabel}}}</span>
+                                    {{/editable}}
+                                    {{#hashint}}
+                                        <small class="d-block fst-italic text-break"
+                                                id="{{domid}}-input-{{inputindex}}-hint">{{{hint}}}</small>
+                                    {{/hashint}}
+                                    {{#mark}}
+                                        <small class="d-block">{{mark}}</small>
+                                    {{/mark}}
+                                </li>
+                            {{/items}}
+                        </ul>
+                    </li>
+                {{/destinations}}
+            </ul>
+        </div>
+    </div>
+    {{#editable}}
+        <button type="button" class="btn btn-secondary mt-2" id="{{domid}}-reset" data-sl-ordering-reset>
+            {{#str}}orderingreset, mod_smoothlingua{{/str}}
+        </button>
+    {{/editable}}
+</div>

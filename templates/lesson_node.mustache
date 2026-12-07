@@ -1,0 +1,162 @@
+{{!
+    This file is part of Moodle - http://moodle.org/
+
+    Moodle is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+
+    Moodle is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with Moodle.  If not, see <http://www.gnu.org/licenses/>.
+}}
+{{!
+    @template mod_smoothlingua/lesson_node
+
+    Оболочка одной разрешённой ноды с её собственными данными и дочерними нодами.
+
+    Classes required for JS:
+    * none
+
+    Data attributes required for JS:
+    * data-sl-entry, data-sl-completed, data-sl-title, data-sl-disclosure
+    * data-sl-variant, data-sl-block, data-sl-mode, data-sl-keep-key, data-sl-branch-key,
+      data-sl-selected-branch, data-sl-variant-content
+
+    Context variables required for this template:
+    * domid, headingid, panelid — постоянные ID оболочки, заголовка и панели.
+    * hastitle, titlehtml, h4, h5, h6 — наличие, литеральное название и уровень заголовка.
+    * entry — тип единицы фильтра или пустая строка внутри упражнения.
+    * filtered, hasdisclosure, expanded, expandedvalue — начальная видимость и раскрытие.
+    * exerciseowner, completed, completedvalue — владелец и подтверждённое завершение.
+    * status — локализованные строки label и разрешённые ссылки hasurl, url, linklabel.
+    * resulttext, speakingmessage, speakingrows — результат и факты допустимой речевой практики.
+      У строки есть haslabel, labelhtml, hasrole, rolehtml, submissionlabel и список links
+      с labelhtml, url и newtab.
+    * body — собственные parts для материала; menuhtml — готовое штатное меню от экспорта M.
+    * hasfields, fields — наличие и контекст собственных полей для exercise_fields.
+    * children — авторский список контекстов дочерних нод.
+    * isvariants, variant — блок вариантов и контекст lesson_variant.
+    * titlehtml, labelhtml и rolehtml подготовлены экспортом через
+      htmlspecialchars($plain, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8', true).
+
+    Example context (json):
+    {
+        "domid": "smoothlingua-node-42-10",
+        "headingid": "smoothlingua-node-42-10-title",
+        "panelid": "smoothlingua-node-42-10-panel",
+        "hastitle": true,
+        "titlehtml": "Directions &amp; places",
+        "h4": true,
+        "h5": false,
+        "h6": false,
+        "entry": "theory",
+        "filtered": false,
+        "hasdisclosure": false,
+        "expanded": true,
+        "expandedvalue": "true",
+        "exerciseowner": false,
+        "completed": false,
+        "completedvalue": "false",
+        "status": [],
+        "resulttext": "",
+        "speakingmessage": "",
+        "speakingrows": [],
+        "body": false,
+        "menuhtml": "",
+        "hasfields": false,
+        "fields": false,
+        "children": [],
+        "isvariants": false,
+        "variant": false
+    }
+}}
+<div id="{{domid}}" class="mb-3" data-sl-entry="{{entry}}" data-sl-completed="{{completedvalue}}"
+    {{#variant}}
+        data-sl-variant data-sl-block="{{blockid}}" data-sl-mode="{{#free}}free{{/free}}{{#managed}}managed{{/managed}}"
+        data-sl-keep-key="{{keepkey}}" data-sl-branch-key="{{branchkey}}" data-sl-selected-branch="{{selectedbranch}}"
+    {{/variant}}
+    {{#filtered}}hidden{{/filtered}}>
+    {{#isvariants}}
+        <div data-sl-variant-content>
+            {{#variant}}
+                {{> mod_smoothlingua/lesson_variant }}
+            {{/variant}}
+        </div>
+    {{/isvariants}}
+    {{^isvariants}}
+        {{#hasdisclosure}}
+            <div class="card">
+        {{/hasdisclosure}}
+        {{#hastitle}}
+            <div class="d-flex flex-wrap gap-2 align-items-center{{#hasdisclosure}} card-header{{/hasdisclosure}}">
+                {{#h4}}<h4 id="{{headingid}}" class="mb-0 mw-100 text-break"
+                    {{^hasdisclosure}}tabindex="-1" data-sl-title{{/hasdisclosure}}>{{/h4}}
+                {{#h5}}<h5 id="{{headingid}}" class="mb-0 mw-100 text-break"
+                    {{^hasdisclosure}}tabindex="-1" data-sl-title{{/hasdisclosure}}>{{/h5}}
+                {{#h6}}<h6 id="{{headingid}}" class="mb-0 mw-100 text-break"
+                    {{^hasdisclosure}}tabindex="-1" data-sl-title{{/hasdisclosure}}>{{/h6}}
+                    {{#hasdisclosure}}
+                        <button type="button" class="btn btn-secondary text-start text-wrap text-break" data-sl-disclosure
+                            data-sl-title aria-controls="{{panelid}}" aria-expanded="{{expandedvalue}}">{{{titlehtml}}}</button>
+                    {{/hasdisclosure}}
+                    {{^hasdisclosure}}{{{titlehtml}}}{{/hasdisclosure}}
+                {{#h4}}</h4>{{/h4}}{{#h5}}</h5>{{/h5}}{{#h6}}</h6>{{/h6}}
+                {{^exerciseowner}}
+                    {{{menuhtml}}}
+                {{/exerciseowner}}
+                {{#exerciseowner}}
+                    {{#completed}}
+                        <span class="badge text-bg-success">{{#str}}playercompleted, mod_smoothlingua{{/str}}</span>
+                    {{/completed}}
+                    {{#status}}
+                        <div class="text-break">
+                            <span>{{label}}</span>
+                            {{#hasurl}}
+                                {{#linklabel}}<a class="ms-1" href="{{url}}">{{.}}</a>{{/linklabel}}
+                            {{/hasurl}}
+                        </div>
+                    {{/status}}
+                {{/exerciseowner}}
+            </div>
+        {{/hastitle}}
+        {{#hasdisclosure}}
+            <div class="card-body" id="{{panelid}}"{{^expanded}} hidden{{/expanded}}>
+        {{/hasdisclosure}}
+        {{#exerciseowner}}
+            {{#resulttext}}<p>{{.}}</p>{{/resulttext}}
+        {{/exerciseowner}}
+        {{#body}}
+            {{> mod_smoothlingua/material }}
+        {{/body}}
+        {{#hasfields}}
+            {{#fields}}
+                {{> mod_smoothlingua/exercise_fields }}
+            {{/fields}}
+        {{/hasfields}}
+        {{#children}}
+            {{> mod_smoothlingua/lesson_node }}
+        {{/children}}
+        {{#hasdisclosure}}
+            </div>
+            </div>
+        {{/hasdisclosure}}
+        {{#exerciseowner}}
+            {{#speakingmessage}}<p class="alert alert-info mt-2 mb-0">{{.}}</p>{{/speakingmessage}}
+            {{#speakingrows}}
+                <div class="d-flex flex-wrap gap-2 mt-2 text-break">
+                    {{#haslabel}}<span>{{{labelhtml}}}</span>{{/haslabel}}
+                    {{#hasrole}}<span>{{{rolehtml}}}</span>{{/hasrole}}
+                    <span>{{submissionlabel}}</span>
+                    {{#links}}
+                        <a href="{{url}}"{{#newtab}} target="_blank" rel="noopener"{{/newtab}}>{{{labelhtml}}}</a>
+                    {{/links}}
+                </div>
+            {{/speakingrows}}
+        {{/exerciseowner}}
+    {{/isvariants}}
+</div>

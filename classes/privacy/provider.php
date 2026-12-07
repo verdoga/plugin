@@ -30,6 +30,7 @@ use core_privacy\local\request\contextlist;
 use core_privacy\local\request\core_userlist_provider;
 use core_privacy\local\request\plugin\provider as request_provider;
 use core_privacy\local\request\transform;
+use core_privacy\local\request\user_preference_provider;
 use core_privacy\local\request\userlist;
 use core_privacy\local\request\writer;
 use mod_smoothlingua\local\content\deletion_fence;
@@ -40,13 +41,13 @@ use stdClass;
 use Throwable;
 
 /**
- * Экспортирует и стирает личный ввод, ручные назначения и данные инициатора импорта.
+ * Обрабатывает запросы Privacy для личного ввода, назначений, импортов и настроек показа.
  *
  * @package mod_smoothlingua
  * @copyright 2026 SmoothLingua
  * @license https://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
  */
-final class provider implements metadata_provider, request_provider, core_userlist_provider {
+final class provider implements metadata_provider, request_provider, core_userlist_provider, user_preference_provider {
     /** @var string Имя компонента в запросах Privacy и файловой области. */
     private const string COMPONENT = 'mod_smoothlingua';
 
@@ -58,6 +59,12 @@ final class provider implements metadata_provider, request_provider, core_userli
 
     /** @var int Число наносекунд в секунде для пересчёта монотонного времени. */
     private const int NANOSECONDS_PER_SECOND = 1_000_000_000;
+
+    /** @var array<string, string> Языковые ключи описаний собственных настроек показа. */
+    private const array DISPLAY_PREFERENCES = [
+        'smoothlingua_hidecompleted' => 'privacy:metadata:preference:hidecompleted',
+        'smoothlingua_autoexpand' => 'privacy:metadata:preference:autoexpand',
+    ];
 
     /** @var array<string, list<string>> Персональные поля и связи для их описания Moodle. */
     private const array PERSONAL_FIELDS = [
@@ -91,7 +98,7 @@ final class provider implements metadata_provider, request_provider, core_userli
                  WHERE ctx.contextlevel = :contextlevel AND m.name = :modname';
 
     /**
-     * Объявляет личные поля, связи и хранение файлов средствами Moodle.
+     * Объявляет личные поля, связи, настройки показа и хранение файлов средствами Moodle.
      *
      * @param collection $collection Набор метаданных компонента.
      * @return collection Дополненный набор.
@@ -106,7 +113,33 @@ final class provider implements metadata_provider, request_provider, core_userli
             $collection->add_database_table($table, $descriptions, $summary);
         }
         $collection->link_subsystem('core_files', 'privacy:metadata:core_files');
+        foreach (self::DISPLAY_PREFERENCES as $name => $summary) {
+            $collection->add_user_preference($name, $summary);
+        }
         return $collection;
+    }
+
+    /**
+     * Экспортирует сохранённые значения настроек показа, включая пустые и устаревшие строки.
+     *
+     * @param int $userid Идентификатор пользователя, данные которого экспортируются.
+     */
+    public static function export_user_preferences(int $userid): void {
+        if ($userid <= 0 || $userid === self::guest_id()) {
+            return;
+        }
+
+        foreach (self::DISPLAY_PREFERENCES as $name => $summary) {
+            $value = get_user_preferences($name, null, $userid);
+            if ($value !== null) {
+                writer::export_user_preference(
+                    self::COMPONENT,
+                    $name,
+                    (string) $value,
+                    get_string($summary, self::COMPONENT),
+                );
+            }
+        }
     }
 
     /**

@@ -1,0 +1,109 @@
+{{!
+    This file is part of Moodle - http://moodle.org/
+
+    Moodle is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+
+    Moodle is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with Moodle.  If not, see <http://www.gnu.org/licenses/>.
+}}
+{{!
+    @template mod_smoothlingua/lesson_managed_fragment
+
+    Подтверждённый результат чтения управляемого варианта.
+
+    Classes required for JS:
+    * none
+
+    Data attributes required for JS:
+    * data-sl-fragment Оболочка ответа Moodle Fragment API.
+    * data-sl-outcome, data-sl-page, data-sl-block, data-sl-branch Итог и проверенные координаты.
+    * data-sl-canonical-url, data-sl-choices Канонический маршрут и подтверждённые ветви.
+    * data-sl-keep-keys, data-sl-nav-key, data-sl-branch-key Ключи сопоставимости областей.
+    * data-sl-reason Локализованная причина для единственной строки статуса урока.
+    * data-sl-fragment-target, data-sl-fragment-select, data-sl-fragment-nav Области замены.
+
+    Context variables required for this template:
+    * outcome, denied, refresh Итог selected, denied или refresh и соответствующие признаки.
+    * page, block, branch Подтверждённые координаты. Ветвь задана при selected.
+    * canonicalurl, hascanonicalurl Допущенный адрес чтения и признак его наличия.
+    * selectedchoicesjson, keepkeysjson, navkey, branchkey Карты и ключи подтверждённого состояния.
+    * reason Готовый локализованный текст или пустая строка.
+    * target Допущенный контекст lesson_variant или false. При denied панели пусты.
+    * navchanged, selecthtml, navigation Изменение навигации и контексты её двух областей.
+
+    Example context (json):
+    {
+        "outcome": "refresh",
+        "denied": false,
+        "refresh": true,
+        "page": "",
+        "block": 10,
+        "branch": "",
+        "canonicalurl": "/mod/smoothlingua/view.php?id=42",
+        "hascanonicalurl": true,
+        "selectedchoicesjson": "{}",
+        "keepkeysjson": "{}",
+        "navkey": "",
+        "branchkey": "",
+        "reason": "This variant could not be opened.",
+        "target": false,
+        "navchanged": false,
+        "selecthtml": "",
+        "navigation": false
+    }
+}}
+<div data-sl-fragment
+    data-sl-outcome="{{outcome}}"
+    data-sl-page="{{page}}"
+    data-sl-block="{{block}}"
+    data-sl-branch="{{branch}}"
+    data-sl-canonical-url="{{canonicalurl}}"
+    data-sl-choices="{{selectedchoicesjson}}"
+    data-sl-keep-keys="{{keepkeysjson}}"
+    data-sl-nav-key="{{navkey}}"
+    data-sl-branch-key="{{branchkey}}"{{#reason}}
+    data-sl-reason="{{.}}"{{/reason}}>
+    {{#reason}}
+        <p class="alert alert-warning text-break">{{.}}</p>
+    {{/reason}}
+    {{#refresh}}
+        {{#hascanonicalurl}}
+            <a class="btn btn-secondary" href="{{canonicalurl}}">{{#str}}reload, core{{/str}}</a>
+        {{/hascanonicalurl}}
+        {{^hascanonicalurl}}
+            {{^reason}}
+                <p class="alert alert-warning">{{#str}}playervariantreadfailed, mod_smoothlingua{{/str}}</p>
+            {{/reason}}
+        {{/hascanonicalurl}}
+    {{/refresh}}
+    {{^refresh}}
+        <div data-sl-fragment-target>
+            {{#target}}
+                {{> mod_smoothlingua/lesson_variant }}
+            {{/target}}
+            {{#denied}}
+                {{#hascanonicalurl}}
+                    <a class="btn btn-secondary" href="{{canonicalurl}}">{{#str}}reload, core{{/str}}</a>
+                {{/hascanonicalurl}}
+            {{/denied}}
+        </div>
+        {{#navchanged}}
+            <div data-sl-fragment-select>
+                {{> mod_smoothlingua/lesson_page_select }}
+            </div>
+            <div data-sl-fragment-nav>
+                {{#navigation}}
+                    {{> mod_smoothlingua/lesson_navigation }}
+                {{/navigation}}
+            </div>
+        {{/navchanged}}
+    {{/refresh}}
+</div>

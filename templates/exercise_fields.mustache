@@ -1,0 +1,130 @@
+{{!
+    This file is part of Moodle - http://moodle.org/
+
+    Moodle is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+
+    Moodle is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with Moodle.  If not, see <http://www.gnu.org/licenses/>.
+}}
+{{!
+    @template mod_smoothlingua/exercise_fields
+
+    Нативные поля, собственные материалы и подтверждённая история упражнения.
+
+    Classes required for JS:
+    * none
+
+    Data attributes required for JS:
+    * data-sl-field — нативный контрол с локально изменяемым значением.
+
+    Context variables required for this template:
+    * error, resulttext — локализованные сообщения о структуре и сохранённом результате.
+    * parts — список в исходном порядке. У части есть один из ключей question, inline,
+      textarea, groups, ordering или material.
+    * question, textarea — id, inputindex, label, value, readonly, mark.
+    * inline — segments с исходным text или gap (id, inputindex, value, readonly, mark).
+    * groups — fieldset с legend, name, inputindex, hint, hashint, mark, choices.
+    * choices — id, choiceindex, label, accessiblelabel, hint, hashint, checked, disabled, checkbox, mark.
+    * ordering, material — контексты соответствующих вложенных шаблонов.
+    * historyrows — label, details со значением text, отдельная mark и исходный адрес.
+    * Авторский текст, имена и значения в тройных слотах уже экранированы через
+      htmlspecialchars($plain, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8', true).
+
+    Example context (json):
+    {
+        "error": null,
+        "parts": [
+            {
+                "question": {
+                    "id": "smoothlingua-node-42-10-input-1",
+                    "inputindex": 1,
+                    "label": "Where do you live?",
+                    "value": "",
+                    "readonly": false,
+                    "mark": null
+                }
+            }
+        ],
+        "historyrows": [],
+        "resulttext": null
+    }
+}}
+{{#error}}
+    <p class="alert alert-danger">{{.}}</p>
+{{/error}}
+{{#parts}}
+    {{#question}}
+        <div class="mb-3">
+            <label class="form-label" for="{{id}}">{{{label}}}</label>
+            <input type="text" class="form-control" id="{{id}}" value="{{{value}}}"
+                {{#readonly}}readonly{{/readonly}}{{^readonly}}data-sl-field{{/readonly}}
+                {{#mark}}aria-describedby="{{id}}-mark"{{/mark}}>
+            {{#mark}}<p class="mt-1 mb-0" id="{{id}}-mark">{{.}}</p>{{/mark}}
+        </div>
+    {{/question}}
+    {{#inline}}
+        {{! Между сегментами видимы только пробелы и переносы автора. }}
+        <p class="smoothlingua-inline-text">{{#segments}}{{{text}}}{{#gap}}<input
+            type="text" class="form-control d-inline-block smoothlingua-inline-gap" id="{{id}}" value="{{{value}}}"
+            {{#readonly}}readonly{{/readonly}}{{^readonly}}data-sl-field{{/readonly}}>{{#mark}}<span
+            class="mx-1 fw-semibold">{{.}}</span>{{/mark}}{{/gap}}{{/segments}}</p>
+    {{/inline}}
+    {{#textarea}}
+        <div class="mb-3">
+            <label class="form-label" for="{{id}}">{{{label}}}</label>
+            {{! Ссылка на LF оставляет значение на той же строке шаблона. HTML-парсер пропускает этот LF. }}
+            <textarea class="form-control" id="{{id}}" rows="4"
+                {{#readonly}}readonly{{/readonly}}{{^readonly}}data-sl-field{{/readonly}}
+                {{#mark}}aria-describedby="{{id}}-mark"{{/mark}}>&#10;{{{value}}}</textarea>
+            {{#mark}}<p class="mt-1 mb-0" id="{{id}}-mark">{{.}}</p>{{/mark}}
+        </div>
+    {{/textarea}}
+    {{#groups}}
+        <fieldset class="mb-3"
+            {{#hashint}}aria-describedby="{{name}}-hint{{#mark}} {{name}}-mark{{/mark}}"{{/hashint}}
+            {{^hashint}}{{#mark}}aria-describedby="{{name}}-mark"{{/mark}}{{/hashint}}>
+            <legend class="form-label fs-6">{{{legend}}}</legend>
+            {{#hashint}}<p class="fst-italic mb-2" id="{{name}}-hint">{{{hint}}}</p>{{/hashint}}
+            {{#mark}}<p class="mb-2" id="{{name}}-mark">{{.}}</p>{{/mark}}
+            {{#choices}}
+                <div class="form-check">
+                    <input type="{{#checkbox}}checkbox{{/checkbox}}{{^checkbox}}radio{{/checkbox}}"
+                        class="form-check-input" id="{{id}}" name="{{name}}" value="{{choiceindex}}"
+                        {{#checked}}checked{{/checked}} {{#disabled}}disabled{{/disabled}}{{^disabled}}data-sl-field{{/disabled}}
+                        {{#accessiblelabel}}aria-label="{{{.}}}"{{/accessiblelabel}}
+                        {{#hashint}}aria-describedby="{{id}}-hint{{#mark}} {{id}}-mark{{/mark}}"{{/hashint}}
+                        {{^hashint}}{{#mark}}aria-describedby="{{id}}-mark"{{/mark}}{{/hashint}}>
+                    <label class="form-check-label" for="{{id}}">{{{label}}}</label>
+                    {{#mark}}<span class="ms-1" id="{{id}}-mark">{{.}}</span>{{/mark}}
+                    {{#hashint}}<p class="fst-italic mb-1" id="{{id}}-hint">{{{hint}}}</p>{{/hashint}}
+                </div>
+            {{/choices}}
+        </fieldset>
+    {{/groups}}
+    {{#ordering}}
+        {{> mod_smoothlingua/ordering }}
+    {{/ordering}}
+    {{#material}}
+        {{> mod_smoothlingua/material_data }}
+    {{/material}}
+{{/parts}}
+{{#resulttext}}
+    <p>{{.}}</p>
+{{/resulttext}}
+{{#historyrows}}
+    <div class="mb-3">
+        <p class="fw-semibold mb-1">{{{label}}}</p>
+        {{#details}}
+            <p class="smoothlingua-saved-response mb-1">{{{text}}}</p>
+        {{/details}}
+        {{#mark}}<p class="mb-1">{{.}}</p>{{/mark}}
+    </div>
+{{/historyrows}}

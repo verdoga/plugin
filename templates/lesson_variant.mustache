@@ -1,0 +1,138 @@
+{{!
+    This file is part of Moodle - http://moodle.org/
+
+    Moodle is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+
+    Moodle is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with Moodle.  If not, see <http://www.gnu.org/licenses/>.
+}}
+{{!
+    @template mod_smoothlingua/lesson_variant
+
+    Селектор и разрешённое содержимое вариантов для страницы и Fragment API.
+
+    Classes required for JS:
+    * none
+
+    Data attributes required for JS:
+    * data-sl-title, data-sl-tablist, data-sl-tab, data-sl-branch
+    * data-sl-selected, data-sl-tabindex — состояние ссылки до подключения AMD
+    * data-sl-variant-body, data-sl-variant-items, data-sl-variant-panel, data-sl-scope
+
+    Context variables required for this template:
+    * headingid, hasheading, h4, h5, h6 — ID и уровень авторского заголовка блока.
+    * titlehtml — название блока или локализованная подпись списка вкладок.
+    * haschoices, free, managed — доступность и режим выбора.
+    * tabs — в авторском порядке, с branchid, tabid, panelid, labelhtml, href, selected,
+      selectedvalue и tabindex. У управляемых ссылок href подготовлен Moodle URL.
+    * assignmentmessage — локализованное сообщение подтверждённого состояния.
+    * body — собственные parts блока, если они доступны.
+    * items — упорядоченные пары, каждая содержит node или panel, другое значение false.
+      У panel есть branchid, panelid, tabid, hidden, body и children. У неподтверждённой
+      управляемой панели body и children пусты.
+    * titlehtml и labelhtml экранируются экспортом через
+      htmlspecialchars($plain, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8', true).
+
+    Example context (json):
+    {
+        "headingid": "smoothlingua-node-42-10-title",
+        "hasheading": true,
+        "h4": true,
+        "h5": false,
+        "h6": false,
+        "titlehtml": "Directions",
+        "haschoices": true,
+        "free": true,
+        "managed": false,
+        "tabs": [{
+            "branchid": 20,
+            "tabid": "smoothlingua-node-42-10-tab-20",
+            "panelid": "smoothlingua-node-42-10-panel-20",
+            "labelhtml": "East",
+            "href": "",
+            "selected": false,
+            "selectedvalue": "false",
+            "tabindex": "0"
+        }],
+        "assignmentmessage": "",
+        "body": false,
+        "items": [{
+            "node": false,
+            "panel": {
+                "branchid": 20,
+                "panelid": "smoothlingua-node-42-10-panel-20",
+                "tabid": "smoothlingua-node-42-10-tab-20",
+                "hidden": true,
+                "body": false,
+                "children": []
+            }
+        }]
+    }
+}}
+{{#hasheading}}
+    {{#h4}}<h4 id="{{headingid}}" class="text-break" tabindex="-1" data-sl-title>{{{titlehtml}}}</h4>{{/h4}}
+    {{#h5}}<h5 id="{{headingid}}" class="text-break" tabindex="-1" data-sl-title>{{{titlehtml}}}</h5>{{/h5}}
+    {{#h6}}<h6 id="{{headingid}}" class="text-break" tabindex="-1" data-sl-title>{{{titlehtml}}}</h6>{{/h6}}
+{{/hasheading}}
+{{#haschoices}}
+    {{^hasheading}}
+        <span id="{{headingid}}" class="visually-hidden">{{{titlehtml}}}</span>
+    {{/hasheading}}
+    <nav class="mb-3" aria-labelledby="{{headingid}}">
+        <ul class="nav nav-tabs flex-wrap" data-sl-tablist aria-labelledby="{{headingid}}"{{#free}} role="tablist"{{/free}}>
+            {{#tabs}}
+                <li class="nav-item mw-100"{{#free}} role="presentation"{{/free}}>
+                    {{#free}}
+                        <button type="button" class="nav-link text-break{{#selected}} active{{/selected}}"
+                            id="{{tabid}}" data-sl-tab data-sl-branch="{{branchid}}" role="tab"
+                            aria-controls="{{panelid}}" aria-selected="{{selectedvalue}}" tabindex="{{tabindex}}">
+                            {{{labelhtml}}}
+                        </button>
+                    {{/free}}
+                    {{#managed}}
+                        <a class="nav-link text-break{{#selected}} active{{/selected}}" id="{{tabid}}" href="{{href}}"
+                            data-sl-tab data-sl-branch="{{branchid}}" aria-controls="{{panelid}}"
+                            data-sl-selected="{{selectedvalue}}" data-sl-tabindex="{{tabindex}}"
+                            {{#selected}}aria-current="true"{{/selected}}>
+                            {{{labelhtml}}}
+                        </a>
+                    {{/managed}}
+                </li>
+            {{/tabs}}
+        </ul>
+    </nav>
+{{/haschoices}}
+{{#assignmentmessage}}
+    <p class="alert alert-info">{{.}}</p>
+{{/assignmentmessage}}
+{{#body}}
+    <div class="mb-3" data-sl-variant-body>
+        {{> mod_smoothlingua/material }}
+    </div>
+{{/body}}
+<div data-sl-variant-items data-sl-scope>
+    {{#items}}
+        {{#node}}
+            {{> mod_smoothlingua/lesson_node }}
+        {{/node}}
+        {{#panel}}
+            <div class="mb-3" id="{{panelid}}" data-sl-variant-panel data-sl-branch="{{branchid}}" data-sl-scope
+                aria-labelledby="{{tabid}}"{{#free}} role="tabpanel" tabindex="0"{{/free}}{{#hidden}} hidden{{/hidden}}>
+                {{#body}}
+                    {{> mod_smoothlingua/material }}
+                {{/body}}
+                {{#children}}
+                    {{> mod_smoothlingua/lesson_node }}
+                {{/children}}
+            </div>
+        {{/panel}}
+    {{/items}}
+</div>

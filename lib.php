@@ -15,7 +15,7 @@
 // along with Moodle.  If not, see <http://www.gnu.org/licenses/>.
 
 /**
- * Точки входа SmoothLingua для жизненного цикла элемента курса и выдачи файлов.
+ * Точки входа SmoothLingua для жизненного цикла элемента курса и представления урока.
  *
  * @package    mod_smoothlingua
  * @copyright  2026 SmoothLingua
@@ -25,11 +25,14 @@
 declare(strict_types=1);
 
 use core\lock\lock_config;
+use mod_smoothlingua\event\lesson_read_failed;
 use mod_smoothlingua\local\content\asset_file;
 use mod_smoothlingua\local\content\cleanup;
 use mod_smoothlingua\local\content\deletion_fence;
 use mod_smoothlingua\local\content\identity;
 use mod_smoothlingua\local\content\text_storage;
+use mod_smoothlingua\local\player\page_view;
+use mod_smoothlingua\output\lesson;
 
 defined('MOODLE_INTERNAL') || die();
 
@@ -315,4 +318,141 @@ function smoothlingua_pluginfile($course, $cm, $context, $filearea, $args, $forc
 
     $cm = $cm instanceof cm_info ? $cm : cm_info::create($cm);
     return asset_file::serve($course, $cm, $context, $filearea, $args, (bool) $forcedownload, $options);
+}
+
+/**
+ * Объявляет настройки показа, которые пользователь может изменить для себя.
+ *
+ * @return array[] Определения Preference API.
+ */
+function mod_smoothlingua_user_preferences(): array {
+    $definition = [
+        'type' => PARAM_BOOL,
+        'null' => NULL_NOT_ALLOWED,
+        'default' => false,
+        'permissioncallback' => [core_user::class, 'is_current_user'],
+    ];
+    return [
+        'smoothlingua_hidecompleted' => $definition,
+        'smoothlingua_autoexpand' => $definition,
+    ];
+}
+
+/**
+ * Выдаёт актуальную проекцию управляемого варианта через Moodle Fragment API.
+ *
+ * @param array $args Аргументы Fragment API с контекстом, установленным ядром.
+ * @return string HTML подтверждённого ответа.
+ */
+function mod_smoothlingua_output_fragment_managed_variant(array $args): string {
+    global $CFG, $PAGE, $USER;
+
+    $context = $args['context'] ?? null;
+    if (!$context instanceof context_module || $context->instanceid <= 0) {
+        throw new moodle_exception('invalidcoursemodule');
+    }
+
+    [$course, $cm] = get_course_and_cm_from_cmid($context->instanceid, 'smoothlingua');
+    $coursecontext = $context->get_course_context(false);
+    if ((int) $cm->id !== (int) $context->instanceid || (int) $cm->context->id !== $context->id || (int) $cm->instance <= 0
+            || (int) $cm->course !== (int) $course->id
+            || !$coursecontext instanceof context_course || (int) $coursecontext->instanceid !== (int) $course->id) {
+        throw new moodle_exception('invalidcoursemodule');
+    }
+    require_login($course, false, $cm, false, true);
+    require_capability('mod/smoothlingua:view', $context);
+
+    [$route, $pick] = smoothlingua_parse_managed_fragment($args);
+    try {
+        $prepared = page_view::prepare($cm, $context, (int) $USER->id, $route, $pick);
+    } catch (moodle_exception $exception) {
+        smoothlingua_log_managed_fragment_failure($context, $exception);
+        throw $exception;
+    }
+
+    foreach ($prepared['failures'] as $failure) {
+        lesson_read_failed::create(['context' => $context, 'other' => $failure])->trigger();
+    }
+
+    require_once($CFG->dirroot . '/course/lib.php');
+    $courseurl = course_get_url($course) ?? new moodle_url('/course/view.php', ['id' => $course->id]);
+    $editable = !isguestuser();
+    $preferences = [
+        'hidecompleted' => $editable && (bool) get_user_preferences('smoothlingua_hidecompleted', false),
+        'autoexpand' => $editable && (bool) get_user_preferences('smoothlingua_autoexpand', false),
+        'editable' => $editable,
+    ];
+    $output = $PAGE->get_renderer('core');
+    $data = lesson::export($output, (int) $cm->id, $courseurl, $prepared, $preferences);
+    $html = $output->render_from_template('mod_smoothlingua/lesson_managed_fragment', $data);
+    if (!CLI_SCRIPT) {
+        header('Cache-Control: private, no-store, max-age=0, no-transform');
+    }
+    return $html;
+}
+
+/**
+ * Разбирает маршрут фрагмента и сверяет его целевую пару до чтения урока.
+ *
+ * @internal
+ * @param array $args Именованные аргументы Fragment API.
+ * @return array{array{sourceid:?string,locator:?string,choices:array<int,int>},
+ *     array{block:int,branch:int,keepkey:string,navkey:string}} Маршрут и подтверждённая форма выбора.
+ */
+function smoothlingua_parse_managed_fragment(array $args): array {
+    foreach (['page', 'variant', 'block', 'branch', 'keepkey', 'navkey'] as $key) {
+        if (!is_string($args[$key] ?? null)) {
+            throw new moodle_exception('lessonpageinvalid', 'mod_smoothlingua');
+        }
+    }
+    if (preg_match('/\A[1-9][0-9]*\z/', $args['block']) !== 1 || preg_match('/\A[1-9][0-9]*\z/', $args['branch']) !== 1
+            || preg_match('/\A[0-9a-f]{64}\z/', $args['keepkey']) !== 1
+            || preg_match('/\A[0-9a-f]{64}\z/', $args['navkey']) !== 1) {
+        throw new moodle_exception('lessonpageinvalid', 'mod_smoothlingua');
+    }
+
+    $block = (int) $args['block'];
+    $branch = (int) $args['branch'];
+    $route = page_view::parse_request(['page' => $args['page'], 'variant' => $args['variant']]);
+    if ((string) $block !== $args['block'] || (string) $branch !== $args['branch']
+            || ($route['choices'][$block] ?? null) !== $branch) {
+        throw new moodle_exception('lessonpageinvalid', 'mod_smoothlingua');
+    }
+    return [$route, ['block' => $block, 'branch' => $branch, 'keepkey' => $args['keepkey'], 'navkey' => $args['navkey']]];
+}
+
+/**
+ * Регистрирует конечную ошибку чтения после подтверждения контекста и права на просмотр.
+ *
+ * @internal
+ * @param context_module $context Контекст подтверждённого элемента курса.
+ * @param moodle_exception $exception Конечная ошибка подготовки, включая повторный конфликт.
+ */
+function smoothlingua_log_managed_fragment_failure(context_module $context, moodle_exception $exception): void {
+    if ($exception->module !== 'mod_smoothlingua') {
+        return;
+    }
+
+    $diagnosis = match ($exception->errorcode) {
+        'lessonpageinvalid' => ['denied', 'invalidcontent'],
+        'lessonpagenotfound', 'lessonvariantunavailable' => ['denied', 'notavailable'],
+        'lessonunpublished' => ['denied', 'unpublished'],
+        'lessonchanged' => ['operationfailure', 'changed'],
+        'invalidcontentlink', 'identitycollision' => ['contentreadfailure', 'invalidcontent'],
+        default => null,
+    };
+    if ($diagnosis === null) {
+        return;
+    }
+
+    [$category, $reason] = $diagnosis;
+    lesson_read_failed::create([
+        'context' => $context,
+        'other' => [
+            'action' => 'page',
+            'category' => $category,
+            'reason' => $reason,
+            'mode' => has_capability('mod/smoothlingua:viewallvariants', $context) ? 'staff' : 'learner',
+        ],
+    ])->trigger();
 }

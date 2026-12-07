@@ -1,0 +1,10 @@
+.smoothlingua-inline-text,
+.smoothlingua-saved-response {
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+}
+
+.form-control.smoothlingua-inline-gap {
+    width: 12ch;
+    max-width: 100%;
+}
