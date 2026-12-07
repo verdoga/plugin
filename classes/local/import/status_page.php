@@ -41,7 +41,8 @@ use stdClass;
  * @phpstan-type Pending array{type:'course'|'createcourse'|'root'|'scope',choiceversion:int,planscopeid:?int,
  *     defaultshortname:?string,defaultvisible:?bool,options:list<Option>,afterchoiceid:int,nextafterchoiceid:?int}
  * @phpstan-type Diagnostic array{code:string,params:array{operation:?string,entryname:?string,pointer:?string,
- *     field:?string,subjectid:?int,limit:?int,actual:?int,reason:?string,firstindex:?int,secondindex:?int}}
+ *     field:?string,subjectid:?int,limit:?int,actual:?int,reason:?string,firstindex:?int,secondindex:?int,
+ *     nodesourceid:?string,bodyindex:?int,byteoffset:?int,line:?int,column:?int}}
  */
 final class status_page {
     /** @var int Обычный размер страницы. */
@@ -68,6 +69,15 @@ final class status_page {
         'secondindex' => 'int',
     ];
 
+    /** @var int Обычный предел размера JSON-параметров журнала. */
+    private const int DIAGNOSTIC_JSON_LIMIT = 65536;
+
+    /** @var array Поля позиции в исходном теле multifill. */
+    private const array MULTIFILL_POSITION_FIELDS = ['bodyindex', 'byteoffset', 'line', 'column'];
+
+    /** @var array Допустимые причины ошибки разметки multifill. */
+    private const array MULTIFILL_REASONS = ['underscorelength', 'nestedbrace', 'multilineanswer', 'unclosedanswer', 'emptyanswer'];
+
     /** @var array Коды из журнала подготовки, публикации, уборки и ожидания. */
     private const array DIAGNOSTIC_CODES = [
         'activecontentcleanup', 'assetmismatch', 'assetnameinvalid', 'badzip', 'base64invalid',
@@ -76,7 +86,8 @@ final class status_page {
         'importio',
         'importpermissiondenied', 'importprofilelimit', 'importretryexhausted', 'importworkspacemissing', 'invalidcontentlink',
         'invalidmoodlename', 'jsoninvalid', 'jsonschemainvalid', 'lessondifferentcourse', 'lessontargetchanged', 'manifestorder',
-        'manifestsectionduplicate', 'metadatamismatch', 'mixedimportmode', 'moodlenameoverflow', 'operationinterrupted',
+        'manifestsectionduplicate', 'metadatamismatch', 'mixedimportmode', 'moodlenameoverflow', 'multifillmarkup',
+        'operationinterrupted',
         'placementchanged', 'reservationconflict', 'revisionconflict', 'revisionmismatch', 'zipentrycorrupt',
         'zipentryduplicate', 'zipentrymissing', 'zipentryname', 'zipentrysize', 'zipentryunexpected',
     ];
@@ -696,11 +707,32 @@ final class status_page {
             return null;
         }
         $known = in_array($code, self::DIAGNOSTIC_CODES, true);
-        $values = $known && $json !== null && strlen($json) <= 65536 ? json_decode($json, true, 4) : null;
+        $acceptsnode = $code === 'multifillmarkup' || $code === 'importprofilelimit';
+        $maxscalarbytes = $acceptsnode ? deadline::profile()['maxscalarbytes'] : 0;
+        // В JSON один декодированный байт ID может занимать шесть байтов, остальные поля имеют запас.
+        $jsonlimit = $acceptsnode ? 6 * $maxscalarbytes + 8192 : self::DIAGNOSTIC_JSON_LIMIT;
+        $jsonbytes = $json === null ? 0 : strlen($json);
+        $values = $known && $json !== null && $jsonbytes <= $jsonlimit ? json_decode($json, true, 4) : null;
+        // Строгий json_decode уже проверил UTF-8. Управляющие символы ID экранируются при выводе.
+        $nodesourceid = $values['nodesourceid'] ?? null;
+        if (!$acceptsnode || !is_string($nodesourceid) || strlen($nodesourceid) > $maxscalarbytes) {
+            $nodesourceid = null;
+        }
+        if ($jsonbytes > self::DIAGNOSTIC_JSON_LIMIT && $nodesourceid === null) {
+            $values = null;
+        }
         $params = [];
         foreach (self::DIAGNOSTIC_FIELDS as $field => $type) {
             $value = $values[$field] ?? null;
             $params[$field] = $type === 'int' ? (is_int($value) ? $value : null) : self::diagnostic_text($value, $type);
+        }
+        if ($code === 'multifillmarkup' && !in_array($params['reason'], self::MULTIFILL_REASONS, true)) {
+            $params['reason'] = null;
+        }
+        $params['nodesourceid'] = $nodesourceid;
+        foreach (self::MULTIFILL_POSITION_FIELDS as $field) {
+            $value = $values[$field] ?? null;
+            $params[$field] = $code === 'multifillmarkup' && is_int($value) ? $value : null;
         }
         return ['code' => $known ? $code : 'importio', 'params' => $params];
     }

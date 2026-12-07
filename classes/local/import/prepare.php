@@ -20,6 +20,7 @@ namespace mod_smoothlingua\local\import;
 
 use coding_exception;
 use core\context\system;
+use mod_smoothlingua\local\content\multifill_preparation;
 use mod_smoothlingua\local\content\publication;
 use mod_smoothlingua\local\content\staging;
 use mod_smoothlingua\local\content\text_storage;
@@ -39,6 +40,7 @@ use stored_file;
  *     nodecontentid:?int,dataid:?int,assetid:?int,assetstart:?int,assetend:?int,inputoffset:int,outputoffset:int,
  *     cursorstate:?string,snapshotpieceid:?int}
  * @phpstan-type Cursor array{inputoffset:int,outputoffset:int,cursorstate:?string,snapshotpieceid:?int,done:bool}
+ * @phpstan-type MultifillPoint array{cursorstate:?string,nodecontentid:?int,dataid:?int,inputoffset:int,outputoffset:int}
  */
 final class prepare {
     /** @var Position Начало новой операции без выбранного ресурса. */
@@ -54,6 +56,15 @@ final class prepare {
         'outputoffset' => 0,
         'cursorstate' => null,
         'snapshotpieceid' => null,
+    ];
+
+    /** @var MultifillPoint Начало обработки multifill после подтверждения конца урока. */
+    private const array MULTIFILL_INITIAL = [
+        'cursorstate' => null,
+        'nodecontentid' => null,
+        'dataid' => null,
+        'inputoffset' => 0,
+        'outputoffset' => 0,
     ];
 
     /** @var int Поддерживаемый тип обычного файла в режиме lstat. */
@@ -136,10 +147,20 @@ final class prepare {
         $copy = $this->piece->phase === 'copyzip';
         $reader = new package_reader($this->workdir($copy), $this->profile);
         $cursor = $this->cursor();
-        $checkpoint = $copy
-            ? $reader->copy_zip($this->archive(), $cursor, $this->deadlinens)
-            : $reader->index_zip($cursor, $this->deadlinens);
-        return $this->continue_stream($checkpoint, $copy ? 'zipindex' : 'extractmanifest');
+        if (!$copy) {
+            return $this->continue_stream($reader->index_zip($cursor, $this->deadlinens), 'extractmanifest');
+        }
+
+        // Метка формата остаётся в порции B, файловая копия использует прежний курсор A.
+        $multifill = $cursor['cursorstate'] === multifill_preparation::IMPORT_CURSOR;
+        if ($multifill) {
+            $cursor['cursorstate'] = $cursor['inputoffset'] === 0 ? null : 'copy';
+        }
+        $checkpoint = $reader->copy_zip($this->archive(), $cursor, $this->deadlinens);
+        if ($multifill && $checkpoint['status'] !== 'deferred') {
+            $checkpoint['cursorstate'] = multifill_preparation::IMPORT_CURSOR;
+        }
+        return $this->continue_stream($checkpoint, 'zipindex');
     }
 
     /**
@@ -556,7 +577,17 @@ final class prepare {
         global $DB;
 
         $lesson = $this->selected_lesson();
-        staging::mark_ready($this->content_id($lesson));
+        $multifill = $DB->get_field('smoothlingua_imp_piece', 'cursorstate', [
+            'importid' => $this->job->id, 'sortindex' => 1, 'phase' => 'copyzip', 'status' => 'done',
+        ]) === multifill_preparation::IMPORT_CURSOR;
+        $contentid = $this->content_id($lesson, building: $multifill);
+        if ($multifill) {
+            $result = $this->prepare_multifill($lesson, $contentid);
+            if ($result !== null) {
+                return $result;
+            }
+        }
+        staging::mark_ready($contentid);
         $DB->update_record('smoothlingua_imp_lesson', [
             'id' => $lesson->id,
             'status' => 'ready',
@@ -568,6 +599,71 @@ final class prepare {
         }
         $this->require_all_lessons('timeprepared');
         return $this->result('done', 'coursepreflight');
+    }
+
+    /**
+     * Продвигает нормализацию multifill в принадлежащем уроку дереве.
+     *
+     * @param stdClass $lesson Выбранный урок плана.
+     * @param int $contentid Дерево этого урока в состоянии building.
+     * @return Result|null Продолжение, отсрочка или NULL при завершении нормализации.
+     */
+    private function prepare_multifill(stdClass $lesson, int $contentid): ?array {
+        $position = $this->position($this->piece);
+        if ($position['assetid'] !== null || $position['assetstart'] !== null || $position['assetend'] !== null) {
+            $this->missing('assetposition');
+        }
+        if ($position['cursorstate'] === 'records') {
+            if (!$this->confirm_lesson_eof($lesson, $position)) {
+                return $this->deferred();
+            }
+            $checkpoint = self::MULTIFILL_INITIAL;
+        } else {
+            if ($position['snapshotpieceid'] !== null || !str_starts_with($position['cursorstate'] ?? '', 'mf-')) {
+                $this->missing('snapshot');
+            }
+            $checkpoint = array_replace(self::MULTIFILL_INITIAL, array_intersect_key($position, self::MULTIFILL_INITIAL));
+        }
+
+        $result = multifill_preparation::advance((int) $lesson->id, $contentid, $checkpoint, $this->profile, $this->deadlinens);
+        return match ($result['status']) {
+            'deferred' => $this->deferred(),
+            'advanced' => $this->result(
+                'advanced',
+                'lessonready',
+                $this->lesson_position($lesson) + array_intersect_key($result, self::MULTIFILL_INITIAL),
+            ),
+            'done' => null,
+            default => throw new coding_exception('Invalid multifill preparation result'),
+        };
+    }
+
+    /**
+     * Перепроверяет подтверждённый конец обхода урока в БД и файловом снимке A.
+     *
+     * @param stdClass $lesson Выбранный урок плана.
+     * @param Position $position Вход из последней порции lessonemit.
+     * @return bool Подтверждён ли конец обхода в пределах текущего бюджета.
+     */
+    private function confirm_lesson_eof(stdClass $lesson, array $position): bool {
+        if ($position['snapshotpieceid'] === null || $position['nodecontentid'] !== null || $position['dataid'] !== null) {
+            $this->missing('snapshot');
+        }
+        $this->require_snapshot($lesson, $position['snapshotpieceid'], eof: true);
+        $proof = $this->lesson_reader()->read_records(
+            $this->lesson_path($lesson),
+            $this->stream_position($position) + ['done' => true],
+            (int) $this->piece->id,
+            $this->deadlinens,
+        );
+        if ($proof['status'] === 'deferred') {
+            return false;
+        }
+        if ($proof['status'] !== 'done' || !$proof['done'] || $proof['records'] !== []
+                || $proof['asset'] !== null || $proof['position'] !== null) {
+            $this->missing('snapshot');
+        }
+        return true;
     }
 
     /**
@@ -739,14 +835,19 @@ final class prepare {
      * Разрешает принадлежащее плану дерево для операций C.
      *
      * @param stdClass $lesson Урок плана данного задания.
+     * @param bool $building Требовать состояние building для изменения содержимого.
      * @return int ID принадлежащего этому плану дерева.
      */
-    private function content_id(stdClass $lesson): int {
+    private function content_id(stdClass $lesson, bool $building = false): int {
         global $DB;
 
-        $id = (int) $DB->get_field('smoothlingua_content', 'id', [
+        $conditions = [
             'importlessonid' => $lesson->id, 'lessonid' => $lesson->lessonid, 'version' => $lesson->version,
-        ]);
+        ];
+        if ($building) {
+            $conditions['status'] = 'building';
+        }
+        $id = (int) $DB->get_field('smoothlingua_content', 'id', $conditions);
         if ($id <= 0) {
             $this->missing('content');
         }
@@ -754,25 +855,34 @@ final class prepare {
     }
 
     /**
-     * Сверяет происхождение sidecar перед передачей курсора A.
+     * Сверяет подтверждённую порцию перед передачей курсора A.
      *
      * @param stdClass $lesson Урок плана данного задания.
      * @param int|null $snapshotid Последний подтверждённый снимок этой операции.
+     * @param bool $eof Требовать запись конца обхода без открытых связей.
      */
-    private function require_snapshot(stdClass $lesson, ?int $snapshotid): void {
+    private function require_snapshot(stdClass $lesson, ?int $snapshotid, bool $eof = false): void {
         global $DB;
 
         if ($snapshotid === null) {
             return;
         }
-        $snapshot = $DB->get_record('smoothlingua_imp_piece', [
+        $conditions = [
             'id' => $snapshotid,
             'importid' => $this->job->id,
             'planscopeid' => $lesson->planscopeid,
             'importlessonid' => $lesson->id,
-            'phase' => $this->piece->phase,
+            'phase' => $eof ? 'lessonemit' : $this->piece->phase,
             'status' => 'done',
-        ], 'id,sortindex,inputoffset,outputoffset,cursorstate,snapshotpieceid');
+        ];
+        if ($eof) {
+            $conditions += ['nodecontentid' => null, 'dataid' => null, 'assetid' => null, 'assetstart' => null, 'assetend' => null];
+        }
+        $snapshot = $DB->get_record(
+            'smoothlingua_imp_piece',
+            $conditions,
+            'id,sortindex,inputoffset,outputoffset,cursorstate,snapshotpieceid',
+        );
         if ($snapshot === false || (int) $snapshot->sortindex >= (int) $this->piece->sortindex
                 || (int) $snapshot->inputoffset !== (int) $this->piece->inputoffset
                 || (int) $snapshot->outputoffset !== (int) $this->piece->outputoffset

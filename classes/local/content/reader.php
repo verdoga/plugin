@@ -81,7 +81,7 @@ final class reader {
      * @param int $cmid ID элемента курса.
      * @param string|null $pageid Исходный ID страницы, включая пустую строку, или NULL.
      * @return array{contentid:int,pageid:?int,sourceid:?string,title:?string,sortindex:?int,nodes:list<array>}
-     *     Страница с деревом материала без эталонов.
+     *     Страница с деревом материала и координатами опубликованных пропусков без эталонов.
      */
     public static function read_page(int $cmid, ?string $pageid = null): array {
         return self::read_current($cmid, static function (stdClass $snapshot, int $contextid) use ($pageid): array {
@@ -103,7 +103,8 @@ final class reader {
      *
      * @param int $cmid ID элемента курса.
      * @param int $nodeid Постоянный ID ноды.
-     * @return list<array{sortindex:int,parentid:?int,datatype:string,datarole:?string,textvalue:?string,answers:list<string>}>
+     * @return list<array{sortindex:int,parentid:?int,datatype:string,datarole:?string,textvalue:?string,answers:list<string>,
+     *     dataid?:int,inputindex?:int}>
      *     Данные ноды с исходными массивами ответов. Только для серверного использования.
      */
     public static function read_answer_keys(int $cmid, int $nodeid): array {
@@ -208,12 +209,15 @@ final class reader {
         global $DB;
 
         $sql = "SELECT l.id AS lessonid, l.sourceid, c.id AS contentid, c.version, c.formatversion,
-                       c.title, c.subtitle, c.linecount, c.sourcecreatedat
+                       c.title, c.subtitle, c.linecount, c.sourcecreatedat, ip.cursorstate AS importcursor
                   FROM {course_modules} cm
                   JOIN {modules} m ON m.id = cm.module
                   JOIN {smoothlingua} s ON s.id = cm.instance AND s.course = cm.course
                   JOIN {smoothlingua_lesson} l ON l.id = s.lessonid AND l.courseid = cm.course
                   JOIN {smoothlingua_content} c ON c.id = l.currentcontentid AND c.lessonid = l.id
+             LEFT JOIN {smoothlingua_imp_lesson} il ON il.id = c.importlessonid AND il.lessonid = l.id
+             LEFT JOIN {smoothlingua_imp_piece} ip ON ip.importid = il.importid AND ip.sortindex = 1
+                                                  AND ip.phase = :copyphase AND ip.status = :copystatus
                  WHERE cm.id = :cmid AND cm.course = :courseid AND cm.instance = :instanceid
                    AND cm.deletioninprogress = 0 AND m.name = :modname AND c.status = :status";
         return $DB->get_record_sql($sql, [
@@ -222,6 +226,8 @@ final class reader {
             'instanceid' => $cm->instance,
             'modname' => 'smoothlingua',
             'status' => 'published',
+            'copyphase' => 'copyzip',
+            'copystatus' => 'done',
         ]);
     }
 
@@ -274,7 +280,8 @@ final class reader {
      * @param int $pageid Числовой ID выбранной страницы.
      * @param int $contextid ID модульного контекста для URL файлов.
      * @return list<array{sourceid:string,nodeid:int,nodetype:string,sortindex:int,speaking:?bool,stepped:?bool,
-     *     checkable:?bool,speakingmode:?string,data:list<array>,nodes:list<array>}> Корневые ноды.
+     *     checkable:?bool,speakingmode:?string,data:list<array>,nodes:list<array>,
+     *     gaps?:list<array{dataid:int,inputindex:int,byteoffset:int}>}> Корневые ноды.
      */
     private static function read_nodes(stdClass $snapshot, int $pageid, int $contextid): array {
         global $DB;
@@ -289,6 +296,7 @@ final class reader {
         $params = ['contentid' => $snapshot->contentid, 'pageid' => $pageid];
         $placements = $DB->get_records_sql($sql, $params + ['lessonid' => $snapshot->lessonid]);
         $data = self::read_page_data($params);
+        $projectmultifill = $snapshot->importcursor === multifill_preparation::IMPORT_CURSOR;
         $children = [];
         foreach ($placements as $row) {
             $id = (int) $row->id;
@@ -296,7 +304,13 @@ final class reader {
             if ($parentid === $id) {
                 throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');
             }
-            $children[$parentid][] = self::node_value($row, $data[$id] ?? [], array_reverse($children[$id] ?? []), $contextid);
+            $children[$parentid][] = self::node_value(
+                $row,
+                $data[$id] ?? [],
+                array_reverse($children[$id] ?? []),
+                $contextid,
+                $projectmultifill,
+            );
             unset($children[$id], $data[$id]);
         }
 
@@ -313,27 +327,127 @@ final class reader {
      * @param list<stdClass> $data Данные размещения в обратном порядке.
      * @param list<array> $nodes Дочерние ноды в исходном порядке.
      * @param int $contextid ID модульного контекста.
+     * @param bool $projectmultifill Действующая публикация подготовлена в формате multifill.
      * @return array{sourceid:string,nodeid:int,nodetype:string,sortindex:int,speaking:?bool,stepped:?bool,
-     *     checkable:?bool,speakingmode:?string,data:list<array>,nodes:list<array>} Узел материала.
+     *     checkable:?bool,speakingmode:?string,data:list<array>,nodes:list<array>,
+     *     gaps?:list<array{dataid:int,inputindex:int,byteoffset:int}>} Узел материала.
      */
-    private static function node_value(stdClass $row, array $data, array $nodes, int $contextid): array {
+    private static function node_value(stdClass $row, array $data, array $nodes, int $contextid, bool $projectmultifill): array {
         $sourceid = self::decode($row->sourceid);
         if ($sourceid === null) {
             throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');
         }
         $speaking = self::flag($row->speaking);
-        return [
+        $checkable = self::flag($row->checkable);
+        $projected = $projectmultifill && $row->nodetype === 'multifill'
+            ? self::multifill_data($data, $contextid, $checkable === true)
+            : null;
+        $node = [
             'sourceid' => $sourceid,
             'nodeid' => (int) $row->nodeid,
             'nodetype' => $row->nodetype,
             'sortindex' => (int) $row->sortindex,
             'speaking' => $speaking,
             'stepped' => self::flag($row->stepped),
-            'checkable' => self::flag($row->checkable),
+            'checkable' => $checkable,
             'speakingmode' => $speaking === true ? ($row->mode ?? 'individual') : null,
-            'data' => self::data_tree($data, $contextid),
+            'data' => $projected['data'] ?? self::data_tree($data, $contextid),
             'nodes' => $nodes,
         ];
+        if ($projected !== null && $projected['gaps'] !== []) {
+            $node['gaps'] = $projected['gaps'];
+        }
+        return $node;
+    }
+
+    /**
+     * Отделяет координаты полей от учебных данных и сохраняет подсказки поздних частей.
+     *
+     * @param list<stdClass> $rows Данные размещения в обратном порядке позиций.
+     * @param int $contextid ID модульного контекста.
+     * @param bool $checkable Размещение проверяется по опубликованным пропускам.
+     * @return array{data:list<array>,gaps:list<array{dataid:int,inputindex:int,byteoffset:int}>} Учебные данные и координаты.
+     */
+    private static function multifill_data(array $rows, int $contextid, bool $checkable): array {
+        $gaps = [];
+        $visible = [];
+        foreach ($rows as $row) {
+            if (self::is_multifill_gap($row, $checkable)) {
+                $gaps[] = $row;
+                continue;
+            }
+            if ($row->datarole === 'multifillpart') {
+                if ($row->hint === '') {
+                    continue;
+                }
+                $row = clone $row;
+                $row->datarole = 'hint';
+                $row->textvalue = $row->hint;
+                $row->hint = '';
+            }
+            $visible[] = $row;
+        }
+        return self::project_multifill_bodies(self::data_tree($visible, $contextid), array_reverse($gaps));
+    }
+
+    /**
+     * Проецирует прямые текстовые тела и переводит координаты в байты отображаемого текста.
+     *
+     * @param list<array> $data Видимые данные размещения в исходном порядке.
+     * @param list<stdClass> $gaprows Поля в порядке позиций хранения.
+     * @return array{data:list<array>,gaps:list<array{dataid:int,inputindex:int,byteoffset:int}>} Проекция размещения.
+     */
+    private static function project_multifill_bodies(array $data, array $gaprows): array {
+        $offsets = [];
+        foreach ($gaprows as $row) {
+            $offsets[] = (int) $row->sortindex - multifill_markup::GAP_SORT_BASE;
+        }
+
+        $gaps = [];
+        foreach ($data as $index => $entry) {
+            if ($entry['datatype'] !== 'text' || $entry['datarole'] !== 'body') {
+                continue;
+            }
+            if (!is_string($entry['value']) || $gaps !== []) {
+                throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');
+            }
+            try {
+                $projection = multifill_markup::project_body($entry['value'], $offsets);
+            } catch (UnexpectedValueException $exception) {
+                throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua', '', null, null, $exception);
+            }
+            $data[$index]['value'] = $projection['text'];
+            foreach ($projection['gapoffsets'] as $gapindex => $byteoffset) {
+                $gaps[] = [
+                    'dataid' => (int) $gaprows[$gapindex]->id,
+                    'inputindex' => $gapindex + 1,
+                    'byteoffset' => $byteoffset,
+                ];
+            }
+        }
+
+        if ($gaprows !== [] && $gaps === []) {
+            throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');
+        }
+        return ['data' => $data, 'gaps' => $gaps];
+    }
+
+    /**
+     * Проверяет роль пропуска в данных новой ноды multifill.
+     *
+     * @param stdClass $row Строка данных размещения.
+     * @param bool $checkable Размещение проверяется по опубликованным пропускам.
+     * @return bool Строка представляет проверяемый пропуск.
+     * @throws moodle_exception При недопустимом типе или размещении пропуска.
+     */
+    private static function is_multifill_gap(stdClass $row, bool $checkable): bool {
+        if ($row->datarole !== 'gap') {
+            return false;
+        }
+        if (!$checkable || $row->parentid !== null || $row->datatype !== 'text') {
+            throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');
+        }
+        return true;
     }
 
     /**
@@ -422,43 +536,54 @@ final class reader {
      *
      * @param stdClass $snapshot Метаданные текущей публикации.
      * @param int $nodeid Постоянный ID ноды.
-     * @return list<array{sortindex:int,parentid:?int,datatype:string,datarole:?string,textvalue:?string,answers:list<string>}>
+     * @return list<array{sortindex:int,parentid:?int,datatype:string,datarole:?string,textvalue:?string,answers:list<string>,
+     *     dataid?:int,inputindex?:int}>
      *     Данные текущего размещения.
      */
     private static function read_keys(stdClass $snapshot, int $nodeid): array {
         global $DB;
 
-        $sql = "SELECT nc.id
+        $sql = "SELECT nc.id, nc.nodetype, nc.checkable
                   FROM {smoothlingua_nodecontent} nc
                   JOIN {smoothlingua_page} p ON p.id = nc.pageid AND p.contentid = nc.contentid
                   JOIN {smoothlingua_node} n ON n.id = nc.nodeid AND n.lessonid = :lessonid
                  WHERE nc.contentid = :contentid AND nc.nodeid = :nodeid";
-        $placementid = $DB->get_field_sql($sql, [
+        $placement = $DB->get_record_sql($sql, [
             'lessonid' => $snapshot->lessonid,
             'contentid' => $snapshot->contentid,
             'nodeid' => $nodeid,
         ]);
-        if ($placementid === false) {
+        if ($placement === false) {
             return [];
         }
 
         $records = $DB->get_records(
             'smoothlingua_data',
-            ['nodecontentid' => $placementid],
+            ['nodecontentid' => $placement->id],
             'sortindex',
             'id, parentid, sortindex, datatype, datarole, textvalue',
         );
-        $answers = self::answers_by_data((int) $placementid);
+        $answers = self::answers_by_data((int) $placement->id);
+        $projectmultifill = $snapshot->importcursor === multifill_preparation::IMPORT_CURSOR
+            && $placement->nodetype === 'multifill';
+        $checkable = self::flag($placement->checkable) === true;
+        $inputindex = 0;
         $data = [];
         foreach ($records as $row) {
-            $data[] = [
+            $part = $projectmultifill && $row->datarole === 'multifillpart';
+            $entry = [
                 'sortindex' => (int) $row->sortindex,
                 'parentid' => self::nullable_int($row->parentid),
                 'datatype' => $row->datatype,
-                'datarole' => $row->datarole,
-                'textvalue' => self::decode($row->textvalue),
+                'datarole' => $part ? 'body' : $row->datarole,
+                'textvalue' => $part ? '' : self::decode($row->textvalue),
                 'answers' => $answers[(int) $row->id] ?? [],
             ];
+            if ($projectmultifill && self::is_multifill_gap($row, $checkable)) {
+                $entry['dataid'] = (int) $row->id;
+                $entry['inputindex'] = ++$inputindex;
+            }
+            $data[] = $entry;
         }
         return $data;
     }

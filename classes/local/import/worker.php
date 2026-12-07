@@ -88,7 +88,7 @@ final class worker {
         'coursevisibilitychanged', 'duplicateid', 'identitycollision', 'importactorunavailable', 'importpermissiondenied',
         'importprofilelimit', 'importworkspacemissing', 'invalidcontentlink', 'invalidmoodlename', 'jsoninvalid',
         'jsonschemainvalid', 'lessondifferentcourse', 'lessontargetchanged', 'manifestorder', 'manifestsectionduplicate',
-        'metadatamismatch', 'mixedimportmode', 'moodlenameoverflow', 'placementchanged', 'reservationconflict',
+        'metadatamismatch', 'mixedimportmode', 'moodlenameoverflow', 'multifillmarkup', 'placementchanged', 'reservationconflict',
         'revisionconflict', 'revisionmismatch', 'zipentrycorrupt', 'zipentryduplicate', 'zipentrymissing', 'zipentryname',
         'zipentrysize', 'zipentryunexpected',
     ];
@@ -615,7 +615,15 @@ final class worker {
             $value = $details[$name] ?? null;
             $safe[$name] = is_string($value) ? mb_substr($value, 0, 1024, 'UTF-8') : null;
         }
-        foreach (['subjectid', 'limit', 'actual', 'firstindex', 'secondindex'] as $name) {
+        $nodesourceid = $details['nodesourceid'] ?? null;
+        $validnodesourceid = is_string($nodesourceid)
+            && strlen($nodesourceid) <= deadline::profile()['maxscalarbytes']
+            && mb_check_encoding($nodesourceid, 'UTF-8');
+        $safe['nodesourceid'] = $validnodesourceid ? $nodesourceid : null;
+        foreach ([
+            'subjectid', 'limit', 'actual', 'firstindex', 'secondindex',
+            'bodyindex', 'byteoffset', 'line', 'column',
+        ] as $name) {
             $value = $details[$name] ?? null;
             $safe[$name] = is_int($value) ? $value : null;
         }

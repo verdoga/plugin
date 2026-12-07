@@ -207,7 +207,8 @@ function smoothlingua_imports_render_diagnostic(core_renderer $output, string $h
     if ($params['operation'] !== null && get_string_manager()->string_exists($operationkey, $component)) {
         $params['operation'] = get_string($operationkey, $component);
     }
-    $reasonkey = 'importdefer_' . $params['reason'];
+    $reasonprefix = $diagnostic['code'] === 'multifillmarkup' ? 'importmultifillreason_' : 'importdefer_';
+    $reasonkey = $reasonprefix . $params['reason'];
     if ($params['reason'] !== null && get_string_manager()->string_exists($reasonkey, $component)) {
         $params['reason'] = get_string($reasonkey, $component);
     }
@@ -230,7 +231,14 @@ function smoothlingua_imports_render_fields(array $fields): void {
     foreach ($fields as $key => $value) {
         if ($value !== null) {
             echo html_writer::tag('dt', s(get_string($key, 'mod_smoothlingua')));
-            echo html_writer::tag('dd', s((string) $value));
+            if ($key === 'importdiagnosticnodesourceid') {
+                $json = json_encode($value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+                // s() сохраняет числовые HTML-сущности, поэтому браузер изменил бы буквальные символы ID.
+                $value = htmlspecialchars($json, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+            } else {
+                $value = s((string) $value);
+            }
+            echo html_writer::tag('dd', $value);
         }
     }
     echo html_writer::end_tag('dl');

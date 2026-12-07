@@ -57,6 +57,11 @@ final class workflow {
         'reason' => 'string',
         'firstindex' => 'int',
         'secondindex' => 'int',
+        'nodesourceid' => 'sourceid',
+        'bodyindex' => 'int',
+        'byteoffset' => 'int',
+        'line' => 'int',
+        'column' => 'int',
     ];
 
     /** @var int Число попыток в одной серии. */
@@ -732,6 +737,8 @@ final class workflow {
         foreach (self::DIAGNOSTIC_FIELDS as $field => $type) {
             $value = $params[$field] ?? null;
             $safe[$field] = match (true) {
+                $type === 'sourceid' && is_string($value) && strlen($value) <= deadline::profile()['maxscalarbytes']
+                    && mb_check_encoding($value, 'UTF-8') => $value,
                 $type === 'string' && is_string($value) => mb_substr($value, 0, 1024, 'UTF-8'),
                 $type === 'int' && is_int($value) => $value,
                 default => null,

@@ -15,7 +15,7 @@
 // along with Moodle.  If not, see <http://www.gnu.org/licenses/>.
 
 /**
- * Метаданные первого релиза модуля SmoothLingua.
+ * Метаданные версии модуля SmoothLingua.
  *
  * @package    mod_smoothlingua
  * @copyright  2026 SmoothLingua
@@ -25,6 +25,6 @@
 defined('MOODLE_INTERNAL') || die();
 
 $plugin->component = 'mod_smoothlingua';
-$plugin->version = 2026120600;
+$plugin->version = 2026120700;
 $plugin->requires = 2026100500;
-$plugin->release = '0.1.0';
+$plugin->release = '0.1.1';

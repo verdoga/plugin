@@ -1,0 +1,346 @@
+<?php
+// This file is part of Moodle - http://moodle.org/
+//
+// Moodle is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Moodle is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with Moodle.  If not, see <http://www.gnu.org/licenses/>.
+
+declare(strict_types=1);
+
+namespace mod_smoothlingua\local\content;
+
+/**
+ * Разбирает тело multifill и формирует отображаемый текст с позициями полей.
+ *
+ * @package mod_smoothlingua
+ * @copyright 2026 SmoothLingua
+ * @license http://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
+ */
+final class multifill_markup {
+    /** @var int Начало диапазона sortindex для байтовых позиций пропусков. */
+    public const int GAP_SORT_BASE = 268435456;
+
+    /** @var string Обозначение пропуска в тексте и отдельной записи поля. */
+    public const string PLACEHOLDER = '_____';
+
+    /**
+     * Лениво разбирает исходные байты, останавливаясь на первой ошибке.
+     *
+     * @param string $text Исходное тело в UTF-8.
+     * @param int $offset Байтовая позиция начала разбора.
+     * @param bool $inchain Позиция указывает на открывающую скобку следующего ответа.
+     * @return \Generator<int, array{kind:'text',start:int,end:int}|array{kind:'gap',start:int,end:int,marked:bool}|
+     *     array{kind:'answer',start:int,end:int,value:string,more:bool}|
+     *     array{kind:'error',start:int,end:int,reason:string,gapstart:int}>
+     * @throws \UnexpectedValueException При позиции вне источника или отсутствии ожидаемой открывающей скобки.
+     */
+    public static function tokens(string $text, int $offset = 0, bool $inchain = false): \Generator {
+        $length = strlen($text);
+        if ($offset < 0 || $offset > $length || ($inchain && ($text[$offset] ?? '') !== '{')) {
+            throw new \UnexpectedValueException('Invalid SmoothLingua multifill token offset.');
+        }
+
+        $gapstart = $offset;
+        while ($offset < $length) {
+            if ($inchain) {
+                $pair = self::answer_token($text, $offset, $gapstart);
+                yield $pair;
+                if ($pair['kind'] === 'error') {
+                    return;
+                }
+                $inchain = $pair['more'];
+                $offset = $pair['end'];
+                continue;
+            }
+
+            $gapstart = self::next_underscore_run($text, $offset);
+            if ($gapstart > $offset) {
+                yield ['kind' => 'text', 'start' => $offset, 'end' => $gapstart];
+            }
+            if ($gapstart === $length) {
+                return;
+            }
+
+            $offset = $gapstart + strspn($text, '_', $gapstart);
+            if ($offset - $gapstart !== strlen(self::PLACEHOLDER)) {
+                yield self::error_token('underscorelength', $gapstart, $offset, $gapstart);
+                return;
+            }
+            $inchain = ($text[$offset] ?? '') === '{';
+            yield ['kind' => 'gap', 'start' => $gapstart, 'end' => $offset, 'marked' => $inchain];
+        }
+    }
+
+    /**
+     * Сохраняет сырые байты текста и пропусков, исключая служебные пары с ответами.
+     *
+     * @param string $text Исходное тело в UTF-8.
+     * @return array{ordinary:bool,marked:bool,text:string,error:?array{reason:string,byteoffset:int,line:int,column:int}}
+     */
+    public static function analyse(string $text): array {
+        $result = ['ordinary' => false, 'marked' => false, 'text' => '', 'error' => null];
+        foreach (self::tokens($text) as $token) {
+            if ($token['kind'] === 'error') {
+                $result['error'] = self::diagnostic($text, $token['reason'], $token['gapstart']);
+                break;
+            }
+            if ($token['kind'] === 'answer') {
+                continue;
+            }
+            if ($token['kind'] === 'gap') {
+                $result[$token['marked'] ? 'marked' : 'ordinary'] = true;
+            }
+            $result['text'] .= substr($text, $token['start'], $token['end'] - $token['start']);
+        }
+        return $result;
+    }
+
+    /**
+     * Снимает экранирование и переводит подтверждённые позиции в отображаемые байты.
+     *
+     * @param string $text Хранимое тело в UTF-8.
+     * @param list<int> $gapoffsets Возрастающие байтовые позиции полей в хранимом теле.
+     * @return array{text:string,gapoffsets:list<int>}
+     * @throws \UnexpectedValueException При несогласованной позиции поля.
+     */
+    public static function project_body(string $text, array $gapoffsets): array {
+        if (!array_is_list($gapoffsets)) {
+            throw new \UnexpectedValueException('Invalid SmoothLingua multifill gap offsets.');
+        }
+
+        $length = strlen($text);
+        $cursor = 0;
+        $slicestart = 0;
+        $projected = '';
+        $positions = [];
+        $gapindex = 0;
+        $gap = self::next_gap_offset($gapoffsets, $gapindex, $length);
+        while ($cursor < $length) {
+            if ($cursor > $gap) {
+                break;
+            }
+            if ($cursor === $gap) {
+                if (substr_compare($text, self::PLACEHOLDER, $gap, strlen(self::PLACEHOLDER)) !== 0) {
+                    break;
+                }
+                $positions[] = strlen($projected) + $gap - $slicestart;
+                $cursor += strlen(self::PLACEHOLDER);
+                $gap = self::next_gap_offset($gapoffsets, ++$gapindex, $length);
+                continue;
+            }
+
+            $cursor += strcspn($text, '\\', $cursor, $gap - $cursor);
+            if ($cursor === $gap) {
+                continue;
+            }
+            $end = self::projected_escape_end($text, $cursor);
+            if ($end > $cursor + 1) {
+                $projected .= substr($text, $slicestart, $cursor - $slicestart);
+                $slicestart = $cursor + 1;
+            }
+            $cursor = $end;
+        }
+
+        if ($gapindex !== count($gapoffsets)) {
+            throw new \UnexpectedValueException('Invalid SmoothLingua multifill gap offset.');
+        }
+        return ['text' => $projected . substr($text, $slicestart), 'gapoffsets' => $positions];
+    }
+
+    /**
+     * Находит начало следующей неэкранированной серии из двух и более подчёркиваний.
+     *
+     * @param string $text Исходное тело.
+     * @param int $offset Начало поиска.
+     * @return int Начало серии или длина тела.
+     */
+    private static function next_underscore_run(string $text, int $offset): int {
+        $length = strlen($text);
+        while ($offset < $length) {
+            $offset += strcspn($text, '\\_', $offset);
+            $byte = $text[$offset] ?? '';
+            if ($byte === '' || ($byte === '_' && ($text[$offset + 1] ?? '') === '_')) {
+                return $offset;
+            }
+            $offset = $byte === '\\' ? self::body_escape_end($text, $offset) : $offset + 1;
+        }
+        return $offset;
+    }
+
+    /**
+     * Разбирает одну пару, сохраняя значение ответа после снятия экранирования.
+     *
+     * @param string $text Исходное тело.
+     * @param int $start Позиция открывающей скобки.
+     * @param int $gapstart Позиция начала пропуска при полном разборе.
+     * @return array{kind:'answer',start:int,end:int,value:string,more:bool}|
+     *     array{kind:'error',start:int,end:int,reason:string,gapstart:int}
+     */
+    private static function answer_token(string $text, int $start, int $gapstart): array {
+        $cursor = $start + 1;
+        $slicestart = $cursor;
+        $value = '';
+        while (true) {
+            $cursor += strcspn($text, "\\{}\r\n", $cursor);
+            $byte = $text[$cursor] ?? '';
+            if ($byte !== '\\') {
+                break;
+            }
+            if (self::is_escaped_sign($text[$cursor + 1] ?? '')) {
+                $value .= substr($text, $slicestart, $cursor - $slicestart);
+                $slicestart = ++$cursor;
+            }
+            $cursor++;
+        }
+
+        $end = $cursor + ($byte === '' ? 0 : 1);
+        if ($byte !== '}') {
+            $reason = match ($byte) {
+                '' => 'unclosedanswer',
+                '{' => 'nestedbrace',
+                default => 'multilineanswer',
+            };
+            return self::error_token($reason, $start, $end, $gapstart);
+        }
+        $value .= substr($text, $slicestart, $cursor - $slicestart);
+        if (preg_match('/\A\p{White_Space}*\z/u', $value) === 1) {
+            return self::error_token('emptyanswer', $start, $end, $gapstart);
+        }
+        return ['kind' => 'answer', 'start' => $start, 'end' => $end, 'value' => $value, 'more' => ($text[$end] ?? '') === '{'];
+    }
+
+    /**
+     * Описывает ошибку вместе с интервалом повреждённой лексемы.
+     *
+     * @param string $reason Машинная причина.
+     * @param int $start Начало повреждённой лексемы.
+     * @param int $end Позиция за прочитанной частью лексемы.
+     * @param int $gapstart Начало пропуска или неправильной серии подчёркиваний.
+     * @return array{kind:'error',start:int,end:int,reason:string,gapstart:int}
+     */
+    private static function error_token(string $reason, int $start, int $end, int $gapstart): array {
+        return ['kind' => 'error', 'start' => $start, 'end' => $end, 'reason' => $reason, 'gapstart' => $gapstart];
+    }
+
+    /**
+     * Определяет строку и столбец ошибки по байтовой позиции в исходном UTF-8.
+     *
+     * @param string $text Исходное тело.
+     * @param string $reason Машинная причина.
+     * @param int $offset Байтовая позиция пропуска.
+     * @return array{reason:string,byteoffset:int,line:int,column:int}
+     */
+    private static function diagnostic(string $text, string $reason, int $offset): array {
+        $prefix = substr($text, 0, $offset);
+        $lastlf = strrpos($prefix, "\n");
+        $column = 1;
+        for ($position = $lastlf === false ? 0 : $lastlf + 1; $position < $offset; $position++) {
+            // Продолжающие байты UTF-8 принадлежат уже посчитанному символу.
+            if ((ord($text[$position]) & 0xc0) !== 0x80) {
+                $column++;
+            }
+        }
+        return ['reason' => $reason, 'byteoffset' => $offset, 'line' => substr_count($prefix, "\n") + 1, 'column' => $column];
+    }
+
+    /**
+     * Проверяет знак с общим для текста и ответа правилом экранирования.
+     *
+     * @param string $byte Байт после косой черты или пустая строка на EOF.
+     * @return bool Можно снять косую перед знаком.
+     */
+    private static function is_escaped_sign(string $byte): bool {
+        return $byte === '\\' || $byte === '{' || $byte === '}';
+    }
+
+    /**
+     * Находит конец обычной экранированной последовательности в теле.
+     *
+     * @param string $text Тело.
+     * @param int $slash Позиция косой черты.
+     * @return int Позиция после последовательности или после одиночной косой черты.
+     */
+    private static function body_escape_end(string $text, int $slash): int {
+        $next = $slash + 1;
+        $byte = $text[$next] ?? '';
+        if (self::is_escaped_sign($byte)) {
+            return $next + 1;
+        }
+        if ($byte === '_' && ($text[$next + 1] ?? '') === '_') {
+            return $next + strspn($text, '_', $next);
+        }
+        return $next;
+    }
+
+    /**
+     * Учитывает литеральное имя @answer в первой позиции строки при проекции тела.
+     *
+     * @param string $text Хранимое тело.
+     * @param int $slash Позиция косой черты.
+     * @return int Позиция после последовательности или после одиночной косой черты.
+     */
+    private static function projected_escape_end(string $text, int $slash): int {
+        $next = $slash + 1;
+        $end = self::body_escape_end($text, $slash);
+        if ($end !== $next || ($text[$next] ?? '') !== '@' || ($slash > 0 && $text[$slash - 1] !== "\n")) {
+            return $end;
+        }
+        $name = '@answer';
+        $nameend = $next + strlen($name);
+        if (substr_compare($text, $name, $next, strlen($name), true) !== 0) {
+            return $end;
+        }
+        return self::has_name_boundary($text, $nameend) ? $nameend : $end;
+    }
+
+    /**
+     * Проверяет, завершает ли имя пробельный символ или конец тела.
+     *
+     * @param string $text Хранимое тело.
+     * @param int $offset Позиция за именем.
+     * @return bool Имя отделено от последующего текста.
+     */
+    private static function has_name_boundary(string $text, int $offset): bool {
+        if ($offset === strlen($text)) {
+            return true;
+        }
+        // Проверяем только первый Unicode-символ после имени.
+        $byte = ord($text[$offset]);
+        $length = match (true) {
+            $byte < 0x80 => 1,
+            $byte < 0xe0 => 2,
+            $byte < 0xf0 => 3,
+            default => 4,
+        };
+        return preg_match('/\A\p{White_Space}\z/u', substr($text, $offset, $length)) === 1;
+    }
+
+    /**
+     * Возвращает очередную позицию поля или границу тела после последнего поля.
+     *
+     * @param list<int> $gapoffsets Позиции полей в хранимом теле.
+     * @param int $index Номер позиции в списке.
+     * @param int $length Длина хранимого тела в байтах.
+     * @return int Позиция поля или конца тела.
+     * @throws \UnexpectedValueException При недопустимом типе или значении позиции.
+     */
+    private static function next_gap_offset(array $gapoffsets, int $index, int $length): int {
+        if ($index === count($gapoffsets)) {
+            return $length;
+        }
+        $offset = $gapoffsets[$index];
+        if (!is_int($offset) || $offset < 0 || $offset > $length - strlen(self::PLACEHOLDER)) {
+            throw new \UnexpectedValueException('Invalid SmoothLingua multifill gap offset.');
+        }
+        return $offset;
+    }
+}

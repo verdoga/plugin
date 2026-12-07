@@ -23,6 +23,7 @@ use core\context\user;
 use core\exception\invalid_parameter_exception;
 use core\lock\lock_config;
 use core_user;
+use mod_smoothlingua\local\content\multifill_preparation;
 use moodle_exception;
 use stored_file;
 use Throwable;
@@ -183,6 +184,7 @@ final class submissions {
             'sortindex' => 1,
             'phase' => 'copyzip',
             'status' => 'queued',
+            'cursorstate' => multifill_preparation::IMPORT_CURSOR,
             'timemodified' => $now,
         ]);
         $DB->set_field('smoothlingua_imp_piece', 'taskid', queue::enqueue($pieceid), ['id' => $pieceid]);
