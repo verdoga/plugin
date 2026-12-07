@@ -18,15 +18,21 @@ declare(strict_types=1);
 
 namespace mod_smoothlingua\local\import;
 
+use core\lock\lock_config;
 use core\plugin_manager;
+use core\task\manager;
+use mod_smoothlingua\local\content\cleanup;
+use mod_smoothlingua\local\content\deletion_fence;
 use mod_smoothlingua\local\content\identity;
+use mod_smoothlingua\local\content\revision_format;
 use mod_smoothlingua\local\content\staging;
 use mod_smoothlingua\local\content\text_storage;
+use mod_smoothlingua\task\process_import_piece;
 use PHPUnit\Framework\Attributes\CoversClass;
 use stdClass;
 
 /**
- * Проверки переходов задания при ошибках подготовки multifill.
+ * Проверки контрольных точек подготовки multifill и уборки неуспешного импорта.
  *
  * @package    mod_smoothlingua
  * @copyright  2026 SmoothLingua
@@ -35,7 +41,7 @@ use stdClass;
 #[CoversClass(worker::class)]
 final class worker_multifill_test extends \advanced_testcase {
     /** Создаёт план одного урока без ZIP для запуска с подтверждённой позиции разбора. */
-    private function create_plan(): stdClass {
+    private function create_plan(string $sourceid = 'Lesson'): stdClass {
         global $DB, $USER;
 
         $this->resetAfterTest();
@@ -52,8 +58,8 @@ final class worker_multifill_test extends \advanced_testcase {
             'importid' => $importid, 'kind' => 'root', 'sortindex' => 0, 'status' => 'resolved',
         ]);
         $plan = (object) [
-            'importid' => $importid, 'planscopeid' => $scopeid, 'sourceid' => 'Lesson',
-            'sourcekey' => identity::lesson_key('Lesson'), 'entryname' => 'l004.json', 'version' => 1,
+            'importid' => $importid, 'planscopeid' => $scopeid, 'sourceid' => $sourceid,
+            'sourcekey' => identity::lesson_key($sourceid), 'entryname' => 'l004.json', 'version' => 1,
             'title' => 'Test', 'linecount' => 2, 'sourcecreatedat' => '2025-03-02T03:04:05Z',
             'sortindex' => 0, 'status' => 'planned',
         ];
@@ -69,7 +75,7 @@ final class worker_multifill_test extends \advanced_testcase {
     private function queued_scan(stdClass $plan, string $nodeid, string $secondbody): stdClass {
         global $DB;
 
-        $contentid = staging::begin($plan->id, '1.0');
+        $contentid = staging::begin($plan->id, '1.0', revision_format::MULTIFILL);
         $DB->set_field('smoothlingua_imp_lesson', 'status', 'building', ['id' => $plan->id]);
         $position = ['pagesortindex' => 0, 'nodesortindex' => 0];
         $body = $position + [
@@ -175,19 +181,7 @@ final class worker_multifill_test extends \advanced_testcase {
         $piece = $this->queued_scan($plan, 'node', 'correct');
         $pieceid = (int) $piece->id;
         $taskid = (int) $piece->taskid;
-        // Core отклоняет следующую задачу после записи готовности урока и до фиксации её порции.
-        $info = plugin_manager::instance()->get_plugin_info('mod_smoothlingua');
-        $deprecated = $info->deprecatedtype;
-        $info->deprecatedtype = true;
-        try {
-            worker::run($pieceid, $taskid, hrtime(true) + 4_000_000_000);
-            $this->fail('Отказ очереди должен дойти до обработчика задач Moodle.');
-        } catch (\moodle_exception $exception) {
-            $this->assertSame('mod_smoothlingua', $exception->module);
-            $this->assertSame('importio', $exception->errorcode);
-        } finally {
-            $info->deprecatedtype = $deprecated;
-        }
+        $this->run_with_queue_failure($pieceid, $taskid);
         $retry = $DB->get_record('smoothlingua_imp_piece', ['id' => $pieceid], '*', MUST_EXIST);
         $job = $DB->get_record('smoothlingua_import', ['id' => $plan->importid], '*', MUST_EXIST);
         $this->assertSame('retrying', $retry->status);
@@ -218,6 +212,167 @@ final class worker_multifill_test extends \advanced_testcase {
         worker::run($pieceid, $taskid, hrtime(true) + 4_000_000_000);
         $this->assertSame(3, $DB->count_records('smoothlingua_imp_piece', $pieces));
         $this->assertEquals($next, $DB->get_record('smoothlingua_imp_piece', ['id' => $next->id], '*', MUST_EXIST));
+    }
+
+    /** Отклоняет следующую постановку Task API до подтверждения результата порции. */
+    private function run_with_queue_failure(int $pieceid, int $taskid): void {
+        $info = plugin_manager::instance()->get_plugin_info('mod_smoothlingua');
+        $deprecated = $info->deprecatedtype;
+        $info->deprecatedtype = true;
+        try {
+            worker::run($pieceid, $taskid, hrtime(true) + 4_000_000_000);
+            $this->fail('Отказ очереди должен дойти до обработчика задач Moodle.');
+        } catch (\moodle_exception $exception) {
+            $this->assertSame('mod_smoothlingua', $exception->module);
+            $this->assertSame('importio', $exception->errorcode);
+        } finally {
+            $info->deprecatedtype = $deprecated;
+        }
+    }
+
+    /** Воспроизводит подтверждённый выбор резервации после удаления незавершённого дерева. */
+    private function queued_reservation_cleanup(stdClass $plan): stdClass {
+        global $DB;
+
+        $contentid = staging::begin($plan->id, '1.0', revision_format::MULTIFILL);
+        $this->assertTrue(cleanup::discard_content($contentid, 1));
+        $pieceid = (int) $DB->insert_record('smoothlingua_imp_piece', [
+            'importid' => $plan->importid, 'phase' => 'cleanreserve', 'sortindex' => 2,
+            'importlessonid' => $plan->id, 'status' => 'queued', 'timemodified' => time(),
+        ]);
+        $DB->set_field('smoothlingua_imp_piece', 'taskid', queue::enqueue($pieceid), ['id' => $pieceid]);
+        $DB->update_record('smoothlingua_import', [
+            'id' => $plan->importid, 'phase' => 'cleaning', 'terminaltarget' => 'failed', 'activepieceid' => $pieceid,
+            'errorcode' => 'importactorunavailable', 'userid' => $this->getDataGenerator()->create_user()->id,
+        ]);
+        return $DB->get_record('smoothlingua_imp_piece', ['id' => $pieceid], '*', MUST_EXIST);
+    }
+
+    /** Проверяет откат освобождения ключа и однократное продвижение допущенной задачи после повтора. */
+    public function test_reservation_release_commits_with_the_successor(): void {
+        global $DB;
+
+        $plan = $this->create_plan();
+        $piece = $this->queued_reservation_cleanup($plan);
+        $lesson = $DB->get_record('smoothlingua_lesson', ['sourcekey' => $plan->sourcekey], '*', MUST_EXIST);
+        $owner = $DB->get_record('smoothlingua_imp_lesson', ['id' => $plan->id], '*', MUST_EXIST);
+        $pieces = ['importid' => $plan->importid];
+        $tasks = manager::get_adhoc_tasks(process_import_piece::class);
+        $this->run_with_queue_failure((int) $piece->id, (int) $piece->taskid);
+        $this->assertEquals($lesson, $DB->get_record('smoothlingua_lesson', ['id' => $lesson->id], '*', MUST_EXIST));
+        $this->assertEquals($owner, $DB->get_record('smoothlingua_imp_lesson', ['id' => $plan->id], '*', MUST_EXIST));
+        $retry = $DB->get_record('smoothlingua_imp_piece', ['id' => $piece->id], '*', MUST_EXIST);
+        $this->assertSame('retrying', $retry->status);
+        $this->assertSame('importio', $retry->errorcode);
+        $this->assertEquals(1, $retry->failures);
+        $this->assertEquals($piece->taskid, $retry->taskid);
+        $this->assertEquals($plan->id, $retry->importlessonid);
+        $this->assertSame($piece->inputoffset, $retry->inputoffset);
+        $active = $DB->get_field('smoothlingua_import', 'activepieceid', ['id' => $plan->importid], MUST_EXIST);
+        $this->assertEquals($piece->id, $active);
+        $this->assertSame(array_keys($tasks), array_keys(manager::get_adhoc_tasks(process_import_piece::class)));
+        $this->assertSame(2, $DB->count_records('smoothlingua_imp_piece', $pieces));
+
+        worker::run((int) $piece->id, (int) $piece->taskid, hrtime(true) + 4_000_000_000);
+        $this->assertFalse($DB->record_exists('smoothlingua_lesson', ['sourcekey' => $plan->sourcekey]));
+        $this->assertNull($DB->get_field('smoothlingua_imp_lesson', 'lessonid', ['id' => $plan->id], MUST_EXIST));
+        $next = $DB->get_record('smoothlingua_imp_piece', $pieces + ['phase' => 'cleanasset'], '*', MUST_EXIST);
+        $job = $DB->get_record('smoothlingua_import', ['id' => $plan->importid], '*', MUST_EXIST);
+        $this->assertEquals($next->id, $job->activepieceid);
+        $this->assertSame('importactorunavailable', $job->errorcode);
+        worker::run((int) $piece->id, (int) $piece->taskid, hrtime(true) + 4_000_000_000);
+        $this->assertSame(3, $DB->count_records('smoothlingua_imp_piece', $pieces));
+        $this->assertEquals($next, $DB->get_record('smoothlingua_imp_piece', ['id' => $next->id], '*', MUST_EXIST));
+        $queued = manager::get_adhoc_tasks(process_import_piece::class);
+        $added = array_diff_key($queued, $tasks);
+        $this->assertCount(1, $added);
+        $successor = reset($added);
+        $this->assertEquals($next->taskid, $successor->get_id());
+        $this->assertEquals($next->id, $successor->get_custom_data()->pieceid);
+    }
+
+    /** Занятый курс откладывает уборку до проверки принадлежности выбранного плана. */
+    public function test_course_lock_precedes_validation_of_selected_plan(): void {
+        global $DB;
+
+        $plan = $this->create_plan();
+        $piece = $this->queued_reservation_cleanup($plan);
+        $foreign = $this->create_plan('Another lesson');
+        $this->queued_reservation_cleanup($foreign);
+        $owners = $DB->get_records('smoothlingua_lesson', [], 'id');
+        $job = $DB->get_record('smoothlingua_import', ['id' => $plan->importid], '*', MUST_EXIST);
+        $selector = ['id' => $piece->id];
+        $DB->set_field('smoothlingua_imp_piece', 'importlessonid', $foreign->id, $selector);
+        $lock = deletion_fence::lock_course((int) $job->courseid, 0, 60);
+        $this->assertNotFalse($lock);
+        try {
+            worker::run((int) $piece->id, (int) $piece->taskid, hrtime(true) + 4_000_000_000);
+        } finally {
+            $lock->release();
+        }
+        $deferred = $DB->get_record('smoothlingua_imp_piece', $selector, '*', MUST_EXIST);
+        $this->assertSame('importdefer_lock', $deferred->errorcode);
+        $this->assertEquals(0, $deferred->attempts);
+        $this->assertNotEquals($piece->taskid, $deferred->taskid);
+        worker::run((int) $piece->id, (int) $piece->taskid, hrtime(true) + 4_000_000_000);
+        $this->assertEquals($deferred, $DB->get_record('smoothlingua_imp_piece', $selector, '*', MUST_EXIST));
+
+        worker::run((int) $piece->id, (int) $deferred->taskid, hrtime(true) + 4_000_000_000);
+        $retry = $DB->get_record('smoothlingua_imp_piece', $selector, '*', MUST_EXIST);
+        $this->assertSame('importworkspacemissing', $retry->errorcode);
+        $this->assertEquals(0, $retry->attempts);
+        $this->assertEquals($foreign->id, $retry->importlessonid);
+        $this->assertEquals($owners, $DB->get_records('smoothlingua_lesson', [], 'id'));
+        $active = $DB->get_field('smoothlingua_import', 'activepieceid', ['id' => $job->id], MUST_EXIST);
+        $this->assertEquals($piece->id, $active);
+    }
+
+    /** Другой владелец ключа урока не позволяет снять подтверждённую резервацию. */
+    public function test_selected_reservation_waits_for_its_lesson_lock(): void {
+        global $DB;
+
+        $plan = $this->create_plan();
+        $piece = $this->queued_reservation_cleanup($plan);
+        $config = $DB->export_dbconfig();
+        $connection = \moodle_database::get_driver_instance($config->dbtype, $config->dblibrary);
+        $this->assertNotNull($connection);
+        $connection->connect(
+            $config->dbhost,
+            $config->dbuser,
+            $config->dbpass,
+            $config->dbname,
+            $config->prefix,
+            $config->dboptions ?? null,
+        );
+        try {
+            // Фабрика Moodle запоминает соединение при создании. Работник использует исходную сессию.
+            $original = $DB;
+            try {
+                $DB = $connection;
+                $factory = lock_config::get_lock_factory('mod_smoothlingua_import');
+            } finally {
+                $DB = $original;
+            }
+            $lock = $factory->get_lock('lesson:' . $plan->sourcekey, 0, 60);
+            $this->assertNotFalse($lock);
+            try {
+                worker::run((int) $piece->id, (int) $piece->taskid, hrtime(true) + 4_000_000_000);
+            } finally {
+                $lock->release();
+            }
+        } finally {
+            $connection->dispose();
+        }
+        $deferred = $DB->get_record('smoothlingua_imp_piece', ['id' => $piece->id], '*', MUST_EXIST);
+        $this->assertSame('importdefer_lock', $deferred->errorcode);
+        $this->assertNotEquals($piece->taskid, $deferred->taskid);
+        $this->assertEquals($plan->id, $deferred->importlessonid);
+        $this->assertEquals(0, $deferred->attempts);
+        $this->assertTrue($DB->record_exists('smoothlingua_lesson', ['sourcekey' => $plan->sourcekey]));
+        worker::run((int) $piece->id, (int) $deferred->taskid, hrtime(true) + 4_000_000_000);
+        $this->assertFalse($DB->record_exists('smoothlingua_lesson', ['sourcekey' => $plan->sourcekey]));
+        $continuation = ['importid' => $plan->importid, 'phase' => 'cleanasset'];
+        $this->assertSame(1, $DB->count_records('smoothlingua_imp_piece', $continuation));
     }
 
     /** Проверяет фильтр на значениях, которые штатный источник диагностик не отправляет. */

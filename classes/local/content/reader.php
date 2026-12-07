@@ -177,6 +177,9 @@ final class reader {
             $failure = null;
             $result = null;
             try {
+                if (revision_format::tryFrom($snapshot->renderformat) === null) {
+                    throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');
+                }
                 $result = $read($snapshot, (int) $context->id);
             } catch (moodle_exception $exception) {
                 if ($exception->module !== 'mod_smoothlingua') {
@@ -209,15 +212,12 @@ final class reader {
         global $DB;
 
         $sql = "SELECT l.id AS lessonid, l.sourceid, c.id AS contentid, c.version, c.formatversion,
-                       c.title, c.subtitle, c.linecount, c.sourcecreatedat, ip.cursorstate AS importcursor
+                       c.renderformat, c.title, c.subtitle, c.linecount, c.sourcecreatedat
                   FROM {course_modules} cm
                   JOIN {modules} m ON m.id = cm.module
                   JOIN {smoothlingua} s ON s.id = cm.instance AND s.course = cm.course
                   JOIN {smoothlingua_lesson} l ON l.id = s.lessonid AND l.courseid = cm.course
                   JOIN {smoothlingua_content} c ON c.id = l.currentcontentid AND c.lessonid = l.id
-             LEFT JOIN {smoothlingua_imp_lesson} il ON il.id = c.importlessonid AND il.lessonid = l.id
-             LEFT JOIN {smoothlingua_imp_piece} ip ON ip.importid = il.importid AND ip.sortindex = 1
-                                                  AND ip.phase = :copyphase AND ip.status = :copystatus
                  WHERE cm.id = :cmid AND cm.course = :courseid AND cm.instance = :instanceid
                    AND cm.deletioninprogress = 0 AND m.name = :modname AND c.status = :status";
         return $DB->get_record_sql($sql, [
@@ -226,8 +226,6 @@ final class reader {
             'instanceid' => $cm->instance,
             'modname' => 'smoothlingua',
             'status' => 'published',
-            'copyphase' => 'copyzip',
-            'copystatus' => 'done',
         ]);
     }
 
@@ -296,7 +294,7 @@ final class reader {
         $params = ['contentid' => $snapshot->contentid, 'pageid' => $pageid];
         $placements = $DB->get_records_sql($sql, $params + ['lessonid' => $snapshot->lessonid]);
         $data = self::read_page_data($params);
-        $projectmultifill = $snapshot->importcursor === multifill_preparation::IMPORT_CURSOR;
+        $projectmultifill = $snapshot->renderformat === revision_format::MULTIFILL->value;
         $children = [];
         foreach ($placements as $row) {
             $id = (int) $row->id;
@@ -564,7 +562,7 @@ final class reader {
             'id, parentid, sortindex, datatype, datarole, textvalue',
         );
         $answers = self::answers_by_data((int) $placement->id);
-        $projectmultifill = $snapshot->importcursor === multifill_preparation::IMPORT_CURSOR
+        $projectmultifill = $snapshot->renderformat === revision_format::MULTIFILL->value
             && $placement->nodetype === 'multifill';
         $checkable = self::flag($placement->checkable) === true;
         $inputindex = 0;

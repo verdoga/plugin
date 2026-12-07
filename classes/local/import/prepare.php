@@ -22,6 +22,7 @@ use coding_exception;
 use core\context\system;
 use mod_smoothlingua\local\content\multifill_preparation;
 use mod_smoothlingua\local\content\publication;
+use mod_smoothlingua\local\content\revision_format;
 use mod_smoothlingua\local\content\staging;
 use mod_smoothlingua\local\content\text_storage;
 use moodle_exception;
@@ -432,7 +433,7 @@ final class prepare {
         global $DB;
 
         $lesson = $this->selected_lesson();
-        staging::begin((int) $lesson->id, '1.0');
+        staging::begin((int) $lesson->id, '1.0', $this->render_format());
         $DB->set_field('smoothlingua_imp_lesson', 'status', 'building', ['id' => $lesson->id]);
         $next = $this->next_reservation($lesson->sourcekey);
         if ($next !== null) {
@@ -577,9 +578,7 @@ final class prepare {
         global $DB;
 
         $lesson = $this->selected_lesson();
-        $multifill = $DB->get_field('smoothlingua_imp_piece', 'cursorstate', [
-            'importid' => $this->job->id, 'sortindex' => 1, 'phase' => 'copyzip', 'status' => 'done',
-        ]) === multifill_preparation::IMPORT_CURSOR;
+        $multifill = $this->render_format() === revision_format::MULTIFILL;
         $contentid = $this->content_id($lesson, building: $multifill);
         if ($multifill) {
             $result = $this->prepare_multifill($lesson, $contentid);
@@ -599,6 +598,20 @@ final class prepare {
         }
         $this->require_all_lessons('timeprepared');
         return $this->result('done', 'coursepreflight');
+    }
+
+    /**
+     * Определяет формат ревизии по первой подтверждённой порции копирования архива.
+     *
+     * @return revision_format Формат для резервации и подготовки уроков задания.
+     */
+    private function render_format(): revision_format {
+        global $DB;
+
+        $cursorstate = $DB->get_field('smoothlingua_imp_piece', 'cursorstate', [
+            'importid' => $this->job->id, 'sortindex' => 1, 'phase' => 'copyzip', 'status' => 'done',
+        ]);
+        return $cursorstate === multifill_preparation::IMPORT_CURSOR ? revision_format::MULTIFILL : revision_format::LEGACY;
     }
 
     /**

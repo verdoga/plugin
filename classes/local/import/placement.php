@@ -18,6 +18,7 @@ declare(strict_types=1);
 
 namespace mod_smoothlingua\local\import;
 
+use coding_exception;
 use context_course;
 use core_courseformat\formatactions;
 use core_text;
@@ -41,8 +42,8 @@ final class placement {
     /** @var stdClass Целевой действующий курс в формате topics. */
     private readonly stdClass $course;
 
-    /** @var array<int, array<int, stdClass>> Делегированные секции по физическому родителю и ID. */
-    private array $subsections = [];
+    /** @var array<int, array<int, stdClass>> Снимок для поиска по именам, не для подтверждения места. */
+    private array $subsectioncandidates = [];
 
     /**
      * Проверяет область импорта и права инициатора для текущей операции.
@@ -229,6 +230,8 @@ final class placement {
         $sectionid = array_key_first($candidates);
         if ($sectionid === null) {
             $this->require_native_name($scope, $parentplan);
+        } else if ($this->section_by_id($scope->kind, (int) $sectionid, $parent) === null) {
+            $this->changed((int) $scope->id);
         }
         $DB->update_record('smoothlingua_imp_scope', ['id' => $scope->id, 'status' => 'resolved', 'sectionid' => $sectionid]);
     }
@@ -316,7 +319,7 @@ final class placement {
             return null;
         }
         if ($kind === 'section') {
-            return $parent === null ? null : ($this->subsections_of($parent)[$sectionid] ?? null);
+            return $parent === null ? null : $this->subsection_by_id($sectionid, (int) $parent->id);
         }
         $section = $DB->get_record(
             'course_sections',
@@ -332,36 +335,53 @@ final class placement {
     }
 
     /**
-     * Возвращает допустимые Subsection из фактической последовательности родителя.
+     * Перечитывает выбранный подраздел и последовательность родителя по физическим ID.
      *
-     * @param stdClass $parent Проверенная обычная секция этого курса.
+     * @param int $sectionid Проверяемый раздел.
+     * @param int $parentid Ожидаемый физический родитель.
+     * @return stdClass|null Делегированная секция действующего владельца в этом месте.
+     */
+    private function subsection_by_id(int $sectionid, int $parentid): ?stdClass {
+        $section = $this->native_subsections(null, $sectionid)[$sectionid] ?? null;
+        if ($section === null || (int) $section->parentsectionid !== $parentid) {
+            return null;
+        }
+        $parent = $this->section_by_id('root', $parentid, null);
+        if ($parent === null || !in_array((string) $section->cmid, explode(',', $parent->sequence), true)) {
+            return null;
+        }
+        return $section;
+    }
+
+    /**
+     * Читает действующих нативных владельцев по родителю для поиска или по ID для проверки.
+     *
+     * @param int|null $parentid Физический родитель для поиска нескольких подразделов.
+     * @param int|null $sectionid Физический ID одного подраздела при точной проверке.
      * @return array<int, stdClass> Делегированные секции с подтверждённым единственным владельцем.
      */
-    private function subsections_of(stdClass $parent): array {
+    private function native_subsections(?int $parentid, ?int $sectionid): array {
         global $DB;
 
-        $parentid = (int) $parent->id;
-        if (!isset($this->subsections[$parentid])) {
-            $sequence = array_fill_keys(explode(',', (string) $parent->sequence), true);
-            $sql = "SELECT ds.id, ds.course, ds.section, ds.name, ds.component, ds.itemid, cm.id AS cmid
-                      FROM {course_modules} cm
-                      JOIN {modules} m ON m.id = cm.module AND m.name = :modname
-                      JOIN {subsection} sub ON sub.id = cm.instance AND sub.course = cm.course
-                      JOIN {course_sections} ds ON ds.course = cm.course AND ds.itemid = cm.instance
-                                               AND ds.component = :component
-                     WHERE cm.course = :courseid AND cm.section = :parentid AND cm.deletioninprogress = 0
-                       AND NOT EXISTS (SELECT 1 FROM {course_sections} otherds
-                                        WHERE otherds.component = ds.component AND otherds.itemid = ds.itemid
-                                          AND otherds.id <> ds.id)
-                       AND NOT EXISTS (SELECT 1 FROM {course_modules} othercm
-                                        WHERE othercm.module = cm.module AND othercm.instance = cm.instance
-                                          AND othercm.deletioninprogress = 0 AND othercm.id <> cm.id)";
-            $rows = $DB->get_records_sql($sql, [
-                'modname' => 'subsection', 'component' => 'mod_subsection', 'courseid' => $this->course->id, 'parentid' => $parentid,
-            ], 0, $this->profile['maxcoursesections'] + 1);
-            $this->subsections[$parentid] = array_filter($rows, static fn(stdClass $row): bool => isset($sequence[$row->cmid]));
-        }
-        return $this->subsections[$parentid];
+        $criteria = $sectionid === null ? 'cm.section = :physicalid' : 'ds.id = :physicalid';
+        $sql = "SELECT ds.id, ds.course, ds.section, ds.name, ds.component, ds.itemid, cm.id AS cmid,
+                       cm.section AS parentsectionid
+                  FROM {course_modules} cm
+                  JOIN {modules} m ON m.id = cm.module AND m.name = :modname
+                  JOIN {subsection} sub ON sub.id = cm.instance AND sub.course = cm.course
+                  JOIN {course_sections} ds ON ds.course = cm.course AND ds.itemid = cm.instance
+                                           AND ds.component = :component
+                 WHERE cm.course = :courseid AND $criteria AND cm.deletioninprogress = 0
+                   AND NOT EXISTS (SELECT 1 FROM {course_sections} otherds
+                                    WHERE otherds.component = ds.component AND otherds.itemid = ds.itemid
+                                      AND otherds.id <> ds.id)
+                   AND NOT EXISTS (SELECT 1 FROM {course_modules} othercm
+                                    WHERE othercm.module = cm.module AND othercm.instance = cm.instance
+                                      AND othercm.deletioninprogress = 0 AND othercm.id <> cm.id)";
+        return $DB->get_records_sql($sql, [
+            'modname' => 'subsection', 'component' => 'mod_subsection', 'courseid' => $this->course->id,
+            'physicalid' => $sectionid ?? $parentid,
+        ], 0, $this->profile['maxcoursesections'] + 1);
     }
 
     /**
@@ -385,7 +405,14 @@ final class placement {
                 return [(int) $section->id => $section];
             }
         }
-        $sections = $scope->kind === 'section' ? $this->subsections_of($parent) : $DB->get_records_select(
+        if ($scope->kind === 'section') {
+            $parentid = (int) $parent->id;
+            $sections = $this->subsectioncandidates[$parentid] ??= $this->native_subsections($parentid, null);
+            $sequence = array_fill_keys(explode(',', $parent->sequence), true);
+            return array_filter($sections, static fn(stdClass $section): bool =>
+                $section->name === $title && isset($sequence[$section->cmid]));
+        }
+        $sections = $DB->get_records_select(
             'course_sections',
             'course = :courseid AND section > 0 AND (component IS NULL OR component = :emptycomponent)',
             ['courseid' => $this->course->id, 'emptycomponent' => ''],
@@ -409,7 +436,11 @@ final class placement {
             $this->changed((int) $scope->id);
         }
         if ($scope->sectionid !== null) {
-            return $this->selected_section($scope, $parent);
+            $section = $this->selected_section($scope, $parent);
+            if ($scope->status !== 'resolved') {
+                $this->require_materialized_mapping($scope, $section, $parent);
+            }
+            return $section;
         }
         if ($scope->kind === 'root' || $scope->status !== 'resolved') {
             $this->changed((int) $scope->id);
@@ -449,16 +480,10 @@ final class placement {
             $section = $this->create_section($scope, $parentplan, $parent, $bounds);
         }
         $sectionid = (int) $section->id;
-        $title = $scope->kind === 'root' ? (text_storage::decode($scope->title) ?? $section->name ?? '') : $this->source_title($scope);
-        $mapping = $this->mapping($scope->kind, $title, $parent, $sectionid);
-        $matches = $mapping !== false && (int) $mapping->sectionid === $sectionid && $this->mapping_parent_matches($mapping, $parent);
         if ($scope->status !== 'resolved') {
-            if (!$matches || (int) $scope->scopeid !== (int) $mapping->id) {
-                $this->changed((int) $scope->id);
-            }
             return $sectionid;
         }
-        $scopeid = $matches ? (int) $mapping->id : $this->bind_scope($scope, $title, $parentplan, $parent, $sectionid, $mapping);
+        $scopeid = $this->bind_scope($scope, $parentplan, $sectionid);
         $DB->update_record('smoothlingua_imp_scope', [
             'id' => $scope->id, 'sectionid' => $sectionid, 'scopeid' => $scopeid,
             'status' => 'materialized', 'created' => (int) $created,
@@ -473,14 +498,26 @@ final class placement {
      * @param stdClass|null $parent Физический родитель из той же строки плана.
      */
     private function require_materialized_parent(stdClass $plan, ?stdClass $parent): void {
-        global $DB;
-
-        if ($parent === null || (int) $plan->scopeid <= 0 || !in_array($plan->status, ['materialized', 'ordered'], true)
-                || !$DB->record_exists('smoothlingua_scope', [
-                    'id' => $plan->scopeid, 'courseid' => $this->course->id, 'sectionid' => $parent->id,
-                    'kind' => $plan->kind === 'root' ? 'flat' : 'unit', 'parentid' => null,
-                ])) {
+        if ($parent === null || !in_array($plan->status, ['materialized', 'ordered'], true)) {
             $this->changed((int) $plan->id);
+        }
+        $this->require_materialized_mapping($plan, $parent, null);
+    }
+
+    /**
+     * Подтверждает, что уже сохранённая строка плана использует ту же постоянную привязку.
+     *
+     * @param stdClass $scope Материализованное или упорядоченное место.
+     * @param stdClass $section Проверенный физический раздел места.
+     * @param stdClass|null $parent Проверенный физический родитель подраздела.
+     */
+    private function require_materialized_mapping(stdClass $scope, stdClass $section, ?stdClass $parent): void {
+        $sectionid = (int) $section->id;
+        $title = $scope->kind === 'root' ? '' : $this->source_title($scope);
+        $mapping = $this->mapping($scope->kind, $title, $parent, $sectionid);
+        if ($mapping === false || (int) $mapping->id !== (int) $scope->scopeid || (int) $mapping->sectionid !== $sectionid
+                || !$this->mapping_parent_matches($mapping, $parent)) {
+            $this->changed((int) $scope->id);
         }
     }
 
@@ -496,7 +533,7 @@ final class placement {
     private function mapping(string $kind, string $title, ?stdClass $parent, ?int $sectionid): stdClass|false {
         global $DB;
 
-        $key = self::scope_key($kind, $title, $parent, $sectionid);
+        $key = self::scope_key($kind, $title, $parent === null ? null : (int) $parent->id, $sectionid);
         $mapping = $DB->get_record('smoothlingua_scope', ['courseid' => $this->course->id, 'scopekey' => $key]);
         if ($mapping !== false && ($mapping->kind !== ($kind === 'root' ? 'flat' : $kind)
                 || ($kind !== 'root' && text_storage::decode($mapping->sourcetitle) !== $title))) {
@@ -521,63 +558,199 @@ final class placement {
         $mappingparent = $DB->get_record('smoothlingua_scope', [
             'id' => $mapping->parentid, 'courseid' => $this->course->id, 'sectionid' => $parent->id, 'parentid' => null,
         ], 'id,kind');
-        return $mappingparent !== false && in_array($mappingparent->kind, ['flat', 'unit'], true);
+        return $mappingparent !== false && ($mappingparent->kind === 'flat'
+            || ($mappingparent->kind === 'unit' && (int) $parent->section > 0));
     }
 
     /**
      * Сохраняет новую или обновляет утратившую действующую цель привязку.
      *
      * @param stdClass $scope Разрешённое место.
-     * @param string $title Точное исходное имя.
      * @param stdClass|null $parentplan Материализованный родитель в плане.
-     * @param stdClass|null $parent Проверенный физический родитель.
      * @param int $sectionid Физический ID целевого места.
-     * @param stdClass|false $mapping Существующая привязка по стабильному ключу.
      * @return int ID постоянной привязки.
      */
-    private function bind_scope(
-        stdClass $scope,
-        string $title,
-        ?stdClass $parentplan,
-        ?stdClass $parent,
-        int $sectionid,
-        stdClass|false $mapping,
-    ): int {
+    private function bind_scope(stdClass $scope, ?stdClass $parentplan, int $sectionid): int {
         global $DB;
 
-        $parentid = $parentplan === null ? null : (int) $parentplan->scopeid;
-        if ($mapping === false) {
-            return (int) $DB->insert_record('smoothlingua_scope', [
-                'courseid' => $this->course->id,
-                'parentid' => $parentid,
-                'kind' => $scope->kind === 'root' ? 'flat' : $scope->kind,
-                'sourcetitle' => text_storage::encode($title),
-                'scopekey' => self::scope_key($scope->kind, $title, $parent, $sectionid),
-                'sectionid' => $sectionid,
-            ]);
-        }
-        if ((int) $mapping->sectionid !== $sectionid && $this->mapping_parent_matches($mapping, $parent)
-                && $this->section_by_id($scope->kind, (int) $mapping->sectionid, $parent) !== null) {
+        $parent = $this->physical_parent($parentplan);
+        $section = $this->section_by_id($scope->kind, $sectionid, $parent);
+        if ($section === null) {
             $this->changed((int) $scope->id);
         }
-        $DB->update_record('smoothlingua_scope', ['id' => $mapping->id, 'parentid' => $parentid, 'sectionid' => $sectionid]);
-        return (int) $mapping->id;
+        $title = $scope->kind === 'root' ? (text_storage::decode($scope->title) ?? $section->name ?? '')
+            : $this->source_title($scope);
+        $mapping = $this->mapping($scope->kind, $title, $parent, $sectionid);
+        if ($mapping !== false && (int) $mapping->sectionid === $sectionid && $this->mapping_parent_matches($mapping, $parent)) {
+            return (int) $mapping->id;
+        }
+        $parentid = $parentplan === null ? null : (int) $parentplan->scopeid;
+        if ($mapping !== false) {
+            $this->rebind_scope($scope, $parent, $sectionid, $parentid, $mapping);
+            return (int) $mapping->id;
+        }
+        return (int) $DB->insert_record('smoothlingua_scope', [
+            'courseid' => $this->course->id,
+            'parentid' => $parentid,
+            'kind' => $scope->kind === 'root' ? 'flat' : $scope->kind,
+            'sourcetitle' => text_storage::encode($title),
+            'scopekey' => self::scope_key($scope->kind, $title, $parent === null ? null : (int) $parent->id, $sectionid),
+            'sectionid' => $sectionid,
+        ]);
+    }
+
+    /**
+     * Перепривязывает собственный ключ, разобрав прежние ссылки до изменения его смысла.
+     *
+     * @param stdClass $scope Подтверждённое место плана.
+     * @param stdClass|null $parent Физический родитель нового места.
+     * @param int $sectionid Новый физический раздел.
+     * @param int|null $parentid Подтверждённая привязка родителя в плагине.
+     * @param stdClass $mapping Ранее прочитанная привязка по точному ключу курса.
+     */
+    private function rebind_scope(stdClass $scope, ?stdClass $parent, int $sectionid, ?int $parentid, stdClass $mapping): void {
+        global $DB;
+
+        $oldsectionid = (int) $mapping->sectionid;
+        $mappingid = (int) $mapping->id;
+        $this->require_stale_mapping($scope, $parent, $sectionid, $mapping);
+        if ($oldsectionid !== $sectionid) {
+            $this->detach_scope_references([$mappingid], $sectionid);
+        }
+        if ($mapping->kind === 'unit') {
+            $this->remove_stale_children($mappingid, $oldsectionid);
+        }
+        if ($this->section_by_id($scope->kind, $sectionid, $parent) === null || !$DB->record_exists('smoothlingua_scope', [
+            'id' => $mappingid, 'courseid' => $this->course->id, 'kind' => $mapping->kind,
+            'scopekey' => $mapping->scopekey, 'sectionid' => $oldsectionid, 'parentid' => $mapping->parentid,
+        ])) {
+            $this->changed((int) $scope->id);
+        }
+        $this->require_stale_mapping($scope, $parent, $sectionid, $mapping);
+        $DB->update_record('smoothlingua_scope', ['id' => $mappingid, 'parentid' => $parentid, 'sectionid' => $sectionid]);
+    }
+
+    /**
+     * Проверяет, что прежняя привязка утратила место, сохраняя занятые и чужие связи.
+     *
+     * @param stdClass $scope Подтверждённое место плана.
+     * @param stdClass|null $parent Физический родитель нового места.
+     * @param int $sectionid Новый физический раздел.
+     * @param stdClass $mapping Проверяемый ключ этого курса.
+     */
+    private function require_stale_mapping(stdClass $scope, ?stdClass $parent, int $sectionid, stdClass $mapping): void {
+        global $DB;
+
+        $oldsectionid = (int) $mapping->sectionid;
+        if ($parent === null) {
+            if ($mapping->kind !== 'unit' || $mapping->parentid !== null
+                    || $this->section_by_id('unit', $oldsectionid, null) !== null) {
+                $this->changed((int) $scope->id);
+            }
+            return;
+        }
+        if ($mapping->parentid !== null && !$this->mapping_parent_matches($mapping, $parent)
+                && $DB->record_exists('smoothlingua_scope', ['id' => $mapping->parentid])) {
+            $this->changed((int) $scope->id);
+        }
+        if ($oldsectionid === $sectionid
+                || !$DB->record_exists('course_sections', ['id' => $oldsectionid, 'course' => $this->course->id])) {
+            return;
+        }
+        $oldsection = $this->native_subsections(null, $oldsectionid)[$oldsectionid] ?? null;
+        if ($oldsection === null || (int) $oldsection->parentsectionid === (int) $parent->id) {
+            $this->changed((int) $scope->id);
+        }
+    }
+
+    /**
+     * Снимает ссылки дочерних ключей, рассчитанных для прежнего физического юнита.
+     *
+     * @param int $mappingid Родительская привязка, которую предстоит перепривязать.
+     * @param int $oldsectionid Прежний физический родитель.
+     */
+    private function remove_stale_children(int $mappingid, int $oldsectionid): void {
+        global $DB;
+
+        $limit = $this->profile['maxcoursesections'];
+        $children = $DB->get_records(
+            'smoothlingua_scope',
+            ['parentid' => $mappingid],
+            'id ASC',
+            'id, courseid, kind, sourcetitle, scopekey',
+            0,
+            $limit + 1,
+        );
+        if ($children === []) {
+            return;
+        }
+        $this->check_limit('maxcoursesections', count($children), $mappingid);
+        foreach ($children as $child) {
+            $title = text_storage::decode($child->sourcetitle);
+            if ((int) $child->courseid !== (int) $this->course->id || $child->kind !== 'section' || $title === null
+                    || $oldsectionid <= 0 || $child->scopekey !== self::scope_key('section', $title, $oldsectionid, null)) {
+                $this->changed((int) $child->id);
+            }
+        }
+        [$insql, $params] = $DB->get_in_or_equal(array_keys($children), SQL_PARAMS_NAMED);
+        if ($DB->record_exists_select('smoothlingua_scope', "parentid $insql", $params)) {
+            $this->changed($mappingid);
+        }
+        $this->detach_scope_references(array_keys($children));
+        $DB->delete_records_select('smoothlingua_scope', "id $insql AND parentid = :parentid AND courseid = :courseid", $params + [
+            'parentid' => $mappingid, 'courseid' => $this->course->id,
+        ]);
+    }
+
+    /**
+     * Снимает собственные ссылки, которые перестанут соответствовать физическому размещению.
+     *
+     * @param int[] $mappingids Проверенные изменяемые или удаляемые привязки курса.
+     * @param int|null $sectionid Раздел, которому продолжит соответствовать перепривязанный ключ.
+     */
+    private function detach_scope_references(array $mappingids, ?int $sectionid = null): void {
+        global $DB;
+
+        [$insql, $params] = $DB->get_in_or_equal($mappingids, SQL_PARAMS_NAMED);
+        $params['courseid'] = $this->course->id;
+        $lessons = "scopeid $insql AND courseid = :courseid";
+        $plans = "scopeid $insql AND importid IN (SELECT id FROM {smoothlingua_import} WHERE courseid = :courseid)";
+        $lessonparams = $params;
+        $planparams = $params;
+        if ($sectionid !== null) {
+            $lessons .= ' AND NOT EXISTS (SELECT 1 FROM {smoothlingua} sl
+                                            JOIN {course_modules} cm ON cm.instance = sl.id AND cm.course = sl.course
+                                            JOIN {modules} m ON m.id = cm.module AND m.name = :modname
+                                           WHERE sl.lessonid = {smoothlingua_lesson}.id AND sl.course = :cmcourseid
+                                             AND cm.section = :sectionid AND cm.deletioninprogress = 0)';
+            $plans .= ' AND (sectionid IS NULL OR sectionid <> :sectionid)';
+            $lessonparams += ['sectionid' => $sectionid, 'modname' => 'smoothlingua', 'cmcourseid' => $this->course->id];
+            $planparams['sectionid'] = $sectionid;
+        }
+        $DB->set_field_select('smoothlingua_lesson', 'scopeid', null, $lessons, $lessonparams);
+        $DB->set_field_select('smoothlingua_imp_scope', 'scopeid', null, $plans, $planparams);
     }
 
     /**
      * Вычисляет ключ по виду и физическим ID Moodle, сохраняя исходные байты имени.
      *
-     * @param string $kind Вид места в плане.
+     * @param string $kind Вид места в плане: root для постоянного вида flat, unit или section.
      * @param string $title Точное исходное имя.
-     * @param stdClass|null $parent Физический родитель подраздела.
+     * @param int|null $parentsectionid Физический ID родителя подраздела.
      * @param int|null $sectionid Физический ID корня.
      * @return string Строчный SHA-256 постоянной привязки.
+     * @throws coding_exception При неизвестном виде или отсутствии обязательного физического ID.
      */
-    private static function scope_key(string $kind, string $title, ?stdClass $parent, ?int $sectionid): string {
+    public static function scope_key(string $kind, string $title, ?int $parentsectionid, ?int $sectionid): string {
+        if (($kind === 'root' && ($sectionid === null || $sectionid <= 0))
+                || ($kind === 'section' && ($parentsectionid === null || $parentsectionid <= 0))) {
+            throw new coding_exception('Missing physical section ID for SmoothLingua scope key');
+        }
         return hash('sha256', match ($kind) {
             'root' => "flat\0" . $sectionid,
             'unit' => "unit\0" . $title,
-            'section' => "section\0" . $parent->id . "\0" . $title,
+            'section' => "section\0" . $parentsectionid . "\0" . $title,
+            default => throw new coding_exception('Unknown SmoothLingua scope kind'),
         });
     }
 
@@ -633,7 +806,9 @@ final class placement {
         require_once($CFG->dirroot . '/course/modlib.php');
         $parentid = (int) $parent->id;
         $parentinfo = get_fast_modinfo($this->course)->get_section_info_by_id($parentid);
-        if ($parentinfo === null || $parentinfo->is_delegated()) {
+        $parent = $this->section_by_id('root', $parentid, null);
+        if ($parent === null || $parentinfo === null || $parentinfo->is_delegated()
+                || (int) $parentinfo->sectionnum !== (int) $parent->section) {
             $this->changed($parentid);
         }
         $this->require_module_permission('subsection');
@@ -663,7 +838,6 @@ final class placement {
         if ($cm->modname !== 'subsection' || (int) $cm->section !== $parentid || $delegated === null) {
             $this->changed($parentid);
         }
-        unset($this->subsections[$parentid]);
         $parent = $this->section_by_id('root', $parentid, null);
         $section = $this->section_by_id('section', (int) $delegated->id, $parent);
         if ($section === null || (int) $section->cmid !== $cmid || $section->name !== $title) {

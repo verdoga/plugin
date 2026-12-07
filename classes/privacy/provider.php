@@ -32,6 +32,7 @@ use core_privacy\local\request\plugin\provider as request_provider;
 use core_privacy\local\request\transform;
 use core_privacy\local\request\userlist;
 use core_privacy\local\request\writer;
+use mod_smoothlingua\local\content\deletion_fence;
 use mod_smoothlingua\local\content\text_storage;
 use mod_smoothlingua\local\import\workflow;
 use moodle_exception;
@@ -51,6 +52,12 @@ final class provider implements metadata_provider, request_provider, core_userli
 
     /** @var int Размер порции выборки заданий и списка идентификаторов пользователей. */
     private const int BATCH_SIZE = 200;
+
+    /** @var int Общий предел ожидания блокировок курса и урока в секундах. */
+    private const int MODULE_LOCK_TIMEOUT = 30;
+
+    /** @var int Число наносекунд в секунде для пересчёта монотонного времени. */
+    private const int NANOSECONDS_PER_SECOND = 1_000_000_000;
 
     /** @var array<string, list<string>> Персональные поля и связи для их описания Moodle. */
     private const array PERSONAL_FIELDS = [
@@ -238,24 +245,34 @@ final class provider implements metadata_provider, request_provider, core_userli
                 $userids[] = $userid;
             }
         }
-        foreach (array_chunk($userids, self::BATCH_SIZE) as $batch) {
-            self::delete_in_context($userlist->get_context(), $batch);
-        }
+        self::delete_in_context($userlist->get_context(), $userids);
     }
 
     /**
      * Сверяет тип элемента, экземпляр и общий курс контекста и постоянного урока.
      *
      * @param context $context Проверяемый контекст.
+     * @param bool $fordeletion Для стирания требуется действующий однозначный владелец урока.
      * @return stdClass|false Постоянный урок или отсутствие принадлежащего плагину урока.
      */
-    private static function get_lesson(context $context): stdClass|false {
+    private static function get_lesson(context $context, bool $fordeletion = false): stdClass|false {
         global $DB;
 
         if (!$context instanceof module) {
             return false;
         }
-        $sql = 'SELECT l.id, l.sourceid' . self::MODULE_LESSON . ' AND ctx.id = :contextid AND cm.id = :cmid';
+        $fields = 'l.id, l.sourceid';
+        $scope = ' AND ctx.id = :contextid AND cm.id = :cmid';
+        if ($fordeletion) {
+            $DB->mark_tables_for_primary('context', 'course_modules', 'modules', 'course', 'smoothlingua', 'smoothlingua_lesson');
+            $fields = 'l.id, l.sourcekey, cm.course AS courseid, cm.module AS moduleid, cm.instance AS instanceid';
+            $scope .= ' AND s.deletioncmid IS NULL
+                        AND EXISTS (SELECT 1 FROM {course} c WHERE c.id = cm.course)
+                        AND NOT EXISTS (SELECT 1 FROM {course_modules} othercm
+                                         WHERE othercm.module = cm.module AND othercm.instance = cm.instance
+                                           AND othercm.id <> cm.id)';
+        }
+        $sql = 'SELECT ' . $fields . self::MODULE_LESSON . $scope;
         return $DB->get_record_sql($sql, [
             'contextlevel' => CONTEXT_MODULE,
             'modname' => 'smoothlingua',
@@ -481,13 +498,69 @@ final class provider implements metadata_provider, request_provider, core_userli
      * @param list<int>|null $userids Одобренные пользователи или NULL для всех.
      */
     private static function delete_in_context(context $context, ?array $userids): void {
-        if ($context instanceof system) {
-            self::delete_imports($context, $userids);
+        if ($userids === []) {
             return;
         }
-        $lesson = self::get_lesson($context);
-        if ($lesson !== false) {
-            self::delete_lesson_data((int) $lesson->id, $userids);
+        $batches = $userids === null ? [null] : array_chunk($userids, self::BATCH_SIZE);
+        if ($context instanceof system) {
+            foreach ($batches as $batch) {
+                self::delete_imports($context, $batch);
+            }
+            return;
+        }
+        if ($context instanceof module) {
+            self::delete_module_data($context, $batches);
+        }
+    }
+
+    /**
+     * Сериализует стирание одобренной истории урока с архивированием и удалением элемента.
+     *
+     * @param module $context Исходный одобренный контекст модуля.
+     * @param list<list<int>|null> $batches Порции одобренных пользователей или одна порция для всех.
+     * @throws moodle_exception Если до начала стирания не удалось получить обе блокировки.
+     */
+    private static function delete_module_data(module $context, array $batches): void {
+        $lesson = self::get_lesson($context, fordeletion: true);
+        if ($lesson === false) {
+            return;
+        }
+
+        $deadline = hrtime(true) + self::MODULE_LOCK_TIMEOUT * self::NANOSECONDS_PER_SECOND;
+        $courselock = deletion_fence::lock_course((int) $lesson->courseid, self::MODULE_LOCK_TIMEOUT, DAYSECS);
+        if ($courselock === false) {
+            throw new moodle_exception('importdefer_lock', self::COMPONENT);
+        }
+        try {
+            $factory = lock_config::get_lock_factory('mod_smoothlingua_import');
+            $remaining = $deadline - hrtime(true);
+            if ($remaining <= 0) {
+                throw new moodle_exception('importdefer_lock', self::COMPONENT);
+            }
+            $lessonlock = $factory->get_lock(
+                'lesson:' . $lesson->sourcekey,
+                intdiv($remaining, self::NANOSECONDS_PER_SECOND),
+                DAYSECS,
+            );
+            if ($lessonlock === false) {
+                throw new moodle_exception('importdefer_lock', self::COMPONENT);
+            }
+            try {
+                if (hrtime(true) >= $deadline) {
+                    throw new moodle_exception('importdefer_lock', self::COMPONENT);
+                }
+                $current = self::get_lesson($context, fordeletion: true);
+                if ($current === false || get_object_vars($current) !== get_object_vars($lesson)) {
+                    return;
+                }
+                foreach ($batches as $batch) {
+                    self::delete_lesson_data((int) $current->id, $batch);
+                }
+            } finally {
+                $lessonlock->release();
+            }
+        } finally {
+            $courselock->release();
         }
     }
 
@@ -560,6 +633,11 @@ final class provider implements metadata_provider, request_provider, core_userli
     private static function anonymise_import(system $context, int $importid, int $userid, int $guest): void {
         global $DB;
 
+        $owner = ['id' => $importid, 'userid' => $userid];
+        $DB->mark_tables_for_primary('smoothlingua_import');
+        if (!$DB->record_exists('smoothlingua_import', $owner)) {
+            return;
+        }
         workflow::cancel_for_privacy($importid);
         // workflow уже подтвердил запрет публикации и освободил блокировку.
         $factory = lock_config::get_lock_factory('mod_smoothlingua_import');
@@ -568,7 +646,8 @@ final class provider implements metadata_provider, request_provider, core_userli
             throw new moodle_exception('importdefer_lock', self::COMPONENT);
         }
         try {
-            if (!$DB->record_exists('smoothlingua_import', ['id' => $importid, 'userid' => $userid])) {
+            $DB->mark_tables_for_primary('smoothlingua_import');
+            if (!$DB->record_exists('smoothlingua_import', $owner)) {
                 return;
             }
             $storage = get_file_storage();

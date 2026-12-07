@@ -33,4 +33,13 @@ final class course_module_viewed extends \core\event\course_module_viewed {
         parent::init();
         $this->data['objecttable'] = 'smoothlingua';
     }
+
+    /**
+     * Указывает Moodle, как сопоставлять ID экземпляра при восстановлении журнала просмотров.
+     *
+     * @return array{db:string,restore:string} Таблица экземпляров и имя сопоставления Restore API.
+     */
+    public static function get_objectid_mapping() {
+        return ['db' => 'smoothlingua', 'restore' => 'smoothlingua'];
+    }
 }

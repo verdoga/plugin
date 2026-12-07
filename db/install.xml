@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8" ?>
-<XMLDB PATH="mod/smoothlingua/db" VERSION="20261206" COMMENT="XMLDB file for Moodle mod_smoothlingua"
+<XMLDB PATH="mod/smoothlingua/db" VERSION="20261207" COMMENT="XMLDB file for Moodle mod_smoothlingua"
     xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
     xsi:noNamespaceSchemaLocation="../../../lib/xmldb/xmldb.xsd"
 >
@@ -9,6 +9,7 @@
         <FIELD NAME="id" TYPE="int" LENGTH="10" NOTNULL="true" SEQUENCE="true"/>
         <FIELD NAME="course" TYPE="int" LENGTH="10" NOTNULL="true" SEQUENCE="false"/>
         <FIELD NAME="lessonid" TYPE="int" LENGTH="10" NOTNULL="true" SEQUENCE="false"/>
+        <FIELD NAME="deletioncmid" TYPE="int" LENGTH="10" NOTNULL="false" SEQUENCE="false"/>
         <FIELD NAME="name" TYPE="char" LENGTH="255" NOTNULL="true" SEQUENCE="false"/>
         <FIELD NAME="intro" TYPE="text" NOTNULL="false" SEQUENCE="false"/>
         <FIELD NAME="introformat" TYPE="int" LENGTH="10" NOTNULL="true" DEFAULT="0" SEQUENCE="false"/>
@@ -20,6 +21,9 @@
         <KEY NAME="course" TYPE="foreign" FIELDS="course" REFTABLE="course" REFFIELDS="id"/>
         <KEY NAME="lessonid" TYPE="foreign-unique" FIELDS="lessonid" REFTABLE="smoothlingua_lesson" REFFIELDS="id"/>
       </KEYS>
+      <INDEXES>
+        <INDEX NAME="course-deletioncmid" UNIQUE="false" FIELDS="course,deletioncmid"/>
+      </INDEXES>
     </TABLE>
     <TABLE NAME="smoothlingua_coursecfg" COMMENT="Course settings for peer and teacher review">
       <FIELDS>
@@ -92,9 +96,10 @@
       <FIELDS>
         <FIELD NAME="id" TYPE="int" LENGTH="10" NOTNULL="true" SEQUENCE="true"/>
         <FIELD NAME="lessonid" TYPE="int" LENGTH="10" NOTNULL="true" SEQUENCE="false"/>
-        <FIELD NAME="importlessonid" TYPE="int" LENGTH="10" NOTNULL="true" SEQUENCE="false"/>
+        <FIELD NAME="importlessonid" TYPE="int" LENGTH="10" NOTNULL="false" SEQUENCE="false"/>
         <FIELD NAME="version" TYPE="int" LENGTH="10" NOTNULL="true" SEQUENCE="false"/>
         <FIELD NAME="formatversion" TYPE="char" LENGTH="16" NOTNULL="true" SEQUENCE="false"/>
+        <FIELD NAME="renderformat" TYPE="char" LENGTH="16" NOTNULL="true" DEFAULT="legacy" SEQUENCE="false"/>
         <FIELD NAME="title" TYPE="text" NOTNULL="true" SEQUENCE="false"/>
         <FIELD NAME="subtitle" TYPE="text" NOTNULL="false" SEQUENCE="false"/>
         <FIELD NAME="linecount" TYPE="int" LENGTH="10" NOTNULL="true" SEQUENCE="false"/>
@@ -327,6 +332,9 @@
         <INDEX NAME="user-draft" UNIQUE="true" FIELDS="userid,draftitemid"/>
         <INDEX NAME="nextcheck-id" UNIQUE="false" FIELDS="nextcheck,id"/>
         <INDEX NAME="user-created" UNIQUE="false" FIELDS="userid,timecreated"/>
+        <INDEX NAME="status-finished-id-cleaned" UNIQUE="false" FIELDS="status,timefinished,id,timecleaned"/>
+        <INDEX NAME="activepieceid" UNIQUE="false" FIELDS="activepieceid"/>
+        <INDEX NAME="choicescopeid" UNIQUE="false" FIELDS="choicescopeid"/>
       </INDEXES>
     </TABLE>
     <TABLE NAME="smoothlingua_imp_scope" COMMENT="Planned course sections within an import">
@@ -431,6 +439,7 @@
         <INDEX NAME="import-sort" UNIQUE="true" FIELDS="importid,sortindex"/>
         <INDEX NAME="import-status-sort" UNIQUE="false" FIELDS="importid,status,sortindex"/>
         <INDEX NAME="importlesson-phase-asset" UNIQUE="false" FIELDS="importlessonid,phase,assetid"/>
+        <INDEX NAME="snapshotpieceid" UNIQUE="false" FIELDS="snapshotpieceid"/>
       </INDEXES>
     </TABLE>
   </TABLES>

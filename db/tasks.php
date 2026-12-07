@@ -15,7 +15,7 @@
 // along with Moodle.  If not, see <https://www.gnu.org/licenses/>.
 
 /**
- * Расписание восстановления прерванных импортов SmoothLingua.
+ * Расписание восстановления прерванных импортов и очистки журналов SmoothLingua.
  *
  * @package    mod_smoothlingua
  * @category   task
@@ -30,6 +30,14 @@ $tasks = [
         'classname' => '\\mod_smoothlingua\\task\\recover_imports',
         'minute' => '*',
         'hour' => '*',
+        'day' => '*',
+        'month' => '*',
+        'dayofweek' => '*',
+    ],
+    [
+        'classname' => '\\mod_smoothlingua\\task\\purge_import_logs',
+        'minute' => 'R',
+        'hour' => '3',
         'day' => '*',
         'month' => '*',
         'dayofweek' => '*',

@@ -15,7 +15,7 @@
 // along with Moodle.  If not, see <https://www.gnu.org/licenses/>.
 
 /**
- * Обработчики удаления курса и раздела.
+ * Обработчики удаления курса, его содержимого, раздела и модуля.
  *
  * @package    mod_smoothlingua
  * @category   event
@@ -35,6 +35,16 @@ $observers = [
     [
         'eventname' => '\core\event\course_section_deleted',
         'callback' => '\mod_smoothlingua\observer::course_section_deleted',
+        'internal' => false,
+    ],
+    [
+        'eventname' => '\core\event\course_module_deleted',
+        'callback' => '\mod_smoothlingua\observer::course_module_deleted',
+        'internal' => false,
+    ],
+    [
+        'eventname' => '\core\event\course_content_deleted',
+        'callback' => '\mod_smoothlingua\observer::course_content_deleted',
         'internal' => false,
     ],
 ];

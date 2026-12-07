@@ -82,7 +82,7 @@ final class reader_multifill_test extends \advanced_testcase {
     }
 
     /** Создаёт отдельный импорт, план данного урока и квитанцию копирования. */
-    private function plan(int $lessonid, int $version, ?string $marker): stdClass {
+    private function plan(int $lessonid, int $version): stdClass {
         global $DB;
         $lesson = $DB->get_record('smoothlingua_lesson', ['id' => $lessonid], '*', MUST_EXIST);
         $importid = (int) $DB->insert_record('smoothlingua_import', [
@@ -101,19 +101,20 @@ final class reader_multifill_test extends \advanced_testcase {
         ]);
         $pieceid = (int) $DB->insert_record('smoothlingua_imp_piece', [
             'importid' => $importid, 'sortindex' => 1, 'phase' => 'copyzip', 'status' => 'done',
-            'cursorstate' => $marker, 'timemodified' => 2,
+            'cursorstate' => 'multifill-v1', 'timemodified' => 2,
         ]);
         return (object) ['planid' => $planid, 'pieceid' => $pieceid, 'importid' => $importid];
     }
 
     /** Готовит независимое дерево и страницу, не переключая текущую публикацию. */
-    private function revision(int $version = 1, ?string $marker = 'multifill-v1', ?int $lessonid = null): stdClass {
+    private function revision(int $version = 1, string $renderformat = 'multifill', ?int $lessonid = null): stdClass {
         global $DB;
         $lessonid ??= $this->lessonid;
-        $revision = $this->plan($lessonid, $version, $marker);
+        $revision = $this->plan($lessonid, $version);
         $revision->contentid = (int) $DB->insert_record('smoothlingua_content', [
             'lessonid' => $lessonid, 'importlessonid' => $revision->planid, 'version' => $version, 'formatversion' => '1.0',
-            'title' => 'Fixture', 'linecount' => 3, 'sourcecreatedat' => '2026-01-01T00:00:00Z', 'status' => 'published',
+            'renderformat' => $renderformat, 'title' => 'Fixture', 'linecount' => 3,
+            'sourcecreatedat' => '2026-01-01T00:00:00Z', 'status' => 'published',
         ]);
         $sourceid = 'page-' . $version;
         $revision->pageid = (int) $DB->insert_record('smoothlingua_page', [
@@ -304,9 +305,10 @@ final class reader_multifill_test extends \advanced_testcase {
         ], reader::read_answer_keys($this->cmid, $otherid)[0]);
     }
 
-    /** Формы старой квитанции и контроль несовпадения каждого компонента связи. */
+    /** Состояния квитанции, включая действующую метку multifill. */
     public static function legacy_receipts(): array {
         return [
+            'matching multifill receipt' => [['cursorstate' => 'multifill-v1']],
             '0.1.0' => [['cursorstate' => null]],
             'old copy cursor' => [['cursorstate' => 'copy']],
             'case-sensitive marker' => [['cursorstate' => 'MULTIFILL-v1']],
@@ -318,11 +320,11 @@ final class reader_multifill_test extends \advanced_testcase {
         ];
     }
 
-    /** Точный receipt должен принадлежать именно опубликованному набору этого урока. */
+    /** Сохранённый формат legacy определяет выдачу при любом состоянии квитанции. */
     #[DataProvider('legacy_receipts')]
-    public function test_legacy_format_without_qualifying_receipt(array $change): void {
+    public function test_legacy_format_is_independent_of_receipt(array $change): void {
         global $DB;
-        $legacy = $this->revision();
+        $legacy = $this->revision(renderformat: 'legacy');
         $this->revision(2);
         if (isset($change['missing'])) {
             $DB->delete_records('smoothlingua_imp_piece', ['id' => $legacy->pieceid]);
@@ -347,6 +349,55 @@ final class reader_multifill_test extends \advanced_testcase {
             'sortindex' => 0, 'parentid' => null, 'datatype' => 'text', 'datarole' => 'body',
             'textvalue' => $literal, 'answers' => ['retained-key'],
         ], reader::read_answer_keys($this->cmid, $nodeid)[0]);
+    }
+
+    /** После удаления журнала публичные координаты и серверные эталоны сохраняются. */
+    public function test_multifill_survives_removal_of_import_log(): void {
+        global $DB;
+        $revision = $this->revision();
+        $this->publish($revision);
+        $nodeid = $this->node('retained');
+        $placement = $this->place($revision, $nodeid);
+        $this->data($placement, 0, 'body', 'Я _____');
+        $gapid = $this->data($placement, self::GAP_BASE + 3, 'gap', '_____', ['first', 'second', 'first']);
+        $page = reader::read_page($this->cmid);
+        $keys = reader::read_answer_keys($this->cmid, $nodeid);
+        $this->assertSame([$gapid], array_column($page['nodes'][0]['gaps'], 'dataid'));
+        $this->assertSame([3], array_column($page['nodes'][0]['gaps'], 'byteoffset'));
+        $this->assertSame(1, $keys[1]['inputindex']);
+        $this->assertSame(['first', 'second', 'first'], $keys[1]['answers']);
+
+        $DB->set_field('smoothlingua_content', 'importlessonid', null, ['id' => $revision->contentid]);
+        $DB->delete_records('smoothlingua_imp_piece', ['importid' => $revision->importid]);
+        $DB->delete_records('smoothlingua_imp_lesson', ['id' => $revision->planid]);
+        $DB->delete_records('smoothlingua_imp_scope', ['importid' => $revision->importid]);
+        $DB->delete_records('smoothlingua_import', ['id' => $revision->importid]);
+
+        $this->assertSame('1.0', reader::read_lesson($this->cmid)['formatversion']);
+        $this->assertSame($page, reader::read_page($this->cmid));
+        $this->assertSame($keys, reader::read_answer_keys($this->cmid, $nodeid));
+    }
+
+    /** Неизвестный формат опубликованной ревизии закрывает выдачу страницы и эталонов. */
+    public function test_unknown_renderformat_is_rejected(): void {
+        $revision = $this->revision(renderformat: 'MULTIFILL');
+        $this->publish($revision);
+        $nodeid = $this->node('unknown-format');
+        $placement = $this->place($revision, $nodeid);
+        $this->data($placement, 0, 'body', '_____');
+        $this->data($placement, self::GAP_BASE, 'gap', '_____', ['private-key']);
+        foreach ([
+            fn() => reader::read_page($this->cmid),
+            fn() => reader::read_answer_keys($this->cmid, $nodeid),
+        ] as $read) {
+            try {
+                $read();
+                $this->fail('Unknown render format was accepted.');
+            } catch (moodle_exception $exception) {
+                $this->assertSame('invalidcontentlink', $exception->errorcode);
+                $this->assertStringNotContainsString('private-key', $exception->getMessage());
+            }
+        }
     }
 
     /** Соседние данные, даже между sortindex полей, не меняют номера, данные или связи пропусков. */

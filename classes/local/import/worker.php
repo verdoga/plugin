@@ -27,6 +27,7 @@ use core\lock\lock_factory;
 use core_course\modinfo;
 use core_courseformat\base as course_format;
 use core_user;
+use mod_smoothlingua\local\content\deletion_fence;
 use moodle_exception;
 use required_capability_exception;
 use stdClass;
@@ -44,6 +45,9 @@ final class worker {
     private const array CLEANUP = [
         'cleantree', 'cleanstagecm', 'cleanreserve', 'cleanasset', 'cleanspool', 'cleanzip', 'finish',
     ];
+
+    /** @var array Операции уборки под блокировками курса и выбранного урока. */
+    private const array LESSON_CLEANUP = ['cleantree', 'cleanreserve', 'cleanasset'];
 
     /** @var array Операции, для которых привязка курса обязательна. */
     private const array COURSE_REQUIRED = [
@@ -171,12 +175,21 @@ final class worker {
         if ($cleanup !== ($job->phase === 'cleaning')) {
             throw new coding_exception('Import job and piece phases disagree');
         }
+        $courseid = (int) $job->courseid;
+        if ($phase === 'cleanstagecm' && $courseid > 0) {
+            self::run_managed_stage_cleanup($courseid, $job, $piece, $deadlinens);
+            return;
+        }
         $authorised = !$cleanup || ($phase === 'finish' && $job->terminaltarget === 'done');
         $courselock = null;
         $lessonlock = null;
         try {
-            if ($authorised && $job->courseid !== null) {
-                $courselock = self::take_lock($factory, 'course:' . $job->courseid);
+            if ($courseid > 0 && ($authorised || in_array($phase, self::LESSON_CLEANUP, true))) {
+                $handle = deletion_fence::lock_course($courseid, 0, 15);
+                if ($handle === false) {
+                    throw new moodle_exception('importdefer_lock', 'mod_smoothlingua');
+                }
+                $courselock = $handle;
             } else if ($phase === 'createcourse') {
                 $courselock = self::take_lock($factory, 'createcourse');
             }
@@ -198,10 +211,27 @@ final class worker {
     }
 
     /**
+     * Удерживает курс до исхода общей транзакции штатной постановки и контрольной точки.
+     *
+     * @param int $courseid Курс, связанный с заданием.
+     * @param stdClass $job Активное задание под job lock.
+     * @param stdClass $piece Разрешённая порция уборки скрытых элементов.
+     * @param int $deadlinens Рабочий дедлайн.
+     */
+    private static function run_managed_stage_cleanup(int $courseid, stdClass $job, stdClass $piece, int $deadlinens): void {
+        deletion_fence::begin_managed_course($courseid);
+        try {
+            self::run_step($job, $piece, null, null, $deadlinens);
+        } finally {
+            deletion_fence::end_managed_course($courseid);
+        }
+    }
+
+    /**
      * Получает неблокирующую блокировку ресурса внутри задания.
      *
      * @param lock_factory $factory Фабрика блокировок импорта.
-     * @param string $key Ключ курса, создания курса или урока.
+     * @param string $key Ключ создания курса или урока.
      * @return \core\lock\lock Полученная блокировка.
      */
     private static function take_lock(lock_factory $factory, string $key): \core\lock\lock {
@@ -223,7 +253,7 @@ final class worker {
     private static function lesson_key(stdClass $job, stdClass $piece, bool $cleanup): ?string {
         global $DB;
 
-        if ($cleanup && !in_array($piece->phase, ['cleantree', 'cleanreserve', 'cleanasset'], true)) {
+        if ($cleanup && !in_array($piece->phase, self::LESSON_CLEANUP, true)) {
             return null;
         }
         $required = in_array($piece->phase, self::LESSON_REQUIRED, true);

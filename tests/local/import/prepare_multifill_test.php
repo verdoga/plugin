@@ -33,6 +33,7 @@ use core\task\manager;
 use mod_smoothlingua\local\content\reader;
 use moodle_exception;
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
 use stdClass;
 use ZipArchive;
 
@@ -225,8 +226,15 @@ final class prepare_multifill_test extends advanced_testcase {
 
     /** Две последовательные порции новой эпохи обязаны сохранить полную точку и оба плановых ID. */
     public function test_ready_continuations_keep_plan_and_publish_complete_keys(): void {
+        global $DB;
         $many = str_repeat('_____{one}{two} ', 300);
         $id = $this->submit([[self::node('u7in-n053', self::SAMPLE), self::node('many', $many, ['source-key'])]]);
+        $begin = $this->reach($id, 'lessonbegin');
+        $this->run_piece($begin);
+        $content = $DB->get_record('smoothlingua_content', [
+            'importlessonid' => $begin->importlessonid, 'status' => 'building',
+        ], 'id,renderformat', MUST_EXIST);
+        self::assertSame('multifill', $content->renderformat);
         $first = $this->reach($id, 'lessonready');
         self::assertSame('records', $first->cursorstate);
         self::assertGreaterThan(0, (int) $first->snapshotpieceid);
@@ -237,6 +245,9 @@ final class prepare_multifill_test extends advanced_testcase {
             $piece = $i === 0 ? $this->defer_and_recover($next) : $next;
         }
         $this->finish($id, 'done');
+        self::assertSame('multifill', $DB->get_field('smoothlingua_content', 'renderformat', [
+            'id' => $content->id, 'importlessonid' => $first->importlessonid, 'status' => 'published',
+        ], MUST_EXIST));
         $this->assert_published_keys((int) $first->importlessonid);
     }
 
@@ -352,6 +363,9 @@ final class prepare_multifill_test extends advanced_testcase {
         $DB->set_field('smoothlingua_imp_piece', 'cursorstate', null, ['id' => $first->id]);
         $ready = $this->reach($id, 'lessonready');
         self::assertSame('copy', $DB->get_field('smoothlingua_imp_piece', 'cursorstate', ['id' => $first->id]));
+        self::assertSame('legacy', $DB->get_field('smoothlingua_content', 'renderformat', [
+            'importlessonid' => $ready->importlessonid, 'status' => 'building',
+        ], MUST_EXIST));
         $this->run_piece($ready);
         self::assertSame('coursepreflight', $this->active($id)->phase);
         $this->finish($id, 'done');
@@ -360,6 +374,37 @@ final class prepare_multifill_test extends advanced_testcase {
         $node = reader::read_page($cmid)['nodes'][0];
         self::assertArrayNotHasKey('gaps', $node);
         self::assertSame($body, $node['data'][0]['value']);
+    }
+
+    /** @return array<string,array{string,string|int}> Отличия от собственной подтверждённой первой порции. */
+    public static function mismatched_copy_receipts(): array {
+        return [
+            'регистр метки' => ['cursorstate', 'MULTIFILL-V1'],
+            'неподтверждённая порция' => ['status', 'queued'],
+            'другая операция' => ['phase', 'zipindex'],
+            'более поздняя порция' => ['sortindex', 1000],
+        ];
+    }
+
+    /** Даже точная квитанция соседнего задания не включает multifill для этого урока. */
+    #[DataProvider('mismatched_copy_receipts')]
+    public function test_reservation_and_ready_require_matching_copy_receipt(string $field, string|int $value): void {
+        global $DB;
+        $otherid = $this->submit([[self::node('neighbour', '_____{valid}')]]);
+        $id = $this->submit([[self::node('historical', '_____{old}{}')]]);
+        $this->run_piece($this->active($otherid));
+        self::assertSame('multifill-v1', $DB->get_field('smoothlingua_imp_piece', 'cursorstate', [
+            'importid' => $otherid, 'sortindex' => 1, 'phase' => 'copyzip', 'status' => 'done',
+        ], MUST_EXIST));
+        $first = $this->active($id);
+        $begin = $this->reach($id, 'lessonbegin');
+        $DB->set_field('smoothlingua_imp_piece', $field, $value, ['id' => $first->id]);
+        $this->run_piece($begin);
+        self::assertSame('legacy', $DB->get_field('smoothlingua_content', 'renderformat', [
+            'importlessonid' => $begin->importlessonid, 'status' => 'building',
+        ], MUST_EXIST));
+        $this->run_piece($this->reach($id, 'lessonready'));
+        self::assertSame('coursepreflight', $this->active($id)->phase);
     }
 
     /** Ошибка последней ноды второго урока оставляет обе текущие публикации на прежних ревизиях. */

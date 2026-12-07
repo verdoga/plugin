@@ -18,34 +18,103 @@ declare(strict_types=1);
 
 namespace mod_smoothlingua;
 
+use core\event\course_content_deleted;
+use core\event\course_deleted;
+use core\event\course_module_deleted;
+use core\event\course_section_deleted;
+use mod_smoothlingua\local\content\cleanup;
+use mod_smoothlingua\local\content\deletion_fence;
 use mod_smoothlingua\local\import\workflow;
 use moodle_exception;
 use Throwable;
 
 /**
- * Убирает связи плагина с удалёнными курсами и разделами Moodle.
+ * Завершает уборку плагина после подтверждённого удаления в Moodle.
  *
  * @package mod_smoothlingua
  * @copyright 2026 SmoothLingua
  * @license http://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
  */
 final class observer {
-    /** @var int Максимальное число идентификаторов привязок в одной выборке. */
-    private const int SCOPE_BATCH_SIZE = 64;
+    /** @var int Предел кандидатов каждого вида при обработке событий Moodle. */
+    private const int EVENT_ROW_LIMIT = 64;
+
+    /** @var int Срок короткой блокировки курса для ремонта привязок. */
+    private const int LOCK_LIFETIME = 15;
 
     /**
-     * Запрещает публикацию в удалённом курсе и убирает его связи с журналом.
+     * Завершает удаление точного экземпляра после исчезновения модуля и его контекста.
      *
-     * @param \core\event\course_deleted $event Штатное событие удаления курса.
+     * @param course_module_deleted $event Штатное событие удаления модуля.
      */
-    public static function course_deleted(\core\event\course_deleted $event): void {
+    public static function course_module_deleted(course_module_deleted $event): void {
         global $DB;
 
-        $courseid = (int) $event->objectid;
-        if ($courseid <= 0 || $courseid !== (int) $event->courseid || $DB->record_exists('course', ['id' => $courseid])) {
+        $courseid = self::positive_id($event->courseid);
+        $cmid = self::positive_id($event->objectid);
+        $instanceid = self::positive_id($event->other['instanceid'] ?? null);
+        if (min($courseid, $cmid, $instanceid) < 1 || $event->is_restored() || $DB->is_transaction_started()
+                || ($event->other['modulename'] ?? null) !== 'smoothlingua' || (int) $event->contextlevel !== CONTEXT_MODULE
+                || (int) $event->contextinstanceid !== $cmid || $DB->record_exists('course_modules', ['id' => $cmid])
+                || $DB->record_exists('context', ['contextlevel' => CONTEXT_MODULE, 'instanceid' => $cmid])) {
             return;
         }
 
+        $cm = $event->get_record_snapshot('course_modules', $cmid);
+        $moduleid = self::positive_id($cm->module ?? null);
+        if (self::positive_id($cm->id ?? null) !== $cmid || self::positive_id($cm->course ?? null) !== $courseid
+                || self::positive_id($cm->instance ?? null) !== $instanceid
+                || !$DB->record_exists('modules', ['id' => $moduleid, 'name' => 'smoothlingua'])) {
+            return;
+        }
+
+        deletion_fence::end_module($courseid, $cmid);
+        // Если курс тоже исчез в этой транзакции, курсный обработчик сначала завершит его охват.
+        if ($DB->record_exists('course', ['id' => $courseid])
+                && $DB->record_exists('smoothlingua', ['id' => $instanceid, 'course' => $courseid, 'deletioncmid' => $cmid])) {
+            cleanup::finish_deleted_module($courseid, $cmid, $instanceid);
+        }
+    }
+
+    /**
+     * Завершает удалённые экземпляры и привязки содержимого действующего курса.
+     *
+     * @param course_content_deleted $event Штатное событие очистки содержимого курса.
+     */
+    public static function course_content_deleted(course_content_deleted $event): void {
+        global $DB;
+
+        $courseid = self::course_event_id($event);
+        if ($courseid === 0) {
+            return;
+        }
+        $course = $DB->get_record('course', ['id' => $courseid], 'id, deletioninprogress');
+        if ($course === false) {
+            return;
+        }
+        if ((int) $course->deletioninprogress === 0) {
+            self::repair_course_links($courseid, self::EVENT_ROW_LIMIT);
+        } else if (deletion_fence::owns_course($courseid, null)) {
+            // Синхронный владелец курса сохранит охват до удаления самого курса.
+            self::finish_course_modules($courseid, self::EVENT_ROW_LIMIT);
+        }
+    }
+
+    /**
+     * Отменяет публикацию в удалённом курсе и запускает уборку оставшихся связей.
+     *
+     * @param course_deleted $event Штатное событие удаления курса.
+     */
+    public static function course_deleted(course_deleted $event): void {
+        global $DB;
+
+        $courseid = self::course_event_id($event);
+        if ($courseid === 0 || $DB->record_exists('course', ['id' => $courseid])
+                || $DB->record_exists('context', ['contextlevel' => CONTEXT_COURSE, 'instanceid' => $courseid])) {
+            return;
+        }
+
+        deletion_fence::end_course($courseid);
         try {
             workflow::cancel_for_deleted_course($courseid);
         } catch (moodle_exception $exception) {
@@ -55,121 +124,250 @@ final class observer {
             // Ссылка занятого задания остаётся сигналом для фонового восстановления.
         }
 
-        $transaction = $DB->start_delegated_transaction();
-        try {
-            self::detach_plan_scopes($courseid);
-            self::delete_scopes($courseid);
-            self::detach_course_history($courseid);
-            $DB->delete_records('smoothlingua_coursecfg', ['courseid' => $courseid]);
-        } catch (Throwable $exception) {
-            $transaction->rollback($exception);
-        }
-        $transaction->allow_commit();
+        self::repair_course_links($courseid, self::EVENT_ROW_LIMIT);
     }
 
     /**
      * Отвязывает физический раздел, используя его ID и курс-владелец.
      *
-     * @param \core\event\course_section_deleted $event Штатное событие удаления раздела.
+     * @param course_section_deleted $event Штатное событие удаления раздела.
      */
-    public static function course_section_deleted(\core\event\course_section_deleted $event): void {
+    public static function course_section_deleted(course_section_deleted $event): void {
         global $DB;
 
-        $courseid = (int) $event->courseid;
-        $sectionid = (int) $event->objectid;
-        if ($courseid <= 0 || $sectionid <= 0 || $DB->record_exists('course_sections', ['id' => $sectionid])) {
+        $courseid = self::positive_id($event->courseid);
+        $sectionid = self::positive_id($event->objectid);
+        if (min($courseid, $sectionid) < 1 || $event->is_restored() || $DB->is_transaction_started()
+                || (int) $event->contextlevel !== CONTEXT_COURSE || (int) $event->contextinstanceid !== $courseid
+                || $DB->record_exists('course_sections', ['id' => $sectionid])) {
             return;
         }
+        $section = $event->get_record_snapshot('course_sections', $sectionid);
+        if (self::positive_id($section->id ?? null) !== $sectionid || self::positive_id($section->course ?? null) !== $courseid) {
+            return;
+        }
+        $course = $DB->get_record('course', ['id' => $courseid], 'id, deletioninprogress');
+        if ($course === false || !empty($course->deletioninprogress)) {
+            return;
+        }
+        self::repair_course_links($courseid, self::EVENT_ROW_LIMIT);
+    }
+
+    /**
+     * Обрабатывает порцию доказанно устаревших связей курса из события или восстановления.
+     *
+     * @param int $courseid Курс, выбранный по устойчивым признакам в БД.
+     * @param int $rowlimit Максимум кандидатов каждого вида.
+     * @return bool Все выбранные связи обработаны и оставшихся кандидатов нет.
+     */
+    public static function repair_course_links(int $courseid, int $rowlimit): bool {
+        global $DB;
+
+        if (min($courseid, $rowlimit) < 1 || $DB->is_transaction_started()) {
+            return false;
+        }
+        $modulesfinished = self::finish_course_modules($courseid, $rowlimit);
+        $lock = deletion_fence::lock_course($courseid, 0, self::LOCK_LIFETIME);
+        if ($lock === false) {
+            return false;
+        }
+        try {
+            return self::repair_locked_course_links($courseid, $rowlimit) && $modulesfinished;
+        } finally {
+            $lock->release();
+        }
+    }
+
+    /**
+     * Подтверждает принадлежность события курсу по контексту и снимку Moodle.
+     *
+     * @param course_content_deleted|course_deleted $event Штатное событие удаления курса или его содержимого.
+     * @return int Идентификатор подтверждённого курса либо ноль.
+     */
+    private static function course_event_id(course_content_deleted|course_deleted $event): int {
+        global $DB;
+
+        $courseid = self::positive_id($event->courseid);
+        if ($courseid === 0 || self::positive_id($event->objectid) !== $courseid || $event->is_restored()
+                || $DB->is_transaction_started() || (int) $event->contextlevel !== CONTEXT_COURSE
+                || (int) $event->contextinstanceid !== $courseid) {
+            return 0;
+        }
+        $course = $event->get_record_snapshot('course', $courseid);
+        return self::positive_id($course->id ?? null) === $courseid ? $courseid : 0;
+    }
+
+    /**
+     * Принимает идентификаторы Moodle из PHP и из результата DML.
+     *
+     * @param mixed $value Значение поля события.
+     * @return int Положительный целочисленный ID либо ноль.
+     */
+    private static function positive_id(mixed $value): int {
+        if (!is_int($value) && (!is_string($value) || (string) (int) $value !== $value)) {
+            return 0;
+        }
+        return max(0, (int) $value);
+    }
+
+    /**
+     * Завершает только сохранённые маркеры, у которых исчезли точный CM и все его контексты.
+     *
+     * @param int $courseid Курс экземпляров.
+     * @param int $rowlimit Максимум экземпляров для отдельной блокировки курса и урока.
+     * @return bool В курсе больше нет пригодных для завершения маркеров.
+     */
+    private static function finish_course_modules(int $courseid, int $rowlimit): bool {
+        global $DB;
+
+        $sql = 'SELECT s.id, s.deletioncmid
+                  FROM {smoothlingua} s
+                 WHERE s.course = :courseid AND s.deletioncmid > 0
+                   AND NOT EXISTS (SELECT 1 FROM {course_modules} cm WHERE cm.id = s.deletioncmid)
+                   AND NOT EXISTS (SELECT 1 FROM {context} cx
+                                    WHERE cx.contextlevel = :modulelevel AND cx.instanceid = s.deletioncmid)';
+        $params = ['courseid' => $courseid, 'modulelevel' => CONTEXT_MODULE];
+        $instances = $DB->get_records_sql("$sql ORDER BY s.id", $params, 0, $rowlimit);
+        foreach ($instances as $instance) {
+            cleanup::finish_deleted_module($courseid, (int) $instance->deletioncmid, (int) $instance->id);
+        }
+        return $instances === [] || !$DB->record_exists_sql($sql, $params);
+    }
+
+    /**
+     * Ремонтирует собственные настройки и привязки одной транзакцией под блокировкой курса.
+     *
+     * @param int $courseid Курс привязок.
+     * @param int $rowlimit Максимум записей каждого вида.
+     * @return bool Не осталось кандидатов на следующую порцию.
+     */
+    private static function repair_locked_course_links(int $courseid, int $rowlimit): bool {
+        global $DB;
 
         $transaction = $DB->start_delegated_transaction();
         try {
-            self::detach_plan_scopes($courseid, $sectionid);
-            self::delete_scopes($courseid, $sectionid);
+            if (!$DB->record_exists('course', ['id' => $courseid])) {
+                $DB->delete_records('smoothlingua_coursecfg', ['courseid' => $courseid]);
+            }
+            $scopesfinished = self::remove_dangling_scopes($courseid, $rowlimit);
+            $plansfinished = self::detach_dangling_plan_scopes($courseid, $rowlimit);
         } catch (Throwable $exception) {
             $transaction->rollback($exception);
         }
         $transaction->allow_commit();
+        return $scopesfinished && $plansfinished;
     }
 
     /**
-     * Сохраняет строки плана, обнуляя связи с удалённым размещением.
-     *
-     * @param int $courseid Курс заданий.
-     * @param int|null $sectionid Раздел или null при удалении всего курса.
-     */
-    private static function detach_plan_scopes(int $courseid, ?int $sectionid = null): void {
-        global $DB;
-
-        $select = 'importid IN (SELECT id FROM {smoothlingua_import} WHERE courseid = :courseid)';
-        $params = ['courseid' => $courseid];
-        if ($sectionid !== null) {
-            $select .= ' AND sectionid = :sectionid';
-            $params['sectionid'] = $sectionid;
-        }
-
-        $DB->set_field_select('smoothlingua_imp_scope', 'scopeid', null, "$select AND scopeid IS NOT NULL", $params);
-        $DB->set_field_select('smoothlingua_imp_scope', 'sectionid', null, "$select AND sectionid IS NOT NULL", $params);
-    }
-
-    /**
-     * Удаляет привязки и отвязывает от них уроки, планы и сохранившиеся подразделы.
+     * Удаляет доказанно устаревшие привязки и отдельно проверяет ставших доступными родителей.
      *
      * @param int $courseid Курс привязок.
-     * @param int|null $sectionid Раздел или null при удалении всего курса.
+     * @param int $rowlimit Максимум удаляемых привязок.
+     * @return bool Не осталось кандидатов на следующую порцию.
      */
-    private static function delete_scopes(int $courseid, ?int $sectionid = null): void {
+    private static function remove_dangling_scopes(int $courseid, int $rowlimit): bool {
         global $DB;
 
-        $conditions = ['courseid' => $courseid];
-        if ($sectionid !== null) {
-            $conditions['sectionid'] = $sectionid;
-        }
+        $subsectionmoved = self::subsection_moved_sql();
+        $sql = "SELECT s.id
+                  FROM {smoothlingua_scope} s
+             LEFT JOIN {course} c ON c.id = s.courseid
+             LEFT JOIN {course_sections} cs ON cs.id = s.sectionid AND cs.course = s.courseid
+             LEFT JOIN {smoothlingua_scope} p ON p.id = s.parentid AND p.courseid = s.courseid
+             LEFT JOIN {course_sections} ps ON ps.id = p.sectionid AND ps.course = s.courseid
+                 WHERE s.courseid = :courseid
+                   AND (c.id IS NULL OR cs.id IS NULL OR (s.parentid IS NOT NULL AND ps.id IS NULL)
+                        OR (s.kind = :sectionkind AND (s.parentid IS NULL OR ($subsectionmoved))))
+                   AND NOT EXISTS (SELECT 1 FROM {smoothlingua_scope} child
+                                    WHERE child.parentid = s.id AND child.courseid = s.courseid AND child.id <> s.id)";
+        $params = [
+            'courseid' => $courseid,
+            'sectionkind' => 'section',
+            'subsection' => 'subsection',
+            'component' => 'mod_subsection',
+        ];
         do {
-            $scopes = $DB->get_records('smoothlingua_scope', $conditions, 'id ASC', 'id', 0, self::SCOPE_BATCH_SIZE);
+            $scopes = $DB->get_records_sql("$sql ORDER BY s.id", $params, 0, $rowlimit);
             if ($scopes === []) {
-                return;
+                return true;
             }
-            $scopeids = array_keys($scopes);
-            [$insql, $params] = $DB->get_in_or_equal($scopeids, SQL_PARAMS_NAMED);
-            $DB->set_field_select('smoothlingua_imp_scope', 'scopeid', null, "scopeid $insql", $params);
-            $DB->set_field_select('smoothlingua_lesson', 'scopeid', null, "scopeid $insql", $params);
-            $DB->set_field_select('smoothlingua_scope', 'parentid', null, "parentid $insql", $params);
-            $DB->delete_records_list('smoothlingua_scope', 'id', $scopeids);
-        } while (count($scopes) === self::SCOPE_BATCH_SIZE);
+            self::detach_and_delete_scopes($courseid, array_keys($scopes));
+            $rowlimit -= count($scopes);
+        } while ($rowlimit > 0);
+        return !$DB->record_exists_sql($sql, $params);
     }
 
     /**
-     * Отвязывает исчезнувшие объекты и сохраняет ссылки на данные для уборки задания.
+     * Проверяет смену физического родителя по единственному владельцу делегированного раздела.
      *
-     * @param int $courseid Удалённый курс.
+     * @return string Предикат для текущего раздела cs и записанного родителя ps.
      */
-    private static function detach_course_history(int $courseid): void {
+    private static function subsection_moved_sql(): string {
+        return 'cs.component = :component
+                AND EXISTS (SELECT 1 FROM {subsection} sub
+                              JOIN {course_modules} cm ON cm.instance = sub.id AND cm.course = sub.course
+                              JOIN {modules} m ON m.id = cm.module AND m.name = :subsection
+                             WHERE sub.id = cs.itemid AND sub.course = cs.course AND cm.section <> ps.id
+                               AND NOT EXISTS (SELECT 1 FROM {course_modules} othercm
+                                                WHERE othercm.module = cm.module AND othercm.instance = cm.instance
+                                                  AND othercm.id <> cm.id))
+                AND NOT EXISTS (SELECT 1 FROM {course_sections} othercs
+                                 WHERE othercs.component = cs.component AND othercs.itemid = cs.itemid AND othercs.id <> cs.id)';
+    }
+
+    /**
+     * Снимает ссылки на точные удаляемые привязки, сохраняя физические места уроков.
+     *
+     * @param int $courseid Курс привязок.
+     * @param int[] $scopeids Идентификаторы проверенных привязок без дочерних записей этого курса.
+     */
+    private static function detach_and_delete_scopes(int $courseid, array $scopeids): void {
         global $DB;
 
-        $params = ['courseid' => $courseid];
-        $owner = 'importid IN (SELECT id FROM {smoothlingua_import} WHERE courseid = :courseid)';
-        $targets = [
-            'cmid' => 'course_modules',
-            'lessonid' => 'smoothlingua_lesson',
-            'previouscontentid' => 'smoothlingua_content',
-        ];
-        foreach ($targets as $field => $table) {
-            $reference = '{smoothlingua_imp_lesson}.' . $field;
-            $DB->set_field_select(
-                'smoothlingua_imp_lesson',
-                $field,
-                null,
-                "$owner AND $field IS NOT NULL AND NOT EXISTS (SELECT 1 FROM {{$table}} t WHERE t.id = $reference)",
-                $params,
-            );
-        }
-
+        [$insql, $params] = $DB->get_in_or_equal($scopeids, SQL_PARAMS_NAMED);
+        $params['courseid'] = $courseid;
+        $DB->set_field_select('smoothlingua_lesson', 'scopeid', null, "courseid = :courseid AND scopeid $insql", $params);
         $DB->set_field_select(
-            'smoothlingua_import',
-            'courseid',
+            'smoothlingua_imp_scope',
+            'scopeid',
             null,
-            'courseid = :courseid AND status IN (:done, :failed)',
-            $params + ['done' => 'done', 'failed' => 'failed'],
+            "scopeid $insql AND importid IN (SELECT id FROM {smoothlingua_import} WHERE courseid = :courseid)",
+            $params,
         );
+        $DB->delete_records_select('smoothlingua_scope', "courseid = :courseid AND id $insql", $params);
+    }
+
+    /**
+     * Снимает независимо исчезнувший физический раздел и ссылку на исчезнувшую привязку плана.
+     *
+     * @param int $courseid Курс заданий, сохраняемый до завершения уборки связей.
+     * @param int $rowlimit Максимум строк плана для изменения.
+     * @return bool Не осталось кандидатов на следующую порцию.
+     */
+    private static function detach_dangling_plan_scopes(int $courseid, int $rowlimit): bool {
+        global $DB;
+
+        $missingsection = 'p.sectionid IS NOT NULL AND cs.id IS NULL';
+        $missingscope = 'p.scopeid IS NOT NULL AND s.id IS NULL';
+        $sql = "SELECT p.id, CASE WHEN $missingsection THEN 1 ELSE 0 END AS detachsection,
+                             CASE WHEN $missingscope THEN 1 ELSE 0 END AS detachscope
+                  FROM {smoothlingua_imp_scope} p
+                  JOIN {smoothlingua_import} j ON j.id = p.importid
+             LEFT JOIN {course_sections} cs ON cs.id = p.sectionid AND cs.course = j.courseid
+             LEFT JOIN {smoothlingua_scope} s ON s.id = p.scopeid
+                 WHERE j.courseid = :courseid AND (($missingsection) OR ($missingscope))";
+        $params = ['courseid' => $courseid];
+        $plans = $DB->get_records_sql("$sql ORDER BY p.id", $params, 0, $rowlimit);
+        foreach ($plans as $plan) {
+            $changes = ['id' => $plan->id];
+            if ((int) $plan->detachsection === 1) {
+                $changes['sectionid'] = null;
+            }
+            if ((int) $plan->detachscope === 1) {
+                $changes['scopeid'] = null;
+            }
+            $DB->update_record('smoothlingua_imp_scope', $changes);
+        }
+        return count($plans) < $rowlimit || !$DB->record_exists_sql($sql, $params);
     }
 }

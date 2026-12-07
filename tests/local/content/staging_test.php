@@ -30,6 +30,7 @@ use PHPUnit\Framework\Attributes\DataProvider;
  * @license    http://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
  */
 #[CoversClass(staging::class)]
+#[CoversClass(revision_format::class)]
 final class staging_test extends \advanced_testcase {
     /** Создаёт отдельный импорт, корневое место и классифицированный план урока. */
     private function plan(int $courseid, string $sourceid, ?int $lessonid = null): \stdClass {
@@ -99,7 +100,10 @@ final class staging_test extends \advanced_testcase {
         $plan = $this->plan((int)$course->id, 'Lesson');
         $contentid = staging::begin($plan->id, '1.0');
         $this->assertSame($contentid, staging::begin($plan->id, '1.0'));
+        $this->assertSame($contentid, staging::begin($plan->id, '1.0', revision_format::LEGACY));
         $content = $DB->get_record('smoothlingua_content', ['id' => $contentid], '*', MUST_EXIST);
+        $this->assertSame('legacy', $content->renderformat);
+        $this->assertSame('1.0', $content->formatversion);
         $this->assertNull($DB->get_field('smoothlingua_lesson', 'currentcontentid', ['id' => $content->lessonid], MUST_EXIST));
         $this->assertEquals($content->lessonid, $DB->get_field('smoothlingua_imp_lesson', 'lessonid', ['id' => $plan->id]));
         $this->assertSame('building', $content->status);
@@ -212,6 +216,30 @@ final class staging_test extends \advanced_testcase {
         return [['individual'], ['pair'], ['group']];
     }
 
+    /** Повтор по старому контракту не может изменить формат уже начатой multifill-ревизии. */
+    public function test_multifill_reservation_keeps_its_format_and_owner(): void {
+        global $DB;
+        $this->resetAfterTest();
+        $this->setAdminUser();
+        $course = $this->getDataGenerator()->create_course();
+        $owner = $this->plan((int)$course->id, 'Multifill');
+        $contentid = staging::begin($owner->id, '1.0', revision_format::MULTIFILL);
+
+        try {
+            staging::begin($owner->id, '1.0');
+            $this->fail('Повторная резервация приняла другой формат отображения.');
+        } catch (moodle_exception $exception) {
+            $this->assertSame('invalidcontentlink', $exception->errorcode);
+        }
+
+        $content = $DB->get_record('smoothlingua_content', ['importlessonid' => $owner->id], '*', MUST_EXIST);
+        $this->assertSame($contentid, (int)$content->id);
+        $this->assertSame('multifill', $content->renderformat);
+        $this->assertSame('1.0', $content->formatversion);
+        $this->assertSame('building', $content->status);
+        $this->assertSame($contentid, staging::begin($owner->id, '1.0', revision_format::MULTIFILL));
+    }
+
     /** Два живых задания не могут одновременно зарезервировать один урок. */
     public function test_foreign_reservation_is_busy(): void {
         global $DB;
@@ -313,5 +341,58 @@ final class staging_test extends \advanced_testcase {
     /** Совпадение, другой размер и другой хеш при том же размере. */
     public static function replay_bytes(): array {
         return ['identical' => ['abc'], 'other size' => ['abcd'], 'other digest' => ['abd']];
+    }
+
+    /** Импорт и повторная проверка файла для восстановления дают один безопасный MIME. */
+    #[DataProvider('media_types')]
+    public function test_safe_mimetype_matches_stored_asset(
+        string $filename,
+        string $declared,
+        string $role,
+        string $bytes,
+        string $expected,
+    ): void {
+        global $DB;
+        $this->resetAfterTest();
+        $this->setAdminUser();
+        $course = $this->getDataGenerator()->create_course();
+        $plan = $this->plan((int)$course->id, 'Media');
+        $contentid = staging::begin($plan->id, '1.0');
+        $position = $this->position(0, 0);
+        $records = [
+            $this->page(), $this->node('Media', 'media', 0), $this->data(0, 0, 'media', $role, null),
+            ['kind' => 'asset', 'sourcefilename' => $filename, 'mimetype' => $declared] + $position,
+        ];
+        $assetid = staging::append($plan->id, $contentid, $records, $position)['assetid'];
+        $asset = $DB->get_record('smoothlingua_asset', ['id' => $assetid], '*', MUST_EXIST);
+        $asset->datarole = $role;
+        $directory = make_upload_directory("mod_smoothlingua/imports/{$plan->importid}/assets");
+        $path = $directory . "/{$assetid}.bin";
+        try {
+            $this->assertSame(strlen($bytes), file_put_contents($path, $bytes));
+            staging::store_asset($assetid, $path, strlen($bytes));
+            $file = get_file_storage()->get_file(
+                \context_system::instance()->id, 'mod_smoothlingua', 'importasset', $assetid, '/', $asset->filename,
+            );
+            $this->assertInstanceOf(\stored_file::class, $file);
+            $this->assertSame($expected, $file->get_mimetype());
+            $restoredpath = make_request_directory() . '/blob';
+            $this->assertTrue($file->copy_content_to($restoredpath));
+            $this->assertSame($expected, staging::safe_mimetype($asset, $restoredpath));
+        } finally {
+            fulldelete(dirname($directory));
+        }
+    }
+
+    /** Проверяет сигнатуру файла и учитывает роль настоящих субтитров. */
+    public static function media_types(): array {
+        $vtt = "WEBVTT\r\n\r\n00:00:00.000 --> 00:00:01.000\r\nТекст\r\n";
+        $gif = base64_decode('R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==', true);
+        return [
+            'изображение' => ['picture.gif', 'image/gif', 'body', $gif, 'image/gif'],
+            'субтитры' => ['captions.vtt', 'text/vtt', 'subtitles', $vtt, 'text/vtt'],
+            'другая роль' => ['content.vtt', 'text/vtt', 'body', $vtt, 'application/octet-stream'],
+            'подмена изображения' => ['image.jpg', 'image/jpeg', 'body', '<html>text</html>', 'application/octet-stream'],
+        ];
     }
 }

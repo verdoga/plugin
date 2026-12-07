@@ -19,11 +19,14 @@ declare(strict_types=1);
 namespace mod_smoothlingua\local\content;
 
 use advanced_testcase;
+use core\task\manager;
+use mod_smoothlingua\task\purge_import_logs;
+use mod_smoothlingua\task\recover_imports;
 use PHPUnit\Framework\Attributes\CoversNothing;
 use PHPUnit\Framework\Attributes\DataProvider;
 
 /**
- * Проверяет контракт первого релиза в установленной Moodle и его объявленные внешние связи.
+ * Проверяет установленную схему SmoothLingua и её контракт XMLDB.
  *
  * @package    mod_smoothlingua
  * @copyright  2026 SmoothLingua
@@ -39,6 +42,7 @@ final class install_schema_test extends advanced_testcase {
         'smoothlingua' => [
             'course' => ['I', 10, true, null],
             'lessonid' => ['I', 10, true, null],
+            'deletioncmid' => ['I', 10, false, null],
             'name' => ['C', 255, true, null],
             'intro' => ['X', null, false, null],
             'introformat' => ['I', 10, true, '0'],
@@ -73,9 +77,10 @@ final class install_schema_test extends advanced_testcase {
         ],
         'smoothlingua_content' => [
             'lessonid' => ['I', 10, true, null],
-            'importlessonid' => ['I', 10, true, null],
+            'importlessonid' => ['I', 10, false, null],
             'version' => ['I', 10, true, null],
             'formatversion' => ['C', 16, true, null],
+            'renderformat' => ['C', 16, true, 'legacy'],
             'title' => ['X', null, true, null],
             'subtitle' => ['X', null, false, null],
             'linecount' => ['I', 10, true, null],
@@ -275,26 +280,33 @@ final class install_schema_test extends advanced_testcase {
         'smoothlingua_imp_piece' => ['importid,sortindex'],
     ];
 
-    /** @var array Составные индексы чтения, отбора для очереди и восстановления. */
+    /** @var array Объявленные неуникальные индексы по имени XMLDB и порядку полей. */
     private const array SEARCH_INDEXES = [
+        'smoothlingua' => [
+            'course-deletioncmid' => 'course,deletioncmid',
+        ],
         'smoothlingua_nodecontent' => [
-            'pageid,parentid,sortindex',
+            'page-parent-sort' => 'pageid,parentid,sortindex',
         ],
         'smoothlingua_data' => [
-            'nodecontentid,parentid,sortindex',
+            'nodecontent-parent-sort' => 'nodecontentid,parentid,sortindex',
         ],
         'smoothlingua_response' => [
-            'nodeid,attemptid',
+            'node-attempt' => 'nodeid,attemptid',
         ],
         'smoothlingua_import' => [
-            'courseid,timecreated',
-            'status,timemodified',
-            'nextcheck,id',
-            'userid,timecreated',
+            'course-created' => 'courseid,timecreated',
+            'status-modified' => 'status,timemodified',
+            'nextcheck-id' => 'nextcheck,id',
+            'user-created' => 'userid,timecreated',
+            'status-finished-id-cleaned' => 'status,timefinished,id,timecleaned',
+            'activepieceid' => 'activepieceid',
+            'choicescopeid' => 'choicescopeid',
         ],
         'smoothlingua_imp_piece' => [
-            'importid,status,sortindex',
-            'importlessonid,phase,assetid',
+            'import-status-sort' => 'importid,status,sortindex',
+            'importlesson-phase-asset' => 'importlessonid,phase,assetid',
+            'snapshotpieceid' => 'snapshotpieceid',
         ],
     ];
 
@@ -395,6 +407,69 @@ final class install_schema_test extends advanced_testcase {
         self::assertEqualsCanonicalizing(array_keys(self::FIELDS), array_values($tables));
     }
 
+    /** Moodle обнаруживает метаданные релиза, а сохранённая версия совпадает с версией на диске. */
+    public function test_installed_release(): void {
+        $plugin = \core\plugin_manager::instance()->get_present_plugins('mod')['smoothlingua'];
+        self::assertSame('mod_smoothlingua', $plugin->component);
+        self::assertSame('0.1.2', $plugin->release);
+        self::assertSame(2026100500, $plugin->requires);
+        self::assertSame(2026120701, $plugin->version);
+        self::assertSame((string) $plugin->version, get_config('mod_smoothlingua', 'version'));
+    }
+
+    /** Обе задачи доступны через Task API после установки целевой схемы. */
+    public function test_installed_tasks(): void {
+        self::assertInstanceOf(recover_imports::class, manager::get_scheduled_task(recover_imports::class));
+        self::assertInstanceOf(purge_import_logs::class, manager::get_scheduled_task(purge_import_logs::class));
+    }
+
+    /** Две ревизии без истории импорта сосуществуют, а у действующего плана может быть только одна ревизия. */
+    public function test_nullable_provenance_preserves_unique_live_plan(): void {
+        global $DB;
+        $this->resetAfterTest();
+        $this->setAdminUser();
+        $courseid = (int) $this->getDataGenerator()->create_course()->id;
+        $revision = [
+            'importlessonid' => null, 'formatversion' => '1.0', 'version' => 1,
+            'title' => 'Lesson', 'linecount' => 1, 'sourcecreatedat' => '2026-01-01T00:00:00Z', 'status' => 'published',
+        ];
+        foreach (['lesson-a', 'lesson-b'] as $sourceid) {
+            $lesson = ['courseid' => $courseid, 'sourceid' => $sourceid, 'sourcekey' => identity::lesson_key($sourceid)];
+            $revision['lessonid'] = $DB->insert_record('smoothlingua_lesson', $lesson);
+            $contentid = $DB->insert_record('smoothlingua_content', $revision);
+            $DB->set_field('smoothlingua_lesson', 'currentcontentid', $contentid, ['id' => $revision['lessonid']]);
+        }
+        $detached = ['importlessonid' => null, 'renderformat' => 'legacy'];
+        self::assertSame(2, $DB->count_records('smoothlingua_content', $detached));
+
+        $revision['version'] = 2;
+        $revision['status'] = 'building';
+        $revision['importlessonid'] = $this->create_import_plan($courseid, (int) $revision['lessonid'], 'lesson-b');
+        $DB->insert_record('smoothlingua_content', $revision);
+        $revision['version'] = 3;
+        $this->expectException(\dml_write_exception::class);
+        $DB->insert_record('smoothlingua_content', $revision);
+    }
+
+    /** Создаёт действующий план замены, на который ссылается подготавливаемая ревизия. */
+    private function create_import_plan(int $courseid, int $lessonid, string $sourceid): int {
+        global $DB;
+        $jobid = $DB->insert_record('smoothlingua_import', [
+            'courseid' => $courseid, 'userid' => get_admin()->id, 'draftitemid' => file_get_unused_draft_itemid(),
+            'zipname' => 'update.zip', 'zipbytes' => 100, 'mode' => 'replace', 'phase' => 'preparing',
+            'status' => 'running', 'timecreated' => 1, 'timemodified' => 1,
+        ]);
+        $scopeid = $DB->insert_record('smoothlingua_imp_scope', [
+            'importid' => $jobid, 'kind' => 'root', 'sortindex' => 0, 'status' => 'resolved',
+        ]);
+        return (int) $DB->insert_record('smoothlingua_imp_lesson', [
+            'importid' => $jobid, 'planscopeid' => $scopeid, 'lessonid' => $lessonid, 'sourceid' => $sourceid,
+            'sourcekey' => identity::lesson_key($sourceid), 'entryname' => 'l001.json', 'title' => 'Lesson',
+            'version' => 2, 'expectedversion' => 1, 'linecount' => 1, 'sourcecreatedat' => '2026-01-01T00:00:00Z',
+            'sortindex' => 0, 'status' => 'planned',
+        ]);
+    }
+
     /**
      * Имена наборов позволяют запускать проверки отдельной таблицы.
      *
@@ -417,7 +492,7 @@ final class install_schema_test extends advanced_testcase {
 
         $expected = ['id' => ['R', 10, true, null]] + self::FIELDS[$table];
         $columns = $DB->get_columns($table, false);
-        self::assertEqualsCanonicalizing(array_keys($expected), array_keys($columns), $table);
+        self::assertSame(array_keys($expected), array_keys($columns), $table);
         self::assertTrue($columns['id']->primary_key, "$table.id — первичный ключ");
         self::assertTrue($columns['id']->auto_increment, "$table.id — автоинкремент");
         foreach ($expected as $name => [$type, $length, $required, $default]) {
@@ -463,9 +538,8 @@ final class install_schema_test extends advanced_testcase {
         }
         self::assertEqualsCanonicalizing(self::UNIQUE_INDEXES[$table], $unique, "$table — уникальные индексы");
         $foreign = array_diff(array_keys(self::FOREIGN_KEYS[$table]), self::UNIQUE_INDEXES[$table]);
-        foreach (array_merge($foreign, self::SEARCH_INDEXES[$table] ?? []) as $fields) {
-            self::assertContains($fields, $search, "$table — индекс поиска ($fields)");
-        }
+        $expectedsearch = array_merge(array_values($foreign), array_values(self::SEARCH_INDEXES[$table] ?? []));
+        self::assertEqualsCanonicalizing($expectedsearch, $search, "$table — индексы поиска");
     }
 
     /** Проверяет длины XMLDB и конечные точки связей, которые DML не раскрывает в физической схеме. */
@@ -478,11 +552,17 @@ final class install_schema_test extends advanced_testcase {
         self::assertTrue($file->fileExists(), $path);
         self::assertTrue($file->loadXMLStructure(), $path);
         $schema = $file->getStructure();
+        self::assertSame('20261207', $schema->getVersion());
+        $provenance = $schema->getTable('smoothlingua_content')->getKey('importlessonid');
+        self::assertInstanceOf(\xmldb_key::class, $provenance);
+        self::assertSame(XMLDB_KEY_FOREIGN_UNIQUE, $provenance->getType());
         $types = ['R' => XMLDB_TYPE_INTEGER, 'I' => XMLDB_TYPE_INTEGER, 'C' => XMLDB_TYPE_CHAR, 'X' => XMLDB_TYPE_TEXT];
         foreach (self::FIELDS as $name => $fields) {
             $table = $schema->getTable($name);
             self::assertInstanceOf(\xmldb_table::class, $table, $name);
             $expected = ['id' => ['R', 10, true, null]] + $fields;
+            $names = array_map(static fn(\xmldb_field $field): string => $field->getName(), $table->getFields());
+            self::assertSame(array_keys($expected), $names, "$name — порядок полей XMLDB");
             foreach ($expected as $fieldname => [$type, $length, $required, $default]) {
                 $field = $table->getField($fieldname);
                 $path = "$name.$fieldname";
@@ -503,6 +583,13 @@ final class install_schema_test extends advanced_testcase {
                 }
             }
             self::assertEquals(self::FOREIGN_KEYS[$name], $references, "$name — внешние ключи XMLDB");
+            $indexes = [];
+            foreach ($table->getIndexes() as $index) {
+                if (!$index->getUnique()) {
+                    $indexes[$index->getName()] = implode(',', $index->getFields());
+                }
+            }
+            self::assertEquals(self::SEARCH_INDEXES[$name] ?? [], $indexes, "$name — индексы поиска XMLDB");
         }
     }
 }

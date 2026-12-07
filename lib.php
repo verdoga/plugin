@@ -24,8 +24,11 @@
 
 declare(strict_types=1);
 
+use core\lock\lock_config;
 use mod_smoothlingua\local\content\asset_file;
 use mod_smoothlingua\local\content\cleanup;
+use mod_smoothlingua\local\content\deletion_fence;
+use mod_smoothlingua\local\content\identity;
 use mod_smoothlingua\local\content\text_storage;
 
 defined('MOODLE_INTERNAL') || die();
@@ -38,9 +41,8 @@ defined('MOODLE_INTERNAL') || die();
  */
 function smoothlingua_supports($feature) {
     return match ($feature) {
-        FEATURE_MOD_INTRO, FEATURE_SHOW_DESCRIPTION => true,
+        FEATURE_MOD_INTRO, FEATURE_SHOW_DESCRIPTION, FEATURE_BACKUP_MOODLE2 => true,
         FEATURE_MOD_PURPOSE => MOD_PURPOSE_CONTENT,
-        FEATURE_BACKUP_MOODLE2 => false,
         default => null,
     };
 }
@@ -149,23 +151,139 @@ function smoothlingua_instance_name(string $title): string {
  * @return bool Существующий экземпляр обновлён.
  */
 function smoothlingua_update_instance($data, $mform) {
-    global $DB;
-
     $courseid = (int) ($data->course ?? 0);
     $instanceid = (int) ($data->instance ?? 0);
-    $cm = get_coursemodule_from_id('smoothlingua', (int) ($data->coursemodule ?? 0), $courseid);
-    if ($cm === false || (int) $cm->instance !== $instanceid
-            || !$DB->record_exists('smoothlingua', ['id' => $instanceid, 'course' => $courseid])) {
+    $cmid = (int) ($data->coursemodule ?? 0);
+    if ($courseid <= 0 || $instanceid <= 0 || $cmid <= 0) {
         return false;
     }
 
+    $courselock = deletion_fence::lock_course($courseid, 30, 300);
+    if ($courselock === false) {
+        return false;
+    }
+    try {
+        $owner = smoothlingua_read_edit_owner($courseid, $instanceid, $cmid);
+        if ($owner === false) {
+            return false;
+        }
+        $factory = lock_config::get_lock_factory('mod_smoothlingua_import');
+        $lessonlock = $factory->get_lock('lesson:' . $owner->sourcekey, 0, 300);
+        if ($lessonlock === false) {
+            return false;
+        }
+        try {
+            $fresh = smoothlingua_read_edit_owner($courseid, $instanceid, $cmid);
+            if ($fresh === false || (array) $fresh !== (array) $owner) {
+                return false;
+            }
+            return smoothlingua_save_instance_edit($fresh, $data);
+        } finally {
+            $lessonlock->release();
+        }
+    } finally {
+        $courselock->release();
+    }
+}
+
+/**
+ * Читает точного владельца штатной правки и существующий контекст его файлов.
+ *
+ * @internal
+ * @param int $courseid Идентификатор курса из штатного редактирования.
+ * @param int $instanceid Идентификатор редактируемого экземпляра.
+ * @param int $cmid Идентификатор элемента, для которого Moodle проверил право редактирования.
+ * @return stdClass|false Владелец с подтверждённым ключом урока или отсутствие точной связи.
+ */
+function smoothlingua_read_edit_owner(int $courseid, int $instanceid, int $cmid): stdClass|false {
+    global $DB;
+
+    $sql = "SELECT s.id, s.deletioncmid, cm.id AS cmid,
+                   cm.deletioninprogress AS cmdeleting, c.deletioninprogress AS coursedeleting,
+                   l.id AS lessonid, l.sourceid, l.sourcekey, l.currentcontentid, ctx.id AS contextid
+              FROM {course_modules} cm
+              JOIN {modules} m ON m.id = cm.module AND m.name = :modname
+              JOIN {course} c ON c.id = cm.course
+              JOIN {smoothlingua} s ON s.id = cm.instance AND s.course = cm.course
+              JOIN {smoothlingua_lesson} l ON l.id = s.lessonid AND l.courseid = cm.course
+         LEFT JOIN {context} ctx ON ctx.instanceid = cm.id AND ctx.contextlevel = :contextlevel
+             WHERE cm.id = :cmid AND cm.course = :courseid AND s.id = :instanceid
+               AND NOT EXISTS (SELECT 1 FROM {course_modules} othercm
+                                WHERE othercm.module = cm.module AND othercm.instance = cm.instance AND othercm.id <> cm.id)";
+    $owner = $DB->get_record_sql($sql, [
+        'modname' => 'smoothlingua',
+        'contextlevel' => CONTEXT_MODULE,
+        'cmid' => $cmid,
+        'courseid' => $courseid,
+        'instanceid' => $instanceid,
+    ]);
+    if ($owner === false) {
+        return false;
+    }
+    try {
+        $sourceid = text_storage::decode($owner->sourceid);
+    } catch (UnexpectedValueException) {
+        return false;
+    }
+    return $sourceid !== null && identity::lesson_key($sourceid) === $owner->sourcekey ? $owner : false;
+}
+
+/**
+ * Применяет штатную правку под блокировками подтверждённого владельца.
+ *
+ * @internal
+ * @param stdClass $owner Точные связи элемента, экземпляра, урока и контекста.
+ * @param stdClass $data Поля штатной формы, подготовленные Moodle.
+ * @return bool Поля экземпляра сохранены.
+ */
+function smoothlingua_save_instance_edit(stdClass $owner, stdClass $data): bool {
+    global $DB;
+
+    if ($owner->deletioncmid !== null) {
+        if ((int) $owner->deletioncmid === (int) $owner->cmid && $owner->currentcontentid === null
+                && $owner->contextid !== null) {
+            // Moodle сохраняет файлы описания до вызова update_instance.
+            get_file_storage()->delete_area_files((int) $owner->contextid, 'mod_smoothlingua', 'intro', 0);
+        }
+        return false;
+    }
+    if ((int) $owner->cmdeleting !== 0 || (int) $owner->coursedeleting !== 0) {
+        return false;
+    }
     return $DB->update_record('smoothlingua', [
-        'id' => $instanceid,
+        'id' => $owner->id,
         'name' => $data->name,
         'intro' => $data->intro,
         'introformat' => (int) $data->introformat,
         'timemodified' => time(),
     ]);
+}
+
+/**
+ * Открывает охват удаления элемента до штатного снимка корзины курса.
+ *
+ * @param stdClass $cm Запись элемента курса, переданная Moodle.
+ */
+function smoothlingua_pre_course_module_delete($cm): void {
+    deletion_fence::begin_module($cm);
+}
+
+/**
+ * Открывает охват удаления курса до штатного снимка корзины категории.
+ *
+ * @param stdClass $course Запись курса, переданная Moodle.
+ */
+function smoothlingua_pre_course_delete($course): void {
+    deletion_fence::begin_course($course);
+}
+
+/**
+ * Рекомендует фон только для текущей штатной постановки уборки скрытого элемента.
+ *
+ * @return bool Управляемая порция запросила постановку.
+ */
+function smoothlingua_course_module_background_deletion_recommended(): bool {
+    return deletion_fence::recommends_stage_module_deletion();
 }
 
 /**

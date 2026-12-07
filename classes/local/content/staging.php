@@ -40,9 +40,14 @@ final class staging {
      *
      * @param int $importlessonid Идентификатор записи плана.
      * @param string $formatversion Версия формата проверенного урока.
+     * @param revision_format $renderformat Неизменяемый формат отображения ревизии.
      * @return int Идентификатор набора содержимого.
      */
-    public static function begin(int $importlessonid, string $formatversion): int {
+    public static function begin(
+        int $importlessonid,
+        string $formatversion,
+        revision_format $renderformat = revision_format::LEGACY,
+    ): int {
         global $DB;
 
         $plan = self::load_plan($importlessonid);
@@ -64,7 +69,7 @@ final class staging {
             if ($lesson === false || $plan->lessonid === null || (int) $plan->lessonid !== (int) $lesson->id) {
                 throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');
             }
-            self::assert_matches($content, self::content_fields($plan, (int) $lesson->id, $formatversion));
+            self::assert_matches($content, self::content_fields($plan, (int) $lesson->id, $formatversion, $renderformat));
             return (int) $content->id;
         }
 
@@ -75,9 +80,8 @@ final class staging {
             $DB->insert_record('smoothlingua_coursecfg', ['courseid' => $plan->courseid]);
         }
         $DB->set_field('smoothlingua_imp_lesson', 'lessonid', $lessonid, ['id' => $importlessonid]);
-        return (int) $DB->insert_record('smoothlingua_content', self::content_fields($plan, $lessonid, $formatversion) + [
-            'status' => 'building',
-        ]);
+        $fields = self::content_fields($plan, $lessonid, $formatversion, $renderformat);
+        return (int) $DB->insert_record('smoothlingua_content', $fields + ['status' => 'building']);
     }
 
     /**
@@ -283,14 +287,21 @@ final class staging {
      * @param stdClass $plan План урока.
      * @param int $lessonid Постоянный ID урока.
      * @param string $formatversion Версия формата.
+     * @param revision_format $renderformat Формат отображения ревизии.
      * @return array<string, int|string|null> Поля набора в представлении DML.
      */
-    private static function content_fields(stdClass $plan, int $lessonid, string $formatversion): array {
+    private static function content_fields(
+        stdClass $plan,
+        int $lessonid,
+        string $formatversion,
+        revision_format $renderformat,
+    ): array {
         return [
             'lessonid' => $lessonid,
             'importlessonid' => (int) $plan->id,
             'version' => (int) $plan->version,
             'formatversion' => $formatversion,
+            'renderformat' => $renderformat->value,
             'title' => $plan->title,
             'subtitle' => $plan->subtitle,
             'linecount' => (int) $plan->linecount,
@@ -349,7 +360,10 @@ final class staging {
         }
         $reserved = $DB->get_record('smoothlingua_content', ['lessonid' => $lesson->id, 'version' => $plan->version]);
         if ($reserved !== false) {
-            $owner = $DB->get_record('smoothlingua_imp_lesson', ['id' => $reserved->importlessonid, 'lessonid' => $lesson->id]);
+            $owner = $reserved->importlessonid === null ? false : $DB->get_record('smoothlingua_imp_lesson', [
+                'id' => $reserved->importlessonid,
+                'lessonid' => $lesson->id,
+            ]);
             self::reject_reservation($plan, $owner);
         }
         return (int) $lesson->id;
@@ -802,11 +816,11 @@ final class staging {
     /**
      * Выбирает пассивный MIME только при согласии объявления, расширения и содержимого.
      *
-     * @param stdClass $asset Файловые метаданные и роль.
-     * @param string $path Проверенный локальный путь.
+     * @param stdClass $asset Метаданные с каноническим filename, закодированным mimetype и datarole.
+     * @param string $path Локальный путь к файлу, проверенный вызывающей стороной.
      * @return string MIME для записи File API.
      */
-    private static function safe_mimetype(stdClass $asset, string $path): string {
+    public static function safe_mimetype(stdClass $asset, string $path): string {
         $extension = pathinfo($asset->filename, PATHINFO_EXTENSION);
         $expected = match ($extension) {
             'gif' => 'image/gif',

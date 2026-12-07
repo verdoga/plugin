@@ -22,7 +22,7 @@ use PHPUnit\Framework\Attributes\CoversNothing;
 use PHPUnit\Framework\Attributes\DataProvider;
 
 /**
- * Проверки английской диагностики импорта multifill.
+ * Проверки английских сообщений импорта, архивации и восстановления.
  *
  * @package    mod_smoothlingua
  * @category   test
@@ -77,6 +77,14 @@ final class multifill_strings_test extends \advanced_testcase {
                 '/\b(?:answer|alternative|response|pair|braces?|brackets?)s?\b|\}/i',
                 '/\b(?:clos(?:e|ed|ing|ure)|unclosed|unterminated|terminat(?:e|ed|or|ion)|incomplete)\b|\}/i',
             ]],
+            'invalid backup snapshot' => ['backupinvalidsnapshot', [
+                '/\b(?:backup|snapshot|backed up|archive|revision)\b/i',
+            ]],
+            'invalid restore archive' => ['restoreinvalidarchive', ['/\b(?:archive|backup|restore|restored)\b/i']],
+            'conflicting lesson identity' => ['restoreidentityconflict', ['/\b(?:id|identifier|identity|source|key)\b/i']],
+            'unpublished lesson marker' => ['restorenonpublished', ['/\b(?:unpublished|published|publication|marker)\b/i']],
+            'restore file mismatch' => ['restorefilemismatch', ['/\b(?:files?|attachments?|assets?)\b/i']],
+            'unmapped placement' => ['restorescopeunmapped', ['/\b(?:scope|placement|section|subsection|mapping)\b/i']],
         ];
     }
 
@@ -129,5 +137,32 @@ final class multifill_strings_test extends \advanced_testcase {
     public function test_no_label_for_internal_gap_role(): void {
         $pack = get_string_manager()->load_component_strings(self::COMPONENT, 'en', true, true);
         $this->assertArrayNotHasKey('datarole_gap', $pack);
+    }
+
+    /** Штатная задача выводит своё имя и точную причину сохранения импорта с его номером. */
+    public function test_english_import_log_purge_messages(): void {
+        $manager = get_string_manager();
+        $pack = $manager->load_component_strings(self::COMPONENT, 'en', true, true);
+        $this->assertArrayHasKey('taskpurgeimportlogs', $pack);
+        $this->assertSame(
+            'Clean up SmoothLingua import logs',
+            $manager->get_string('taskpurgeimportlogs', self::COMPONENT, null, 'en'),
+        );
+
+        $reasons = [
+            'importlogpurgeskipped' => 'its links could not be verified.',
+            'importlogpurgezipremains' => 'its ZIP file area still has records.',
+            'importlogpurgestagedremains' => 'a staged asset file area still has records.',
+        ];
+        foreach ($reasons as $key => $reason) {
+            $this->assertArrayHasKey($key, $pack);
+            foreach ([47, 183] as $importid) {
+                $this->assertSame(
+                    "Import {$importid} was retained because {$reason}",
+                    $manager->get_string($key, self::COMPONENT, $importid, 'en'),
+                    $key,
+                );
+            }
+        }
     }
 }

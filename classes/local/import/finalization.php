@@ -21,10 +21,13 @@ namespace mod_smoothlingua\local\import;
 use coding_exception;
 use core\context\course as course_context;
 use core\context\coursecat;
+use core\context\module;
 use core\context\system;
 use core_course_category;
-use core_courseformat\formatactions;
 use mod_smoothlingua\local\content\cleanup;
+use mod_smoothlingua\local\content\deletion_fence;
+use mod_smoothlingua\local\content\identity;
+use mod_smoothlingua\local\content\text_storage;
 use moodle_exception;
 use stdClass;
 
@@ -65,6 +68,9 @@ final class finalization {
         'finish' => null,
     ];
 
+    /** @var string Подтверждённая постановка штатного удаления точного элемента. */
+    private const string NATIVE_DELETE = 'native-delete';
+
     /**
      * Сохраняет входные записи на время одной порции.
      *
@@ -84,8 +90,9 @@ final class finalization {
     /**
      * Выполняет одну порцию очистки под блокировками и транзакцией worker.
      *
-     * Файловые порции исполняются без внешней транзакции. При finish успешного
-     * задания worker предварительно проверяет автора и входит от его имени.
+     * Файловые порции исполняются без внешней транзакции. Штатный запрос удаления
+     * подтверждается вместе с его контрольной точкой. При finish успешного задания
+     * worker предварительно проверяет автора и входит от его имени.
      *
      * @param int $pieceid Разрешённая worker порция задания.
      * @param int $deadlinens Абсолютный монотонный дедлайн в наносекундах.
@@ -245,7 +252,8 @@ final class finalization {
         if ($plan->lessonid === null) {
             return false;
         }
-        $lesson = $DB->get_record('smoothlingua_lesson', ['id' => $plan->lessonid], 'id,courseid,sourcekey,currentcontentid');
+        $lesson = $DB->get_record('smoothlingua_lesson', ['id' => $plan->lessonid],
+            'id,courseid,sourceid,sourcekey,currentcontentid');
         if ($lesson !== false && ($lesson->sourcekey !== $plan->sourcekey
                 || ($this->job->courseid !== null && (int) $lesson->courseid !== (int) $this->job->courseid))) {
             $this->reject('lessontargetchanged', 'lessonowner', (int) $plan->id);
@@ -254,59 +262,184 @@ final class finalization {
     }
 
     /**
-     * Удаляет один свой пустой Moodle-элемент через штатный lifecycle.
+     * Запрашивает или подтверждает штатное удаление одного своего скрытого элемента.
      *
-     * Здесь удерживается только job lock. Callback удаления сам блокирует урок.
+     * Worker удерживает job и managed course, а Core выполняет удаление отдельной задачей.
      *
-     * @return Result Следующая позиция обхода или завершённая операция.
+     * @return Result Подтверждение постановки, следующая позиция обхода или конец фазы.
      */
     private function clean_stage_module(): array {
+        global $DB;
+
         $plan = $this->find_plan((int) $this->piece->inputoffset);
+        $waiting = $this->piece->cursorstate === self::NATIVE_DELETE;
+        if (($waiting && ($plan === null || (int) $this->piece->importlessonid !== (int) $plan->id))
+                || (!$waiting && ($this->piece->cursorstate !== null || $this->piece->importlessonid !== null
+                    || (int) $this->piece->outputoffset !== 0))) {
+            $this->reject('lessontargetchanged', 'stagecmreceipt', (int) $this->piece->importlessonid);
+        }
         if ($plan === null) {
             return $this->done();
         }
 
-        $course = $this->stage_module_course($plan);
-        if ($course !== null) {
-            formatactions::cm($course)->delete((int) $plan->cmid, false);
+        $courseid = (int) $this->job->courseid;
+        if ($this->job->mode !== 'add' || $this->job->terminaltarget !== 'failed' || $this->job->status !== 'running'
+                || $plan->expectedversion !== null || $courseid <= 0 || $courseid === SITEID) {
+            $this->reject('lessontargetchanged', 'stagecmowner', (int) $plan->id);
         }
-        return $this->advanced(['inputoffset' => (int) $plan->id]);
+        if (!deletion_fence::owns_managed_course($courseid)) {
+            $this->reject('importdefer_lock', 'stagecmcourse', $courseid);
+        }
+
+        $instance = $this->stage_module_instance($plan, $courseid);
+        $cmid = $this->stage_module_id($plan, $instance, $waiting);
+        $cm = $cmid === null ? false : $DB->get_record('course_modules', ['id' => $cmid], 'id,course,module,instance,visible');
+        if ($cm === false) {
+            $this->finish_stage_module($courseid, $cmid, $instance);
+            return $this->advanced(['inputoffset' => (int) $plan->id]);
+        }
+        $this->require_live_stage_module($plan, $cm, $instance, $courseid);
+        if ($waiting) {
+            $this->reject('importdefer_lock', 'stagecmdelete', $cmid);
+        }
+        if ($plan->cmid === null) {
+            $this->reject('lessontargetchanged', 'stagecmowner', (int) $plan->id);
+        }
+        return $this->request_stage_module($plan, $cm);
     }
 
     /**
-     * Подтверждает принадлежность и пустоту удаляемого Moodle-элемента.
+     * Подтверждает пустую резервацию плана и принадлежащий ей экземпляр.
      *
-     * @param stdClass $plan Неопубликованный план, создавший элемент.
-     * @return stdClass|null Курс подтверждённого элемента или отсутствие элемента и экземпляра.
+     * @param stdClass $plan Неопубликованный план, создавший нативный элемент.
+     * @param int $courseid Управляемый курс.
+     * @return stdClass|false Собственный экземпляр или его отсутствие.
      */
-    private function stage_module_course(stdClass $plan): ?stdClass {
+    private function stage_module_instance(stdClass $plan, int $courseid): stdClass|false {
         global $DB;
 
-        $cm = $plan->cmid === null ? false : $DB->get_record('course_modules', ['id' => $plan->cmid]);
-        $instance = $plan->lessonid === null ? false : $DB->get_record('smoothlingua', ['lessonid' => $plan->lessonid]);
-        if ($cm === false && $instance === false) {
-            return null;
-        }
-
-        $lesson = $this->owned_lesson($plan);
-        $courseid = (int) $this->job->courseid;
-        $moduleid = $DB->get_field('modules', 'id', ['name' => 'smoothlingua']);
-        if ($this->job->terminaltarget !== 'failed' || $this->job->mode !== 'add' || $plan->expectedversion !== null
-                || $courseid <= 0 || $courseid === SITEID
-                || $lesson === false || $cm === false || $instance === false || $moduleid === false
-                || (int) $cm->course !== $courseid || (int) $instance->course !== $courseid
-                || (int) $cm->module !== (int) $moduleid || (int) $cm->instance !== (int) $instance->id
-                || (int) $cm->visible !== 0 || $lesson->currentcontentid !== null || $this->has_other_lesson_data($plan)) {
+        $sourceid = text_storage::decode($plan->sourceid);
+        if ($sourceid === null || identity::lesson_key($sourceid) !== $plan->sourcekey) {
             $this->reject('lessontargetchanged', 'stagecmowner', (int) $plan->id);
         }
-        if (!empty($cm->deletioninprogress)) {
-            $this->reject('importdefer_lock', 'stagecmdelete', (int) $cm->id);
+        $lesson = $this->owned_lesson($plan);
+        if ($plan->lessonid === null) {
+            return false;
         }
-        $course = $DB->get_record('course', ['id' => $courseid]);
-        if ($course === false) {
-            $this->reject('coursetargetchanged', 'stagecmcourse', $courseid);
+        $instance = $DB->get_record('smoothlingua', ['lessonid' => $plan->lessonid], 'id,course,deletioncmid');
+        $lessonsourceid = $lesson === false ? null : text_storage::decode($lesson->sourceid);
+        if (($lesson === false && $instance !== false)
+                || ($lesson !== false && ($lesson->currentcontentid !== null || $lessonsourceid === null
+                    || identity::fold_lesson_id($lessonsourceid) !== identity::fold_lesson_id($sourceid)))
+                || ($instance !== false && (int) $instance->course !== $courseid) || $this->has_other_lesson_data($plan)) {
+            $this->reject('lessontargetchanged', 'stagecmowner', (int) $plan->id);
         }
-        return $course;
+        return $instance;
+    }
+
+    /**
+     * Сверяет исходный CM из плана, сохранённой постановки и держателя признака.
+     *
+     * @param stdClass $plan План управляемого задания.
+     * @param stdClass|false $instance Собственный экземпляр, если он ещё существует.
+     * @param bool $waiting Есть сохранённая постановка по этому плану.
+     * @return int|null Идентификатор исходного CM или уже снятая связь.
+     */
+    private function stage_module_id(stdClass $plan, stdClass|false $instance, bool $waiting): ?int {
+        global $DB;
+
+        $planned = $plan->cmid === null ? null : (int) $plan->cmid;
+        $marked = $instance === false || $instance->deletioncmid === null ? null : (int) $instance->deletioncmid;
+        if ($instance !== false && $planned === null && $marked === null) {
+            $this->reject('lessontargetchanged', 'stagecmowner', (int) $plan->id);
+        }
+        $cmid = $waiting ? (int) $this->piece->outputoffset : ($planned ?? $marked);
+        if ($cmid === null) {
+            return null;
+        }
+        if ($cmid <= 0 || ($planned !== null && $planned !== $cmid) || ($marked !== null && $marked !== $cmid)
+                || $DB->record_exists_select('smoothlingua_imp_lesson', 'cmid = :cmid AND id <> :planid', [
+                    'cmid' => $cmid, 'planid' => $plan->id,
+                ]) || $DB->record_exists_select('smoothlingua', 'deletioncmid = :cmid AND id <> :instanceid', [
+                    'cmid' => $cmid, 'instanceid' => $instance === false ? 0 : $instance->id,
+                ])) {
+            $this->reject('lessontargetchanged', 'stagecmowner', (int) $plan->id);
+        }
+        return $cmid;
+    }
+
+    /**
+     * Проверяет, что живой CM принадлежит пустой резервации и остаётся скрытым.
+     *
+     * @param stdClass $plan Владеющий план.
+     * @param stdClass $cm Текущая строка нативного CM.
+     * @param stdClass|false $instance Собственный экземпляр, если он существует.
+     * @param int $courseid Управляемый курс.
+     */
+    private function require_live_stage_module(stdClass $plan, stdClass $cm, stdClass|false $instance, int $courseid): void {
+        global $DB;
+
+        $moduleid = $DB->get_field('modules', 'id', ['name' => 'smoothlingua']);
+        if ($instance === false || $moduleid === false || (int) $cm->course !== $courseid
+                || (int) $cm->module !== (int) $moduleid || (int) $cm->instance !== (int) $instance->id
+                || (int) $cm->visible !== 0) {
+            $this->reject('lessontargetchanged', 'stagecmowner', (int) $plan->id);
+        }
+    }
+
+    /**
+     * Сохраняет квитанцию только после собственной штатной постановки.
+     *
+     * @param stdClass $plan Владеющий план.
+     * @param stdClass $cm Подтверждённый живой элемент.
+     * @return Result Ожидание удаления того же элемента.
+     */
+    private function request_stage_module(stdClass $plan, stdClass $cm): array {
+        global $DB;
+
+        $cmid = (int) $cm->id;
+        deletion_fence::request_stage_module_deletion((int) $cm->course, $cmid);
+        if (!$DB->record_exists('course_modules', [
+            'id' => $cmid, 'course' => $cm->course, 'module' => $cm->module, 'instance' => $cm->instance,
+            'visible' => 0, 'deletioninprogress' => 1,
+        ])) {
+            $this->reject('importdefer_lock', 'stagecmdelete', $cmid);
+        }
+        return $this->advanced([
+            'importlessonid' => (int) $plan->id,
+            'inputoffset' => (int) $this->piece->inputoffset,
+            'outputoffset' => $cmid,
+            'cursorstate' => self::NATIVE_DELETE,
+        ]);
+    }
+
+    /**
+     * Подтверждает исчезновение нативного контекста и снимает оставшийся экземпляр.
+     *
+     * @param int $courseid Управляемый курс.
+     * @param int|null $cmid Идентификатор отсутствующего нативного CM.
+     * @param stdClass|false $instance Собственный экземпляр, если он ещё существует.
+     */
+    private function finish_stage_module(int $courseid, ?int $cmid, stdClass|false $instance): void {
+        global $DB;
+
+        if ($cmid !== null && $DB->record_exists('context', ['contextlevel' => module::LEVEL, 'instanceid' => $cmid])) {
+            $this->reject('importdefer_lock', 'stagecmdelete', $cmid);
+        }
+        if ($instance === false) {
+            return;
+        }
+        $instanceid = (int) $instance->id;
+        if ($cmid === null) {
+            throw new coding_exception('Missing original course module ID for staged instance');
+        }
+        // Старый экземпляр без признака мог остаться без CM после прерывания удаления.
+        $finished = $instance->deletioncmid === null
+            ? cleanup::delete_instance($instanceid)
+            : cleanup::finish_deleted_module($courseid, $cmid, $instanceid);
+        if (!$finished) {
+            $this->reject('importdefer_lock', 'stagecmdelete', $cmid);
+        }
     }
 
     /**
@@ -319,14 +452,11 @@ final class finalization {
         global $DB;
 
         $params = ['lessonid' => $plan->lessonid];
-        $nodes = 'SELECT id FROM {smoothlingua_node} WHERE lessonid = :lessonid';
         return $DB->record_exists('smoothlingua_content', $params)
             || $DB->record_exists_select('smoothlingua_imp_lesson', 'lessonid = :lessonid AND id <> :planid', $params + [
                 'planid' => $plan->id,
             ])
-            || $DB->record_exists_select('smoothlingua_attempt', "nodeid IN ($nodes)", $params)
-            || $DB->record_exists_select('smoothlingua_response', "nodeid IN ($nodes)", $params)
-            || $DB->record_exists_select('smoothlingua_nodecontent', "nodeid IN ($nodes)", $params);
+            || cleanup::has_teaching_records((int) $plan->lessonid);
     }
 
     /**
