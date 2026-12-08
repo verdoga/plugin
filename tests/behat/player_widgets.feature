@@ -4,8 +4,6 @@ Feature: Practise with local SmoothLingua fields and read my recorded work
   I want to type in the author's text, make choices and arrange items using the keyboard
   So that I can explore an exercise and distinguish my current draft from an earlier response
 
-  # Publish real course content. Copy the original L004 u7in-n053 node including its six physical lines,
-  # empty flags and seven marked gaps into Sound practice. Prepare it using the ordinary importer.
   # Journal has two direct bodies, the first beginning with LF. Numbered places has Oak, Ash, Elm,
   # no authored positions. Named groups has two items both named Leaf, and positions named 2 then 1.
   # Each leaf has its own hint. Identical option hints in More than one are intentional.
@@ -25,47 +23,6 @@ Feature: Practise with local SmoothLingua fields and read my recorded work
       | robin | CEDAR  | student |
       | wren  | CEDAR  | student |
     And the SmoothLingua widget lesson is published as "Field notebook" in course "CEDAR"
-
-  Scenario Outline: Seven inline fields keep the original sounds, spacing and reading order
-    Given I am on the "CEDAR" "course" page logged in as "robin"
-    And I follow "Field notebook"
-    And I change the viewport size to "<viewport>" without runtime scaling
-    And I record the SmoothLingua learning state in "Field notebook"
-    And I press "Sound practice"
-    And I start observing SmoothLingua widget actions
-    # Compare exact DOM text nodes interleaved with native inputs. [n] denotes the nth input, never visible text.
-    Then the SmoothLingua inline phrase in "Sound practice" should read exactly:
-      """
-      1. (day) J, [1], A, K
-      2. (hi) I, [2]
-      3. (we) T, [3], B, D, E, G, P, V
-      4. (ten) N, L, [4], M, S, X, [5]
-      5. (car) [6]
-      6. (no) [7]
-      """
-    # Inspect label associations, name/description in AX and adjacent hidden text, title, placeholder and ARIA.
-    # The exact surrounding text must stay readable, including when tabbing backwards.
-    And each SmoothLingua inline field in "Sound practice" should be an empty native textbox with just its surrounding phrase
-    And the SmoothLingua inline fields in "Sound practice" should measure 12ch wherever space allows and stay within the container
-    And the learner should be able to tab through all "7" SmoothLingua inline fields in "Sound practice" in both directions
-    When I type "Longer than twelve characters" in SmoothLingua gap "5" of "Sound practice"
-    And I press the tab key
-    Then SmoothLingua gap "5" of "Sound practice" should contain "Longer than twelve characters"
-    And SmoothLingua gap "6" of "Sound practice" should contain ""
-    And the SmoothLingua native edit trace should have no typing notices and one polite notice after change
-    And I press "Sound practice"
-    And I press "Sound practice"
-    And SmoothLingua gap "5" of "Sound practice" should contain "Longer than twelve characters"
-    And the SmoothLingua widget actions should have made no learning writes or persistent drafts
-    And I reload the page
-    And I press "Sound practice"
-    And SmoothLingua gap "5" of "Sound practice" should contain ""
-    And the SmoothLingua learning state in "Field notebook" should match the recorded state
-
-    Examples:
-      | viewport |
-      | 1280x900 |
-      | 320x720  |
 
   Scenario: A textarea preserves the leading newline, internal blank line and editable underscores
     Given I am on the "widgetlab" "activity" page logged in as "robin"

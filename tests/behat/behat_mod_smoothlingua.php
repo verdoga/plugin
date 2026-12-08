@@ -360,8 +360,6 @@ final class behat_mod_smoothlingua extends behat_base {
      * @Given /^the SmoothLingua widget lesson is published as "([^"]+)" in course "([^"]+)"$/
      */
     public function widget_lesson(string $name, string $course): void {
-        $sounds = "1. (day) J, _____{H}, A, K\n2. (hi) I, _____{Y}\n3. (we) T, _____{C}, B, D, E, G, P, V\n"
-            . "4. (ten) N, L, _____{F}{Z}, M, S, X, _____{Z}{F}\n5. (car) _____{R}\n6. (no) _____{O}";
         $question = $this->body('field-question', 'question', 'What grows here?');
         $single = $this->node('single', 'singleChoice', [$this->datum('instruction', 'Pick one'),
             $this->collection('options', ['Oak', 'Ash', 'Ash'], ['Oak clue', 'First ash', 'Second ash'])]);
@@ -372,7 +370,6 @@ final class behat_mod_smoothlingua extends behat_base {
         $file = $this->media('body', 'sample.txt', 'text/plain', 'sample', 'media hint');
         $file['answers'] = ['media-key'];
         $tasks = [
-            $this->titled('sound', 'task', 'Sound practice', [$this->body('u7in-n053', 'multifill', $sounds)]),
             $this->titled('journal', 'task', 'Journal', [$this->node('journal-input', 'multifill', [
                 $this->datum('body', "\nFirst _____\n", 'Journal hint'), $this->datum('body', 'Last line'),
             ]), $this->body('journal-note', 'text', 'Notes after the journal')]),

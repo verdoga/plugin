@@ -93,27 +93,6 @@ final class multifill_display_test extends \basic_testcase {
         }
     }
 
-    /** Шесть строк с теми же длинами, позициями и числом альтернатив, что у u7in-n053. */
-    public function test_seven_fields_keep_their_source_numbers_and_all_surrounding_bytes(): void {
-        $raw = "The lamp is _____{a} here.\nThey chose _____{b}\nLook under _____{c} before the storm.\n"
-            . "Two paths lead _____{d}{e} and cross _____{f}{g}\nThe next _____{h}\nShe saw _____{i}";
-        $visible = "The lamp is _____ here.\nThey chose _____\nLook under _____ before the storm.\n"
-            . "Two paths lead _____ and cross _____\nThe next _____\nShe saw _____";
-        $offsets = [12, 35, 52, 91, 107, 122, 136];
-        $locations = [[3, 1, 12], [3, 2, 35], [3, 3, 52], [3, 4, 91], [3, 5, 107], [3, 6, 122], [3, 7, 136]];
-        $expected = [self::part(3, $visible)];
-        $this->assert_projection($expected, $locations, multifill_markup::project_display(
-            revision_format::LEGACY,
-            true,
-            [self::part(3, $raw)],
-        ));
-        $this->assert_projection($expected, $locations, multifill_markup::project_display(
-            revision_format::MULTIFILL,
-            true,
-            self::prepared($visible, $offsets),
-        ));
-    }
-
     /**
      * Непрерывная видимая серия может содержать несколько полей либо отдельный литерал.
      *

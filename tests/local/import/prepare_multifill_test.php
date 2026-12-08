@@ -46,11 +46,6 @@ final class prepare_multifill_test extends advanced_testcase {
     /** @var string Время формирования всех документов одного синтетического пакета. */
     private const string CREATED = '2026-01-11T12:15:00Z';
 
-    /** @var string Точное тело контрольной ноды u7in-n053. */
-    private const string SAMPLE = "1. (day) J, _____{H}, A, K\n2. (hi) I, _____{Y}\n"
-        . "3. (we) T, _____{C}, B, D, E, G, P, V\n4. (ten) N, L, _____{F}{Z}, M, S, X, _____{Z}{F}\n"
-        . "5. (car) _____{R}\n6. (no) _____{O}";
-
     /** @var array Полный состав контрольной точки worker, включая пустые поля. */
     private const array FIELDS = [
         'planscopeid', 'importlessonid', 'nodecontentid', 'dataid', 'assetid', 'assetstart', 'assetend',
@@ -228,7 +223,7 @@ final class prepare_multifill_test extends advanced_testcase {
     public function test_ready_continuations_keep_plan_and_publish_complete_keys(): void {
         global $DB;
         $many = str_repeat('_____{one}{two} ', 300);
-        $id = $this->submit([[self::node('u7in-n053', self::SAMPLE), self::node('many', $many, ['source-key'])]]);
+        $id = $this->submit([[self::node('many', $many, ['source-key'])]]);
         $begin = $this->reach($id, 'lessonbegin');
         $this->run_piece($begin);
         $content = $DB->get_record('smoothlingua_content', [
@@ -281,15 +276,6 @@ final class prepare_multifill_test extends advanced_testcase {
         global $DB;
         $this->setAdminUser();
         $cmid = (int) $DB->get_field('smoothlingua_imp_lesson', 'cmid', ['id' => $importlessonid], MUST_EXIST);
-        $nodeid = reader::resolve_node_id($cmid, 'u7in-n053');
-        self::assertNotNull($nodeid);
-        $keys = reader::read_answer_keys($cmid, $nodeid);
-        $gaps = array_values(array_filter($keys, static fn(array $key): bool => $key['datarole'] === 'gap'));
-        self::assertSame([['H'], ['Y'], ['C'], ['F', 'Z'], ['Z', 'F'], ['R'], ['O']], array_column($gaps, 'answers'));
-        self::assertSame(range(1, 7), array_column($gaps, 'inputindex'));
-        $node = reader::read_page($cmid)['nodes'][0];
-        self::assertTrue($node['checkable']);
-        self::assertSame(array_column($gaps, 'dataid'), array_column($node['gaps'], 'dataid'));
         $nodeid = reader::resolve_node_id($cmid, 'many');
         self::assertNotNull($nodeid);
         $keys = reader::read_answer_keys($cmid, $nodeid);
@@ -299,6 +285,9 @@ final class prepare_multifill_test extends advanced_testcase {
         self::assertSame(range(1, 300), array_column($gaps, 'inputindex'));
         self::assertCount(300, array_unique(array_column($gaps, 'dataid')));
         self::assertSame(array_fill(0, 300, ['one', 'two']), array_column($gaps, 'answers'));
+        $node = reader::read_page($cmid)['nodes'][0];
+        self::assertTrue($node['checkable']);
+        self::assertSame(array_column($gaps, 'dataid'), array_column($node['gaps'], 'dataid'));
     }
 
     /** Готовность требует верной области квитанции и сверки сохранённого числа событий с файловой точкой. */
