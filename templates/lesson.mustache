@@ -93,6 +93,10 @@
     data-sl-locator="{{locator}}"
     data-sl-choices="{{selectedchoicesjson}}"
     data-sl-nav-key="{{navkey}}"
+    {{#viewnonce}}
+        data-sl-view-nonce="{{.}}" data-sl-content-id="{{contentid}}"
+        data-sl-check-url="{{checkurl}}" data-sl-sesskey="{{sesskey}}"
+    {{/viewnonce}}
     data-sl-canonical-url="{{canonicalurl}}"
     data-sl-course-url="{{courseurl}}"
     data-sl-view-url="{{viewurl}}"

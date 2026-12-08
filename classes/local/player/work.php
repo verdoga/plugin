@@ -29,6 +29,7 @@ namespace mod_smoothlingua\local\player;
 use cm_info;
 use core\exception\moodle_exception;
 use core\plugin_manager;
+use JsonException;
 use mod_smoothlingua\integration\review_provider;
 use mod_smoothlingua\local\content\text_storage;
 use moodle_url;
@@ -61,10 +62,18 @@ final class work {
      * @param int $userid ID действующего пользователя.
      * @param list<int> $owners Допущенные обычные владельцы работы.
      * @param array<int,int> $responsenodes Нужный вложенный виджет и его текущий владелец.
-     * @return array{accepted:array<int,int>,responseattempts:array<int,int>} Точные подтверждённые ID.
+     * @param bool $withsteps Включить доказательство маршрута и шагов.
+     * @return array{accepted:array<int,int>,responseattempts:array<int,int>,steps?:array<int,?array>} Подтверждения.
      */
-    public static function answer_proofs(cm_info $cm, int $lessonid, int $userid, array $owners, array $responsenodes): array {
-        $attempts = self::latest_attempts($cm, $lessonid, $userid, $owners, identityonly: true);
+    public static function answer_proofs(
+        cm_info $cm,
+        int $lessonid,
+        int $userid,
+        array $owners,
+        array $responsenodes,
+        bool $withsteps = false,
+    ): array {
+        $attempts = self::latest_attempts($cm, $lessonid, $userid, $owners, identityonly: !$withsteps);
         $accepted = [];
         foreach ($attempts as $ownerid => $attempt) {
             $accepted[$ownerid] = (int) $attempt->id;
@@ -76,7 +85,11 @@ final class work {
         }
         $pairs = self::response_pairs($attempts, $responsenodes);
         $responses = self::exact_responses($lessonid, $pairs, identityonly: true);
-        return ['accepted' => $accepted, 'responseattempts' => self::response_attempts($responses)];
+        $proofs = ['accepted' => $accepted, 'responseattempts' => self::response_attempts($responses)];
+        if ($withsteps) {
+            $proofs['steps'] = array_map(static fn(stdClass $attempt): ?array => self::decode_steps($attempt->steps), $attempts);
+        }
+        return $proofs;
     }
 
     /**
@@ -88,8 +101,11 @@ final class work {
      * @param list<int> $owners Допущенные целые задания и самостоятельные виджеты.
      * @param array<int,array{ownerid:int,stepid:?int,nodetype:string,checkable:?bool}> $responsenodes Допущенные виджеты.
      * @param array<int,array{state:string,rows:array,accepted:array,completed:bool}> $speaking Подтверждённый контекст speaking.
-     * @return array{accepted:array<int,array{attemptid:int,ownerid:int,timesubmitted:int}>,work:array<int,array>,
-     *     completed:array<int,bool>,responseattempts:array<int,int>} Работы и внутренние подтверждения снимка.
+     * @param int|null $contentversion Версия отображаемой публикации.
+     * @return array{accepted:array<int,array{attemptid:int,ownerid:int,timesubmitted:int,steps:?array}>,work:array<int,array>,
+     *     completed:array<int,bool>,responseattempts:array<int,int>,historicalowners:array<int,int>}
+     *     Работы и внутренние подтверждения снимка. historicalowners связывает виджет с прежним владельцем
+     *     для проверки доступа к описанию источника перед показом.
      */
     public static function read(
         cm_info $cm,
@@ -98,6 +114,7 @@ final class work {
         array $owners,
         array $responsenodes,
         array $speaking,
+        ?int $contentversion = null,
     ): array {
         $attempts = self::latest_attempts($cm, $lessonid, $userid, $owners, identityonly: false);
         $ownerbynode = [];
@@ -111,7 +128,7 @@ final class work {
             static fn(int $id): bool => $id !== $ownerbynode[$id] && isset($ordinary[$ownerbynode[$id]]),
         );
         $proofs = self::response_attempts(array_intersect_key($responses, array_fill_keys($proofnodes, true)));
-        $history = self::read_history($cm, $lessonid, $userid, $attempts, $ownerbynode, $speaking);
+        $history = self::read_history($cm, $lessonid, $userid, $ownerbynode, $responses, $speaking);
         $values = self::read_values($responses + $history);
 
         $accepted = [];
@@ -120,12 +137,45 @@ final class work {
                 'attemptid' => (int) $attempt->id,
                 'ownerid' => $ownerid,
                 'timesubmitted' => (int) $attempt->timesubmitted,
+                'steps' => self::decode_steps($attempt->steps),
             ];
         }
         $completed = self::completed($owners, $attempts, $speaking);
         $reviews = self::read_reviews($cm, $lessonid, $userid, $ordinary, $responsenodes, $responses, $values);
-        $works = self::display_works($attempts, $ownerbynode, $responses, $history, $values, $completed, $reviews);
-        return ['accepted' => $accepted, 'work' => $works, 'completed' => $completed, 'responseattempts' => $proofs];
+        $display = self::display_works(
+            $attempts,
+            $ownerbynode,
+            $responses,
+            $history,
+            $values,
+            $completed,
+            $reviews,
+            $contentversion,
+            self::attempt_results($lessonid, $attempts),
+        );
+        return [
+            'accepted' => $accepted,
+            'work' => $display['work'],
+            'completed' => $completed,
+            'responseattempts' => $proofs,
+            'historicalowners' => $display['historicalowners'],
+        ];
+    }
+
+    /**
+     * Читает только факты завершения, необходимые Moodle completion.
+     *
+     * @param cm_info $cm Допущенный элемент курса.
+     * @param int $lessonid ID зафиксированного урока.
+     * @param int $userid Субъект расчёта.
+     * @param list<int> $owners Допущенные обязательные владельцы.
+     * @param array<int,array> $speaking Подтверждённые speaking-контексты.
+     * @return array<int,bool> Подтверждённые статусы завершения.
+     */
+    public static function completion(cm_info $cm, int $lessonid, int $userid, array $owners, array $speaking): array {
+        $ordinary = array_diff($owners, array_keys($speaking));
+        $attempts = self::latest_attempts($cm, $lessonid, $userid, $ordinary, identityonly: false);
+        return self::completed($owners, $attempts, $speaking);
     }
 
     /**
@@ -144,7 +194,7 @@ final class work {
         $attempts = [];
         $owners = array_unique(array_filter($owners, static fn($id): bool => is_int($id) && $id > 0));
         $fields = $identityonly ? 'a.id, a.nodeid' : 'a.id, a.nodeid, a.timesubmitted,
-            a.iscomplete, a.ispeerreviewed, a.isteacherreviewed';
+            a.iscomplete, a.ispeerreviewed, a.isteacherreviewed, a.steps';
         foreach (array_chunk($owners, self::BATCH_SIZE) as $batch) {
             [$in, $params] = $DB->get_in_or_equal($batch, SQL_PARAMS_NAMED, 'owner');
             $sql = "SELECT $fields
@@ -198,7 +248,8 @@ final class work {
 
         $responses = [];
         $fields = $identityonly ? 'r.id, r.attemptid, r.nodeid' : 'r.id, r.attemptid, r.nodeid, r.inputkind,
-            r.correctunits, r.totalunits';
+            r.correctunits, r.totalunits, r.feedback, a.contentversion, r.timechecked';
+        $attemptjoin = $identityonly ? '' : 'JOIN {smoothlingua_attempt} a ON a.id = r.attemptid';
         foreach (array_chunk($pairs, self::BATCH_SIZE, true) as $batch) {
             $nodesbyattempt = [];
             foreach ($batch as $nodeid => $attemptid) {
@@ -216,6 +267,7 @@ final class work {
             $sql = "SELECT $fields
                       FROM {smoothlingua_response} r
                       JOIN {smoothlingua_node} n ON n.id = r.nodeid
+                      $attemptjoin
                      WHERE n.lessonid = :lessonid AND ($pairsql)";
             foreach ($DB->get_records_sql($sql, $params) as $response) {
                 $responses[(int) $response->nodeid] = $response;
@@ -276,13 +328,13 @@ final class work {
     }
 
     /**
-     * Ищет исторический ввод перенесённого дочернего виджета без текущей сдачи.
+     * Ищет исторический ввод у прежнего владельца допущенного виджета.
      *
      * @param cm_info $cm Проверенный элемент курса.
      * @param int $lessonid ID зафиксированного урока.
      * @param int $userid ID действующего пользователя.
-     * @param array<int,stdClass> $attempts Выбранные целые попытки.
      * @param array<int,int> $ownerbynode Допущенные виджеты и их владельцы.
+     * @param array<int,stdClass> $responses Точные строки ответа в принятой работе.
      * @param array<int,array> $speaking Подтверждённые speaking-контексты.
      * @return array<int,stdClass> Последний собственный ответ по каждому перенесённому виджету.
      */
@@ -290,31 +342,22 @@ final class work {
         cm_info $cm,
         int $lessonid,
         int $userid,
-        array $attempts,
         array $ownerbynode,
+        array $responses,
         array $speaking,
     ): array {
         $history = [];
-        $formerowners = array_keys(array_diff_key($attempts, $speaking));
-        if ($formerowners === []) {
-            return $history;
-        }
         $moved = [];
         foreach ($ownerbynode as $nodeid => $ownerid) {
-            if ($nodeid !== $ownerid && !isset($attempts[$ownerid]) && !isset($speaking[$ownerid])) {
+            if (!isset($responses[$nodeid]) && !isset($speaking[$ownerid])) {
                 $moved[] = $nodeid;
             }
         }
-        $batches = array_chunk($moved, self::BATCH_SIZE);
-        foreach (array_chunk($formerowners, self::BATCH_SIZE) as $owners) {
-            foreach ($batches as $nodes) {
-                foreach (self::historical_responses($cm, $lessonid, $userid, $owners, $nodes) as $row) {
-                    $nodeid = (int) $row->nodeid;
-                    $previous = $history[$nodeid] ?? null;
-                    if ($previous === null || [(int) $row->timesubmitted, (int) $row->attemptid] >
-                            [(int) $previous->timesubmitted, (int) $previous->attemptid]) {
-                        $history[$nodeid] = $row;
-                    }
+        foreach (array_chunk($moved, self::BATCH_SIZE) as $nodes) {
+            foreach (self::historical_responses($cm, $lessonid, $userid, $nodes) as $row) {
+                $nodeid = (int) $row->nodeid;
+                if ((int) $row->ownerid !== $ownerbynode[$nodeid]) {
+                    $history[$nodeid] = $row;
                 }
             }
         }
@@ -322,23 +365,20 @@ final class work {
     }
 
     /**
-     * Читает последнюю историческую строку ответа среди допущенных прежних владельцев батча.
+     * Читает последний личный ответ по стабильной ноде в пределах урока.
      *
      * @param cm_info $cm Проверенный элемент курса.
      * @param int $lessonid ID зафиксированного урока.
      * @param int $userid ID действующего пользователя.
-     * @param list<int> $owners Допущенные прежние владельцы.
      * @param list<int> $nodes Виджеты без своей принятой работы.
      * @return array<int,stdClass> Исторические строки с исходным ID владельца и временем сдачи.
      */
-    private static function historical_responses(cm_info $cm, int $lessonid, int $userid, array $owners, array $nodes): array {
+    private static function historical_responses(cm_info $cm, int $lessonid, int $userid, array $nodes): array {
         global $DB;
 
         [$nodein, $nodeparams] = $DB->get_in_or_equal($nodes, SQL_PARAMS_NAMED, 'node');
-        [$ownerin, $ownerparams] = $DB->get_in_or_equal($owners, SQL_PARAMS_NAMED, 'former');
-        [$laterin, $laterparams] = $DB->get_in_or_equal($owners, SQL_PARAMS_NAMED, 'later');
-        $sql = "SELECT r.id, r.nodeid, r.attemptid, r.inputkind, r.correctunits, r.totalunits,
-                       former.sourceid AS ownerlabel, a.timesubmitted
+        $sql = "SELECT r.id, r.nodeid, r.inputkind, r.correctunits, r.totalunits, r.feedback, r.timechecked,
+                       a.contentversion, a.nodeid AS ownerid, former.sourceid AS ownerlabel, a.timesubmitted
                   FROM {smoothlingua_response} r
                   JOIN {smoothlingua_attempt} a ON a.id = r.attemptid
                   JOIN {smoothlingua_node} n ON n.id = r.nodeid
@@ -347,15 +387,191 @@ final class work {
                   JOIN {smoothlingua} s ON s.lessonid = l.id AND s.course = l.courseid
                  WHERE s.id = :instanceid AND l.id = :lessonid AND l.courseid = :courseid
                    AND a.userid = :userid AND a.timesubmitted IS NOT NULL
-                   AND r.nodeid $nodein AND a.nodeid $ownerin
+                   AND r.nodeid $nodein
                    AND NOT EXISTS (SELECT 1
                                      FROM {smoothlingua_response} rr
                                      JOIN {smoothlingua_attempt} later ON later.id = rr.attemptid
-                                    WHERE rr.nodeid = r.nodeid AND later.userid = a.userid AND later.nodeid $laterin
+                                     JOIN {smoothlingua_node} ln ON ln.id = later.nodeid AND ln.lessonid = n.lessonid
+                                    WHERE rr.nodeid = r.nodeid AND later.userid = a.userid
                                       AND (later.timesubmitted > a.timesubmitted OR (
                                           later.timesubmitted = a.timesubmitted AND later.id > a.id)))";
         $params = ['instanceid' => $cm->instance, 'lessonid' => $lessonid, 'courseid' => $cm->course, 'userid' => $userid];
-        return $DB->get_records_sql($sql, $params + $nodeparams + $ownerparams + $laterparams);
+        return $DB->get_records_sql($sql, $params + $nodeparams);
+    }
+
+    /**
+     * Суммирует сохранённые счётчики попытки, если известны результаты всех её ответов.
+     *
+     * @param int $lessonid Стабильный ID урока.
+     * @param array<int,stdClass> $attempts Попытки выбранных владельцев.
+     * @return array<int,array{correctunits:int,totalunits:int}> Точные суммы по владельцу.
+     */
+    private static function attempt_results(int $lessonid, array $attempts): array {
+        global $DB;
+
+        $results = [];
+        $owners = [];
+        foreach ($attempts as $ownerid => $attempt) {
+            $owners[(int) $attempt->id] = $ownerid;
+        }
+        foreach (array_chunk(array_keys($owners), self::BATCH_SIZE) as $batch) {
+            [$in, $params] = $DB->get_in_or_equal($batch, SQL_PARAMS_NAMED, 'attempt');
+            $sql = "SELECT r.attemptid, SUM(r.correctunits) AS correctunits, SUM(r.totalunits) AS totalunits
+                      FROM {smoothlingua_response} r
+                      JOIN {smoothlingua_node} n ON n.id = r.nodeid AND n.lessonid = :lessonid
+                     WHERE r.attemptid $in
+                  GROUP BY r.attemptid
+                    HAVING COUNT(*) = COUNT(CASE WHEN r.correctunits >= 0 AND r.totalunits >= r.correctunits THEN 1 END)";
+            foreach ($DB->get_records_sql($sql, $params + ['lessonid' => $lessonid]) as $row) {
+                $results[$owners[(int) $row->attemptid]] = [
+                    'correctunits' => (int) $row->correctunits,
+                    'totalunits' => (int) $row->totalunits,
+                ];
+            }
+        }
+        return $results;
+    }
+
+    /**
+     * Декодирует сохранённый маршрут владельца и доказанные маршруты шагов.
+     *
+     * @param string|null $value Хранимый JSON или NULL прежней попытки.
+     * @return array{route:list<array{blockid:string,branchid:string}>,steps:list<array{stepid:string,route:list<array>}>}|null Доказательства.
+     * @throws UnexpectedValueException При повреждённой структуре.
+     */
+    public static function decode_steps(?string $value): ?array {
+        if ($value === null) {
+            return null;
+        }
+        $data = self::decode_object($value);
+        if (count($data) !== 2 || !is_array($data['steps'] ?? null) || !array_is_list($data['steps'])) {
+            throw new UnexpectedValueException('Invalid step proofs');
+        }
+        $route = self::decode_route($data['route'] ?? null);
+        $steps = [];
+        foreach ($data['steps'] as $entry) {
+            if (!$entry instanceof stdClass || count((array) $entry) !== 2
+                    || !self::source_id($entry->stepid ?? null) || isset($steps[':' . $entry->stepid])) {
+                throw new UnexpectedValueException('Invalid step proof');
+            }
+            $steps[':' . $entry->stepid] = ['stepid' => $entry->stepid, 'route' => self::decode_route($entry->route ?? null)];
+        }
+        return ['route' => $route, 'steps' => array_values($steps)];
+    }
+
+    /**
+     * Проверяет точные авторские пары и отсутствие повторных блоков.
+     *
+     * @param mixed $value Список из JSON.
+     * @return list<array{blockid:string,branchid:string}> Подтверждённые пары.
+     */
+    private static function decode_route(mixed $value): array {
+        if (!is_array($value) || !array_is_list($value)) {
+            throw new UnexpectedValueException('Invalid route');
+        }
+        $route = [];
+        foreach ($value as $pair) {
+            if (!$pair instanceof stdClass || count((array) $pair) !== 2 || !self::source_id($pair->blockid ?? null)
+                    || !self::source_id($pair->branchid ?? null) || isset($route[':' . $pair->blockid])) {
+                throw new UnexpectedValueException('Invalid route choice');
+            }
+            $route[':' . $pair->blockid] = ['blockid' => $pair->blockid, 'branchid' => $pair->branchid];
+        }
+        return array_values($route);
+    }
+
+    /**
+     * Декодирует структурную часть обратной связи одной сохранённой ноды.
+     *
+     * @param string|null $value Хранимый JSON или NULL прежней попытки.
+     * @return array{marks:list<array>,incomplete?:bool}|null Отметки без текстов эталонов.
+     * @throws UnexpectedValueException При повреждённой структуре.
+     */
+    public static function decode_feedback(?string $value): ?array {
+        if ($value === null) {
+            return null;
+        }
+        $data = self::decode_object($value);
+        $incomplete = array_key_exists('incomplete', $data);
+        if (count($data) !== ($incomplete ? 2 : 1) || ($incomplete && !is_bool($data['incomplete']))
+                || !is_array($data['marks'] ?? null) || !array_is_list($data['marks'])) {
+            throw new UnexpectedValueException('Invalid response feedback');
+        }
+        $marks = [];
+        foreach ($data['marks'] as $entry) {
+            $mark = $entry instanceof stdClass ? (array) $entry : [];
+            if (!self::valid_mark($mark)) {
+                throw new UnexpectedValueException('Invalid feedback mark');
+            }
+            $key = $mark['scope'] . ':' . $mark['inputindex'] . ':' . $mark['choiceindex'];
+            if (isset($marks[$key])) {
+                throw new UnexpectedValueException('Duplicate feedback mark');
+            }
+            $marks[$key] = $mark;
+        }
+        return ['marks' => array_values($marks)] + ($incomplete ? ['incomplete' => $data['incomplete']] : []);
+    }
+
+    /**
+     * Подтверждает наличие корректного адреса структурной отметки.
+     *
+     * @param array $mark Отметка из JSON.
+     * @return bool Допустимая область, координаты и результат.
+     */
+    private static function valid_mark(array $mark): bool {
+        if (count($mark) !== 4 || !array_key_exists('inputindex', $mark) || !array_key_exists('choiceindex', $mark)
+                || !in_array($mark['mark'] ?? null, ['correct', 'incorrect', 'missing'], true)) {
+            return false;
+        }
+        $input = $mark['inputindex'];
+        $choice = $mark['choiceindex'];
+        $missing = $mark['mark'] === 'missing';
+        return match ($mark['scope'] ?? null) {
+            'field', 'group' => self::positive_index($input) && $choice === null,
+            'choice' => self::positive_index($input) && self::positive_index($choice) && !$missing,
+            'placement' => $missing
+                ? (self::positive_index($input) && $choice === null) || ($input === null && self::positive_index($choice))
+                : self::positive_index($input) && self::positive_index($choice),
+            default => false,
+        };
+    }
+
+    /**
+     * Подтверждает исходный положительный номер, представимый браузером.
+     *
+     * @param mixed $value Номер из JSON.
+     * @return bool Допустимый номер.
+     */
+    private static function positive_index(mixed $value): bool {
+        return is_int($value) && $value > 0 && $value <= 9007199254740991;
+    }
+
+    /**
+     * Подтверждает точную непустую строку исходного ID.
+     *
+     * @param mixed $value Строка из JSON.
+     * @return bool Допустимый идентификатор.
+     */
+    private static function source_id(mixed $value): bool {
+        return is_string($value) && $value !== '';
+    }
+
+    /**
+     * Различает JSON-объекты и массивы до проверки их полей.
+     *
+     * @param string $value Строка хранилища Moodle DML.
+     * @return array Поля JSON-объекта.
+     */
+    private static function decode_object(string $value): array {
+        try {
+            $object = json_decode($value, false, 16, JSON_THROW_ON_ERROR);
+        } catch (JsonException $exception) {
+            throw new UnexpectedValueException('Invalid work metadata JSON', 0, $exception);
+        }
+        if (!$object instanceof stdClass) {
+            throw new UnexpectedValueException('Invalid work metadata object');
+        }
+        return (array) $object;
     }
 
     /**
@@ -388,7 +604,9 @@ final class work {
      * @param array<int,list<array>> $values Сохранённые значения по ID ответа.
      * @param array<int,bool> $completed Состояния завершения по ID владельца.
      * @param array<int,array> $reviews Применимые проверки по ID владельца.
-     * @return array<int,array> Работы для отображения по ID ноды.
+     * @param int|null $contentversion Версия отображаемой публикации.
+     * @param array<int,array> $results Итоги всей попытки по владельцам.
+     * @return array{work:array<int,array>,historicalowners:array<int,int>} Работы и владельцы описанных источников истории.
      */
     private static function display_works(
         array $attempts,
@@ -398,10 +616,13 @@ final class work {
         array $values,
         array $completed,
         array $reviews,
+        ?int $contentversion,
+        array $results,
     ): array {
         $works = [];
         foreach ($attempts as $ownerid => $attempt) {
-            $works[$ownerid] = self::display_work($responses[$ownerid] ?? null, $values);
+            $works[$ownerid] = self::display_work($responses[$ownerid] ?? null, $values, $contentversion);
+            $works[$ownerid]['result'] = $results[$ownerid] ?? $works[$ownerid]['result'];
             $peer = $reviews[$ownerid]['peer'] ?? null;
             $teacher = $reviews[$ownerid]['teacher'] ?? null;
             $works[$ownerid]['status'] = [
@@ -414,16 +635,25 @@ final class work {
         }
         foreach ($ownerbynode as $nodeid => $ownerid) {
             if ($nodeid !== $ownerid && isset($attempts[$ownerid])) {
-                $works[$nodeid] = self::display_work($responses[$nodeid] ?? null, $values);
+                $works[$nodeid] = self::display_work($responses[$nodeid] ?? null, $values, $contentversion);
             }
         }
+        $historicalowners = [];
         foreach ($history as $nodeid => $response) {
-            $works[$nodeid] = self::display_work($response, $values, [
-                'ownerlabel' => self::decode($response->ownerlabel),
-                'timesubmitted' => (int) $response->timesubmitted,
-            ]);
+            $formerownerid = (int) $response->ownerid;
+            $details = null;
+            if (isset($attempts[$formerownerid])) {
+                $historicalowners[$nodeid] = $formerownerid;
+                $details = [
+                    'ownerlabel' => self::decode($response->ownerlabel),
+                    'timesubmitted' => (int) $response->timesubmitted,
+                ];
+            }
+            $status = $works[$nodeid]['status'] ?? null;
+            $works[$nodeid] = self::display_work($response, $values, $contentversion, true, $details);
+            $works[$nodeid]['status'] = $status;
         }
-        return $works;
+        return ['work' => $works, 'historicalowners' => $historicalowners];
     }
 
     /**
@@ -431,17 +661,35 @@ final class work {
      *
      * @param stdClass|null $response Строка ответа, если она существует.
      * @param array<int,list<array>> $values Сохранённые значения по ID ответа.
+     * @param int|null $contentversion Версия отображаемой публикации.
+     * @param bool $historical Это история из другой итоговой работы.
      * @param array{ownerlabel:string,timesubmitted:int}|null $historicalwork Подтверждённое происхождение истории.
      * @return array Работа виджета или исходная проекция целого владельца.
      */
-    private static function display_work(?stdClass $response, array $values, ?array $historicalwork = null): array {
+    private static function display_work(
+        ?stdClass $response,
+        array $values,
+        ?int $contentversion,
+        bool $historical = false,
+        ?array $historicalwork = null,
+    ): array {
+        $versionmatches = $contentversion !== null && isset($response->contentversion)
+            && (int) $response->contentversion === $contentversion;
+        $feedback = self::decode_feedback($response->feedback ?? null);
+        $kind = $response->inputkind ?? null;
+        $historical = $historical || ($contentversion !== null && isset($response->contentversion) && !$versionmatches);
         return [
             'status' => null,
             'result' => self::result($response),
-            'inputkind' => $response->inputkind ?? null,
+            'inputkind' => $kind,
             'values' => $values[$response->id ?? 0] ?? [],
-            'historical' => $historicalwork !== null,
+            'historical' => $historical,
             'historicalwork' => $historicalwork,
+            'marks' => $versionmatches || $historical ? ($feedback['marks'] ?? []) : [],
+            'incomplete' => $versionmatches || $historical ? ($feedback['incomplete'] ?? null) : null,
+            'multifillmode' => $kind === 'multifill' && isset($response->contentversion)
+                ? (isset($response->timechecked) ? 'inline' : 'textarea')
+                : null,
         ];
     }
 

@@ -18,12 +18,15 @@ declare(strict_types=1);
 
 namespace mod_smoothlingua\local\player;
 
+use mod_smoothlingua\fixture_data;
 use cm_info;
 use mod_smoothlingua\integration\review_provider;
 use mod_smoothlingua\local\content\identity;
 use mod_smoothlingua\local\content\text_storage;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
+
+require_once(__DIR__ . '/../../fixture_data.php');
 
 /**
  * Проверки чтения целой сдачи и адресного подтверждения для авторского ключа.
@@ -254,8 +257,8 @@ final class work_test extends \advanced_testcase {
         }
     }
 
-    /** У разрешённого прежнего владельца история видна отдельно и не даёт нового подтверждения. */
-    public function test_moved_widget_history_requires_admitted_former_owner(): void {
+    /** Перемещённое поле сохраняет личную историю, а сведения о прежнем владельце зависят от доступа. */
+    public function test_moved_widget_keeps_own_history_and_guards_former_owner(): void {
         $former = $this->node('former');
         $current = $this->node('current');
         $child = $this->node('stable-widget');
@@ -279,14 +282,29 @@ final class work_test extends \advanced_testcase {
         self::assertSame([], $proof['responseattempts']);
 
         $hidden = $read([$current]);
-        self::assertNull($hidden['work'][$child] ?? null);
+        $privatehistory = $hidden['work'][$child];
+        $this->assert_fields([
+            'historical' => true, 'historicalwork' => null, 'inputkind' => 'multifill',
+            'result' => ['correctunits' => 1, 'totalunits' => 2],
+        ], $privatehistory);
+        self::assertSame('previous owner', $privatehistory['values'][0]['textvalue']);
         self::assertSame([], $hidden['responseattempts']);
+        self::assertSame([], $hidden['accepted']);
         $new = $this->attempt($current, 30);
-        $empty = $read($owners);
-        $this->assert_fields(['historical' => false, 'values' => [], 'inputkind' => null], $empty['work'][$child]);
-        self::assertSame([], $empty['responseattempts']);
+        $withoutresponse = $read($owners);
+        $retained = $withoutresponse['work'][$child];
+        $this->assert_fields([
+            'historical' => true, 'historicalwork' => $history['historicalwork'], 'inputkind' => 'multifill',
+            'result' => ['correctunits' => 1, 'totalunits' => 2],
+        ], $retained);
+        self::assertSame('previous owner', $retained['values'][0]['textvalue']);
+        self::assertSame([], $withoutresponse['responseattempts']);
         $this->response($new, $child, 'question');
-        self::assertSame([$child => $new], $read($owners)['responseattempts']);
+        $currentwork = $read($owners);
+        $this->assert_fields([
+            'historical' => false, 'historicalwork' => null, 'inputkind' => 'question', 'values' => [],
+        ], $currentwork['work'][$child]);
+        self::assertSame([$child => $new], $currentwork['responseattempts']);
         [$proof] = $this->trace_proof($owners, [$child => $current]);
         self::assertSame([$child => $new], $proof['responseattempts']);
     }
@@ -302,13 +320,12 @@ final class work_test extends \advanced_testcase {
         $missing = $this->node('missing-response');
         $id = $this->attempt($owner, 12, 1, ['iscomplete' => 1]);
         $response = $this->response($id, $ordering, 'ordering', 0, 3);
-        $last = $this->value($response, 8, 7, ['choiceindex' => 2, 'placeindex' => 1, 'choicelabel' => '', 'iscorrect' => true]);
-        $first = $this->value($response, 0, 4, [
-            'choiceindex' => 2, 'placeindex' => 2, 'itemlabel' => "A\0B", 'iscorrect' => false,
-        ]);
-        $middle = $this->value($response, 3, 5, ['choiceindex' => 4, 'placeindex' => 1, 'itemlabel' => '0']);
+        $source = fixture_data::cases('phpunit/player/sparse-work.json', ['last', 'first', 'middle', 'text']);
+        $last = $this->value($response, ...$source['last']);
+        $first = $this->value($response, ...$source['first']);
+        $middle = $this->value($response, ...$source['middle']);
         $oldmode = $this->response($id, $plain, 'multifill', 0, 0);
-        $text = $this->value($oldmode, 0, 1, ['textvalue' => 'hello']);
+        $text = $this->value($oldmode, ...$source['text']);
         $this->response($id, $invalid, 'question', 2, 1);
         $this->response($id, $unknown, 'question', null, 2);
 

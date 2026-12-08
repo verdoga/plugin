@@ -18,6 +18,7 @@ declare(strict_types=1);
 
 namespace mod_smoothlingua\local\player;
 
+use mod_smoothlingua\fixture_data;
 use core\context\module;
 use core\exception\moodle_exception;
 use mod_smoothlingua\integration\assignment_provider;
@@ -31,6 +32,8 @@ use mod_smoothlingua\local\import\publisher;
 use mod_smoothlingua\local\import\schema_validator;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
+
+require_once(__DIR__ . '/../../fixture_data.php');
 
 /**
  * Проверяет точность маршрута, согласованность принятого листа и свежий допуск фрагмента.
@@ -81,7 +84,9 @@ final class page_view_test extends \advanced_testcase {
         yield 'нет параметров' => [[], null, null, []];
         yield 'пустой исходный ID' => [['pageid' => ''], '', null, []];
         yield 'точный локатор' => [['page' => $hash], null, $hash, []];
-        foreach (['0', 'Case/ё', $hash, self::PAGEID, "e\u{301}", 'é', '%2F', '+', ' '] as $id) {
+        $sourceids = fixture_data::json('phpunit/player/source-ids.json');
+        array_splice($sourceids, 2, 0, [$hash, self::PAGEID]);
+        foreach ($sourceids as $id) {
             yield 'исходные байты ' . bin2hex($id) => [['pageid' => $id], $id, null, []];
         }
         parse_str('pageid=a+b%2Bc%252Fd', $query);
@@ -122,12 +127,12 @@ final class page_view_test extends \advanced_testcase {
         foreach (['', str_repeat('0', 63), $hash . 'b', strtoupper($hash), substr($hash, 1) . 'g', $hash . "\n"] as $i => $bad) {
             yield "локатор $i" => [['page' => $bad]];
         }
-        yield 'испорченный UTF-8' => [['pageid' => "secret\xc3("]];
+        yield 'испорченный UTF-8' => [['pageid' => fixture_data::bytes('phpunit/player/invalid-pageid.utf8')]];
         $max = (string) PHP_INT_MAX;
         $overflow = substr($max, 0, -1) . ((int) substr($max, -1) + 1);
-        foreach (['', '1', '1.', '.1', '0.1', '1.0', '01.2', '2.01', '1:2', '1/2', '1-2', '1.2.3', '1..2',
-                '+1.2', '1.-2', '１.2', '1.٢', '1.2 ', "1.2\n", '1.2,', ',1.2', '1.2,,3.4', '1.2;3.4',
-                '1.2,1.3', '1.2,1.2', "$overflow.1", "1.$overflow", str_repeat('9', 90) . '.1'] as $i => $bad) {
+        $invalid = fixture_data::json('phpunit/player/invalid-variants.json');
+        array_push($invalid, "$overflow.1", "1.$overflow", str_repeat('9', 90) . '.1');
+        foreach ($invalid as $i => $bad) {
             yield "выбор $i" => [['variant' => $bad]];
         }
     }
@@ -152,34 +157,6 @@ final class page_view_test extends \advanced_testcase {
         $this->course = $generator->create_course(['format' => 'topics']);
         $this->student = $generator->create_user();
         $generator->enrol_user($this->student->id, $this->course->id, 'student');
-    }
-
-    /** @return array Исходная нода с непосредственным текстом в формате Lesson 1.0. */
-    private function node(string $id, string $type, string $text, string $role = 'body', array $children = []): array {
-        $data = ['type' => 'text', 'role' => $role, 'value' => $text, 'answers' => [], 'hint' => ''];
-        return [
-            'id' => $id, 'type' => $type, 'flags' => (object) [], 'data' => $text === '' ? [] : [$data], 'nodes' => $children,
-        ];
-    }
-
-    /** @return list<array> Различимые страницы, ветви, подписи и открытое общее содержимое. */
-    private function pages(int $version): array {
-        $scopechildren = [];
-        foreach (['alpha', 'beta'] as $name) {
-            $body = $this->node("body-$name", 'text', "Body $name v$version");
-            $scopechildren[] = $this->node($name, 'variant', "Label $name", 'title', [$body]);
-        }
-        $scopechildren[] = $this->node('scope-common', 'text', "Common directions v$version");
-        $pages = [
-            ['id' => self::PAGEID, 'title' => "Current v$version", 'nodes' => [
-                $this->node('shared', 'text', "Shared v$version"),
-                $this->node('scope', 'variants', '', children: $scopechildren),
-                $this->node('common-question', 'question', 'Shared question'),
-            ]],
-            ['id' => '', 'title' => "Navigation v$version", 'nodes' => [$this->node('practice', 'question', 'Question')]],
-        ];
-        $pages[] = ['id' => hash('sha256', self::PAGEID), 'title' => 'Literal locator', 'nodes' => []];
-        return $pages;
     }
 
     /** @return array Сверенный план одного источника и материальная привязка раздела Moodle. */
@@ -222,7 +199,7 @@ final class page_view_test extends \advanced_testcase {
         $document = [
             'formatVersion' => '1.0', 'document' => [
                 'id' => 'Lesson', 'version' => $version, 'title' => $plan['title'], 'subtitle' => null,
-                'lineCount' => 1, 'createdAt' => self::CREATED, 'pages' => $this->pages($version),
+                'lineCount' => 1, 'createdAt' => self::CREATED, 'pages' => fixture_data::json("phpunit/player/pages-v$version.json", false),
             ],
         ];
         $root = make_request_directory() . '/1';

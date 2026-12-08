@@ -43,7 +43,7 @@ final class reader {
 
     /** @var string Условия чтения зафиксированной публикации, в том числе после переключения указателя. */
     private const string DISPLAY_DATA_BINDING = "WHERE c.id = :contentid AND l.id = :lessonid AND l.courseid = :courseid
-        AND c.status = :status AND c.version > 0";
+        AND c.status = :status AND c.renderformat = :renderformat AND c.version > 0";
 
     /**
      * Возвращает метаданные опубликованного урока с оглавлением в порядке страниц.
@@ -117,6 +117,50 @@ final class reader {
     }
 
     /**
+     * Читает эталоны допущенных виджетов без повторного разрешения текущей публикации.
+     *
+     * @internal Для сценария проверки после допуска области плеером.
+     * @param array $publication Зафиксированная публикация из read_display_publication().
+     * @param list<int> $placementids Допущенные ID проверяемых размещений.
+     * @return array<int,list<array{id:int,parentid:?int,sortindex:int,datatype:string,datarole:?string,
+     *     textvalue:?string,answers:list<string>,inputindex?:int}>> Данные по ID размещений.
+     *     Пустой список для известного размещения без данных или с повреждённой связью.
+     */
+    public static function read_check_keys(array $publication, array $placementids): array {
+        if ($placementids === [] || $publication['format'] !== revision_format::MULTIFILL) {
+            return [];
+        }
+
+        $requested = array_fill_keys($placementids, true);
+        $placements = [];
+        foreach ($publication['placements'] as $placement) {
+            $id = $placement['placementid'];
+            if (isset($requested[$id]) && $placement['checkable'] === true) {
+                $placements[$id] = $placement;
+            }
+        }
+
+        [$rows, $answers] = self::read_key_rows($publication, $placements);
+        $result = [];
+        foreach ($placements as $id => $placement) {
+            try {
+                $keys = self::key_values($placement, $rows[$id] ?? [], $answers[$id] ?? []);
+                if ($placement['nodetype'] === 'multifill' && $keys !== []) {
+                    self::validate_key_gaps($keys);
+                }
+                $result[$id] = $keys;
+            } catch (moodle_exception | UnexpectedValueException $exception) {
+                if ($exception instanceof moodle_exception
+                        && ($exception->module !== 'mod_smoothlingua' || $exception->errorcode !== 'invalidcontentlink')) {
+                    throw $exception;
+                }
+                $result[$id] = [];
+            }
+        }
+        return $result;
+    }
+
+    /**
      * Разрешает исходный идентификатор ноды, размещённой сейчас или имеющей историю в этом уроке.
      *
      * @param int $cmid ID элемента курса.
@@ -164,23 +208,27 @@ final class reader {
      *
      * @internal Для снимка плеера после проверки доступа к элементу курса.
      * @param cm_info $cm Авторизованный элемент курса.
+     * @param bool $foraction Разрешить топологию неподдерживаемой публикации для допуска сохранённого повтора.
      * @return array{cmid:int,courseid:int,instanceid:int,contextid:int,lessonid:int,contentid:int,sourceid:string,
-     *     title:string,subtitle:?string,instancename:string,format:revision_format,
+     *     sourcekey:string,contentversion:int,title:string,subtitle:?string,instancename:string,renderformat:string,
+     *     format:?revision_format,
      *     pages:list<array{pageid:int,sourceid:string,locator:string,title:?string,sortindex:int}>,
      *     placements:list<array{placementid:int,parentplacementid:?int,pageid:int,nodeid:int,sourceid:string,
      *     locator:string,nodetype:string,sortindex:int,speaking:?bool,stepped:?bool,checkable:?bool,speakingmode:?string,
      *     altcandidate:?int}>}|null Зафиксированный набор в авторском порядке.
      */
-    public static function read_display_publication(cm_info $cm): ?array {
+    public static function read_display_publication(cm_info $cm, bool $foraction = false): ?array {
         $snapshot = self::published_snapshot($cm);
         if ($snapshot === false || (int) $snapshot->version <= 0) {
             return null;
         }
 
-        $format = revision_format::tryFrom($snapshot->renderformat);
+        $format = $foraction
+            ? revision_format::tryFrom($snapshot->renderformat)
+            : revision_format::require_supported($snapshot->renderformat);
         $sourceid = self::decode($snapshot->sourceid);
         $title = self::decode($snapshot->title);
-        if ($format === null || $sourceid === null || $sourceid === '' || !mb_check_encoding($sourceid, 'UTF-8')
+        if ($sourceid === null || $sourceid === '' || !mb_check_encoding($sourceid, 'UTF-8')
                 || identity::lesson_key($sourceid) !== $snapshot->sourcekey || $title === null) {
             throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');
         }
@@ -189,7 +237,7 @@ final class reader {
         $lessonid = (int) $snapshot->lessonid;
         try {
             $pages = self::read_display_pages($contentid);
-            $placements = self::read_display_placements($contentid, $lessonid, $pages);
+            $placements = self::read_display_placements($contentid, $lessonid, $pages, $format !== null);
         } catch (moodle_exception $exception) {
             if ($exception->module === 'mod_smoothlingua' && !self::is_display_publication_current($cm, $contentid)) {
                 throw new moodle_exception('lessonchanged', 'mod_smoothlingua');
@@ -204,9 +252,12 @@ final class reader {
             'lessonid' => $lessonid,
             'contentid' => $contentid,
             'sourceid' => $sourceid,
+            'sourcekey' => $snapshot->sourcekey,
+            'contentversion' => (int) $snapshot->version,
             'title' => $title,
             'subtitle' => self::decode($snapshot->subtitle),
             'instancename' => $snapshot->instancename,
+            'renderformat' => $snapshot->renderformat,
             'format' => $format,
             'pages' => array_values($pages),
             'placements' => $placements,
@@ -225,7 +276,7 @@ final class reader {
      *     Учебные данные и координаты полей по ID размещений.
      */
     public static function read_display_data(array $publication, array $placementids, int $contextid): array {
-        if ($placementids === [] || $contextid !== $publication['contextid']) {
+        if ($placementids === [] || $contextid !== $publication['contextid'] || $publication['format'] !== revision_format::MULTIFILL) {
             return [];
         }
 
@@ -241,7 +292,7 @@ final class reader {
         $rows = self::read_display_rows($publication, $placements);
         $result = [];
         foreach ($placements as $id => $placement) {
-            $result[$id] = self::project_display_rows($rows[$id] ?? [], $placement, $publication['format'], $contextid);
+            $result[$id] = self::project_display_rows($rows[$id] ?? [], $placement, $contextid);
         }
         return $result;
     }
@@ -258,6 +309,9 @@ final class reader {
     public static function read_display_node_titles(array $publication, array $placementids): array {
         global $DB;
 
+        if ($publication['format'] !== revision_format::MULTIFILL) {
+            return [];
+        }
         $requested = array_fill_keys(array_filter($placementids, static fn(mixed $id): bool => is_int($id) && $id > 0), true);
         if ($requested === []) {
             return [];
@@ -319,7 +373,7 @@ final class reader {
     public static function read_display_asset(array $publication, int $assetid): ?array {
         global $DB;
 
-        if ($assetid <= 0) {
+        if ($assetid <= 0 || $publication['format'] !== revision_format::MULTIFILL) {
             return null;
         }
 
@@ -378,9 +432,7 @@ final class reader {
             $failure = null;
             $result = null;
             try {
-                if (revision_format::tryFrom($snapshot->renderformat) === null) {
-                    throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');
-                }
+                revision_format::require_supported($snapshot->renderformat);
                 $result = $read($snapshot, (int) $context->id);
             } catch (moodle_exception $exception) {
                 if ($exception->module !== 'mod_smoothlingua') {
@@ -412,7 +464,7 @@ final class reader {
     private static function published_snapshot(cm_info $cm): stdClass|false {
         global $DB;
 
-        $sql = "SELECT l.id AS lessonid, l.sourceid, l.sourcekey, s.name AS instancename, c.id AS contentid, c.version,
+        $sql = "SELECT l.id AS lessonid, l.courseid, l.sourceid, l.sourcekey, s.name AS instancename, c.id AS contentid, c.version,
                        c.formatversion, c.renderformat, c.title, c.subtitle, c.linecount, c.sourcecreatedat
                   FROM {course_modules} cm
                   JOIN {modules} m ON m.id = cm.module
@@ -478,9 +530,10 @@ final class reader {
      * @param int $contentid ID зафиксированной публикации.
      * @param int $lessonid ID её урока.
      * @param array<int,array> $pages Уже проверенные страницы по ID.
+     * @param bool $withimages Разрешено читать метаданные изображений для проекции alt.
      * @return list<array> Размещения в порядке страниц и авторских позиций.
      */
-    private static function read_display_placements(int $contentid, int $lessonid, array $pages): array {
+    private static function read_display_placements(int $contentid, int $lessonid, array $pages, bool $withimages): array {
         global $DB;
 
         $sql = "SELECT nc.id, nc.parentid, nc.pageid, nc.nodeid, nc.nodetype, nc.sortindex, p.id AS publicationpageid,
@@ -494,7 +547,8 @@ final class reader {
         $records = $DB->get_records_sql($sql, [
             'lessonid' => $lessonid, 'contentid' => $contentid,
         ]);
-        return self::display_topology($records, $pages, self::read_display_image_candidates($contentid));
+        $images = $withimages ? self::read_display_image_candidates($contentid) : [];
+        return self::display_topology($records, $pages, $images);
     }
 
     /**
@@ -675,7 +729,7 @@ final class reader {
      * Привязывает выборку данных к уроку и ревизии без повторной подстановки активного указателя.
      *
      * @param array $publication Зафиксированная публикация.
-     * @return array{contentid:int,lessonid:int,courseid:int,status:string} Параметры Moodle DML.
+     * @return array{contentid:int,lessonid:int,courseid:int,status:string,renderformat:string} Параметры Moodle DML.
      */
     private static function display_data_params(array $publication): array {
         return [
@@ -683,6 +737,7 @@ final class reader {
             'lessonid' => $publication['lessonid'],
             'courseid' => $publication['courseid'],
             'status' => 'published',
+            'renderformat' => revision_format::MULTIFILL->value,
         ];
     }
 
@@ -733,21 +788,16 @@ final class reader {
      *
      * @param list<stdClass> $rows Данные размещения в обратном порядке позиций.
      * @param array $placement Допущенное размещение.
-     * @param revision_format $format Хранимый формат публикации.
      * @param int $contextid ID модульного контекста.
      * @return array{data:list<array>,gaps:list<array{sortindex:int,inputindex:int,byteoffset:int}>,widgeterror:bool}
      *     Безопасные данные и координаты отображаемых полей.
      */
-    private static function project_display_rows(array $rows, array $placement, revision_format $format, int $contextid): array {
+    private static function project_display_rows(array $rows, array $placement, int $contextid): array {
         $multifill = $placement['nodetype'] === 'multifill';
         try {
-            foreach ($rows as $row) {
-                if (self::is_preparation_role($row->datarole) && (!$multifill || $row->parentid !== null)) {
-                    throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');
-                }
-            }
+            self::validate_preparation_roles($rows, $multifill);
             $data = self::data_tree($rows, static fn(stdClass $row): array => self::display_asset_value($row, $contextid));
-            $projected = $multifill ? multifill_markup::project_display($format, $placement['checkable'], $data)
+            $projected = $multifill ? multifill_markup::project_display(revision_format::MULTIFILL, $placement['checkable'], $data)
                 : ['data' => $data, 'gaps' => []];
             return $projected + ['widgeterror' => false];
         } catch (moodle_exception | UnexpectedValueException $exception) {
@@ -767,6 +817,20 @@ final class reader {
      */
     private static function is_preparation_role(?string $role): bool {
         return $role === 'gap' || $role === 'multifillpart';
+    }
+
+    /**
+     * Ограничивает служебные строки собственными прямыми данными multifill.
+     *
+     * @param list<stdClass> $rows Данные одного размещения.
+     * @param bool $multifill Размещение имеет тип multifill.
+     */
+    private static function validate_preparation_roles(array $rows, bool $multifill): void {
+        foreach ($rows as $row) {
+            if (self::is_preparation_role($row->datarole) && (!$multifill || $row->parentid !== null || $row->datatype !== 'text')) {
+                throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');
+            }
+        }
     }
 
     /**
@@ -910,7 +974,6 @@ final class reader {
         $params = ['contentid' => $snapshot->contentid, 'pageid' => $pageid];
         $placements = $DB->get_records_sql($sql, $params + ['lessonid' => $snapshot->lessonid]);
         $data = self::read_page_data($params);
-        $projectmultifill = $snapshot->renderformat === revision_format::MULTIFILL->value;
         $children = [];
         foreach ($placements as $row) {
             $id = (int) $row->id;
@@ -923,7 +986,6 @@ final class reader {
                 $data[$id] ?? [],
                 array_reverse($children[$id] ?? []),
                 $contextid,
-                $projectmultifill,
             );
             unset($children[$id], $data[$id]);
         }
@@ -941,22 +1003,21 @@ final class reader {
      * @param list<stdClass> $data Данные размещения в обратном порядке.
      * @param list<array> $nodes Дочерние ноды в исходном порядке.
      * @param int $contextid ID модульного контекста.
-     * @param bool $projectmultifill Действующая публикация подготовлена в формате multifill.
      * @return array{sourceid:string,nodeid:int,nodetype:string,sortindex:int,speaking:?bool,stepped:?bool,
      *     checkable:?bool,speakingmode:?string,data:list<array>,nodes:list<array>,
      *     gaps?:list<array{dataid:int,inputindex:int,byteoffset:int}>} Узел материала.
      */
-    private static function node_value(stdClass $row, array $data, array $nodes, int $contextid, bool $projectmultifill): array {
+    private static function node_value(stdClass $row, array $data, array $nodes, int $contextid): array {
         $sourceid = self::decode($row->sourceid);
         if ($sourceid === null) {
             throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');
         }
         $speaking = self::flag($row->speaking);
         $checkable = self::flag($row->checkable);
-        $projected = $projectmultifill && $row->nodetype === 'multifill'
-            ? self::multifill_data($data, $contextid, $checkable === true)
-            : null;
-        $readasset = static fn(stdClass $row): array => self::asset_value($row, $contextid);
+        $multifill = $row->nodetype === 'multifill';
+        self::validate_preparation_roles($data, $multifill);
+        $visible = self::data_tree($data, static fn(stdClass $row): array => self::asset_value($row, $contextid));
+        $projected = $multifill ? self::page_multifill_data($visible, $data, $checkable) : ['data' => $visible, 'gaps' => []];
         $node = [
             'sourceid' => $sourceid,
             'nodeid' => (int) $row->nodeid,
@@ -966,86 +1027,40 @@ final class reader {
             'stepped' => self::flag($row->stepped),
             'checkable' => $checkable,
             'speakingmode' => $speaking === true ? ($row->mode ?? 'individual') : null,
-            'data' => $projected['data'] ?? self::data_tree($data, $readasset),
+            'data' => $projected['data'],
             'nodes' => $nodes,
         ];
-        if ($projected !== null && $projected['gaps'] !== []) {
+        if ($projected['gaps'] !== []) {
             $node['gaps'] = $projected['gaps'];
         }
         return $node;
     }
 
     /**
-     * Отделяет координаты полей от учебных данных и сохраняет подсказки поздних частей.
+     * Сохраняет ID пропусков в публичном чтении страницы.
      *
+     * @param list<array> $data Данные в авторском порядке, включая служебные строки.
      * @param list<stdClass> $rows Данные размещения в обратном порядке позиций.
-     * @param int $contextid ID модульного контекста.
-     * @param bool $checkable Размещение проверяется по опубликованным пропускам.
+     * @param bool|null $checkable Опубликованный признак проверки по пропускам.
      * @return array{data:list<array>,gaps:list<array{dataid:int,inputindex:int,byteoffset:int}>} Учебные данные и координаты.
      */
-    private static function multifill_data(array $rows, int $contextid, bool $checkable): array {
+    private static function page_multifill_data(array $data, array $rows, ?bool $checkable): array {
+        try {
+            $projected = multifill_markup::project_display(revision_format::MULTIFILL, $checkable, $data);
+        } catch (UnexpectedValueException $exception) {
+            throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua', '', null, null, $exception);
+        }
+
+        $gaprows = array_values(array_filter(array_reverse($rows), static fn(stdClass $row): bool => $row->datarole === 'gap'));
         $gaps = [];
-        $visible = [];
-        foreach ($rows as $row) {
-            if (self::is_multifill_gap($row, $checkable)) {
-                $gaps[] = $row;
-                continue;
-            }
-            if ($row->datarole === 'multifillpart') {
-                if ($row->hint === '') {
-                    continue;
-                }
-                $row = clone $row;
-                $row->datarole = 'hint';
-                $row->textvalue = $row->hint;
-                $row->hint = '';
-            }
-            $visible[] = $row;
+        foreach ($projected['gaps'] as $index => $gap) {
+            $gaps[] = [
+                'dataid' => (int) $gaprows[$index]->id,
+                'inputindex' => $gap['inputindex'],
+                'byteoffset' => $gap['byteoffset'],
+            ];
         }
-        $data = self::data_tree($visible, static fn(stdClass $row): array => self::asset_value($row, $contextid));
-        return self::project_multifill_bodies($data, array_reverse($gaps));
-    }
-
-    /**
-     * Проецирует прямые текстовые тела и переводит координаты в байты отображаемого текста.
-     *
-     * @param list<array> $data Видимые данные размещения в исходном порядке.
-     * @param list<stdClass> $gaprows Поля в порядке позиций хранения.
-     * @return array{data:list<array>,gaps:list<array{dataid:int,inputindex:int,byteoffset:int}>} Проекция размещения.
-     */
-    private static function project_multifill_bodies(array $data, array $gaprows): array {
-        $offsets = [];
-        foreach ($gaprows as $row) {
-            $offsets[] = (int) $row->sortindex - multifill_markup::GAP_SORT_BASE;
-        }
-
-        $gaps = [];
-        foreach ($data as $index => $entry) {
-            if ($entry['datatype'] !== 'text' || $entry['datarole'] !== 'body') {
-                continue;
-            }
-            if (!is_string($entry['value']) || $gaps !== []) {
-                throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');
-            }
-            try {
-                $projection = multifill_markup::project_body($entry['value'], $offsets);
-            } catch (UnexpectedValueException $exception) {
-                throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua', '', null, null, $exception);
-            }
-            $data[$index]['value'] = $projection['text'];
-            foreach ($projection['gapoffsets'] as $gapindex => $byteoffset) {
-                $gaps[] = [
-                    'dataid' => (int) $gaprows[$gapindex]->id,
-                    'inputindex' => $gapindex + 1,
-                    'byteoffset' => $byteoffset,
-                ];
-            }
-        }
-
-        if ($gaprows !== [] && $gaps === []) {
-            throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');
-        }
-        return ['data' => $data, 'gaps' => $gaps];
+        return ['data' => $projected['data'], 'gaps' => $gaps];
     }
 
     /**
@@ -1060,7 +1075,8 @@ final class reader {
         if ($row->datarole !== 'gap') {
             return false;
         }
-        if (!$checkable || $row->parentid !== null || $row->datatype !== 'text') {
+        if (!$checkable || $row->parentid !== null || $row->datatype !== 'text'
+                || (int) $row->sortindex < multifill_markup::GAP_SORT_BASE) {
             throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');
         }
         return true;
@@ -1159,7 +1175,7 @@ final class reader {
     private static function read_keys(stdClass $snapshot, int $nodeid): array {
         global $DB;
 
-        $sql = "SELECT nc.id, nc.nodetype, nc.checkable
+        $sql = "SELECT nc.id, nc.nodetype, nc.checkable, nc.nodeid, nc.pageid, nc.parentid AS parentplacementid
                   FROM {smoothlingua_nodecontent} nc
                   JOIN {smoothlingua_page} p ON p.id = nc.pageid AND p.contentid = nc.contentid
                   JOIN {smoothlingua_node} n ON n.id = nc.nodeid AND n.lessonid = :lessonid
@@ -1173,56 +1189,165 @@ final class reader {
             return [];
         }
 
-        $records = $DB->get_records(
-            'smoothlingua_data',
-            ['nodecontentid' => $placement->id],
-            'sortindex',
-            'id, parentid, sortindex, datatype, datarole, textvalue',
-        );
-        $answers = self::answers_by_data((int) $placement->id);
-        $projectmultifill = $snapshot->renderformat === revision_format::MULTIFILL->value
-            && $placement->nodetype === 'multifill';
-        $checkable = self::flag($placement->checkable) === true;
-        $inputindex = 0;
-        $data = [];
-        foreach ($records as $row) {
-            $part = $projectmultifill && $row->datarole === 'multifillpart';
-            $entry = [
-                'sortindex' => (int) $row->sortindex,
-                'parentid' => self::nullable_int($row->parentid),
-                'datatype' => $row->datatype,
-                'datarole' => $part ? 'body' : $row->datarole,
-                'textvalue' => $part ? '' : self::decode($row->textvalue),
-                'answers' => $answers[(int) $row->id] ?? [],
-            ];
-            if ($projectmultifill && self::is_multifill_gap($row, $checkable)) {
-                $entry['dataid'] = (int) $row->id;
-                $entry['inputindex'] = ++$inputindex;
+        $id = (int) $placement->id;
+        $binding = [
+            'nodeid' => (int) $placement->nodeid,
+            'pageid' => (int) $placement->pageid,
+            'parentplacementid' => self::nullable_int($placement->parentplacementid),
+            'nodetype' => $placement->nodetype,
+            'checkable' => self::flag($placement->checkable),
+        ];
+        [$rows, $answers] = self::read_key_rows((array) $snapshot, [$id => $binding]);
+        $keys = self::key_values($binding, $rows[$id] ?? [], $answers[$id] ?? []);
+        foreach ($keys as &$key) {
+            if ($key['datarole'] === 'multifillpart') {
+                $key['datarole'] = 'body';
+                $key['textvalue'] = '';
             }
-            $data[] = $entry;
+            if (isset($key['inputindex'])) {
+                $inputindex = $key['inputindex'];
+                unset($key['inputindex']);
+                $key['dataid'] = $key['id'];
+                $key['inputindex'] = $inputindex;
+            }
+            unset($key['id']);
         }
-        return $data;
+        unset($key);
+        return $keys;
     }
 
     /**
-     * Группирует эталоны по данным одной размещённой ноды.
+     * Загружает строки и альтернативы раздельно, сохраняя оба исходных порядка.
      *
-     * @param int $placementid ID размещения.
-     * @return array<int,list<string>> Исходные массивы ответов.
+     * @param array $publication Зафиксированная публикация с ID урока и курса.
+     * @param array<int,array> $placements Допущенные размещения по ID.
+     * @return array{array<int,array<int,stdClass>>,array<int,list<stdClass>>} Данные и альтернативы по размещению.
      */
-    private static function answers_by_data(int $placementid): array {
+    private static function read_key_rows(array $publication, array $placements): array {
         global $DB;
 
-        $sql = "SELECT a.id, a.dataid, a.answertext
-                  FROM {smoothlingua_answerkey} a
-                  JOIN {smoothlingua_data} d ON d.id = a.dataid
-                 WHERE d.nodecontentid = :placementid
-              ORDER BY d.sortindex, a.sortindex";
+        $data = [];
         $answers = [];
-        foreach ($DB->get_records_sql($sql, ['placementid' => $placementid]) as $row) {
-            $answers[(int) $row->dataid][] = self::decode($row->answertext);
+        $binding = self::display_data_params($publication);
+        $placementfields = 'd.nodecontentid, nc.nodeid, nc.pageid, nc.nodetype, nc.checkable, '
+            . 'nc.parentid AS parentplacementid, c.renderformat';
+        foreach (array_chunk(array_keys($placements), 500) as $ids) {
+            [$insql, $params] = $DB->get_in_or_equal($ids, SQL_PARAMS_NAMED, 'placement');
+            $where = self::DISPLAY_DATA_BINDING . " AND nc.id $insql";
+            $datasql = "SELECT d.id, d.parentid, d.sortindex, d.datatype, d.datarole, d.textvalue, $placementfields
+                          " . self::DISPLAY_DATA_SOURCE . "
+                          $where
+                      ORDER BY nc.id, d.sortindex, d.id";
+            foreach ($DB->get_records_sql($datasql, $binding + $params) as $row) {
+                $data[(int) $row->nodecontentid][(int) $row->id] = $row;
+            }
+            $answersql = "SELECT a.id, a.dataid, a.answertext, $placementfields
+                            " . self::DISPLAY_DATA_SOURCE . "
+                            JOIN {smoothlingua_answerkey} a ON a.dataid = d.id
+                            $where
+                        ORDER BY nc.id, d.sortindex, d.id, a.sortindex, a.id";
+            foreach ($DB->get_records_sql($answersql, $binding + $params) as $row) {
+                $answers[(int) $row->nodecontentid][] = $row;
+            }
         }
-        return $answers;
+        return [$data, $answers];
+    }
+
+    /**
+     * Соединяет данные размещения с эталонами и назначает последовательные адреса gap.
+     *
+     * @param array $placement Зафиксированные связи и тип размещения.
+     * @param array<int,stdClass> $rows Строки в порядке хранения по ID данных.
+     * @param list<stdClass> $answers Альтернативы в порядке хранения.
+     * @return list<array> Строки данных с эталонами и адресами.
+     */
+    private static function key_values(array $placement, array $rows, array $answers): array {
+        $multifill = $placement['nodetype'] === 'multifill';
+        self::validate_preparation_roles($rows, $multifill);
+        $values = [];
+        foreach ($answers as $row) {
+            $dataid = (int) $row->dataid;
+            self::require_key_placement($placement, $row);
+            $answer = self::decode_key_text($row->answertext);
+            if ($answer === null || !isset($rows[$dataid])) {
+                throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');
+            }
+            $values[$dataid][] = $answer;
+        }
+
+        $keys = [];
+        $inputindex = 0;
+        foreach ($rows as $id => $row) {
+            self::require_key_placement($placement, $row);
+            $parentid = self::nullable_int($row->parentid);
+            $parent = $rows[$parentid] ?? null;
+            if ($parentid !== null && ($parent === null || $parent->datatype !== 'collection'
+                    || (int) $parent->sortindex >= (int) $row->sortindex)) {
+                throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');
+            }
+            $key = [
+                'id' => $id,
+                'sortindex' => (int) $row->sortindex,
+                'parentid' => $parentid,
+                'datatype' => $row->datatype,
+                'datarole' => $row->datarole,
+                'textvalue' => self::decode_key_text($row->textvalue),
+                'answers' => $values[$id] ?? [],
+            ];
+            if ($multifill && self::is_multifill_gap($row, $placement['checkable'] === true)) {
+                $key['inputindex'] = ++$inputindex;
+            }
+            $keys[] = $key;
+        }
+        return $keys;
+    }
+
+    /**
+     * Отклоняет строки, больше не принадлежащие тому же размещению и формату.
+     *
+     * @param array $placement Зафиксированные связи размещения.
+     * @param stdClass $row Запись данных или эталона с подтверждаемыми связями.
+     */
+    private static function require_key_placement(array $placement, stdClass $row): void {
+        if ($row->renderformat !== revision_format::MULTIFILL->value || self::flag($row->checkable) !== $placement['checkable']
+                || !self::matches_display_placement($row, $placement)) {
+            throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');
+        }
+    }
+
+    /**
+     * Проверяет, что адреса эталонов multifill относятся к тем же полям, что и экранная проекция.
+     *
+     * @param list<array> $keys Данные одного проверяемого multifill.
+     */
+    private static function validate_key_gaps(array $keys): void {
+        $parts = [];
+        foreach ($keys as $key) {
+            if ($key['parentid'] === null && $key['datatype'] === 'text' && in_array($key['datarole'], ['body', 'gap'], true)) {
+                $parts[] = [
+                    'sortindex' => $key['sortindex'],
+                    'datatype' => $key['datatype'],
+                    'datarole' => $key['datarole'],
+                    'hint' => null,
+                    'value' => $key['textvalue'],
+                ];
+            }
+        }
+        multifill_markup::project_display(revision_format::MULTIFILL, true, $parts);
+    }
+
+    /**
+     * Восстанавливает хранимую строку эталона с проверкой исходного UTF-8.
+     *
+     * @param string|null $stored Строка из DML.
+     * @return string|null Исходное значение JSON после снятия служебного кодирования.
+     */
+    private static function decode_key_text(?string $stored): ?string {
+        $text = self::decode($stored);
+        if ($text !== null && !mb_check_encoding($text, 'UTF-8')) {
+            throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');
+        }
+        return $text;
     }
 
     /**

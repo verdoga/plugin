@@ -26,9 +26,12 @@ declare(strict_types=1);
 
 namespace mod_smoothlingua\local\import;
 
+use mod_smoothlingua\fixture_data;
 use core\exception\moodle_exception;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
+
+require_once(__DIR__ . '/../../fixture_data.php');
 
 /**
  * Проверяет контракты манифеста, каталога ZIP и выдачи порций плана.
@@ -258,21 +261,9 @@ final class manifest_reader_test extends \basic_testcase {
 
     /** В примере с юнитом порядок 11 уроков определяется тремя массивами sections. */
     public function test_unit_example(): void {
-        $sections = [
-            'Studentbook' => [
-                ['301J', "1A I'M FROM MEXICO", 504], ['GZ6K', "1B HE'S ITALIAN", 488],
-                ['5YLE', '1C EVERYDAY ENGLISH: NICE TO MEET YOU', 367], ['MQYC', 'REVIEW', 202],
-            ],
-            'Workbook' => [
-                ['O6TT', "1A I'M FROM MEXICO", 164], ['VRH0', "1B HE'S ITALIAN", 78],
-                ['N6PW', '1C EVERYDAY ENGLISH: NICE TO MEET YOU', 194], ['AVJ9', 'READING AND LISTENING EXTENSION', 163],
-                ['ZQ5W', 'REVIEW', 86],
-            ],
-            'Additional resources' => [
-                ['4JT6', 'DOCUMENTARY VIDEO', 148], ['NRUO', 'VOX POP VIDEO', 155],
-            ],
-        ];
-        $unit = ['title' => 'Unit 1', 'lessons' => [], 'sections' => []];
+        $fixture = fixture_data::cases('phpunit/import/manifest-unit.json', ['course', 'unit', 'sections']);
+        $sections = $fixture['sections'];
+        $unit = ['title' => $fixture['unit'], 'lessons' => [], 'sections' => []];
         $entries = [];
         $expectedids = [];
         foreach ($sections as $sectiontitle => $rows) {
@@ -285,7 +276,7 @@ final class manifest_reader_test extends \basic_testcase {
             }
             $unit['sections'][] = ['title' => $sectiontitle, 'lessons' => $lessons];
         }
-        $this->write_inputs(['title' => 'Empower A1', 'unit' => $unit], array_reverse($entries));
+        $this->write_inputs(['title' => $fixture['course'], 'unit' => $unit], array_reverse($entries));
         $this->assertTrue($this->build());
         $records = $this->read_records();
         $this->assertCount(16, $records);
@@ -363,39 +354,25 @@ final class manifest_reader_test extends \basic_testcase {
 
     /** @return iterable<string,array{array,list<string>,string}> Пары входов с изолированным дефектом. */
     public static function invalid_inputs(): iterable {
-        $first = self::lesson('Straße', 'l002.json', '01');
-        $second = self::lesson('Second', 'l004.json', '2');
-        $entries = ['l004.json', 'l002.json'];
-        $flat = ['title' => 'Курс', 'lessons' => [$first, $second], 'sections' => []];
-        yield 'урок отсутствует в ZIP' => [$flat, ['l002.json'], 'zipentrymissing'];
-        yield 'лишний урок в ZIP' => [$flat, [...$entries, 'l213.json'], 'zipentryunexpected'];
-        foreach (['0', '000', 1, null] as $weight) {
-            $course = $flat;
-            $course['lessons'][1]['order'] = $weight;
-            yield 'схема веса ' . json_encode($weight) => [$course, $entries, 'jsonschemainvalid'];
+        $expected = [
+            'урок отсутствует в ZIP' => 'zipentrymissing',
+            'лишний урок в ZIP' => 'zipentryunexpected',
+            'схема веса "0"' => 'jsonschemainvalid',
+            'схема веса "000"' => 'jsonschemainvalid',
+            'схема веса 1' => 'jsonschemainvalid',
+            'схема веса null' => 'jsonschemainvalid',
+            'невозрастающий вес 00001' => 'manifestorder',
+            'невозрастающий вес 3' => 'manifestorder',
+            'повтор имени файла' => 'zipentryduplicate',
+            'совпадение ID в разных местах' => 'duplicateid',
+            'одинаковые секции плоского курса' => 'jsonschemainvalid',
+            'одинаковые секции юнита' => 'jsonschemainvalid',
+            'смесь двух форм' => 'jsonschemainvalid',
+            'отсутствующий обязательный подзаголовок' => 'jsonschemainvalid',
+        ];
+        $inputs = fixture_data::cases('phpunit/import/manifest-invalid.json', array_keys($expected));
+        foreach ($expected as $name => $error) {
+            yield $name => [...$inputs[$name], $error];
         }
-        foreach (['00001', '3'] as $weight) {
-            $course = $flat;
-            $course['lessons'][0]['order'] = $weight;
-            $course['lessons'][1]['order'] = '1';
-            yield 'невозрастающий вес ' . $weight => [$course, $entries, 'manifestorder'];
-        }
-        $course = $flat;
-        $course['lessons'][1]['fileName'] = 'l002.json';
-        yield 'повтор имени файла' => [$course, ['l002.json'], 'zipentryduplicate'];
-        $course = $flat;
-        $course['lessons'] = [$first];
-        $course['sections'][] = ['title' => 'Тема', 'lessons' => [array_replace($second, ['id' => 'STRASSE'])]];
-        yield 'совпадение ID в разных местах' => [$course, $entries, 'duplicateid'];
-        $section = ['title' => 'Тема', 'lessons' => [$first]];
-        $branch = ['title' => 'Книга', 'lessons' => [], 'sections' => [$section, array_reverse($section, true)]];
-        yield 'одинаковые секции плоского курса' => [$branch, ['l002.json'], 'jsonschemainvalid'];
-        yield 'одинаковые секции юнита' => [['title' => 'Курс', 'unit' => $branch], ['l002.json'], 'jsonschemainvalid'];
-        $course = $flat;
-        $course['unit'] = ['title' => 'Юнит', 'lessons' => [$first], 'sections' => []];
-        yield 'смесь двух форм' => [$course, $entries, 'jsonschemainvalid'];
-        $course = $flat;
-        unset($course['lessons'][1]['subtitle']);
-        yield 'отсутствующий обязательный подзаголовок' => [$course, $entries, 'jsonschemainvalid'];
     }
 }

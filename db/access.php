@@ -51,6 +51,13 @@ $capabilities = [
             'manager' => CAP_ALLOW,
         ],
     ],
+    'mod/smoothlingua:submit' => [
+        'captype' => 'write',
+        'contextlevel' => CONTEXT_MODULE,
+        'archetypes' => [
+            'student' => CAP_ALLOW,
+        ],
+    ],
     'mod/smoothlingua:viewallvariants' => [
         'captype' => 'read',
         'contextlevel' => CONTEXT_MODULE,

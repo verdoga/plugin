@@ -141,7 +141,13 @@ final class asset_file {
             return false;
         }
 
-        $result = self::read_current_file($cm, $context, (int) $USER->id, $assetid, $args[1]);
+        $viewnonce = $_GET['viewnonce'] ?? null;
+        if (array_key_exists('viewnonce', $_GET) && (!is_string($viewnonce)
+                || preg_match('/\A[0-9a-f]{32}\z/', $viewnonce) !== 1)) {
+            self::report_file_failure($context, 'denied', 'notavailable');
+            return false;
+        }
+        $result = self::read_current_file($cm, $context, (int) $USER->id, $assetid, $args[1], $viewnonce);
         if ($result === null) {
             return false;
         }
@@ -166,7 +172,7 @@ final class asset_file {
             throw $exception;
         }
 
-        return $cm->uservisible && has_capability('mod/smoothlingua:view', $context);
+        return !isguestuser() && $cm->uservisible && has_capability('mod/smoothlingua:view', $context);
     }
 
     /**
@@ -196,6 +202,7 @@ final class asset_file {
      * @param int $userid ID текущего пользователя Moodle.
      * @param int $assetid ID запрошенного вложения.
      * @param string $filename Точное каноническое имя из URL.
+     * @param string|null $viewnonce Предъявленный локатор временного просмотра.
      * @return array{file:stored_file,sourcefilename:string}|null Результат устойчивого чтения.
      */
     private static function read_current_file(
@@ -204,10 +211,14 @@ final class asset_file {
         int $userid,
         int $assetid,
         string $filename,
+        ?string $viewnonce,
     ): ?array {
         for ($attempt = 0; $attempt < 2; $attempt++) {
             try {
                 $snapshot = snapshot::read($cm, $context, $userid);
+                if ($viewnonce !== null) {
+                    $snapshot->use_view($viewnonce);
+                }
                 return self::read_pinned_file($snapshot, $context, $assetid, $filename);
             } catch (moodle_exception $exception) {
                 if (self::access_denied($exception)) {
@@ -219,13 +230,14 @@ final class asset_file {
                 if ($exception->errorcode === 'lessonchanged' && $attempt === 0) {
                     continue;
                 }
-                $reason = match ($exception->errorcode) {
-                    'lessonchanged' => 'changed',
-                    'lessonunpublished' => 'unpublished',
-                    'invalidcontentlink' => 'invalidcontent',
+                [$category, $reason] = match ($exception->errorcode) {
+                    'lessonchanged' => ['contentreadfailure', 'changed'],
+                    'lessonunpublished' => ['contentreadfailure', 'unpublished'],
+                    'invalidcontentlink', 'lessonreimportrequired' => ['contentreadfailure', 'invalidcontent'],
+                    'viewexpired' => ['denied', 'notavailable'],
                     default => throw $exception,
                 };
-                self::report_file_failure($context, 'contentreadfailure', $reason);
+                self::report_file_failure($context, $category, $reason);
                 return null;
             }
         }

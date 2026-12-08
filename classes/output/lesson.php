@@ -34,6 +34,9 @@ final class lesson {
     /** @var list<string> Ноды с собственными полями W. */
     private const array WIDGETS = ['question', 'multifill', 'singleChoice', 'multipleChoice', 'matching', 'ordering'];
 
+    /** @var array<int,array{node:array,title:string}> Проекции владельцев для их видимых шагов. */
+    private array $stepowners = [];
+
     /**
      * Связывает параметры представления с одним принятым листом.
      *
@@ -48,6 +51,7 @@ final class lesson {
         private readonly ?array $page,
         private readonly array $preferences,
     ) {
+        $this->index_step_owners($page['nodes'] ?? []);
     }
 
     /**
@@ -75,6 +79,114 @@ final class lesson {
     }
 
     /**
+     * Рендерит карточку действия и обе области навигации из одного разрешённого листа.
+     *
+     * @param core_renderer $output Штатный рендерер Moodle.
+     * @param int $cmid Идентификатор элемента курса.
+     * @param array $page Подтверждённый лист.
+     * @param list<array> $pages Допущенное оглавление.
+     * @param int $ownerid Идентификатор владельца упражнения.
+     * @param string|null $basekey Подтверждённая предыдущая версия навигации.
+     * @return array|null Готовые слоты принятого результата.
+     */
+    public static function export_action(
+        core_renderer $output,
+        int $cmid,
+        array $page,
+        array $pages,
+        int $ownerid,
+        ?string $basekey,
+    ): ?array {
+        $preferences = [
+            'hidecompleted' => (bool) get_user_preferences('smoothlingua_hidecompleted', false),
+            'autoexpand' => (bool) get_user_preferences('smoothlingua_autoexpand', false),
+            'editable' => true,
+        ];
+        $export = new self($output->get_page()->context, $cmid, $page, $preferences);
+        $parentlevel = 3;
+        $intask = false;
+        $inmaterial = false;
+        foreach ($page['ownerancestors'] ?? [] as $type) {
+            if (!in_array($type, ['variants', 'variant'], true)) {
+                $parentlevel = self::heading_level($type, $parentlevel, $intask, $inmaterial);
+            }
+            $intask = $intask || $type === 'task';
+            $inmaterial = self::is_material($type);
+        }
+        $card = self::find_work_card($export->nodes($page['nodes'], $parentlevel, $intask, $inmaterial), $ownerid);
+        if ($card === null) {
+            return null;
+        }
+        $card['expanded'] = true;
+        $card['expandedvalue'] = 'true';
+        $card['filtered'] = false;
+        return [
+            'cardhtml' => $output->render_from_template('mod_smoothlingua/lesson_managed_fragment', [
+                'workresponse' => true,
+                'card' => $card,
+                'page' => $page['locator'],
+                'viewnonce' => $page['viewnonce'],
+                'keepkeysjson' => self::map_json($page['keepkeys']),
+                'branchkeysjson' => self::map_json($page['branchkeys']),
+                'viewkeysjson' => self::map_json($page['viewkeys']),
+            ]),
+            'navigation' => $export->work_navigation($output, $pages, $basekey),
+        ];
+    }
+
+    /**
+     * Находит оболочку владельца в спроецированных нодах и панелях.
+     *
+     * @param list<array> $nodes Выданные контексты одного уровня.
+     * @param int $ownerid Идентификатор владельца команды.
+     * @return array|null Контекст целевой оболочки.
+     */
+    private static function find_work_card(array $nodes, int $ownerid): ?array {
+        foreach ($nodes as $node) {
+            if ($node['workowner'] === $ownerid) {
+                return $node;
+            }
+            $card = self::find_work_card($node['children'], $ownerid);
+            if ($card !== null) {
+                return $card;
+            }
+            foreach ($node['variant']['items'] ?? [] as $item) {
+                $targets = $item['node'] ? [$item['node']] : ($item['panel']['children'] ?? []);
+                $card = self::find_work_card($targets, $ownerid);
+                if ($card !== null) {
+                    return $card;
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Готовит одно совместимое обновление обеих областей навигации.
+     *
+     * @param core_renderer $output Штатный рендерер переключателя.
+     * @param list<array> $pages Допущенное оглавление.
+     * @param string|null $basekey Предыдущая подтверждённая версия навигации.
+     * @return array|null Ключи и идентифицированные HTML-слоты.
+     */
+    private function work_navigation(core_renderer $output, array $pages, ?string $basekey): ?array {
+        $key = $this->page['navkey'];
+        if ($basekey === null || $basekey === $key) {
+            return null;
+        }
+        $courseid = $output->get_page()->course->id;
+        $courseurl = new moodle_url('/course/view.php', ['id' => $courseid]);
+        $navigation = $this->navigation($courseurl, $pages, $this->page['locator'], $this->page['selectedchoices']);
+        $html = $output->render_from_template('mod_smoothlingua/lesson_managed_fragment', [
+            'workresponse' => true,
+            'worknavigation' => true,
+            'navigation' => $navigation,
+            'selecthtml' => $output->render($this->page_select($navigation, $pages)),
+        ]);
+        return ['basekey' => $basekey, 'key' => $key, 'html' => $html];
+    }
+
+    /**
      * Собирает основной контекст урока.
      *
      * @param core_renderer $output Рендерер штатного переключателя.
@@ -99,6 +211,10 @@ final class lesson {
             'selectedchoices' => $choices,
             'selectedchoicesjson' => self::map_json($choices),
             'navkey' => $this->page['navkey'] ?? '',
+            'contentid' => $metadata['contentid'],
+            'viewnonce' => $this->page['viewnonce'] ?? '',
+            'checkurl' => (new moodle_url('/mod/smoothlingua/check.php'))->out(false),
+            'sesskey' => isset($this->page['viewnonce']) ? sesskey() : '',
             'headingid' => "smoothlingua-page-title-{$this->cmid}",
             'lessonheadinghtml' => '',
             'subtitlehtml' => self::literal($subtitle),
@@ -163,6 +279,8 @@ final class lesson {
             'keepkeysjson' => self::map_json($managed['keepkeys']),
             'navkey' => $managed['navkey'] ?? '',
             'branchkey' => $selected ? ($managed['branchkey'] ?? '') : '',
+            'viewnonce' => $this->page['viewnonce'] ?? '',
+            'viewkeysjson' => self::map_json($this->page['viewkeys'] ?? []),
             'reason' => $managed['reason'] === null ? '' : get_string($managed['reason'], 'mod_smoothlingua'),
             'target' => $target,
             'navchanged' => $navchanged,
@@ -392,6 +510,10 @@ final class lesson {
         $appearance = $this->appearance($node, $siblings, $domid, $owner, $stepnumber);
         $completed = $owner && $node['completed'];
         $speakingrows = $owner ? self::speaking_rows($node['speakingrows'] ?? []) : [];
+        $sourceid = $widget || $owner || in_array($type, ['step', 'answerKey'], true) ? ($node['sourceid'] ?? '') : '';
+        $state = $node['workstate'] ?? ($this->stepowners[$node['nodeid']]['node']['workstate'] ?? null);
+        $stepstate = $type === 'step' ? ($state['steps'][$node['nodeid']] ?? null) : null;
+        $actions = $this->work_actions($node, $state, $owner, $appearance['title']);
         return [
             'isheading' => $type === 'heading' || $type === 'variant',
             'istheory' => self::is_material($type),
@@ -423,11 +545,112 @@ final class lesson {
             'completed' => $completed,
             'completedvalue' => $completed ? 'true' : 'false',
             'status' => $owner ? self::review_status($node['work']['status'] ?? null) : [],
-            'resulttext' => $type === 'task' ? self::result_text($node['work']['result'] ?? null) : '',
+            'resulttext' => match ($type) {
+                'task' => self::result_text($node['work']['result'] ?? (!empty($state['finalized']) ? $state['outcome'] : null)),
+                'step' => self::result_text($stepstate['outcome'] ?? ($stepstate === null ? null : self::saved_step_result($node))),
+                default => '',
+            },
             'speakingmessage' => $owner ? self::speaking_message($node['speakingstate'] ?? null) : '',
             'speakingrows' => $speakingrows,
             'variant' => false,
+            'workowner' => $owner ? $node['nodeid'] : false,
+            'interactiveowner' => $owner && $state !== null,
+            'workversion' => $owner ? ($state['workversion'] ?? '') : '',
+            'workstep' => $type === 'step' ? $node['nodeid'] : false,
+            'activeworkstep' => $type === 'step' && empty($state['finalized']) && ($state['stepid'] ?? null) === $node['nodeid'],
+            'nodeid' => $sourceid,
+            'hassourceid' => $sourceid !== '',
+            'interactivewidget' => $widget,
+            'answerkey' => $type === 'answerKey',
+            'actions' => $actions,
+            'hasactions' => $actions !== [],
         ];
+    }
+
+    /**
+     * Собирает точные сохранённые счётчики виджетов одного подтверждённого шага.
+     *
+     * @param array $step Принятый шаг с его разрешёнными дочерними нодами.
+     * @return array{correctunits:int,totalunits:int} Счётчики сохранённых ответов шага.
+     */
+    private static function saved_step_result(array $step): array {
+        $correct = 0;
+        $total = 0;
+        foreach ($step['nodes'] as $node) {
+            if (in_array($node['nodetype'], ['task', 'step', 'answerKey'], true)) {
+                continue;
+            }
+            $work = $node['work'] ?? null;
+            if (isset($work['result']) && empty($work['historical'])) {
+                $correct += $work['result']['correctunits'];
+                $total += $work['result']['totalunits'];
+            }
+            $children = self::saved_step_result($node);
+            $correct += $children['correctunits'];
+            $total += $children['totalunits'];
+        }
+        return ['correctunits' => $correct, 'totalunits' => $total];
+    }
+
+    /**
+     * Связывает каждый выданный шаг с ближайшим владельцем для действий и названий.
+     *
+     * @param list<array> $nodes Ноды одного уровня.
+     * @param array|null $owner Принятый ближайший владелец.
+     */
+    private function index_step_owners(array $nodes, ?array $owner = null): void {
+        foreach ($nodes as $node) {
+            $parent = $owner;
+            if ($node['nodetype'] === 'task') {
+                $title = self::node_title($node);
+                $parent = [
+                    'node' => $node,
+                    'title' => $title !== '' ? $title : get_string('playertask', 'mod_smoothlingua', $node['sortindex'] + 1),
+                ];
+            } else if ($node['nodetype'] === 'step' && $owner !== null) {
+                $this->stepowners[$node['nodeid']] = $owner;
+            }
+            $this->index_step_owners($node['nodes'], $parent);
+        }
+    }
+
+    /**
+     * Помещает серверные действия в область их владельца либо текущего шага.
+     *
+     * @param array $node Выданная нода.
+     * @param array|null $state Подтверждённое состояние работы.
+     * @param bool $owner Нода является владельцем.
+     * @param string $title Отображаемое название ноды.
+     * @return list<array> Готовые Moodle-кнопки.
+     */
+    private function work_actions(array $node, ?array $state, bool $owner, string $title): array {
+        if ($state === null || (!$owner && ($node['nodetype'] !== 'step' || $state['stepid'] !== $node['nodeid']))) {
+            return [];
+        }
+        $stepped = $node['workstepped'] ?? false;
+        $labels = $owner
+            ? ['submit' => $stepped ? 'playerdoneexercise' : 'playerdone', 'redo' => $stepped ? 'playerredoexercise' : 'playerredo']
+            : ['check' => 'playerdonestep', 'nextstep' => 'playernextstep', 'redostep' => 'playerredostep'];
+        if (!$owner) {
+            $title = get_string('playerworkstepname', 'mod_smoothlingua', (object) [
+                'step' => $title,
+                'owner' => $this->stepowners[$node['nodeid']]['title'],
+            ]);
+        }
+        $actions = [];
+        foreach ($state['actions'] as $action) {
+            if (!isset($labels[$action])) {
+                continue;
+            }
+            $label = get_string($labels[$action], 'mod_smoothlingua');
+            $actions[] = [
+                'action' => $action,
+                'label' => $label,
+                'name' => get_string('playerworkactionname', 'mod_smoothlingua', (object) ['action' => $label, 'title' => $title]),
+                'collect' => $action === 'check' || ($action === 'submit' && !$stepped),
+            ];
+        }
+        return $actions;
     }
 
     /**
@@ -444,6 +667,9 @@ final class lesson {
         $type = $node['nodetype'];
         if (self::is_material($type)) {
             $url = new moodle_url('/mod/smoothlingua/card.php', ['id' => $this->cmid, 'node' => $node['locator']]);
+            if (isset($node['viewnonce'])) {
+                $url->param('viewnonce', $node['viewnonce']);
+            }
             $card = material::project($node, $siblings, $domid, $this->context, $url);
             $disclosure = $card['disclosure'];
             if ($type === 'answerKey' || $type === 'script') {
@@ -467,7 +693,8 @@ final class lesson {
                     ? get_string('playerstep', 'mod_smoothlingua', $stepnumber)
                     : get_string('playertask', 'mod_smoothlingua', $node['sortindex'] + 1);
             }
-            $open = $this->preferences['autoexpand'] || ($type === 'step' && $stepnumber === 1);
+            $active = $this->stepowners[$node['nodeid']]['node']['workstate']['stepid'] ?? null;
+            $open = $this->preferences['autoexpand'] || ($type === 'step' && ($stepnumber === 1 || $active === $node['nodeid']));
             $disclosure = $open ? 'open' : 'closed';
         } else if ($type === 'heading' && $title === '') {
             $title = get_string('nodetype_heading', 'mod_smoothlingua');
@@ -616,6 +843,7 @@ final class lesson {
             'free' => !$managed,
             'keepkey' => $this->page['keepkeys'][$block] ?? '',
             'branchkey' => $selected === null ? '' : ($this->page['branchkeys'][$block] ?? ''),
+            'viewkey' => $selected === null ? '' : ($this->page['viewkeys'][$block] ?? ''),
             'selectedbranch' => $selected ?? '',
             'hasselected' => $selected !== null,
             'haschoices' => $tabs !== [],

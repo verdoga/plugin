@@ -232,6 +232,9 @@ const updateCount = widget => {
     }
 };
 
+/** @param {object} widget Виджет с новым пользовательским размещением. */
+const changed = widget => widget.root.dispatchEvent(new CustomEvent('smoothlingua:orderingchange', {bubbles: true}));
+
 /**
  * Изменяет нативное состояние выбора текущего экземпляра.
  *
@@ -322,6 +325,7 @@ const move = (widget, destination, binding) => {
     }
     select(widget, null);
     updateCount(widget);
+    changed(widget);
     report(binding, item.button, other ? 'orderingswapped' : 'orderingmoved', message);
 };
 
@@ -340,6 +344,7 @@ const returnItem = (widget, binding) => {
     returnToBank(widget, item);
     select(widget, null);
     updateCount(widget);
+    changed(widget);
     report(binding, item.button, 'orderingreturned', item.name);
 };
 
@@ -367,9 +372,13 @@ const arrange = (widget, list, order) => order.forEach((index, position) => {
  */
 const activate = (widget, button, binding) => {
     if (button === widget.reset) {
+        const placed = widget.bank.children.length !== widget.seed.length;
         arrange(widget, widget.bank, widget.seed);
         select(widget, null);
         updateCount(widget);
+        if (placed) {
+            changed(widget);
+        }
         report(binding, button, 'orderingresetdone', widget.seed.length);
         return;
     }
@@ -404,7 +413,7 @@ const activate = (widget, button, binding) => {
  */
 const activeWidget = target => {
     const root = target?.closest?.(ordering);
-    if (!root?.matches(editable) || !target.isConnected || target.closest(unavailable)) {
+    if (!root?.matches(editable) || !target.isConnected || target.closest(`${unavailable}, [aria-busy="true"]`)) {
         return undefined;
     }
     return getWidget(root);

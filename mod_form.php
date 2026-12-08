@@ -65,6 +65,45 @@ final class mod_smoothlingua_mod_form extends moodleform_mod {
     }
 
     /**
+     * Добавляет условие выполнения обязательных заданий к штатным настройкам Moodle.
+     *
+     * @return list<string> Имена добавленных элементов формы.
+     */
+    #[\Override]
+    public function add_completion_rules(): array {
+        $name = 'completionalltasks' . $this->get_suffix();
+        $this->_form->addElement('advcheckbox', $name, '', get_string('completionalltasks', 'mod_smoothlingua'));
+        return [$name];
+    }
+
+    /**
+     * Определяет, выбрано ли собственное правило в текущей форме Moodle.
+     *
+     * @param array $data Отправленные поля Moodle.
+     * @return bool Собственное условие выбрано.
+     */
+    #[\Override]
+    public function completion_rule_enabled($data): bool {
+        return !empty($data['completionalltasks' . $this->get_suffix()]);
+    }
+
+    /**
+     * Сбрасывает собственное правило при смене способа отслеживания в разблокированной форме.
+     *
+     * @param stdClass $data Отправленные поля Moodle.
+     */
+    #[\Override]
+    public function data_postprocessing($data): void {
+        parent::data_postprocessing($data);
+
+        $suffix = $this->get_suffix();
+        $tracking = (int) ($data->{'completion' . $suffix} ?? COMPLETION_TRACKING_NONE);
+        if (!empty($data->completionunlocked) && $tracking !== COMPLETION_TRACKING_AUTOMATIC) {
+            $data->{'completionalltasks' . $suffix} = 0;
+        }
+    }
+
+    /**
      * Запрещает ручное добавление даже при отправке данных в обход интерфейса.
      *
      * @param array $data Отправленные поля Moodle.

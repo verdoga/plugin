@@ -30,7 +30,9 @@ use cm_info;
 use context_module;
 use core\exception\moodle_exception;
 use core\exception\require_login_exception;
+use core\session\manager;
 use mod_smoothlingua\local\content\reader;
+use mod_smoothlingua\local\content\revision_format;
 
 /**
  * Привязывает разрешённые ноды, варианты и подтверждения работы к одной выдаче.
@@ -48,6 +50,15 @@ final class snapshot {
 
     /** @var list<string> Управляемые состояния с неизвестной применимостью закрытой части. */
     private const array UNCONFIRMED = ['waiting', 'unavailable', 'error'];
+
+    /** @var int Срок действия выданного просмотра в секундах. */
+    private const int VIEW_LIFETIME = 7200;
+
+    /** @var int Число одновременно открытых просмотров в Moodle-сессии. */
+    private const int VIEW_LIMIT = 16;
+
+    /** @var int Число сохранённых исходных ключей навигации для сетевых повторов. */
+    private const int NAVIGATION_REPLAY_LIMIT = 12;
 
     /** @var array<int,array> Размещения по ID в исходном порядке. */
     private array $placements = [];
@@ -76,6 +87,15 @@ final class snapshot {
     /** @var array<int,int> Ближайший применимый шаг для адреса сохранённого ответа. */
     private array $steps = [];
 
+    /** @var array<int,array<int,int>> Пары размещений вариантов от корня до ноды. */
+    private array $branchpaths = [];
+
+    /** @var array<int,list<int>> Шаги по размещению ближайшего пошагового задания. */
+    private array $ownersteps = [];
+
+    /** @var array<int,list<int>> Виджеты по размещению ближайшего владельца. */
+    private array $ownerwidgets = [];
+
     /** @var array<int,true> Поддеревья с авторскими обязательными работами. */
     private array $authoredwork = [];
 
@@ -85,7 +105,10 @@ final class snapshot {
     /** @var array<int,true> Speaking задачи, уже прочитанные для показа строк. */
     private array $speakingrows = [];
 
-    /** @var null|array{accepted:array,work:array,completed:array,responseattempts:array<int,int>} Работы страницы. */
+    /**
+     * @var null|array{accepted:array,work:array,completed:array,responseattempts:array<int,int>,historicalowners?:array<int,int>}
+     *     Работы страницы и внутренние доказательства.
+     */
     private ?array $work = null;
 
     /** @var array<int,?int> Попытки обычных владельцев, закреплённые прямым чтением. */
@@ -93,6 +116,24 @@ final class snapshot {
 
     /** @var array<int,?int> Попытки проверенных отдельных ответов по ID виджета. */
     private array $directresponseattempts = [];
+
+    /** @var array<int,?array> Сохранённые маршруты прямых доказательств. */
+    private array $directroutes = [];
+
+    /** @var string|null Подтверждённый локатор просмотра. */
+    private ?string $viewnonce = null;
+
+    /** @var array<int,int> Управляемый выбор проецируемой страницы. */
+    private array $displaychoices = [];
+
+    /** @var array<int,int> Подтверждённый выбор локальных вкладок при выдаче ответа действия. */
+    private array $actiondisplaychoices = [];
+
+    /** @var int|null Владелец с незавершённым путём в локальном фрагменте. */
+    private ?int $incompleteworkowner = null;
+
+    /** @var int|null Единственный владелец, для которого запрошен локальный выбор. */
+    private ?int $workvariantowner = null;
 
     /** @var array<int,bool> Доказательство принятия для точного текущего ключа Answers. */
     private array $answeraccess = [];
@@ -133,11 +174,12 @@ final class snapshot {
      * @param cm_info $cm Элемент курса после штатного входа.
      * @param context_module $context Контекст этого же элемента.
      * @param int $userid Пользователь текущей Moodle-сессии.
+     * @param bool $foraction Разрешить чтение топологии до отдельной проверки формата действия.
      * @return self Объект одной попытки подготовки выдачи.
      */
-    public static function read(cm_info $cm, context_module $context, int $userid): self {
+    public static function read(cm_info $cm, context_module $context, int $userid, bool $foraction = false): self {
         self::require_actor($cm, $context, $userid);
-        $publication = reader::read_display_publication($cm);
+        $publication = reader::read_display_publication($cm, $foraction);
         if ($publication === null) {
             throw new moodle_exception('lessonunpublished', 'mod_smoothlingua');
         }
@@ -156,6 +198,805 @@ final class snapshot {
             $overlay['visible'],
             $overlay['scopes'],
         );
+    }
+
+    /**
+     * Повторно разрешает активность и текущий внешний допуск перед итоговой записью.
+     *
+     * @return self Свежий снимок действия для того же актора.
+     */
+    public function reload(): self {
+        [$course, $cm] = get_course_and_cm_from_cmid((int) $this->cm->id, 'smoothlingua');
+        require_login($course, false, $cm, false, true);
+        return self::read($cm, $this->context, $this->userid, true);
+    }
+
+    /**
+     * Вычисляет постоянный прогресс пользователя для правила Moodle Activity Completion.
+     *
+     * @param cm_info $cm Элемент курса, разрешённый Moodle именно для проверяемого пользователя.
+     * @param int $userid Пользователь, для которого Moodle вычисляет состояние.
+     * @return bool Все обязательные работы имеют подтверждение.
+     */
+    public static function completion(cm_info $cm, int $userid): bool {
+        if ($userid <= 0 || $cm->modname !== 'smoothlingua' || $cm->deletioninprogress || !$cm->uservisible
+                || (int) $cm->get_modinfo()->get_user_id() !== $userid
+                || !has_capability('mod/smoothlingua:view', $cm->context, $userid)) {
+            return false;
+        }
+        try {
+            $publication = reader::read_display_publication($cm);
+            return $publication !== null && self::completion_from_publication($cm, $userid, $publication);
+        } catch (moodle_exception $exception) {
+            if ($exception->module === 'mod_smoothlingua' && in_array(
+                $exception->errorcode,
+                ['lessonchanged', 'lessonreimportrequired', 'invalidcontentlink'],
+                true,
+            )) {
+                return false;
+            }
+            throw $exception;
+        }
+    }
+
+    /**
+     * Использует личные обязательства без рабочего состояния, превью или отображения материалов.
+     *
+     * @param cm_info $cm Элемент Moodle для проверяемого пользователя.
+     * @param int $userid Субъект условия выполнения.
+     * @param array $publication Зафиксированная публикация.
+     * @return bool Совпадает текущая публикация и подтверждены обязательные работы.
+     */
+    private static function completion_from_publication(cm_info $cm, int $userid, array $publication): bool {
+        global $USER;
+
+        $component = get_config('mod_smoothlingua', 'assignmentsprovider');
+        $overlay = assignments::resolve_progress($cm, $publication, $userid);
+        $snapshot = new self(
+            $cm, $cm->context, $userid, false, false, is_string($component) && $component !== '' ? $component : null,
+            $publication, $overlay['visible'], $overlay['scopes'],
+        );
+        $admitted = array_diff_key($snapshot->visible, $snapshot->answerancestors);
+        if ((int) $USER->id === $userid) {
+            $snapshot->read_speaking($admitted, 'answers');
+        }
+        $owners = [];
+        foreach (array_keys($admitted) as $id) {
+            if ($snapshot->is_work_owner($id)) {
+                $owners[] = $snapshot->placements[$id]['nodeid'];
+            }
+        }
+        $snapshot->work = [
+            'completed' => work::completion($cm, $publication['lessonid'], $userid, $owners, $snapshot->speaking),
+        ];
+        foreach ($snapshot->roots as $roots) {
+            if (!$snapshot->children_progress($roots)['ready']) {
+                return false;
+            }
+        }
+        return reader::is_display_publication_current($cm, $publication['contentid']);
+    }
+
+    /**
+     * Определяет полномочия учебного и пробного действия в действующем контексте.
+     *
+     * @return string|null Режим действий или только чтение.
+     */
+    public function action_mode(): ?string {
+        if (isguestuser($this->userid)) {
+            return null;
+        }
+        return $this->preview ? 'preview'
+            : (has_capability('mod/smoothlingua:submit', $this->context, $this->userid) ? 'learner' : null);
+    }
+
+    /**
+     * Выдаёт новый локатор и закрепляет исходную историю допущенных владельцев листа.
+     *
+     * @param string $page Канонический локатор листа.
+     * @return string|null Локатор действия или только чтение.
+     */
+    public function open_view(string $page): ?string {
+        global $SESSION;
+
+        $mode = $this->action_mode();
+        if ($mode === null) {
+            return null;
+        }
+        manager::restart_with_write_lock(false);
+        $this->assert_current();
+        $pageentry = $this->find_page(null, self::selector(null, $page, true));
+        if ($pageentry === null) {
+            throw new moodle_exception('lessonpagenotfound', 'mod_smoothlingua');
+        }
+        revision_format::require_supported($this->publication['renderformat']);
+
+        $this->read_page_work();
+        $baselines = [];
+        foreach ($this->placements as $id => $node) {
+            if ($node['pageid'] === $pageentry['pageid'] && $this->is_action_owner($id)) {
+                $baselines[$node['nodeid']] = $mode === 'learner' ? ($this->work['accepted'][$node['nodeid']] ?? null) : null;
+            }
+        }
+        $now = time();
+        $views = array_filter(self::session_views(), static fn(array $view): bool => $view['created'] > $now - self::VIEW_LIFETIME);
+        $views = array_slice($views, -(self::VIEW_LIMIT - 1), null, true);
+        $nonce = bin2hex(random_bytes(16));
+        $views[$nonce] = $this->view_binding($page, $mode) + ['created' => $now, 'baselines' => $baselines, 'states' => []];
+        $SESSION->smoothlinguaviews = $views;
+        $this->viewnonce = $nonce;
+        $this->answeraccess = [];
+        return $nonce;
+    }
+
+    /**
+     * Подтверждает принадлежность предъявленного локатора текущему актору и публикации.
+     *
+     * @param string $nonce Локатор действующего Moodle-просмотра.
+     * @param string|null $page Ожидаемый лист при действии или подготовке фрагмента.
+     */
+    public function use_view(string $nonce, ?string $page = null): void {
+        if (preg_match('/\A[0-9a-f]{32}\z/', $nonce) !== 1) {
+            throw new moodle_exception('viewexpired', 'mod_smoothlingua');
+        }
+        $view = self::session_views()[$nonce] ?? null;
+        $mode = $this->action_mode();
+        if ($view === null || $view['created'] <= time() - self::VIEW_LIFETIME || $mode === null) {
+            throw new moodle_exception('viewexpired', 'mod_smoothlingua');
+        }
+        $expected = $this->view_binding($page ?? $view['page'], $mode);
+        if (array_diff_assoc($expected, array_intersect_key($view, $expected)) !== []) {
+            throw new moodle_exception('lessonchanged', 'mod_smoothlingua');
+        }
+        $this->viewnonce = $nonce;
+        $this->answeraccess = [];
+    }
+
+    /**
+     * Возвращает локатор, уже подтверждённый этим снимком.
+     *
+     * @return string|null Локатор открытого просмотра.
+     */
+    public function view_nonce(): ?string {
+        return $this->viewnonce;
+    }
+
+    /**
+     * Запоминает ключ навигации последней выданной проекции.
+     *
+     * @param string $key Хеш подготовленной навигации.
+     * @param array<int,int> $choices Управляемые пары выданной страницы.
+     * @param string|null $requestid Подтверждённое действие, для которого нужен исходный ключ.
+     */
+    public function save_navigation_key(string $key, array $choices = [], ?string $requestid = null): void {
+        global $SESSION;
+
+        if ($this->viewnonce === null) {
+            return;
+        }
+        manager::restart_with_write_lock(false);
+        $this->use_view($this->viewnonce);
+        $view = & $SESSION->smoothlinguaviews[$this->viewnonce];
+        if ($requestid !== null) {
+            $keys = $view['navigationrequests'] ?? [];
+            $keys += [$requestid => $view['navigationkey'] ?? null];
+            $view['navigationrequests'] = array_slice($keys, -self::NAVIGATION_REPLAY_LIMIT, null, true);
+        }
+        $view['navigationkey'] = $key;
+        $view['managedchoices'] = $choices;
+    }
+
+    /**
+     * Возвращает исходный ключ навигации для условного обновления DOM.
+     *
+     * @param string|null $requestid Подтверждённый повтор действия.
+     * @return string|null Ключ действующего просмотра.
+     */
+    public function view_navigation_key(?string $requestid = null): ?string {
+        if ($this->viewnonce === null) {
+            return null;
+        }
+        $view = self::session_views()[$this->viewnonce];
+        if ($requestid !== null && array_key_exists($requestid, $view['navigationrequests'] ?? [])) {
+            return $view['navigationrequests'][$requestid];
+        }
+        return $view['navigationkey'] ?? null;
+    }
+
+    /**
+     * Проецирует текущую страницу для согласования результата уже принятой команды.
+     *
+     * @param array $request Проверенная форма принятой команды.
+     * @return array|null Допущенная проекция страницы.
+     */
+    public function action_page(array $request): ?array {
+        $this->check_scope($request, true);
+        $managed = array_column($request['managedchoices'], 'branchid', 'blockid');
+        $managed += self::session_views()[$this->viewnonce]['managedchoices'] ?? [];
+        $this->actiondisplaychoices = [];
+        foreach ($request['freechoices'] as $choice) {
+            $this->actiondisplaychoices[$this->nodeplacements[$choice['blockid']]] = $this->nodeplacements[$choice['branchid']];
+        }
+        return $this->page(null, $request['page'], $managed);
+    }
+
+    /**
+     * Читает одну карточку для локального выбора, сохраняя исходный просмотр и навигацию.
+     *
+     * @param array $request Проверенные координаты и выбранные пары управления и свободных вкладок.
+     * @return array Проекция страницы с единственным корнем запрошенного владельца.
+     */
+    public function work_variant_page(array $request): array {
+        $scope = $this->owner_binding($request['ownerid']);
+        [$owner, $page, $view] = $this->confirmed_work_page($request, $scope);
+        [$choices, $guards] = $this->action_choices($owner, $request);
+        $this->require_owner_path($owner, $choices);
+        $this->workvariantowner = $owner;
+        $this->displaychoices = $choices;
+        $this->actiondisplaychoices = array_diff_key($choices, $guards);
+
+        $managed = array_column($request['managedchoices'], 'branchid', 'blockid');
+        $initial = self::empty_page_selection();
+        $this->select_subtree($owner, $managed, false, $initial, singlepath: true);
+        $this->read_speaking($initial['placements'], 'page');
+        $this->read_page_work($initial['placements']);
+        $state = $this->display_work_state($owner, $choices);
+        $this->incompleteworkowner = $this->needs_work_choice($owner, $choices, $state['stepid'], $state['finalized'])
+            ? $owner : null;
+
+        $selection = self::empty_page_selection();
+        $this->select_subtree($owner, $managed, true, $selection, singlepath: true);
+        $nodes = $this->project_roots([$owner], $this->project($selection, 'page'));
+        $this->assert_current();
+        $ancestors = [];
+        for ($parent = $this->placements[$owner]['parentplacementid']; $parent !== null; $parent = $node['parentplacementid']) {
+            $node = $this->placements[$parent];
+            $ancestors[] = $node['nodetype'];
+        }
+        unset($page['pageid']);
+        return $page + [
+            'nodes' => $nodes, 'selectedchoices' => $managed + ($view['managedchoices'] ?? []),
+            'viewkeys' => $selection['viewkeys'] + array_column($request['managedchoices'], 'viewkey', 'blockid'),
+            'viewnonce' => $this->viewnonce, 'required' => true, 'completed' => $nodes[0]['completed'] ?? false,
+            'ownerancestors' => array_reverse($ancestors),
+        ];
+    }
+
+    /**
+     * Определяет, осталась ли обязательная развилка на пути занятия или его текущего шага.
+     *
+     * @param int $owner Размещение владельца.
+     * @param array<int,int> $choices Выбранные пары размещений.
+     * @param int|null $stepid Стабильный ID активного шага.
+     * @param bool $finalized Проверка уже завершённого пути целиком.
+     * @return bool Для определения области действия нужен ещё один выбор.
+     */
+    private function needs_work_choice(int $owner, array $choices, ?int $stepid, bool $finalized): bool {
+        $targets = $this->ownersteps[$owner] ?? [];
+        foreach ($this->ownerwidgets[$owner] ?? [] as $id) {
+            if ($finalized || $this->response_scope($id)['stepid'] === $stepid) {
+                $targets[] = $id;
+            }
+        }
+        foreach ($targets as $id) {
+            $path = $this->branchpaths[$id];
+            if (isset($this->visible[$id]) && self::compatible_paths($path, $choices) && array_diff_assoc($path, $choices) !== []) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Читает зарегистрированные просмотры текущей Moodle-сессии.
+     *
+     * @return array<string,array> Просмотры по случайному локатору.
+     */
+    private static function session_views(): array {
+        global $SESSION;
+        return $SESSION->smoothlinguaviews ?? [];
+    }
+
+    /**
+     * Формирует привязку просмотра из проверенной активности и текущего актора.
+     *
+     * @param string $page Канонический локатор листа.
+     * @param string $mode Эффективный режим действия.
+     * @return array Привязка просмотра.
+     */
+    private function view_binding(string $page, string $mode): array {
+        return array_intersect_key($this->publication, array_flip(['cmid', 'lessonid', 'contentid'])) + [
+            'userid' => $this->userid,
+            'mode' => $mode,
+            'page' => $page,
+        ];
+    }
+
+    /**
+     * Подтверждает допуск к стабильному владельцу до поиска принятого повтора.
+     *
+     * @param int $ownerid Постоянный ID владельца из команды.
+     * @param string|null $viewnonce Предъявленный локатор для проверки временного допуска охватывающего шага.
+     * @return array Серверная привязка без эталонов или данных просмотра.
+     */
+    public function submission_owner(int $ownerid, ?string $viewnonce = null): array {
+        $binding = $this->owner_binding($ownerid);
+        $owner = $this->nodeplacements[$ownerid];
+        if ($this->controlled_step_ancestors($owner) !== [] && !$this->can_resume_owner($owner, $viewnonce)) {
+            throw new moodle_exception('accessdenied', 'mod_smoothlingua');
+        }
+        return $binding;
+    }
+
+    /**
+     * Устанавливает стабильные координаты владельца с учётом Moodle и назначения.
+     *
+     * @param int $ownerid Постоянный ID владельца.
+     * @return array Серверная привязка, требующая проверки охватывающих шагов для реального действия.
+     */
+    private function owner_binding(int $ownerid): array {
+        $mode = $this->action_mode();
+        $owner = $this->nodeplacements[$ownerid] ?? null;
+        if ($mode === null || $owner === null || !$this->is_action_owner($owner)) {
+            throw new moodle_exception('accessdenied', 'mod_smoothlingua');
+        }
+        $this->assert_current();
+        return array_intersect_key($this->publication, array_flip([
+            'courseid', 'cmid', 'instanceid', 'contextid', 'lessonid', 'contentid', 'contentversion', 'sourcekey',
+        ])) + [
+            'ownerid' => $ownerid,
+            'userid' => $this->userid,
+            'mode' => $mode,
+            'refreshurl' => (new \moodle_url('/mod/smoothlingua/view.php', ['id' => $this->cm->id]))->out(false),
+        ];
+    }
+
+    /**
+     * Проверяет охватывающие шаги действующего просмотра или подтверждённой учебной истории.
+     *
+     * @param int $owner Размещение владельца.
+     * @param string|null $viewnonce Предъявленный локатор просмотра.
+     * @return bool Владелец доступен по текущему контексту.
+     */
+    private function can_resume_owner(int $owner, ?string $viewnonce): bool {
+        $prior = $this->viewnonce;
+        $nonce = $viewnonce ?? $prior;
+        $this->viewnonce = null;
+        try {
+            if ($nonce !== null) {
+                try {
+                    $this->use_view($nonce);
+                    if (!$this->inside_view_page($owner)) {
+                        $this->viewnonce = null;
+                    }
+                } catch (moodle_exception $exception) {
+                    if ($exception->module !== 'mod_smoothlingua'
+                            || !in_array($exception->errorcode, ['viewexpired', 'lessonchanged'], true)) {
+                        throw $exception;
+                    }
+                }
+            }
+            return $this->can_read_placement($owner, $this->branchpaths[$owner]);
+        } finally {
+            $this->viewnonce = $prior;
+        }
+    }
+
+    /**
+     * Сверяет текущий просмотр, путь и работу до обращения к эталонам.
+     *
+     * @param array $request Команда после структурной валидации.
+     * @param bool $replay Сверить текущую область уже принятой команды без вычисления.
+     * @return array Допущенные виджеты и шаги, состояние владельца и зафиксированный источник.
+     */
+    public function check_scope(array $request, bool $replay = false): array {
+        $scope = $this->owner_binding($request['ownerid']);
+        [$owner, $page, $view] = $this->confirmed_work_page($request, $scope);
+        $scope += $this->action_topology($owner, $request);
+        [$statekey, $state] = $this->find_work_state($view, $owner, $scope['route'], $scope['steps']);
+        if (!$replay) {
+            $this->require_action_state($request, $state, $scope['mode']);
+        }
+        $widgets = $this->action_widgets($scope['widgets'], $request, $replay);
+        $this->assert_current();
+        return array_replace($scope, ['widgets' => $widgets]) + [
+            'publication' => $this->publication, 'state' => $state, 'statekey' => $statekey,
+            'page' => $page['locator'], 'pageid' => $page['pageid'], 'stepid' => $request['stepid'] ?? null,
+            'viewnonce' => $this->viewnonce, 'workversion' => $request['workversion'],
+        ];
+    }
+
+    /**
+     * Сверяет закреплённый просмотр и лист с действующим владельцем.
+     *
+     * @param array $request Проверенные параметры запроса.
+     * @param array $scope Установленный сервером допуск владельца.
+     * @return array Размещение владельца, лист и действующий просмотр.
+     */
+    private function confirmed_work_page(array $request, array $scope): array {
+        revision_format::require_supported($this->publication['renderformat']);
+        $this->use_view($request['viewnonce'], $request['page']);
+        if ($request['contentid'] !== $scope['contentid']) {
+            throw new moodle_exception('lessonchanged', 'mod_smoothlingua');
+        }
+
+        $owner = $this->nodeplacements[$scope['ownerid']];
+        $page = $this->find_page(null, $request['page']);
+        if ($page === null || $page['pageid'] !== $this->placements[$owner]['pageid']) {
+            throw new moodle_exception('accessdenied', 'mod_smoothlingua');
+        }
+        $view = self::session_views()[$this->viewnonce];
+        if (!array_key_exists($scope['ownerid'], $view['baselines'])) {
+            throw new moodle_exception('lessonchanged', 'mod_smoothlingua');
+        }
+        return [$owner, $page, $view];
+    }
+
+    /**
+     * Сохраняет подтверждённый переход при всё ещё действующих версии и просмотре.
+     *
+     * @param array $request Первоначальная команда.
+     * @param array $state Результат перехода, рассчитанный сценарием действий.
+     */
+    public function save_work_state(array $request, array $state): void {
+        global $SESSION;
+
+        manager::restart_with_write_lock(false);
+        $scope = $this->check_scope($request, true);
+        if ($scope['state']['workversion'] !== $request['workversion']) {
+            throw new moodle_exception('workchanged', 'mod_smoothlingua');
+        }
+        $state['guards'] = $scope['guards'] + ($scope['state']['guards'] ?? []);
+        $state['routing'] = $scope['stepped'] ? $state['route'] : $scope['route'];
+        $view = & $SESSION->smoothlinguaviews[$this->viewnonce];
+        $view['states'][$scope['ownerid']][$scope['statekey']] = $state;
+
+        // Writer меняет оба ID только после новой итоговой записи. Уже открытые маршруты сохраняют свою исходную сдачу.
+        $attemptid = $state['attemptid'];
+        if ($scope['mode'] === 'learner' && $state['finalized'] && is_int($attemptid) && $attemptid > 0
+                && $attemptid === $state['baselineattemptid'] && $attemptid !== $scope['state']['baselineattemptid']) {
+            $steps = [];
+            foreach ($state['steps'] as $step) {
+                $steps[] = ['stepid' => $step['sourceid'], 'route' => $step['route']];
+            }
+            $view['baselines'][$scope['ownerid']] = [
+                'attemptid' => $attemptid,
+                'steps' => ['route' => $state['route'], 'steps' => $steps],
+            ];
+        }
+        $this->answeraccess = [];
+    }
+
+    /**
+     * Собирает точные маршруты владельца и активной области с узлами в авторском порядке.
+     *
+     * @param int $owner Размещение владельца.
+     * @param array $request Структурно проверенная команда.
+     * @return array Топология, ещё без отображаемых значений.
+     */
+    private function action_topology(int $owner, array $request): array {
+        [$choices, $guards] = $this->action_choices($owner, $request);
+        $this->require_owner_path($owner, $choices);
+        $ownerpath = $this->branchpaths[$owner];
+        $routed = $ownerpath;
+        $steps = $this->action_steps($owner, $choices, $routed);
+        $stepid = $request['stepid'] ?? null;
+        if ($stepid !== null && !in_array($stepid, array_column($steps, 'stepid'), true)) {
+            throw new moodle_exception('accessdenied', 'mod_smoothlingua');
+        }
+        $widgets = [];
+        if ($stepid !== null || $this->placements[$owner]['stepped'] !== true) {
+            foreach ($this->ownerwidgets[$owner] ?? [] as $id) {
+                $response = $this->response_scope($id);
+                if ($response['stepid'] === $stepid && $this->include_action_placement($id, $choices, $routed)) {
+                    $widgets[] = $id;
+                }
+            }
+        }
+        return [
+            'ownerroute' => $this->source_route($ownerpath), 'route' => $this->source_route($routed + $choices),
+            'steps' => $steps, 'widgets' => $widgets, 'guards' => $guards,
+            'ownertype' => $this->placements[$owner]['nodetype'], 'stepped' => $this->placements[$owner]['stepped'] === true,
+        ];
+    }
+
+    /**
+     * Требует все пары предков и доступ к каждому охватывающему шагу владельца.
+     *
+     * @param int $owner Размещение владельца.
+     * @param array<int,int> $choices Подтверждённые выбранные пары.
+     */
+    private function require_owner_path(int $owner, array $choices): void {
+        if (array_diff_assoc($this->branchpaths[$owner], $choices) !== [] || !$this->can_read_placement($owner, $choices)) {
+            throw new moodle_exception('accessdenied', 'mod_smoothlingua');
+        }
+    }
+
+    /**
+     * Проверяет реальные пары вариантов, видимость и подтверждённый управляемый ключ.
+     *
+     * @param int $owner Размещение владельца.
+     * @param array $request Структурно проверенная команда.
+     * @return array Нормализованные пары размещений и действующие ключи.
+     */
+    private function action_choices(int $owner, array $request): array {
+        $choices = [];
+        $guards = [];
+        $ownerpath = $this->branchpaths[$owner];
+        foreach (array_merge($request['managedchoices'], $request['freechoices']) as $choice) {
+            $block = $this->nodeplacements[$choice['blockid']] ?? 0;
+            $branch = $this->nodeplacements[$choice['branchid']] ?? 0;
+            if (!isset($this->visible[$block], $this->visible[$branch]) || isset($choices[$block]) || isset($this->answerancestors[$block])
+                    || $this->placements[$block]['nodetype'] !== 'variants' || $this->placements[$branch]['nodetype'] !== 'variant'
+                    || $this->placements[$branch]['parentplacementid'] !== $block
+                    || (!isset($ownerpath[$block]) && ($this->tasks[$block] ?? null) !== $owner)) {
+                throw new moodle_exception('accessdenied', 'mod_smoothlingua');
+            }
+            $this->require_branch_choice($block, $choice);
+            $choices[$block] = $branch;
+            if (isset($choice['viewkey'])) {
+                $guards[$block] = [$choice['branchid'], $choice['viewkey']];
+            }
+        }
+        foreach (array_keys($choices) as $block) {
+            if (array_diff_assoc($this->branchpaths[$block], $choices) !== []) {
+                throw new moodle_exception('accessdenied', 'mod_smoothlingua');
+            }
+        }
+        return [$choices, $guards];
+    }
+
+    /**
+     * Подтверждает режим выбора ветви и ключ актуального назначения.
+     *
+     * @param int $block Размещение блока.
+     * @param array $choice Пара управления или локального выбора.
+     */
+    private function require_branch_choice(int $block, array $choice): void {
+        $decision = $this->scope($block);
+        $managed = array_key_exists('viewkey', $choice);
+        if ($managed === self::is_free_scope($decision['state']) || !in_array($choice['branchid'], $decision['branches'], true)) {
+            throw new moodle_exception('accessdenied', 'mod_smoothlingua');
+        }
+        if ($managed && ($decision['state'] !== 'assigned' || $decision['assignments'] === []
+                || !hash_equals($this->variant_viewkey($block, $decision, $choice['branchid']), $choice['viewkey']))) {
+            throw new moodle_exception('lessonchanged', 'mod_smoothlingua');
+        }
+    }
+
+    /**
+     * Проверяет, входит ли размещение в выбранную область, и отмечает необходимые пары.
+     *
+     * @param int $id Размещение шага или виджета.
+     * @param array<int,int> $choices Подтверждённые выбранные пары.
+     * @param array<int,int> $routed Пары, определяющие текущую область.
+     * @return bool Размещение участвует в действии.
+     */
+    private function include_action_placement(int $id, array $choices, array &$routed): bool {
+        $path = $this->branchpaths[$id];
+        if (!isset($this->visible[$id]) || !self::compatible_paths($path, $choices)) {
+            return false;
+        }
+        if (array_diff_assoc($path, $choices) !== []) {
+            throw new moodle_exception('accessdenied', 'mod_smoothlingua');
+        }
+        $routed += $path;
+        return true;
+    }
+
+    /**
+     * Возвращает видимые шаги выбранного маршрута вместе с признаком авторского ключа.
+     *
+     * @param int $owner Размещение пошагового владельца.
+     * @param array<int,int> $choices Проверенные пары.
+     * @param array<int,int> $routed Пары текущей области.
+     * @return list<array> Шаги в авторском порядке.
+     */
+    private function action_steps(int $owner, array $choices, array &$routed): array {
+        $steps = [];
+        foreach ($this->ownersteps[$owner] ?? [] as $id) {
+            if (!$this->include_action_placement($id, $choices, $routed)) {
+                continue;
+            }
+            $node = $this->placements[$id];
+            $steps[] = ['stepid' => $node['nodeid'], 'sourceid' => $node['sourceid'], 'hasanswers' => $this->step_has_answers($id, $choices)];
+        }
+        return $steps;
+    }
+
+    /**
+     * Находит авторский ключ именно этого шага и маршрута.
+     *
+     * @param int $step Размещение шага.
+     * @param array<int,int> $choices Подтверждённый путь.
+     * @return bool На шаге есть доступный для открытия ключ.
+     */
+    private function step_has_answers(int $step, array $choices): bool {
+        foreach ($this->answerancestors as $id => $answer) {
+            if ($id === $answer && ($this->steps[$id] ?? null) === $step && isset($this->visible[$id])
+                    && array_diff_assoc($this->branchpaths[$id], $choices) === []) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Читает структуру только допущенных полей для нового действия.
+     *
+     * @param list<int> $placements Виджеты текущей области.
+     * @param array $request Проверенная форма команды.
+     * @param bool $replay Повтор без чтения содержимого.
+     * @return list<array> Серверные адреса и доступная структура полей.
+     */
+    private function action_widgets(array $placements, array $request, bool $replay): array {
+        $evaluate = !$replay && in_array($request['operation'], ['check', 'submit'], true);
+        $data = $evaluate ? reader::read_display_data($this->publication, $placements, $this->publication['contextid']) : [];
+        $result = [];
+        foreach ($placements as $id) {
+            $widget = $this->placements[$id];
+            $widget += $this->response_scope($id);
+            $widget['displaydata'] = $data[$id] ?? null;
+            $result[] = $widget;
+        }
+        return $result;
+    }
+
+    /**
+     * Сверяет действующий активный шаг, версию и исходную итоговую сдачу.
+     *
+     * @param array $request Структурно проверенная команда.
+     * @param array $state Рабочее состояние просмотра.
+     * @param string $mode Серверный режим проверки.
+     */
+    private function require_action_state(array $request, array $state, string $mode): void {
+        if ($state['workversion'] !== $request['workversion']) {
+            throw new moodle_exception('workchanged', 'mod_smoothlingua');
+        }
+        if (isset($request['stepid']) && $request['stepid'] !== $state['stepid']) {
+            throw new moodle_exception('accessdenied', 'mod_smoothlingua');
+        }
+        if ($mode === 'learner') {
+            $ownerid = $request['ownerid'];
+            $proof = work::answer_proofs($this->cm, $this->publication['lessonid'], $this->userid, [$ownerid], []);
+            if (($proof['accepted'][$ownerid] ?? null) !== $state['baselineattemptid']) {
+                throw new moodle_exception('workchanged', 'mod_smoothlingua');
+            }
+        }
+    }
+
+    /**
+     * Восстанавливает изолированное состояние для маршрута или выдаёт его исходную проекцию.
+     *
+     * @param array $view Действующий просмотр из Moodle-сессии.
+     * @param int $owner Размещение владельца.
+     * @param list<array> $route Точные авторские пары рассматриваемой области.
+     * @param list<array> $steps Подходящие шаги в исходном порядке.
+     * @return array Ключ состояния и сама проекция.
+     */
+    private function find_work_state(array $view, int $owner, array $route, array $steps): array {
+        $ownerid = $this->placements[$owner]['nodeid'];
+        $key = hash('sha256', serialize($route));
+        $states = $view['states'][$ownerid] ?? [];
+        $known = $states[$key] ?? null;
+        if ($known !== null && $this->current_guards($known)) {
+            return [$key, $known];
+        }
+        if ($this->placements[$owner]['stepped'] === true) {
+            foreach ($states as $statekey => $state) {
+                if ($this->current_guards($state)
+                        && self::compatible_paths(self::route_map($state['route']), self::route_map($route))) {
+                    return [$statekey, $state];
+                }
+            }
+        }
+        return [$key, $this->initial_work_state($view['baselines'][$ownerid] ?? null, $owner, $route, $steps)];
+    }
+
+    /**
+     * Выводит начальное состояние из истории, закреплённой при выдаче просмотра.
+     *
+     * @param array|null $baseline Принятая итоговая работа на момент выдачи.
+     * @param int $owner Размещение владельца.
+     * @param list<array> $route Точные авторские пары области.
+     * @param list<array> $steps Подходящие шаги в авторском порядке.
+     * @return array Исходное состояние рабочей карточки.
+     */
+    private function initial_work_state(?array $baseline, int $owner, array $route, array $steps): array {
+        $saved = $baseline['steps'] ?? null;
+        $matched = $baseline !== null && ($saved === null
+            ? $route === $this->source_route($this->branchpaths[$owner]) && $this->placements[$owner]['stepped'] !== true
+            : self::compatible_paths(self::route_map($saved['route']), self::route_map($route)));
+        $accepted = $matched ? $this->historical_step_states($saved, $steps) : [];
+        return [
+            'baselineattemptid' => $baseline['attemptid'] ?? null, 'workversion' => 0,
+            'stepid' => $matched ? null : ($steps[0]['stepid'] ?? null), 'steps' => $accepted,
+            'finalized' => $matched, 'reset' => false, 'route' => $matched ? ($saved['route'] ?? $route) : $route,
+            'requests' => [], 'attemptid' => $matched ? $baseline['attemptid'] : null,
+            'actions' => [$matched ? 'redo' : ($steps === [] ? 'submit' : 'check')], 'outcome' => null, 'responses' => [],
+        ];
+    }
+
+    /**
+     * Связывает принятые исторические шаги только с действующими исходными ID.
+     *
+     * @param array|null $saved Подтверждённый сохранённый маршрут.
+     * @param list<array> $steps Текущие шаги выбранной области.
+     * @return array<int,array> Допущенные исторические доказательства по текущим ID.
+     */
+    private function historical_step_states(?array $saved, array $steps): array {
+        $current = array_column($steps, 'stepid', 'sourceid');
+        $result = [];
+        foreach ($saved['steps'] ?? [] as $step) {
+            if (isset($current[$step['stepid']])) {
+                $result[$current[$step['stepid']]] = $step;
+            }
+        }
+        return $result;
+    }
+
+    /**
+     * Проверяет, что назначения временного результата всё ещё подтверждают его путь.
+     *
+     * @param array $state Состояние из Moodle-сессии.
+     * @return bool Все управляемые ключи те же и видимость сохраняется.
+     */
+    private function current_guards(array $state): bool {
+        foreach ($state['guards'] ?? [] as $block => [$branchid, $viewkey]) {
+            $branch = $this->nodeplacements[$branchid] ?? 0;
+            if (!isset($this->visible[$block], $this->visible[$branch])) {
+                return false;
+            }
+            $decision = $this->scope($block);
+            if ($decision['state'] !== 'assigned' || !hash_equals($this->variant_viewkey($block, $decision, $branchid), $viewkey)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Переводит размещения в переносимые исходные адреса.
+     *
+     * @param array<int,int> $path Подтверждённые пары размещений.
+     * @return list<array{blockid:string,branchid:string}> Пары в авторском порядке.
+     */
+    private function source_route(array $path): array {
+        $route = [];
+        foreach (array_intersect_key($this->placements, $path) as $block => $node) {
+            $route[] = ['blockid' => $node['sourceid'], 'branchid' => $this->placements[$path[$block]]['sourceid']];
+        }
+        return $route;
+    }
+
+    /**
+     * Индексирует исходные пары, сохраняя различие PHP-чисел и авторских строк.
+     *
+     * @param list<array> $route Авторские адреса.
+     * @return array<string,string> Ветви по исходному ID блока с префиксом.
+     */
+    private static function route_map(array $route): array {
+        $result = [];
+        foreach ($route as $choice) {
+            $result['id:' . $choice['blockid']] = $choice['branchid'];
+        }
+        return $result;
+    }
+
+    /**
+     * Сравнивает все общие пары путей.
+     *
+     * @param array $left Первый путь.
+     * @param array $right Второй путь.
+     * @return bool Пути не противоречат друг другу.
+     */
+    private static function compatible_paths(array $left, array $right): bool {
+        foreach (array_intersect_key($left, $right) as $block => $branch) {
+            if ($right[$block] !== $branch) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**
@@ -207,6 +1048,9 @@ final class snapshot {
             return null;
         }
 
+        if ($this->viewnonce !== null) {
+            $this->use_view($this->viewnonce, $page['locator']);
+        }
         $roots = $this->roots[$page['pageid']] ?? [];
         $initial = $this->page_selection($roots, $choices, false);
         $this->read_speaking($initial['placements'], 'page');
@@ -215,12 +1059,17 @@ final class snapshot {
         if ($summary === null) {
             throw new moodle_exception('lessonpagenotfound', 'mod_smoothlingua');
         }
+        $this->displaychoices = $this->actiondisplaychoices;
+        foreach ($initial['selected'] as $block => $branch) {
+            $this->displaychoices[$this->nodeplacements[$block]] = $this->nodeplacements[$branch];
+        }
         $selection = $this->page_selection($roots, $choices, true);
         $projection = $this->project($selection, 'page');
         return $summary + [
             'nodes' => $this->project_roots($roots, $projection),
             'selectedchoices' => $selection['selected'],
             'viewkeys' => $selection['viewkeys'],
+            'viewnonce' => $this->viewnonce,
         ];
     }
 
@@ -239,6 +1088,7 @@ final class snapshot {
             $this->failure('card', 'denied', 'notavailable');
             return null;
         }
+        revision_format::require_supported($this->publication['renderformat']);
         $siblings = $this->card_neighbors($id);
         $selection = ['placements' => array_fill_keys([$id, ...$siblings], true), 'variants' => []];
         $projection = $this->project($selection, 'card');
@@ -298,7 +1148,8 @@ final class snapshot {
         global $USER;
 
         if ($cm->modname !== 'smoothlingua' || (int) $cm->id !== (int) $context->instanceid
-                || (int) $cm->context->id !== (int) $context->id || (int) $cm->instance <= 0) {
+                || (int) $cm->context->id !== (int) $context->id || (int) $cm->instance <= 0
+                || (int) $context->get_course_context()->instanceid !== (int) $cm->course) {
             throw new moodle_exception('invalidcoursemodule');
         }
         if ($userid <= 0 || $userid !== (int) $USER->id || $userid !== (int) $cm->get_modinfo()->get_user_id()) {
@@ -362,6 +1213,10 @@ final class snapshot {
      * @param string $type Авторский тип ноды.
      */
     private function index_ancestry(int $id, ?int $parent, string $type): void {
+        $this->branchpaths[$id] = $this->branchpaths[$parent] ?? [];
+        if ($type === 'variant' && ($this->placements[$parent]['nodetype'] ?? null) === 'variants') {
+            $this->branchpaths[$id][$parent] = $id;
+        }
         if ($type === 'answerKey') {
             $this->answerancestors[$id] = $id;
         } else if (isset($this->answerancestors[$parent])) {
@@ -384,6 +1239,13 @@ final class snapshot {
         }
         if (!isset($this->answerancestors[$id]) && $this->is_work_owner($id)) {
             $this->authoredwork[$id] = true;
+        }
+        if (!isset($this->answerancestors[$id]) && in_array($type, self::WIDGETS, true)) {
+            $this->ownerwidgets[$this->tasks[$id] ?? $id][] = $id;
+        }
+        $owner = $this->tasks[$id] ?? null;
+        if ($type === 'step' && ($this->placements[$owner]['stepped'] ?? null) === true && !isset($this->answerancestors[$id])) {
+            $this->ownersteps[$owner][] = $id;
         }
     }
 
@@ -461,7 +1323,7 @@ final class snapshot {
      * @return array{required:bool,ready:bool} Применимость и подтверждённое выполнение.
      */
     private function node_progress(int $id): array {
-        if (!isset($this->authoredwork[$id]) || !$this->can_read_placement($id)) {
+        if (!isset($this->authoredwork[$id], $this->visible[$id]) || isset($this->answerancestors[$id])) {
             return ['required' => false, 'ready' => true];
         }
         if ($this->placements[$id]['nodetype'] === 'variants') {
@@ -524,7 +1386,7 @@ final class snapshot {
                 throw new moodle_exception('lessonvariantunavailable', 'mod_smoothlingua');
             }
         }
-        $selection = ['placements' => [], 'variants' => [], 'selected' => [], 'viewkeys' => []];
+        $selection = self::empty_page_selection();
         foreach ($roots as $id) {
             $this->select_subtree($id, $choices, $answers, $selection);
         }
@@ -543,25 +1405,35 @@ final class snapshot {
     }
 
     /**
+     * Создаёт аккумулятор допущенной проекции страницы или владельца.
+     *
+     * @return array Четыре пустых индекса проекции.
+     */
+    private static function empty_page_selection(): array {
+        return ['placements' => [], 'variants' => [], 'selected' => [], 'viewkeys' => []];
+    }
+
+    /**
      * Обходит допущенные ноды, ограничивая управляемые блоки одним выбранным ребёнком.
      *
      * @param int $id Проверяемое размещение.
      * @param array<int,int> $choices Точные пары запроса.
      * @param bool $answers При завершающем обходе разрешать подтверждённые Answers.
      * @param array $selection Выдаваемые ноды, заголовки и выборы.
+     * @param bool $singlepath Выдавать только проверенную ветвь на каждом уровне.
      */
-    private function select_subtree(int $id, array $choices, bool $answers, array &$selection): void {
-        if (!isset($this->visible[$id])
-                || (isset($this->answerancestors[$id]) && (!$answers || !$this->can_read_placement($id)))) {
+    private function select_subtree(int $id, array $choices, bool $answers, array &$selection, bool $singlepath = false): void {
+        if (!isset($this->visible[$id]) || (isset($this->answerancestors[$id]) && !$answers)
+                || ($answers && !$this->can_read_placement($id))) {
             return;
         }
         $selection['placements'][$id] = true;
         $children = $this->children[$id] ?? [];
         if ($this->placements[$id]['nodetype'] === 'variants') {
-            $children = $this->select_variants($id, $children, $choices, $answers, $selection);
+            $children = $this->select_variants($id, $children, $choices, $answers, $selection, $singlepath);
         }
         foreach ($children as $child) {
-            $this->select_subtree($child, $choices, $answers, $selection);
+            $this->select_subtree($child, $choices, $answers, $selection, $singlepath);
         }
     }
 
@@ -573,32 +1445,44 @@ final class snapshot {
      * @param array<int,int> $choices Точные пары запроса.
      * @param bool $answers Применяется завершающий проход с проверкой ключей.
      * @param array $selection Выдаваемые ноды, заголовки и выборы.
+     * @param bool $singlepath Выдаются только явно подтверждённые дочерние ветви.
      * @return list<int> Дочерние панели и общий материал в исходном порядке.
      */
-    private function select_variants(int $id, array $children, array $choices, bool $answers, array &$selection): array {
+    private function select_variants(
+        int $id,
+        array $children,
+        array $choices,
+        bool $answers,
+        array &$selection,
+        bool $singlepath,
+    ): array {
         $block = $this->placements[$id]['nodeid'];
         $scope = $this->scope($id);
         $free = self::is_free_scope($scope['state']);
         $branches = $this->allowed_branches($children, $scope['branches']);
-        $selected = $free ? null : ($choices[$block] ?? (count($branches) === 1 ? array_key_first($branches) : null));
+        $implicit = !$singlepath && count($branches) === 1 ? array_key_first($branches) : null;
+        $selected = $free ? null : ($choices[$block] ?? $implicit);
         if ($selected !== null && isset($branches[$selected])) {
             $selection['selected'][$block] = $selected;
         } else {
             $selected = null;
         }
+        $selectedfree = $this->placements[$this->actiondisplaychoices[$id] ?? 0]['nodeid'] ?? null;
         $selection['variants'][$id] = [
             'variantmode' => $free ? 'free' : 'managed',
             'choices' => $branches,
-            'selectedbranch' => $selected,
+            'selectedbranch' => $free ? $selectedfree : $selected,
             'assignmentstate' => $scope['state'],
         ];
         if ($answers && $scope['state'] === 'assigned' && $branches !== [] && $scope['assignments'] !== []) {
             $selection['viewkeys'][$block] = $this->variant_viewkey($id, $scope, $selected);
         }
-        return array_values(array_filter($children, function (int $child) use ($branches, $free, $selected): bool {
+        $bodybranch = $free ? $selectedfree : $selected;
+        $allbranches = $free && !$singlepath;
+        return array_values(array_filter($children, function (int $child) use ($branches, $allbranches, $bodybranch): bool {
             $node = $this->placements[$child];
             return $node['nodetype'] !== 'variant'
-                || (isset($branches[$node['nodeid']]) && ($free || $node['nodeid'] === $selected));
+                || (isset($branches[$node['nodeid']]) && ($allbranches || $node['nodeid'] === $bodybranch));
         }));
     }
 
@@ -714,12 +1598,14 @@ final class snapshot {
 
     /**
      * Готовит сохранённые работы и speaking-факты для допущенной навигации.
+     *
+     * @param array<int,true>|null $placements Локальное поддерево либо вся допущенная публикация.
      */
-    private function read_page_work(): void {
+    private function read_page_work(?array $placements = null): void {
         if ($this->work !== null) {
             return;
         }
-        $admitted = array_diff_key($this->visible, $this->answerancestors);
+        $admitted = array_diff_key($placements ?? $this->visible, $this->answerancestors);
         $this->read_speaking($admitted, 'answers');
         $owners = [];
         $responses = [];
@@ -735,7 +1621,15 @@ final class snapshot {
                 $responses[$node['nodeid']] = $this->response_scope($id);
             }
         }
-        $this->work = work::read($this->cm, $this->publication['lessonid'], $this->userid, $owners, $responses, $this->speaking);
+        $this->work = work::read(
+            $this->cm,
+            $this->publication['lessonid'],
+            $this->userid,
+            $owners,
+            $responses,
+            $this->speaking,
+            $this->publication['contentversion'],
+        );
         $this->answeraccess = [];
     }
 
@@ -748,6 +1642,17 @@ final class snapshot {
     private function is_work_owner(int $id): bool {
         $type = $this->placements[$id]['nodetype'];
         return $type === 'task' || (!isset($this->tasks[$id]) && in_array($type, self::WIDGETS, true));
+    }
+
+    /**
+     * Проверяет владельца, допускаемого к собственным действиям и личной истории.
+     *
+     * @param int $id Размещение владельца.
+     * @return bool Владелец доступен действующему актору и не относится к внешней сдаче.
+     */
+    private function is_action_owner(int $id): bool {
+        return isset($this->visible[$id]) && !isset($this->answerancestors[$id]) && $this->is_work_owner($id)
+            && $this->placements[$id]['speaking'] !== true;
     }
 
     /**
@@ -924,10 +1829,15 @@ final class snapshot {
      * Подтверждает допуск размещения и всех охватывающих ключей в порядке от корня.
      *
      * @param int $id Проверяемое размещение.
+     * @param array<int,int>|null $choices Выборы, уже проверенные для запроса действия.
      * @return bool Нода и её данные доступны текущему пользователю.
      */
-    private function can_read_placement(int $id): bool {
-        if (!isset($this->visible[$id]) || isset($this->interactiveanswers[$id])) {
+    private function can_read_placement(int $id, ?array $choices = null): bool {
+        if (!isset($this->visible[$id]) || isset($this->interactiveanswers[$id]) || !$this->inside_view_page($id)) {
+            return false;
+        }
+        $path = $this->branchpaths[$id] + ($choices ?? $this->displaychoices);
+        if (!$this->can_read_steps($id, $path)) {
             return false;
         }
         $keys = [];
@@ -944,6 +1854,135 @@ final class snapshot {
     }
 
     /**
+     * Подтверждает допуск ко всем шагам между размещением и корнем урока.
+     *
+     * @param int $id Проверяемое размещение.
+     * @param array<int,int> $path Фактический путь размещения и разрешённые пары.
+     * @param bool $useview Временный просмотр имеет силу на том же листе.
+     * @return bool Все охватывающие шаги открыты.
+     */
+    private function can_read_steps(int $id, array $path, bool $useview = true): bool {
+        foreach ($this->controlled_step_ancestors($id) as $step => $owner) {
+            if (!$this->can_read_step($step, $owner, $path, $useview)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Находит охватывающие пошаговые ограничения, включая шаги за границей ближайшего задания.
+     *
+     * @param int $id Проверяемое размещение.
+     * @return array<int,int> Размещения охватывающих шагов и их владельцев.
+     */
+    private function controlled_step_ancestors(int $id): array {
+        $steps = [];
+        for ($current = $id; $current !== null; $current = $this->placements[$current]['parentplacementid']) {
+            $owner = $this->tasks[$current] ?? null;
+            if ($this->placements[$current]['nodetype'] === 'step' && isset($this->ownersteps[$owner])) {
+                $steps[$current] = $owner;
+            }
+        }
+        return array_reverse($steps, true);
+    }
+
+    /**
+     * Ограничивает предъявленный просмотр тем листом, для которого он был выдан.
+     *
+     * @param int $id Размещение материала.
+     * @return bool Лист совпадает либо предъявленного просмотра нет.
+     */
+    private function inside_view_page(int $id): bool {
+        if ($this->viewnonce === null) {
+            return true;
+        }
+        $view = self::session_views()[$this->viewnonce];
+        $page = $this->find_page(null, $view['page']);
+        return $page !== null && $this->placements[$id]['pageid'] === $page['pageid'];
+    }
+
+    /**
+     * Подтверждает допуск первого, текущего либо точно принятого шага.
+     *
+     * @param int $id Размещение шага.
+     * @param int $owner Размещение владельца.
+     * @param array<int,int> $path Точный путь читаемого потомка и подтверждённые выбранные пары.
+     * @param bool $useview Можно использовать состояние действующего просмотра этого листа.
+     * @return bool Доступ к материалам шага в текущем чтении.
+     */
+    private function can_read_step(int $id, int $owner, array $path, bool $useview): bool {
+        $node = $this->placements[$id];
+        $state = $useview ? $this->display_work_state($owner, $path) : null;
+        if ($state !== null) {
+            if ($owner === $this->incompleteworkowner && $state['stepid'] !== null) {
+                return $state['stepid'] === $node['nodeid'];
+            }
+            $accepted = $state['steps'][$node['nodeid']] ?? null;
+            if ($owner !== $this->incompleteworkowner) {
+                return $state['stepid'] === $node['nodeid'] || ($accepted !== null && $this->route_covers($accepted['route'], $id));
+            }
+        }
+        if ($state === null) {
+            $saved = $this->accepted_route($this->placements[$owner]['nodeid']);
+            $route = $this->historical_step_route($saved, $id);
+            if ($route !== null && self::compatible_paths(self::route_map($route), self::route_map($this->source_route($path)))) {
+                return true;
+            }
+        }
+        foreach ($this->ownersteps[$owner] as $step) {
+            if (isset($this->visible[$step]) && self::compatible_paths($this->branchpaths[$step], $path)) {
+                return $step === $id;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Возвращает текущее состояние для выдачи по подтверждённому пути просмотра.
+     *
+     * @param int $owner Размещение владельца.
+     * @param array<int,int> $path Пары размещений от корня и выбранные панели.
+     * @return array|null Состояние допущенного владельца или чтение без действий.
+     */
+    private function display_work_state(int $owner, array $path): ?array {
+        if ($this->viewnonce === null || !$this->is_action_owner($owner)) {
+            return null;
+        }
+        $view = self::session_views()[$this->viewnonce];
+        $ownerid = $this->placements[$owner]['nodeid'];
+        if (!array_key_exists($ownerid, $view['baselines'])) {
+            throw new moodle_exception('lessonchanged', 'mod_smoothlingua');
+        }
+        $localchoices = array_filter(
+            $path,
+            fn(int $block): bool => isset($this->branchpaths[$owner][$block]) || ($this->tasks[$block] ?? null) === $owner,
+            ARRAY_FILTER_USE_KEY,
+        );
+        $steps = [];
+        foreach ($this->ownersteps[$owner] ?? [] as $id) {
+            if (isset($this->visible[$id]) && self::compatible_paths($this->branchpaths[$id], $localchoices)) {
+                $node = $this->placements[$id];
+                $steps[] = ['stepid' => $node['nodeid'], 'sourceid' => $node['sourceid']];
+            }
+        }
+        $route = $this->source_route($localchoices);
+        [$key, $state] = $this->find_work_state($view, $owner, $route, $steps);
+        if (isset($view['states'][$ownerid][$key])) {
+            return $state;
+        }
+        // Общий заголовок владельца не лежит внутри его ветвей. Проецируем подтверждённый маршрут,
+        // только если показанный выбор ещё совместим с ним.
+        foreach ($view['states'][$ownerid] ?? [] as $candidate) {
+            if ($this->current_guards($candidate)
+                    && self::compatible_paths(self::route_map($candidate['routing']), self::route_map($route))) {
+                return $candidate;
+            }
+        }
+        return $state;
+    }
+
+    /**
      * Проверяет принятие работы для одного авторского ключа.
      *
      * @param int $keyplacementid Размещение текущего Answers.
@@ -957,6 +1996,9 @@ final class snapshot {
         if ($requirement === null || !isset($this->visible[$keyplacementid], $this->visible[$requirement['owner']])) {
             return $this->answeraccess[$keyplacementid] = false;
         }
+        if ($requirement['owner'] === $this->incompleteworkowner) {
+            return $this->answeraccess[$keyplacementid] = false;
+        }
 
         $owner = $this->placements[$requirement['owner']];
         if ($owner['speaking'] === true) {
@@ -966,31 +2008,112 @@ final class snapshot {
             $this->read_speaking([$owner['placementid'] => true], 'answers');
             return $this->answeraccess[$keyplacementid] = $this->speaking[$owner['nodeid']]['completed'] ?? false;
         }
-        return $this->answeraccess[$keyplacementid] = $this->has_accepted_work($owner['nodeid'], $requirement['response']);
+        $path = $this->branchpaths[$keyplacementid] + $this->displaychoices;
+        $state = $this->display_work_state($requirement['owner'], $path);
+        if ($state !== null) {
+            $proof = $requirement['step'] === null ? ($state['finalized'] ? $state : null)
+                : ($state['steps'][$this->placements[$requirement['step']]['nodeid']] ?? null);
+            if ($proof === null || !$this->route_covers($proof['route'], $keyplacementid)) {
+                return $this->answeraccess[$keyplacementid] = false;
+            }
+            if ($state['workversion'] > 0) {
+                return $this->answeraccess[$keyplacementid] = true;
+            }
+        }
+        return $this->answeraccess[$keyplacementid] = $this->has_historical_answers($keyplacementid, $requirement);
     }
 
     /**
      * Различает итоговый ключ, ключ вложенного виджета и отдельно подтверждаемый шаг.
      *
      * @param int $id Размещение авторского Answers.
-     * @return array{owner:int,response:?int}|null Допустимый источник доказательства.
+     * @return array{owner:int,response:?int,step:?int}|null Допустимый источник доказательства.
      */
     private function answer_requirement(int $id): ?array {
         $widget = null;
+        $step = null;
         for ($parent = $this->placements[$id]['parentplacementid']; $parent !== null; $parent = $node['parentplacementid']) {
             $node = $this->placements[$parent];
-            if ($node['nodetype'] === 'step') {
-                // Подтверждение целой попытки не доказывает принятие самого шага.
-                return null;
-            }
+            $step ??= $node['nodetype'] === 'step' ? $parent : null;
             if ($node['nodetype'] === 'task') {
-                return ['owner' => $parent, 'response' => $widget];
+                return ['owner' => $parent, 'response' => $widget, 'step' => $step];
             }
             if ($widget === null && in_array($node['nodetype'], self::WIDGETS, true)) {
                 $widget = $parent;
             }
         }
-        return $widget === null ? null : ['owner' => $widget, 'response' => null];
+        return $widget === null ? null : ['owner' => $widget, 'response' => null, 'step' => null];
+    }
+
+    /**
+     * Сверяет историческое доказательство с точным авторским ключом в текущей топологии.
+     *
+     * @param int $key Размещение ключа.
+     * @param array $requirement Ближайшие владелец, виджет и шаг этого ключа.
+     * @return bool История подтверждает именно этот ключ.
+     */
+    private function has_historical_answers(int $key, array $requirement): bool {
+        $ownerid = $this->placements[$requirement['owner']]['nodeid'];
+        if (!$this->has_accepted_work($ownerid, $requirement['response'])) {
+            return false;
+        }
+        $route = $this->accepted_route($ownerid);
+        if ($requirement['step'] !== null) {
+            $steproute = $this->historical_step_route($route, $requirement['step']);
+            return $steproute !== null && $this->route_covers($steproute, $key);
+        }
+        if ($route === null) {
+            return $this->branchpaths[$key] === $this->branchpaths[$requirement['owner']]
+                && $this->placements[$requirement['owner']]['stepped'] !== true;
+        }
+        return $this->route_covers($route['route'], $key);
+    }
+
+    /**
+     * Подтверждает все пары текущего материала данными принятого действия.
+     *
+     * @param list<array> $route Переносимый маршрут доказательства.
+     * @param int $id Размещение проверяемого материала.
+     * @return bool Каждый предок-вариант присутствует с той же ветвью.
+     */
+    private function route_covers(array $route, int $id): bool {
+        $known = self::route_map($route);
+        foreach ($this->branchpaths[$id] as $block => $branch) {
+            if (($known['id:' . $this->placements[$block]['sourceid']] ?? null) !== $this->placements[$branch]['sourceid']) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Возвращает исторический маршрут точного шага с тем же родством вариантов.
+     *
+     * @param array|null $saved Подтверждённая попытка владельца.
+     * @param int $step Размещение шага.
+     * @return list<array>|null Доказанный путь принятого шага.
+     */
+    private function historical_step_route(?array $saved, int $step): ?array {
+        foreach ($saved['steps'] ?? [] as $entry) {
+            if ($entry['stepid'] === $this->placements[$step]['sourceid'] && $this->route_covers($entry['route'], $step)) {
+                return $entry['route'];
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Возвращает серверный маршрут той же итоговой попытки, которая доказывает сдачу.
+     *
+     * @param int $ownerid Постоянный ID владельца.
+     * @return array|null Сохранённое доказательство маршрута, если оно имеется.
+     */
+    private function accepted_route(int $ownerid): ?array {
+        if ($this->work !== null) {
+            return $this->work['accepted'][$ownerid]['steps'] ?? null;
+        }
+        $this->read_direct_proof($ownerid, null);
+        return $this->directroutes[$ownerid] ?? null;
     }
 
     /**
@@ -1026,9 +2149,10 @@ final class snapshot {
             return;
         }
         $nodes = $nodeid === null ? [] : [$nodeid => $ownerid];
-        $proof = work::answer_proofs($this->cm, $this->publication['lessonid'], $this->userid, [$ownerid], $nodes);
+        $proof = work::answer_proofs($this->cm, $this->publication['lessonid'], $this->userid, [$ownerid], $nodes, withsteps: true);
         if (!$hasattempt) {
             $this->directattempts[$ownerid] = $proof['accepted'][$ownerid] ?? null;
+            $this->directroutes[$ownerid] = $proof['steps'][$ownerid] ?? null;
         }
         if ($nodeid !== null) {
             $this->directresponseattempts[$nodeid] = $proof['responseattempts'][$nodeid] ?? null;
@@ -1092,6 +2216,9 @@ final class snapshot {
                 $this->failure($action, 'contentreadfailure', $reason, $node['nodeid']);
             }
             $this->detect_file_failures($entry['data'], $action, $node['nodeid'], []);
+            if ($this->viewnonce !== null && $this->uses_view_proof($id)) {
+                self::locate_files($data[$id]['data'], $this->viewnonce);
+            }
         }
         return $selection + ['data' => $data, 'titles' => $titles];
     }
@@ -1130,10 +2257,30 @@ final class snapshot {
         $altplacement = $alt === null ? null : ($this->nodeplacements[$alt] ?? null);
         $display += $data + [
             'nodes' => $this->project_roots($this->children[$id] ?? [], $projection),
-            'work' => $this->work['work'][$node['nodeid']] ?? null,
+            'work' => $this->display_node_work($id, $node),
             'completed' => $this->is_completed($id),
             'altcandidate' => $altplacement !== null && isset($projection['placements'][$altplacement]) ? $alt : null,
         ];
+        if ($this->uses_view_proof($id)) {
+            $display['viewnonce'] = $this->viewnonce;
+        }
+        if ($this->viewnonce !== null && $this->is_action_owner($id)) {
+            $display['workstate'] = $this->display_work_state($id, $this->branchpaths[$id] + $this->displaychoices);
+            unset(
+                $display['workstate']['requests'], $display['workstate']['guards'], $display['workstate']['routing'],
+                $display['workstate']['baselineattemptid'],
+            );
+            if ($id === $this->incompleteworkowner) {
+                $display['workstate'] = array_replace($display['workstate'], [
+                    'stepid' => null, 'steps' => [], 'actions' => [], 'outcome' => null, 'responses' => [], 'finalized' => false,
+                    'route' => $this->source_route($this->displaychoices), 'attemptid' => null, 'workversion' => null,
+                ]);
+            }
+            $display['workstepped'] = $node['stepped'] === true;
+            if ($this->preview) {
+                $display['completed'] = $display['workstate']['completed'] ?? false;
+            }
+        }
         if (isset($projection['variants'][$id])) {
             $display += $this->project_variant($projection['variants'][$id], $projection);
         }
@@ -1146,6 +2293,130 @@ final class snapshot {
             }
         }
         return $display;
+    }
+
+    /**
+     * Совмещает последний учебный результат и подтверждённый ввод этого просмотра.
+     *
+     * @param int $id Размещение виджета или владельца.
+     * @param array $node Метаданные размещения.
+     * @return array|null Отображаемое состояние полей, результата и ручных статусов.
+     */
+    private function display_node_work(int $id, array $node): ?array {
+        $saved = $this->work['work'][$node['nodeid']] ?? null;
+        if (isset($saved['historicalwork']) && !$this->can_read_history_owner($node['nodeid'])) {
+            $saved['historicalwork'] = null;
+        }
+        if ($this->viewnonce === null || !in_array($node['nodetype'], [...self::WIDGETS, 'task'], true)) {
+            return $saved;
+        }
+        $owner = $this->tasks[$id] ?? $id;
+        if ($owner === $this->incompleteworkowner) {
+            return null;
+        }
+        $state = $this->display_work_state($owner, $this->branchpaths[$id] + $this->displaychoices);
+        if ($state === null) {
+            return $saved;
+        }
+        $stepid = isset($this->steps[$id]) ? $this->placements[$this->steps[$id]]['nodeid'] : null;
+        $responses = $stepid === null ? $state['responses'] : ($state['steps'][$stepid]['responses'] ?? []);
+        $display = submission::display_responses($responses)[$node['nodeid']] ?? null;
+        if ($display !== null) {
+            return array_replace($display, ['status' => $saved['status'] ?? null]);
+        }
+        if ($owner === $this->workvariantowner && $saved !== null && !$saved['historical']
+                && !$this->history_matches_work_variant($owner)) {
+            return null;
+        }
+        if (($state['reset'] || $this->preview) && !$state['finalized']) {
+            return $saved !== null && $saved['status'] !== null ? [
+                'status' => $saved['status'], 'editable' => true, 'values' => [], 'result' => null,
+            ] : null;
+        }
+        if ($saved !== null && !$state['finalized']) {
+            $saved['editable'] = true;
+        }
+        return $saved;
+    }
+
+    /**
+     * Разрешает сведения о прежнем владельце только при самостоятельном доступе к его размещению.
+     *
+     * @param int $nodeid Постоянный ID виджета с личной историей.
+     * @return bool Допустимы имя и дата прежней работы.
+     */
+    private function can_read_history_owner(int $nodeid): bool {
+        $formerid = $this->work['historicalowners'][$nodeid] ?? 0;
+        $former = $this->nodeplacements[$formerid] ?? 0;
+        if (!isset($this->visible[$former]) || isset($this->answerancestors[$former]) || !$this->is_work_owner($former)) {
+            return false;
+        }
+        if ($this->inside_view_page($former)) {
+            return $this->can_read_placement($former);
+        }
+        return $this->can_read_steps($former, $this->branchpaths[$former], useview: false);
+    }
+
+    /**
+     * Сверяет маршрут последней постоянной сдачи с выбранным путём карточки.
+     *
+     * @param int $owner Размещение владельца локального фрагмента.
+     * @return bool Сохранённые поля относятся к тому же выбранному маршруту.
+     */
+    private function history_matches_work_variant(int $owner): bool {
+        $saved = $this->work['accepted'][$this->placements[$owner]['nodeid']]['steps'] ?? null;
+        if ($saved === null) {
+            return $this->displaychoices == $this->branchpaths[$owner] && $this->placements[$owner]['stepped'] !== true;
+        }
+        return self::compatible_paths(self::route_map($saved['route']), self::route_map($this->source_route($this->displaychoices)));
+    }
+
+    /**
+     * Определяет, использован ли временный прогресс для выдачи этого материала.
+     *
+     * @param int $id Размещение допущенного материала.
+     * @return bool Ссылки должны предъявлять локатор текущего просмотра.
+     */
+    private function uses_view_proof(int $id): bool {
+        if ($this->viewnonce === null) {
+            return false;
+        }
+        $owners = $this->controlled_step_ancestors($id);
+        if (isset($this->answerancestors[$id])) {
+            $owner = $this->answer_requirement($this->answerancestors[$id])['owner'] ?? null;
+            if ($owner !== null) {
+                $owners[] = $owner;
+            }
+        }
+        $path = $this->branchpaths[$id] + $this->displaychoices;
+        foreach (array_unique($owners) as $owner) {
+            $state = $this->display_work_state($owner, $path);
+            if (($state['workversion'] ?? 0) > 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Добавляет локатор только ссылкам на уже допущенные временные вложения.
+     *
+     * @param list<array> $data Данные допущенной ноды.
+     * @param string $nonce Действующий локатор текущего просмотра.
+     */
+    private static function locate_files(array &$data, string $nonce): void {
+        foreach ($data as &$part) {
+            if ($part['datatype'] === 'collection') {
+                self::locate_files($part['value'], $nonce);
+            } else if ($part['datatype'] === 'media') {
+                foreach (['url', 'downloadurl'] as $field) {
+                    if ($part['value'][$field] instanceof \moodle_url) {
+                        $part['value'][$field]->param('viewnonce', $nonce);
+                    }
+                }
+            }
+        }
+        unset($part);
     }
 
     /**

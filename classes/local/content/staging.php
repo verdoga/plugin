@@ -46,7 +46,7 @@ final class staging {
     public static function begin(
         int $importlessonid,
         string $formatversion,
-        revision_format $renderformat = revision_format::LEGACY,
+        revision_format $renderformat = revision_format::MULTIFILL,
     ): int {
         global $DB;
 
@@ -400,7 +400,7 @@ final class staging {
     private static function owned_content(int $contentid): stdClass {
         global $DB;
 
-        $sql = "SELECT c.id, c.lessonid, c.importlessonid, c.status, i.id AS importid
+        $sql = "SELECT c.id, c.lessonid, c.importlessonid, c.status, c.renderformat, i.id AS importid
                   FROM {smoothlingua_content} c
                   JOIN {smoothlingua_imp_lesson} p ON p.id = c.importlessonid AND p.lessonid = c.lessonid
                   JOIN {smoothlingua_lesson} l ON l.id = c.lessonid AND l.sourcekey = p.sourcekey
@@ -409,7 +409,7 @@ final class staging {
                   JOIN {course} co ON co.id = i.courseid
                  WHERE c.id = :id";
         $content = $DB->get_record_sql($sql, ['id' => $contentid]);
-        if ($content === false) {
+        if ($content === false || $content->renderformat !== revision_format::MULTIFILL->value) {
             throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');
         }
         return $content;

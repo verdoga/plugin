@@ -68,7 +68,7 @@ final class course_module_viewed_test extends \advanced_testcase {
             'courseid' => $course->id, 'sourceid' => $sourceid, 'sourcekey' => identity::lesson_key($sourceid),
         ]);
         $contentid = $DB->insert_record('smoothlingua_content', [
-            'lessonid' => $lessonid, 'version' => 1, 'formatversion' => '1.0', 'renderformat' => 'legacy',
+            'lessonid' => $lessonid, 'version' => 1, 'formatversion' => '1.0', 'renderformat' => 'multifill',
             'title' => 'Viewed lesson', 'linecount' => 1, 'sourcecreatedat' => '2026-01-01T12:00:00Z', 'status' => 'published',
         ]);
         $DB->insert_record('smoothlingua_page', [

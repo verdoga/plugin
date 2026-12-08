@@ -18,8 +18,11 @@ declare(strict_types=1);
 
 namespace mod_smoothlingua\output;
 
+use mod_smoothlingua\fixture_data;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
+
+require_once(__DIR__ . '/../fixture_data.php');
 
 /**
  * Проверки грамматики опубликованной таблицы и семантики её штатного представления.
@@ -47,89 +50,29 @@ final class material_table_test extends \advanced_testcase {
 
     /** @return array<string,array{string,array,array}> Примеры M14 и DSL §3.4. */
     public static function valid_tables(): array {
-        return [
-            'two header rows, empty columns, escaped bar and split cell' => [
-                "| H1 || H2 |\r\n| A  || B  |\r\n \t---\t\r\n\r\n| x\\|y || <first|second> |",
-                [[[''], ['H1'], [''], ['H2'], ['']], [[''], ['A'], [''], ['B'], ['']]],
-                [[[''], ['x|y'], [''], ['first', 'second'], ['']]],
-            ],
-            'original DSL verb forms' => [
-                "Tense | Pronouns | Forms\n---\nPresent | <I | he, she, it> | <am | is>\nPast | <I | he, she, it> | <was | was>",
-                [[['Tense'], ['Pronouns'], ['Forms']]],
-                [
-                    [['Present'], ['I', 'he, she, it'], ['am', 'is']],
-                    [['Past'], ['I', 'he, she, it'], ['was', 'was']],
-                ],
-            ],
-            'divider is special only as an entire unescaped line' => [
-                "\t\\--- \n0\n   \t\n --- inside \n----",
-                [],
-                [[['---']], [['0']], [['--- inside']], [['----']]],
-            ],
-            'no Markdown inference' => [
-                "A | B\n--- | ---\n0 | 1",
-                [],
-                [[['A'], ['B']], [['---'], ['---']], [['0'], ['1']]],
-            ],
-            'punctuation, Unicode, internal whitespace and literal comparisons' => [
-                "\t1 < 2 и 3 > 2 | ʃa, b: c;\t d!  e \t",
-                [],
-                [[['1 < 2 и 3 > 2'], ["ʃa, b: c;\t d!  e"]]],
-            ],
-            'escaped edges, split with an empty middle and empty outer parts' => [
-                '\<x\> | <1 \< 2||3 \> 2> | <|a\|b|>',
-                [],
-                [[['<x>'], ['1 < 2', '', '3 > 2'], ['', 'a|b', '']]],
-            ],
-            'even and odd backslash runs' => [
-                'x' . str_repeat('\\', 2) . '|y' . "\n" . 'x' . str_repeat('\\', 3) . '|y|z',
-                [],
-                [[['x\\'], ['y']], [['x\\|y'], ['z']]],
-            ],
-            'tag escape at row start and at second cell start' => [
-                '  \@note This is ordinary text. | \@note second',
-                [],
-                [[['@note This is ordinary text.'], ['\@note second']]],
-            ],
-            'heading escape at row start and at second cell start' => [
-                '  \# This is not a heading. | \# second',
-                [],
-                [[['# This is not a heading.'], ['\# second']]],
-            ],
-            'tag and heading markers inside the first cell' => [
-                'Text \@note and \# are internal',
-                [],
-                [[['Text \@note and \# are internal']]],
-            ],
-            'unescaped markers inside a line are ordinary text' => [
-                "Text @note here | # Heading\nText # here | @note Nested",
-                [],
-                [[['Text @note here'], ['# Heading']], [['Text # here'], ['@note Nested']]],
-            ],
-            'escaped standalone braces are literal data' => [
-                "  \\{\t\n\t\\}  ",
-                [],
-                [[['{']], [['}']]],
-            ],
-            'paired backslashes before row-start markers' => [
-                <<<'DSL'
-                \\@note first
-                \\# second
-                DSL,
-                [],
-                [[['\@note first']], [['\# second']]],
-            ],
-            'unknown escape, literal braces, entity and markup' => [
-                '\q \{IPA\} & &#65; | \<em>Name</em\>',
-                [],
-                [[['\q {IPA} & &#65;'], ['<em>Name</em>']]],
-            ],
-            'only empty cells and parts are still rectangular' => [
-                "||\n|<|>|",
-                [],
-                [[[''], [''], ['']], [[''], ['', ''], ['']]],
-            ],
+        $expected = [
+            'two header rows, empty columns, escaped bar and split cell' => [[[[''], ['H1'], [''], ['H2'], ['']], [[''], ['A'], [''], ['B'], ['']]], [[[''], ['x|y'], [''], ['first', 'second'], ['']]]],
+            'original DSL verb forms' => [[[['Tense'], ['Pronouns'], ['Forms']]], [[['Present'], ['I', 'he, she, it'], ['am', 'is']], [['Past'], ['I', 'he, she, it'], ['was', 'was']]]],
+            'divider is special only as an entire unescaped line' => [[], [[['---']], [['0']], [['--- inside']], [['----']]]],
+            'no Markdown inference' => [[], [[['A'], ['B']], [['---'], ['---']], [['0'], ['1']]]],
+            'punctuation, Unicode, internal whitespace and literal comparisons' => [[], [[['1 < 2 и 3 > 2'], ["ʃa, b: c;\t d!  e"]]]],
+            'escaped edges, split with an empty middle and empty outer parts' => [[], [[['<x>'], ['1 < 2', '', '3 > 2'], ['', 'a|b', '']]]],
+            'even and odd backslash runs' => [[], [[['x\\'], ['y']], [['x\\|y'], ['z']]]],
+            'tag escape at row start and at second cell start' => [[], [[['@note This is ordinary text.'], ['\\@note second']]]],
+            'heading escape at row start and at second cell start' => [[], [[['# This is not a heading.'], ['\\# second']]]],
+            'tag and heading markers inside the first cell' => [[], [[['Text \\@note and \\# are internal']]]],
+            'unescaped markers inside a line are ordinary text' => [[], [[['Text @note here'], ['# Heading']], [['Text # here'], ['@note Nested']]]],
+            'escaped standalone braces are literal data' => [[], [[['{']], [['}']]]],
+            'paired backslashes before row-start markers' => [[], [[['\\@note first']], [['\\# second']]]],
+            'unknown escape, literal braces, entity and markup' => [[], [[['\\q {IPA} & &#65;'], ['<em>Name</em>']]]],
+            'only empty cells and parts are still rectangular' => [[], [[[''], [''], ['']], [[''], ['', ''], ['']]]],
         ];
+        $inputs = fixture_data::cases('phpunit/output/valid-tables.json', array_keys($expected));
+        $cases = [];
+        foreach ($expected as $name => $result) {
+            $cases[$name] = [...$inputs[$name], ...$result];
+        }
+        return $cases;
     }
 
     /**
@@ -145,30 +88,31 @@ final class material_table_test extends \advanced_testcase {
 
     /** @return array<string,array{string}> Каждое нарушение имеет отдельный сценарий. */
     public static function invalid_tables(): array {
-        return [
-            'empty' => [''],
-            'blank lines' => [" \t\r\n\t "],
-            'only divider' => ['---'],
-            'no header before divider' => [" \t\n---\nA"],
-            'no body after divider' => ["A\n---\n\t "],
-            'repeated divider' => ["H\n---\nA\n---\nB"],
-            'unequal header widths' => ["A|B\nC\n---\nX|Y"],
-            'unequal width across boundary' => ["A|B\n---\nX"],
-            'unequal body widths' => ["A|B\nC|D|"],
-            'unclosed split' => ['A | <x|y'],
-            'escaped closer does not end split' => ['A | <x|y\>'],
-            'split cannot span lines' => ["<a|b\nc|d>"],
-            'nested split' => ['<a|<b|c>>'],
-            'split without internal separator' => ['<only>'],
-            'escaped internal separator is data' => ['<x\|y>'],
-            'text follows split' => ['<a|b> suffix | c'],
-            'closing angle at ordinary cell edge' => ["A | B> \t| C"],
-            'nested tag at indented line start' => ["A | B\n  @note Nested | second"],
-            'heading at indented line start' => ["  # Heading | second\n---\nA | B"],
-            'opening block boundary inside body' => ["A\n{\nB"],
-            'closing block boundary inside body' => ["A\n}\nB"],
-            'standalone carriage return between data rows' => ["A\rB"],
+        $expected = [
+            'empty',
+            'blank lines',
+            'only divider',
+            'no header before divider',
+            'no body after divider',
+            'repeated divider',
+            'unequal header widths',
+            'unequal width across boundary',
+            'unequal body widths',
+            'unclosed split',
+            'escaped closer does not end split',
+            'split cannot span lines',
+            'nested split',
+            'split without internal separator',
+            'escaped internal separator is data',
+            'text follows split',
+            'closing angle at ordinary cell edge',
+            'nested tag at indented line start',
+            'heading at indented line start',
+            'opening block boundary inside body',
+            'closing block boundary inside body',
+            'standalone carriage return between data rows',
         ];
+        return fixture_data::cases('phpunit/output/invalid-tables.json', $expected);
     }
 
     /**

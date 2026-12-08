@@ -26,6 +26,7 @@ declare(strict_types=1);
 
 namespace mod_smoothlingua\local\import;
 
+use mod_smoothlingua\fixture_data;
 use advanced_testcase;
 use core\context\system;
 use core\context\user;
@@ -36,6 +37,8 @@ use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
 use stdClass;
 use ZipArchive;
+
+require_once(__DIR__ . '/../../fixture_data.php');
 
 /** Проверяет сохраняемые позиции между штатными запусками обработчика. */
 #[CoversClass(prepare::class)]
@@ -343,26 +346,26 @@ final class prepare_multifill_test extends advanced_testcase {
         self::assertNull($lesson->timepublished);
     }
 
-    /** Старый незавершённый импорт сохраняет буквально тело, которое новая версия отвергнет. */
-    public function test_legacy_copy_receipt_keeps_old_ready_route(): void {
+    /** Первая порция старого импорта завершается отказом и штатной уборкой. */
+    public function test_legacy_copy_receipt_requires_reimport(): void {
         global $DB;
-        $body = '_____{old}{}';
-        $id = $this->submit([[self::node('historical', $body)]]);
+        $id = $this->submit([[self::node('historical', '_____')]]);
         $first = $this->active($id);
         $DB->set_field('smoothlingua_imp_piece', 'cursorstate', null, ['id' => $first->id]);
-        $ready = $this->reach($id, 'lessonready');
-        self::assertSame('copy', $DB->get_field('smoothlingua_imp_piece', 'cursorstate', ['id' => $first->id]));
-        self::assertSame('legacy', $DB->get_field('smoothlingua_content', 'renderformat', [
-            'importlessonid' => $ready->importlessonid, 'status' => 'building',
-        ], MUST_EXIST));
-        $this->run_piece($ready);
-        self::assertSame('coursepreflight', $this->active($id)->phase);
-        $this->finish($id, 'done');
-        $this->setAdminUser();
-        $cmid = (int) $DB->get_field('smoothlingua_imp_lesson', 'cmid', ['id' => $ready->importlessonid], MUST_EXIST);
-        $node = reader::read_page($cmid)['nodes'][0];
-        self::assertArrayNotHasKey('gaps', $node);
-        self::assertSame($body, $node['data'][0]['value']);
+        $this->assert_copy_rejection($id, $first, 'importreimportrequired');
+    }
+
+    /** Проверяет итог уборки и отсутствие уроков или публикаций для отклонённого импорта. */
+    private function assert_copy_rejection(int $id, stdClass $piece, string $reason): void {
+        global $DB;
+        $this->run_piece($piece);
+        self::assertSame('cleantree', $this->active($id)->phase);
+        $job = $this->finish($id, 'failed');
+        self::assertSame($reason, $job->errorcode);
+        self::assertGreaterThan(0, (int) $job->timecleaned);
+        self::assertFalse($DB->record_exists('smoothlingua_content', []));
+        self::assertFalse($DB->record_exists_select('smoothlingua_lesson', 'courseid = ? AND currentcontentid IS NOT NULL',
+            [$job->courseid]));
     }
 
     /** @return array<string,array{string,string|int}> Отличия от собственной подтверждённой первой порции. */
@@ -388,26 +391,32 @@ final class prepare_multifill_test extends advanced_testcase {
         $first = $this->active($id);
         $begin = $this->reach($id, 'lessonbegin');
         $DB->set_field('smoothlingua_imp_piece', $field, $value, ['id' => $first->id]);
-        $this->run_piece($begin);
-        self::assertSame('legacy', $DB->get_field('smoothlingua_content', 'renderformat', [
-            'importlessonid' => $begin->importlessonid, 'status' => 'building',
-        ], MUST_EXIST));
-        $this->run_piece($this->reach($id, 'lessonready'));
-        self::assertSame('coursepreflight', $this->active($id)->phase);
+        $this->assert_copy_rejection($id, $begin, 'importworkspacemissing');
+    }
+
+    /** Старая квитанция при переходе к готовности закрывает публикацию и удаляет незавершённую ревизию. */
+    public function test_old_receipt_rejects_lesson_before_ready(): void {
+        global $DB;
+        $id = $this->submit([[self::node('historical', '_____{old}')]]);
+        $first = $this->active($id);
+        $ready = $this->reach($id, 'lessonready');
+        $DB->set_field('smoothlingua_imp_piece', 'cursorstate', 'copy', ['id' => $first->id]);
+        $this->assert_copy_rejection($id, $ready, 'importreimportrequired');
     }
 
     /** Ошибка последней ноды второго урока оставляет обе текущие публикации на прежних ревизиях. */
     public function test_last_malformed_node_blocks_whole_replacement(): void {
         global $DB;
-        $lessons = [[self::node('first', '_____{A}')], [self::node('second', '_____{B}')]];
+        $source = fixture_data::cases('phpunit/import/prepare-package.json', ['original', 'replacement']);
+        $lessons = [[self::node(...$source['original'][0])], [self::node(...$source['original'][1])]];
         $this->finish($this->submit($lessons), 'done');
         $published = $DB->get_records_menu('smoothlingua_lesson', [], 'id', 'id,currentcontentid');
         self::assertCount(2, $published);
         foreach ($published as $contentid) {
             self::assertGreaterThan(0, (int) $contentid);
         }
-        $lessons[0][0] = self::node('first', '_____{replacement}');
-        $lessons[1][] = self::node('последняя', "ok\nЖ _____{C}{}");
+        $lessons[0][0] = self::node(...$source['replacement'][0]);
+        $lessons[1][] = self::node(...$source['replacement'][1]);
         $this->setAdminUser();
         $id = $this->submit($lessons, version: 2);
         $job = $this->finish($id, 'failed');

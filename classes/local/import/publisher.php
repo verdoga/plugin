@@ -19,6 +19,7 @@ declare(strict_types=1);
 namespace mod_smoothlingua\local\import;
 
 use coding_exception;
+use completion_info;
 use core\context\course as course_context;
 use core\context\module as module_context;
 use core_completion\manager as completion_manager;
@@ -456,8 +457,11 @@ final class publisher {
             'intro' => '',
             'introformat' => FORMAT_HTML,
         ];
-        $defaults = completion_manager::get_default_completion($course, $module);
-        foreach (['completion', 'completionview', 'completionexpected', 'completionusegrade', 'completionpassgrade'] as $name) {
+        $defaults = self::completion_defaults($course, $module, $importlessonid);
+        $completionfields = [
+            'completion', 'completionview', 'completionexpected', 'completionusegrade', 'completionpassgrade', 'completionalltasks',
+        ];
+        foreach ($completionfields as $name) {
             if (isset($defaults->$name)) {
                 $moduleinfo->$name = $defaults->$name;
             }
@@ -468,6 +472,60 @@ final class publisher {
             throw new moodle_exception('lessontargetchanged', 'mod_smoothlingua');
         }
         return self::lesson_module($instanceid, (int) $course->id, 'stagecm', (int) $created->coursemodule);
+    }
+
+    /**
+     * Устанавливает автоматическое условие для нового урока с заданиями при отсутствии настроек курса или сайта.
+     *
+     * @param stdClass $course Курс назначения.
+     * @param stdClass $module Запись типа модуля Moodle.
+     * @param int $importlessonid План подготовленного урока.
+     * @return stdClass Настройки выполнения для создания элемента Moodle.
+     */
+    private static function completion_defaults(stdClass $course, stdClass $module, int $importlessonid): stdClass {
+        $defaults = completion_manager::get_default_completion($course, $module);
+        // При отсутствии сохранённых настроек Moodle возвращает только completion.
+        if (!isset($defaults->completionview) && (new completion_info($course))->is_enabled()
+                && self::has_authored_work($importlessonid)) {
+            $defaults->completion = COMPLETION_TRACKING_AUTOMATIC;
+            $defaults->completionalltasks = 1;
+        }
+        return $defaults;
+    }
+
+    /**
+     * Определяет наличие учебной работы в подготовленной топологии до создания элемента курса.
+     *
+     * @param int $importlessonid План подготовленного урока.
+     * @return bool В учебной части есть задание или виджет ввода.
+     */
+    private static function has_authored_work(int $importlessonid): bool {
+        global $DB;
+
+        $sql = "SELECT nc.id, nc.parentid, nc.nodetype
+                  FROM {smoothlingua_nodecontent} nc
+                  JOIN {smoothlingua_content} c ON c.id = nc.contentid
+                 WHERE c.importlessonid = :importlessonid AND c.status = :status
+              ORDER BY nc.pageid, nc.sortindex";
+        $records = $DB->get_recordset_sql($sql, ['importlessonid' => $importlessonid, 'status' => 'ready']);
+        $admitted = [];
+        $worktypes = ['task', 'question', 'multifill', 'singleChoice', 'multipleChoice', 'matching', 'ordering'];
+        try {
+            foreach ($records as $node) {
+                $parent = $node->parentid === null ? null : ($admitted[(int) $node->parentid] ?? false);
+                if ($parent === false || $node->nodetype === 'answerKey'
+                        || ($node->nodetype === 'variant' && $parent !== 'variants')) {
+                    continue;
+                }
+                if (in_array($node->nodetype, $worktypes, true)) {
+                    return true;
+                }
+                $admitted[(int) $node->id] = $node->nodetype;
+            }
+        } finally {
+            $records->close();
+        }
+        return false;
     }
 
     /**

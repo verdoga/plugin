@@ -18,6 +18,7 @@ declare(strict_types=1);
 
 namespace mod_smoothlingua\local\player;
 
+use mod_smoothlingua\fixture_data;
 use context_course;
 use context_module;
 use core\exception\moodle_exception;
@@ -26,6 +27,8 @@ use mod_smoothlingua\local\content\text_storage;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
 use stdClass;
+
+require_once(__DIR__ . '/../../fixture_data.php');
 
 /**
  * Проверяет общую область чтения страницы, авторской карточки и размещения файла.
@@ -147,7 +150,7 @@ final class snapshot_test extends \advanced_testcase {
         $dataid = $DB->insert_record('smoothlingua_data', $fields + [
             'parentid' => $collectionid, 'sortindex' => 2, 'datatype' => 'media',
         ]);
-        return $this->store_asset($dataid, 'A lesson file.txt', 'asset.txt', 'text/plain', "One published file\n");
+        return $this->store_asset($dataid, 'A lesson file.txt', 'asset.txt', 'text/plain', fixture_data::bytes('assets/snapshot-attachment.txt'));
     }
 
     /** Публикует однозначный основной PNG непосредственно в media/body. */
@@ -156,8 +159,7 @@ final class snapshot_test extends \advanced_testcase {
         $dataid = (int) $DB->insert_record('smoothlingua_data', [
             'nodecontentid' => $node->placementid, 'sortindex' => 0, 'datatype' => 'media', 'datarole' => 'body', 'hint' => '',
         ]);
-        $encoded = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMwCJgAAAHEARH9ZWaTAAAAAElFTkSuQmCC';
-        $this->store_asset($dataid, 'Picture.png', 'asset.png', 'image/png', base64_decode($encoded));
+        $this->store_asset($dataid, 'Picture.png', 'asset.png', 'image/png', fixture_data::bytes('assets/snapshot.png'));
     }
 
     /** Связывает метаданные конкретного размещения с настоящим файлом Moodle. */
@@ -266,27 +268,30 @@ final class snapshot_test extends \advanced_testcase {
 
     /** Свободные ветви сохраняют авторский порядок, а общий и закрытый лист различаются при сбое назначения. */
     public function test_free_branches_and_fresh_direct_reads_after_provider_change(): void {
+        $source = fixture_data::cases('phpunit/player/snapshot-texts.json', [
+            'common', 'second-title', 'first-title', 'variant-contents', 'nested-contents',
+        ]);
         $mixed = $this->page('mixed', 1);
         $public = $this->node($mixed, 'public', 'text', 0);
-        $this->node_text($public, 'Common');
+        $this->node_text($public, $source['common']);
         $publicfile = $this->attachment($public);
         $only = $this->page('branches', 0);
         $block = $this->node($only, 'block', 'variants', 0);
         $second = $this->node($only, 'second', 'variant', 4, $block);
-        $this->node_text($second, 'Second choice', 'title');
+        $this->node_text($second, $source['second-title'], 'title');
         $this->node($only, 'second-task', 'task', 5, $second);
         $first = $this->node($only, 'first', 'variant', 1, $block);
-        $this->node_text($first, 'First choice', 'title');
+        $this->node_text($first, $source['first-title'], 'title');
         $exercise = $this->node($only, 'first-task', 'task', 2, $first);
         $deep = $this->node($only, 'deep', 'example', 3, $exercise);
-        $this->node_text($deep, 'Only inside first');
+        $this->node_text($deep, $source['variant-contents']);
         $privatefile = $this->attachment($deep);
         $outer = $this->node($mixed, 'outer', 'variants', 1);
         $branch = $this->node($mixed, 'outer-option', 'variant', 2, $outer);
         $nested = $this->node($mixed, 'inner', 'variants', 3, $branch);
         $innerbranch = $this->node($mixed, 'inner-option', 'variant', 4, $nested);
         $innercard = $this->node($mixed, 'inner-text', 'text', 5, $innerbranch);
-        $this->node_text($innercard, 'Nested');
+        $this->node_text($innercard, $source['nested-contents']);
         $this->page('empty', 2);
         $this->attempt($exercise, $this->student, 1, 100, true);
 
@@ -402,12 +407,20 @@ final class snapshot_test extends \advanced_testcase {
         return ['actor' => ['actor'], 'context' => ['context'], 'module capability' => ['view']];
     }
 
-    /** Создаёт индивидуальную попытку, включая черновик с заполненными флагами. */
-    private function attempt(stdClass $owner, stdClass $actor, int $number, ?int $submitted, bool $complete): int {
+    /** Создаёт индивидуальную попытку с необязательным подтверждённым маршрутом. */
+    private function attempt(
+        stdClass $owner,
+        stdClass $actor,
+        int $number,
+        ?int $submitted,
+        bool $complete,
+        ?array $steps = null,
+    ): int {
         global $DB;
         return (int) $DB->insert_record('smoothlingua_attempt', [
             'nodeid' => $owner->id, 'userid' => $actor->id, 'attemptno' => $number, 'timesubmitted' => $submitted,
             'iscomplete' => (int) $complete, 'timecreated' => 1, 'timemodified' => $submitted ?? 1,
+            'steps' => $steps === null ? null : json_encode($steps, JSON_THROW_ON_ERROR),
         ]);
     }
 
@@ -472,13 +485,14 @@ final class snapshot_test extends \advanced_testcase {
         $childkey = $this->answers($pageid, $child, 5);
         $step = $this->node($pageid, 'step', 'step', 8, $task);
         $stepkey = $this->answers($pageid, $step, 9);
+        $previoussteps = ['route' => [], 'steps' => [['stepid' => 'former-step', 'route' => []]]];
         $peer = $this->enrolled('student');
-        $this->response($this->attempt($task, $peer, 1, 200, true), $child);
+        $this->response($this->attempt($task, $peer, 1, 200, true, $previoussteps), $child);
         $this->response($this->attempt($task, $this->student, 1, null, true), $child);
         $this->assert_answers(false, $taskkey);
         $this->assert_answers(false, $childkey);
 
-        $this->response($this->attempt($task, $this->student, 2, 100, false), $child);
+        $this->response($this->attempt($task, $this->student, 2, 100, false, $previoussteps), $child);
         $this->assert_answers(true, $taskkey);
         $this->assert_answers(true, $childkey);
         $this->assert_answers(false, $stepkey);
@@ -489,7 +503,7 @@ final class snapshot_test extends \advanced_testcase {
         $this->assertSame([false], array_column($read->pages(), 'completed'));
         $this->assertStringNotContainsString('PRIVATE EXPECTED VALUE', json_encode($page, JSON_THROW_ON_ERROR));
 
-        $this->attempt($task, $this->student, 3, 100, true);
+        $this->attempt($task, $this->student, 3, 100, true, $previoussteps);
         $this->assert_answers(true, $taskkey);
         $this->assert_answers(false, $childkey);
         $this->assert_answers(false, $stepkey);
@@ -564,8 +578,9 @@ final class snapshot_test extends \advanced_testcase {
     /** Старый снимок сначала действителен, затем отклоняет выдачу; повтор читает только данные нового дерева. */
     public function test_stale_publication_after_page_card_and_asset_read(): void {
         $pageid = $this->page('same', 0);
+        $source = fixture_data::cases('phpunit/player/snapshot-texts.json', ['initial-body', 'replacement-body']);
         $old = $this->node($pageid, 'same-node', 'text', 0);
-        $this->node_text($old, 'Old body');
+        $this->node_text($old, $source['initial-body']);
         $oldfile = $this->attachment($old);
         $this->node($pageid, 'retired', 'text', 1);
         $read = $this->read();
@@ -578,7 +593,7 @@ final class snapshot_test extends \advanced_testcase {
         $newpage = $this->page('same', 1);
         $this->page('now-first', 0);
         $new = $this->node($newpage, 'same-node', 'text', 0);
-        $this->node_text($new, 'New body');
+        $this->node_text($new, $source['replacement-body']);
         $newfile = $this->attachment($new);
         $this->assertSame($old->id, $new->id);
         $this->assertNotSame($old->placementid, $new->placementid);
@@ -602,10 +617,11 @@ final class snapshot_test extends \advanced_testcase {
     /** Безопасная диагностика относится к конкретному повреждённому материалу и не регистрирует событие при чтении. */
     public function test_read_failure_is_local_and_is_not_an_event(): void {
         $pageid = $this->page('readable', 0);
+        $source = fixture_data::cases('phpunit/player/snapshot-texts.json', ['good-body', 'bad-body']);
         $good = $this->node($pageid, 'good', 'text', 0);
-        $this->node_text($good, 'Unaffected');
+        $this->node_text($good, $source['good-body']);
         $bad = $this->node($pageid, 'bad', 'multifill', 1, flags: ['checkable' => 1]);
-        $this->node_text($bad, "_____\n@answer PRIVATE_EXPECTED_VALUE");
+        $this->node_text($bad, $source['bad-body']);
         $sink = $this->redirectEvents();
         try {
             $read = $this->read();

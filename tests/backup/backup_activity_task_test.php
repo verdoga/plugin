@@ -82,7 +82,7 @@ final class backup_activity_task_test extends \advanced_testcase {
         global $DB;
         $contentid = (int) $DB->insert_record('smoothlingua_content', [
             'lessonid' => $activity->lessonid, 'importlessonid' => null, 'version' => 2, 'formatversion' => '1.0',
-            'renderformat' => 'legacy', 'title' => 'Published revision', 'linecount' => 1,
+            'renderformat' => 'multifill', 'title' => 'Published revision', 'linecount' => 1,
             'sourcecreatedat' => '2026-01-02T00:00:00Z', 'status' => 'published',
         ]);
         $DB->insert_record('smoothlingua_page', [

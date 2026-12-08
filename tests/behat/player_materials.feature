@@ -274,9 +274,7 @@ Feature: Read, open and play the materials published in a SmoothLingua lesson
 
   Scenario: Filtering a completed exercise pauses the playing child and keeps the Script disclosure
     Given the SmoothLingua materials lesson is published as "Material library" in course "CEDAR"
-    And the following SmoothLingua exercise attempts exist in "Material library":
-      | username | exercise           | completed | peerreviewed | teacherreviewed |
-      | robin    | listening-practice | 1         | 0            | 0               |
+    And the following SmoothLingua exercise attempts exist in "Material library" using "complete-listening"
     And I am on the "materials" "activity" page logged in as "robin"
     And I press "Listening practice"
     And I activate the Script disclosure in SmoothLingua node "listen"

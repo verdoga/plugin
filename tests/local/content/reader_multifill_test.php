@@ -320,9 +320,9 @@ final class reader_multifill_test extends \advanced_testcase {
         ];
     }
 
-    /** Сохранённый формат legacy определяет выдачу при любом состоянии квитанции. */
+    /** Прежний формат требует переимпорта при любом состоянии квитанции. */
     #[DataProvider('legacy_receipts')]
-    public function test_legacy_format_is_independent_of_receipt(array $change): void {
+    public function test_legacy_format_requires_reimport_independently_of_receipt(array $change): void {
         global $DB;
         $legacy = $this->revision(renderformat: 'legacy');
         $this->revision(2);
@@ -338,17 +338,18 @@ final class reader_multifill_test extends \advanced_testcase {
         $placement = $this->place($legacy, $nodeid, checked: null);
         $literal = '\\_____ \\{L\\} _____{LEGACY}';
         $this->data($placement, 0, 'body', $literal, ['retained-key'], 'legacy hint');
-        $page = reader::read_page($this->cmid);
-        $this->assertSame($legacy->contentid, $page['contentid']);
-        $node = $page['nodes'][0];
-        $this->assertNull($node['checkable']);
-        $this->assertArrayNotHasKey('gaps', $node);
-        $this->assertSame($literal, $node['data'][0]['value']);
-        $this->assertSame('legacy hint', $node['data'][0]['hint']);
-        $this->assert_record([
-            'sortindex' => 0, 'parentid' => null, 'datatype' => 'text', 'datarole' => 'body',
-            'textvalue' => $literal, 'answers' => ['retained-key'],
-        ], reader::read_answer_keys($this->cmid, $nodeid)[0]);
+        foreach ([
+            fn() => reader::read_page($this->cmid),
+            fn() => reader::read_answer_keys($this->cmid, $nodeid),
+        ] as $read) {
+            try {
+                $read();
+                $this->fail('Старая ревизия доступна без переимпорта.');
+            } catch (\moodle_exception $exception) {
+                $this->assertSame('lessonreimportrequired', $exception->errorcode);
+                $this->assertSame('mod_smoothlingua', $exception->module);
+            }
+        }
     }
 
     /** После удаления журнала публичные координаты и серверные эталоны сохраняются. */

@@ -18,8 +18,11 @@ declare(strict_types=1);
 
 namespace mod_smoothlingua\local\content;
 
+use mod_smoothlingua\fixture_data;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
+
+require_once(__DIR__ . '/../../fixture_data.php');
 
 /**
  * Проверки разбора исходного multifill и проекции позиций в отображаемое тело.
@@ -90,23 +93,25 @@ final class multifill_markup_test extends \basic_testcase {
 
     /** @return array<string,array{string,bool,bool,string}> Области распознавания разметки. */
     public static function body_provider(): array {
-        $plain = " \t _____ {A}\r\n_____\t{B}\n_____\n{C}\n\n ";
-        $escapes = '\__ \____ \_____ \______ \__________ \_____\{A\}';
-        $even = str_repeat('\\', 2);
-        $odd = str_repeat('\\', 3);
-        return [
-            'empty' => ['', false, false, ''],
-            'single underscore' => ['a_b', false, false, 'a_b'],
-            'separated braces' => [$plain, true, false, $plain],
-            'ordinary without spaces' => ['_____x_____', true, false, '_____x_____'],
-            'escaped runs' => [$escapes, false, false, $escapes],
-            'escaped opening brace' => ['_____\{A\}', true, false, '_____\{A\}'],
-            'unattached braces' => ["_____{a} {b}{c}\n{d}", false, true, "_____ {b}{c}\n{d}"],
-            'alternative chains' => ['_____{a}_____{a}{b}_____{a}{b}{c}_', false, true, str_repeat('_', 16)],
-            'ordinary then marked' => ["_____\r\n_____{A}{B}", true, true, "_____\r\n_____"],
-            'marked then ordinary' => ['_____{A} + _____', true, true, '_____ + _____'],
-            'backslash parity' => [$even . '_____{a}' . $odd . '_____{b}', false, true, $even . '_____' . $odd . '_____{b}'],
+        $expected = [
+            'empty' => [false, false, ''],
+            'single underscore' => [false, false, 'a_b'],
+            'separated braces' => [true, false, " \t _____ {A}\r\n_____\t{B}\n_____\n{C}\n\n "],
+            'ordinary without spaces' => [true, false, '_____x_____'],
+            'escaped runs' => [false, false, '\\__ \\____ \\_____ \\______ \\__________ \\_____\\{A\\}'],
+            'escaped opening brace' => [true, false, '_____\\{A\\}'],
+            'unattached braces' => [false, true, "_____ {b}{c}\n{d}"],
+            'alternative chains' => [false, true, '________________'],
+            'ordinary then marked' => [true, true, "_____\r\n_____"],
+            'marked then ordinary' => [true, true, '_____ + _____'],
+            'backslash parity' => [false, true, '\\\\_____\\\\\\_____{b}'],
         ];
+        $inputs = fixture_data::cases('phpunit/content/body-provider.json', array_keys($expected));
+        $cases = [];
+        foreach ($expected as $name => $result) {
+            $cases[$name] = [...$inputs[$name], ...$result];
+        }
+        return $cases;
     }
 
     /** Пунктуация, пробелы, дубликаты и составные символы входят в собственную альтернативу поля. */
@@ -165,21 +170,27 @@ final class multifill_markup_test extends \basic_testcase {
 
     /** @return array<string,array{string,string}> Дефекты длины, синтаксиса и Unicode-пустоты. */
     public static function error_provider(): array {
-        return [
-            'two' => ['__', 'underscorelength'],
-            'three' => ['___', 'underscorelength'],
-            'four' => ['____', 'underscorelength'],
-            'six' => ['______{x}', 'underscorelength'],
-            'ten' => ['__________', 'underscorelength'],
-            'empty first' => ['_____{}', 'emptyanswer'],
-            'empty third' => ['_____{A}{B}{}', 'emptyanswer'],
-            'nonbreaking space' => ["_____{\u{a0}}", 'emptyanswer'],
-            'unicode whitespace' => ["_____{B}{ \t\u{85}\u{2003}\u{2028}\u{202f}}", 'emptyanswer'],
-            'nested opening' => ['_____{a}{b{c}', 'nestedbrace'],
-            'line feed' => ["_____{a}{b\n}", 'multilineanswer'],
-            'carriage return' => ["_____{a\rb}", 'multilineanswer'],
-            'crlf' => ["_____{a}{b\r\nc}", 'multilineanswer'],
+        $expected = [
+            'two' => ['underscorelength'],
+            'three' => ['underscorelength'],
+            'four' => ['underscorelength'],
+            'six' => ['underscorelength'],
+            'ten' => ['underscorelength'],
+            'empty first' => ['emptyanswer'],
+            'empty third' => ['emptyanswer'],
+            'nonbreaking space' => ['emptyanswer'],
+            'unicode whitespace' => ['emptyanswer'],
+            'nested opening' => ['nestedbrace'],
+            'line feed' => ['multilineanswer'],
+            'carriage return' => ['multilineanswer'],
+            'crlf' => ['multilineanswer'],
         ];
+        $inputs = fixture_data::cases('phpunit/content/error-provider.json', array_keys($expected));
+        $cases = [];
+        foreach ($expected as $name => $result) {
+            $cases[$name] = [...$inputs[$name], ...$result];
+        }
+        return $cases;
     }
 
     /** Окончание элемента завершает ошибкой даже позднюю пару с экранированной закрывающей скобкой. */

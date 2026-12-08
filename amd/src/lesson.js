@@ -38,12 +38,26 @@ const entry = '[data-sl-entry]';
 const disclosure = '[data-sl-disclosure]';
 const disclosureControls = `${disclosure}, [data-sl-script-toggle]`;
 const editable = 'input[type="text"][id], textarea[id], input[type="radio"][id], input[type="checkbox"][id], select[id]';
+const textField = '[data-sl-field]:is(input[type="text"], textarea)';
+const workOwner = '[data-sl-work-owner]';
+const workStep = '[data-sl-work-step]';
+const widget = '[data-sl-widget][data-sl-node-source]';
+const answerKey = '[data-sl-answer-key]';
+const workAction = 'button[data-sl-work-action]';
+const workOperations = ['check', 'submit', 'nextstep', 'redostep', 'redo'];
+const stepOperations = ['check', 'nextstep', 'redostep'];
+const workReasons = ['accessdenied', 'viewexpired', 'lessonchanged', 'workchanged', 'requestconflict',
+    'temporarilyunavailable', 'lessonreimportrequired', 'invalidwidgetdata', 'invalidcontentlink', 'emptyinput',
+    'invalidrequest', 'invalidsesskey', 'playerchoosevariant'];
 const initialised = new WeakSet();
 const maxPhpInt = '9223372036854775807';
 
 const isId = value => typeof value === 'string' && /^[1-9][0-9]*$/.test(value)
     && (value.length < maxPhpInt.length || (value.length === maxPhpInt.length && value <= maxPhpInt));
 const isKey = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
+const isNonce = value => typeof value === 'string' && /^[0-9a-f]{32}$/.test(value);
+const isVersion = value => Number.isSafeInteger(value) && value >= 0;
+const isIndex = value => Number.isSafeInteger(value) && value > 0;
 const compareIds = (left, right) => left.length - right.length || (left < right ? -1 : Number(left > right));
 const getOwned = (block, selector) => [...block.querySelectorAll(selector)].filter(element => element.closest(variant) === block);
 const isVisible = element => element?.isConnected && !element.closest('[hidden], [inert]') && element.getClientRects().length > 0;
@@ -164,6 +178,115 @@ const restoreField = (field, value) => {
 };
 
 /**
+ * Проверяет действующую панель пути независимо от раскрытия карточек и фильтра.
+ *
+ * @param {HTMLElement} element Узел в области урока.
+ * @param {object|null} choice Новый выбор, который ещё не установлен в DOM.
+ * @returns {boolean}
+ */
+const activePath = (element, choice = null) => {
+    for (let branch = element.closest(panel); branch; branch = branch.parentElement.closest(panel)) {
+        const block = branch.closest(variant);
+        const selected = choice?.block === block ? choice.branch : block?.dataset.slSelectedBranch;
+        if (branch.dataset.slBranch !== selected) {
+            return false;
+        }
+    }
+    return true;
+};
+
+/**
+ * Выбирает только узлы текущего владельца и, при применимости, шага.
+ *
+ * @param {HTMLElement} owner Авторизованная оболочка упражнения.
+ * @param {HTMLElement|null} step Точечная область текущего шага.
+ * @param {string} selector Нужные элементы.
+ * @param {object|null} choice Новый выбор, если проверяется предлагаемый маршрут.
+ * @returns {HTMLElement[]}
+ */
+const workNodes = (owner, step, selector, choice = null) => {
+    const scope = step ?? owner;
+    return [...(scope.matches(selector) ? [scope] : []), ...scope.querySelectorAll(selector)].filter(element =>
+        element.closest(workOwner) === owner && (!step || element.closest(workStep) === step)
+        && (selector === answerKey || !element.closest(answerKey)) && activePath(element, choice));
+};
+
+/**
+ * Снимает исходный номер и значение одного нативного поля.
+ *
+ * @param {HTMLElement} field Редактируемый контрол виджета.
+ * @param {WeakSet<HTMLElement>} dirty Текстовые поля с пользовательским вводом.
+ * @returns {object|null}
+ */
+const workValue = (field, dirty) => {
+    if (field.matches(textField)) {
+        const inputindex = Number(field.dataset.slInputIndex);
+        return isIndex(inputindex) && (field.value !== '' || dirty.has(field))
+            ? {inputindex, textvalue: field.value} : null;
+    }
+    const inputindex = Number(field.closest('fieldset[data-sl-input-index]')?.dataset.slInputIndex);
+    const choiceindex = Number(field.dataset.slChoiceIndex);
+    return field.checked && isIndex(inputindex) && isIndex(choiceindex) ? {inputindex, choiceindex} : null;
+};
+
+/**
+ * Снимает значения одного размещаемого виджета в порядке его мест.
+ *
+ * @param {HTMLElement} root Редактируемая разметка ordering.
+ * @returns {object[]}
+ */
+const workPlacements = root => {
+    const [state] = Ordering.capture(root);
+    if (!state) {
+        return [];
+    }
+    const grouped = root.dataset.slOrderingMode === 'groups';
+    return state.destinations.flatMap(({choiceindex, items}) => items.map((inputindex, i) => grouped
+        ? {inputindex, choiceindex, placeindex: i + 1} : {inputindex, choiceindex}));
+};
+
+/**
+ * Собирает точные исходные координаты без недоступных панелей и истории.
+ *
+ * @param {HTMLElement} owner Авторизованная задача.
+ * @param {HTMLElement|null} step Текущий шаг для промежуточного действия.
+ * @param {WeakSet<HTMLElement>} dirty Текстовые поля с пользовательским вводом.
+ * @returns {object[]}
+ */
+const workInput = (owner, step, dirty) => workNodes(owner, step, widget).flatMap(node => {
+    const owns = control => control.closest(widget) === node && !control.closest(answerKey) && activePath(control);
+    const values = [...node.querySelectorAll('[data-sl-field]:not(:disabled):not([readonly])')]
+        .filter(owns).map(field => workValue(field, dirty)).filter(Boolean);
+    node.querySelectorAll('[data-sl-ordering-editable="true"]').forEach(ordering => {
+        if (owns(ordering)) {
+            values.push(...workPlacements(ordering));
+        }
+    });
+    return values.length ? [{nodeid: node.dataset.slNodeSource, values}] : [];
+});
+
+/**
+ * Читает слоты готового ответа в инертном шаблоне без скриптов.
+ *
+ * @param {string} html Серверная разметка разрешённой области.
+ * @param {string} selector Ожидаемый корень конверта.
+ * @returns {HTMLElement}
+ */
+const readWorkHtml = (html, selector) => {
+    if (typeof html !== 'string') {
+        throw new Error('Missing lesson work fragment');
+    }
+    const template = document.createElement('template');
+    template.innerHTML = html;
+    template.content.querySelectorAll('script').forEach(script => script.remove());
+    const frame = template.content.firstElementChild;
+    if (template.content.childElementCount !== 1 || !frame?.matches(selector)) {
+        throw new Error('Invalid lesson work fragment');
+    }
+    return frame;
+};
+
+/**
  * Возвращает учебные оболочки данного уровня, минуя нейтральные контейнеры Mustache.
  *
  * @param {HTMLElement} container Корень области или группы.
@@ -253,7 +376,8 @@ const scanFilter = (tree, scan, hide, hidden) => {
                 first = element.dataset.slCompleted === 'true' ? 'completed' : 'open';
             }
             const followsHiddenExercise = !!type && ['completed', 'tail'].includes(first ?? scan.next);
-            const filtered = hide && (group ? group.material && !group.visible : followsHiddenExercise);
+            const filtered = hide && !element.hasAttribute('data-sl-work-keep-open')
+                && (group ? group.material && !group.visible : followsHiddenExercise);
             hidden.set(element, filtered);
             visible ||= !filtered;
             material = true;
@@ -316,14 +440,16 @@ const readReplacement = (fragment, request, metadata) => {
     const {outcome, branchKey, navKey, url, page} = metadata;
     const choices = readMap(fragment.dataset.slChoices, isId);
     const keepKeys = readMap(fragment.dataset.slKeepKeys, isKey);
+    const viewKeys = readMap(fragment.dataset.slViewKeys, isKey);
     const target = fragment.querySelector(':scope > [data-sl-fragment-target]');
-    if (page !== request.page || !target || !isKey(navKey) || (branchKey && !isKey(branchKey))
+    if (page !== request.page || fragment.dataset.slViewNonce !== request.viewnonce
+            || !target || !isKey(navKey) || (branchKey && !isKey(branchKey))
             || keepKeys.get(request.block) !== request.keepKey || !isCanonical(url, page, choices)
             || (outcome === 'selected' ? choices.get(request.block) !== request.branch : choices.has(request.block))) {
         throw new Error('Invalid lesson fragment scope');
     }
     fragment.querySelectorAll('script').forEach(script => script.remove());
-    return {...metadata, choices, keepKeys, target,
+    return {...metadata, choices, keepKeys, viewKeys, target,
         select: fragment.querySelector(':scope > [data-sl-fragment-select]'),
         navigation: fragment.querySelector(':scope > [data-sl-fragment-nav]')};
 };
@@ -353,6 +479,16 @@ class Lesson {
         this.canonical = lessonUrl(root.dataset.slCanonicalUrl, view, this.cmid) ?? view;
         this.pendingBlocks = new Map();
         this.memory = new Map();
+        this.dirty = new WeakSet();
+        this.workRetries = new Map();
+        this.workFeedback = new WeakMap();
+        this.workVariantReads = new Map();
+        this.workVariantDrafts = new Map();
+        this.viewnonce = root.dataset.slViewNonce ?? '';
+        this.contentid = root.dataset.slContentId;
+        this.checkUrl = new URL('check.php', view);
+        this.workEnabled = isNonce(this.viewnonce) && isId(this.contentid) && !!root.dataset.slSesskey
+            && this.checkUrl.href === root.dataset.slCheckUrl;
         this.preferences = new Map();
         this.intent = 0;
         this.statusVersion = 0;
@@ -369,6 +505,9 @@ class Lesson {
         Media.bind(this.root, announce);
         Ordering.bind(this.root, announce);
         this.promoteTabs(this.root);
+        this.enableWork(this.root);
+        this.root.addEventListener('input', event => this.editWork(event.target));
+        this.root.addEventListener('smoothlingua:orderingchange', event => this.editWork(event.target));
         this.root.addEventListener('focusin', event => this.focusTab(event));
         this.root.addEventListener('keydown', event => this.keydown(event));
         this.root.addEventListener('pointerdown', event => {
@@ -494,6 +633,11 @@ class Lesson {
         this.focus(toggle);
         content.hidden = !open;
         toggle.setAttribute('aria-expanded', String(open));
+        const owner = toggle.closest(workOwner);
+        if (!open && owner?.dataset.slWorkKeepOpen && toggle === owner.querySelector(disclosure)) {
+            delete owner.dataset.slWorkKeepOpen;
+            this.refreshFilter();
+        }
         this.say(open ? 'playeropened' : 'playerclosed', toggle.textContent.trim(), paused);
     }
 
@@ -560,7 +704,9 @@ class Lesson {
     /** @param {FocusEvent} event Фокус внутри урока. */
     focusTab(event) {
         const link = event.target.closest(tab);
-        if (link && !this.movingFocus && link !== this.pointerTab && link.getAttribute('aria-selected') !== 'true'
+        const pending = this.workVariantReads.get(link?.closest(workOwner));
+        if (link && !this.movingFocus && link !== this.pointerTab
+                && (link.getAttribute('aria-selected') !== 'true' || (pending && pending.link !== link))
                 && !this.exited && this.live()) {
             this.selectVariant(link);
         }
@@ -601,7 +747,9 @@ class Lesson {
         const next = key === 'Home' || key === 'End' ? edge : relative;
         if (next && next !== link) {
             this.focus(next);
-            if (next.getAttribute('aria-selected') !== 'true' || (this.request?.link !== next && this.pendingBlocks.size)) {
+            const pending = this.workVariantReads.get(next.closest(workOwner));
+            if (next.getAttribute('aria-selected') !== 'true' || (this.request?.link !== next && this.pendingBlocks.size)
+                    || (pending && pending.link !== next)) {
                 this.selectVariant(next);
             }
         }
@@ -617,9 +765,15 @@ class Lesson {
             this.selectManaged(block, link);
             return;
         }
+        const owner = block.closest(`${workOwner}[data-sl-work-interactive]`);
+        if (this.workEnabled && owner && block.closest(workOwner) === owner && !block.closest(answerKey)) {
+            this.selectWorkVariant(owner, block, link);
+            return;
+        }
         if (link.getAttribute('aria-selected') === 'true') {
             return;
         }
+        this.invalidateWork(block);
         const previous = getOwned(block, `${tab}[aria-selected="true"]`)[0];
         const previousPanel = previous && controlled(block, previous);
         const paused = !!previousPanel && this.pause(previousPanel);
@@ -641,6 +795,27 @@ class Lesson {
             return;
         }
         if (this.root.contains(event.target) && !this.exited) {
+            const action = event.target.closest(workAction);
+            if (action) {
+                this.startWork(action);
+                return;
+            }
+            const retryVariant = event.target.closest('[data-sl-work-variant-retry]');
+            if (retryVariant) {
+                const request = this.workVariantReads.get(retryVariant.closest(workOwner));
+                if (request && !request.pending) {
+                    this.selectWorkVariant(request.owner, request.block, request.link);
+                }
+                return;
+            }
+            const retry = event.target.closest('[data-sl-work-retry]');
+            if (retry) {
+                const request = this.workRetries.get(retry.closest(workOwner));
+                if (request && retry.closest('[data-sl-work-slot]') === request.slot && this.acceptsWork(request)) {
+                    this.sendWork(request);
+                }
+                return;
+            }
             const toggle = event.target.closest(disclosure);
             if (toggle) {
                 this.setDisclosure(toggle, toggle.getAttribute('aria-expanded') !== 'true');
@@ -679,6 +854,7 @@ class Lesson {
             preference.wanted = field.checked;
             if (field.dataset.slPreference === 'hidecompleted') {
                 this.root.dataset.slHideCompleted = String(field.checked);
+                this.root.querySelectorAll('[data-sl-work-keep-open]').forEach(owner => delete owner.dataset.slWorkKeepOpen);
                 if (this.refreshFilter(field)) {
                     this.say('playerplaybackpaused');
                 }
@@ -689,8 +865,743 @@ class Lesson {
                 this.savePreference(field, preference);
             }
         } else if (field.matches(editable) && isEditable(field)) {
+            this.editWork(field);
             this.say('playeranswerchanged');
         }
+    }
+
+    /** @param {HTMLElement} scope Новая допущенная разметка с нативными действиями. */
+    enableWork(scope) {
+        if (this.workEnabled) {
+            scope.querySelectorAll(workAction).forEach(button => {
+                button.disabled = false;
+            });
+        }
+    }
+
+    /** @param {HTMLElement} target Пользовательский ввод в текущем дереве. */
+    editWork(target) {
+        if (target.matches(textField)) {
+            this.dirty.add(target);
+        }
+        const owner = target.closest(workOwner);
+        const request = this.workRetries.get(owner);
+        if (request && (!request.step || target.closest(workStep) === request.step)) {
+            this.workRetries.delete(owner);
+            this.clearWorkFeedback(request.slot);
+        }
+        if (target.matches('[data-sl-work-invalid]')) {
+            target.removeAttribute('aria-invalid');
+            target.removeAttribute('data-sl-work-invalid');
+        }
+    }
+
+    /** @param {HTMLElement} block Блок, относительно которого началось другое намерение выбора. */
+    invalidateWork(block) {
+        for (const [owner, request] of this.workRetries) {
+            if (request.blocks.includes(block)) {
+                this.workRetries.delete(owner);
+                this.clearWorkFeedback(request.slot);
+            }
+        }
+        if (this.workRequest?.blocks.includes(block)) {
+            this.workRequest.invalidated = true;
+            this.setWorkBusy(this.workRequest, false);
+        }
+    }
+
+    /**
+     * Снимает подтверждённые выбранные пары на пути и внутри владельца.
+     *
+     * @param {HTMLElement} owner Упражнение из действующего дерева.
+     * @param {object|null} choice Новый выбор, который ещё не установлен в DOM.
+     * @returns {object} Пары, живые блоки и подпись их актуальных guards.
+     */
+    workChoices(owner, choice = null) {
+        const blocks = workNodes(owner, null, variant, choice);
+        for (let branch = owner.closest(panel); branch; branch = branch.parentElement.closest(panel)) {
+            blocks.push(branch.closest(variant));
+        }
+        const managedchoices = [];
+        const freechoices = [];
+        const keys = [];
+        let missing = false;
+        for (const block of blocks) {
+            const {slBlock: blockid, slViewKey: viewkey,
+                slKeepKey: keepkey, slBranchKey: branchkey} = block.dataset;
+            const branchid = choice?.block === block ? choice.branch : block.dataset.slSelectedBranch;
+            const panels = getOwned(block, panel);
+            keys.push([blockid, branchid, viewkey, keepkey, branchkey]);
+            if (this.pendingBlocks.has(block)) {
+                missing = true;
+            } else if (isId(blockid) && isId(branchid) && panels.some(item => item.dataset.slBranch === branchid)) {
+                if (block.matches(managed)) {
+                    if (!isKey(viewkey)) {
+                        missing = true;
+                        continue;
+                    }
+                    managedchoices.push({blockid, branchid, viewkey});
+                } else {
+                    freechoices.push({blockid, branchid});
+                }
+            } else if (panels.some(item => [...item.querySelectorAll(`${widget}, ${workStep}`)]
+                .some(element => element.closest(workOwner) === owner && !element.closest(answerKey)))) {
+                missing = true;
+            }
+        }
+        const ordered = (left, right) => compareIds(left.blockid, right.blockid);
+        managedchoices.sort(ordered);
+        freechoices.sort(ordered);
+        return {managedchoices, freechoices, blocks, key: JSON.stringify(keys), missing};
+    }
+
+    /**
+     * Запрашивает состояние одной работы для нового свободного маршрута без изменения URL.
+     *
+     * @param {HTMLElement} owner Текущий общий владелец.
+     * @param {HTMLElement} block Целевой свободный блок.
+     * @param {HTMLElement} link Выбранная вкладка.
+     */
+    selectWorkVariant(owner, block, link) {
+        const previous = this.workVariantReads.get(owner);
+        if (previous?.pending && previous.link === link) {
+            return;
+        }
+        if (previous) {
+            this.finishWorkVariant(previous);
+        }
+        if (link.getAttribute('aria-selected') === 'true') {
+            return;
+        }
+        const branch = link.dataset.slBranch;
+        const ownerid = owner.dataset.slWorkOwner;
+        const status = workNodes(owner, null, '[data-sl-work-variant-status]')[0];
+        if (!status || !isId(branch) || !isId(ownerid) || !isKey(this.page)) {
+            return;
+        }
+        this.invalidateWork(block);
+        const route = this.workChoices(owner);
+        const {managedchoices, freechoices} = this.workChoices(owner, {block, branch});
+        const request = {owner, ownerid, block, link, branch, route, status, pending: true,
+            version: owner.dataset.slWorkVersion, contentid: this.contentid, viewnonce: this.viewnonce};
+        request.locked = workNodes(owner, null, workAction).filter(button => !button.disabled);
+        request.locked.forEach(button => {
+            button.disabled = true;
+        });
+        this.workVariantReads.set(owner, request);
+        owner.setAttribute('aria-busy', 'true');
+        this.focus(link);
+        this.workVariantStatus(request);
+        Fragment.loadFragment(component, 'work_variant', this.root.dataset.slContextid, {
+            page: this.page, contentid: this.contentid, ownerid, viewnonce: this.viewnonce,
+            managedchoices: JSON.stringify(managedchoices), freechoices: JSON.stringify(freechoices),
+        }).done((html, fragmentJavascript) => this.receiveWorkVariant(request, html, fragmentJavascript))
+            .fail(() => this.workVariantFailure(request));
+    }
+
+    /** @param {object} request Чтение карточки. @returns {boolean} */
+    acceptsWorkVariant(request) {
+        const {owner, link, block} = request;
+        return this.live() && !this.exited && this.workVariantReads.get(owner) === request && this.root.contains(owner)
+            && owner.contains(link) && link.closest(variant) === block && link.dataset.slBranch === request.branch
+            && activePath(block) && owner.dataset.slWorkVersion === request.version
+            && this.root.dataset.slContentId === request.contentid && this.root.dataset.slViewNonce === request.viewnonce
+            && this.workChoices(owner).key === request.route.key;
+    }
+
+    /**
+     * Обновляет только статус чтения прежней карточки, сохраняя её содержимое.
+     *
+     * @param {object} request Чтение текущей карточки.
+     * @param {URL|null} url Безопасный адрес при отказе.
+     * @param {string} reason Готовое серверное сообщение.
+     */
+    workVariantStatus(request, url = null, reason = '') {
+        const {status, pending} = request;
+        const message = status.querySelector('[data-sl-work-variant-message]');
+        const refresh = status.querySelector('[data-sl-work-variant-refresh]');
+        const retry = status.querySelector('[data-sl-work-variant-retry]');
+        message.textContent = pending ? message.dataset.slLoading : reason || message.dataset.slFailure;
+        if (url) {
+            refresh.href = url.href;
+        }
+        refresh.hidden = !url;
+        retry.hidden = pending || !!url;
+        status.hidden = false;
+        if (!pending) {
+            this.focus(url ? refresh : retry);
+        }
+        this.announce(message.textContent);
+    }
+
+    /** @param {object} request Завершившееся или вытесненное чтение. */
+    finishWorkVariant(request) {
+        if (this.workVariantReads.get(request.owner) !== request) {
+            return;
+        }
+        this.workVariantReads.delete(request.owner);
+        request.owner.removeAttribute('aria-busy');
+        request.status.hidden = true;
+        request.locked.forEach(button => {
+            button.disabled = false;
+        });
+    }
+
+    /**
+     * @param {object} request Чтение карточки.
+     * @param {URL|null} url Безопасный маршрут.
+     * @param {string} reason Причина.
+     */
+    workVariantFailure(request, url = null, reason = '') {
+        if (!this.acceptsWorkVariant(request)) {
+            this.finishWorkVariant(request);
+            return;
+        }
+        request.pending = false;
+        request.owner.removeAttribute('aria-busy');
+        this.workVariantStatus(request, url, reason);
+    }
+
+    /**
+     * Принимает только карточку последнего намерения по живому селектору.
+     *
+     * @param {object} request Изолированное чтение рабочего маршрута.
+     * @param {string} html Инертная разметка из Fragment API.
+     * @param {string} fragmentJavascript Служебные требования Core.
+     */
+    receiveWorkVariant(request, html, fragmentJavascript) {
+        if (!this.acceptsWorkVariant(request)) {
+            this.finishWorkVariant(request);
+            return;
+        }
+        try {
+            if (typeof fragmentJavascript !== 'string') {
+                throw new Error('Invalid lesson work variant requirements');
+            }
+            const frame = readWorkHtml(html, '[data-sl-work-response]');
+            if (frame.dataset.slRefreshUrl) {
+                const url = this.workRefreshUrl(frame.dataset.slRefreshUrl);
+                if (!url || frame.childElementCount > 0) {
+                    throw new Error('Invalid lesson work variant refresh');
+                }
+                this.workVariantFailure(request, url, frame.dataset.slReason);
+                return;
+            }
+            const card = this.readWorkCard(frame, request.owner, this.page, this.viewnonce);
+            const target = workNodes(card, null, variant).find(block => block.id === request.block.id);
+            const selected = target && getOwned(target, tab).find(link => link.id === request.link.id);
+            if (!target || target.dataset.slSelectedBranch !== request.branch
+                    || selected?.getAttribute('aria-selected') !== 'true') {
+                throw new Error('Invalid selected lesson work route');
+            }
+            this.replaceWorkVariant(request, card);
+        } catch {
+            this.workVariantFailure(request);
+        }
+    }
+
+    /**
+     * @param {object} request Чтение карточки.
+     * @param {HTMLElement} card Серверная карточка выбранного маршрута.
+     */
+    replaceWorkVariant(request, card) {
+        const {owner, ownerid, route} = request;
+        const previous = this.workDraftKey(ownerid, route);
+        this.workVariantDrafts.set(previous, this.captureWorkDraft(owner));
+        const nested = this.workNeighbors(owner, null, true);
+        const paused = this.pause(owner);
+        const open = owner.hasAttribute('data-sl-work-keep-open');
+        this.finishWorkVariant(request);
+        Media.dispose(owner);
+        Templates.replaceNode(owner, card.outerHTML, '');
+        const current = document.getElementById(card.id);
+        this.promoteTabs(current);
+        this.enableWork(current);
+        const next = this.workDraftKey(ownerid, this.workChoices(current));
+        this.restoreWorkDraft(current, this.workVariantDrafts.get(next));
+        this.restoreWorkNeighbors(current, nested);
+        if (open && current.dataset.slCompleted === 'true') {
+            current.dataset.slWorkKeepOpen = 'true';
+        }
+        const filterPaused = this.refreshFilter();
+        const link = document.getElementById(request.link.id);
+        this.focus(link ?? current.querySelector('[data-sl-title]'));
+        this.say('playerselected', link?.textContent.trim(), paused || filterPaused);
+    }
+
+    /**
+     * @param {string} ownerid Владелец.
+     * @param {object} route Подтверждённые варианты.
+     * @returns {string}
+     */
+    workDraftKey(ownerid, route) {
+        return JSON.stringify([ownerid, route.managedchoices, route.freechoices]);
+    }
+
+    /** @param {HTMLElement} owner Открытая карточка маршрута. @returns {object} */
+    captureWorkDraft(owner) {
+        const values = workNodes(owner, null, '[data-sl-field]').map(field => ({id: field.id, value: fieldValue(field),
+            dirty: this.dirty.has(field), nodeid: field.closest(widget)?.dataset.slNodeSource}));
+        const ordering = workNodes(owner, null, '[data-sl-ordering-editable="true"]').flatMap(root => Ordering.capture(root));
+        const disclosures = workNodes(owner, null, disclosureControls).map(toggle => [
+            toggle.id || toggle.getAttribute('aria-controls'), toggle.getAttribute('aria-expanded') === 'true',
+        ]);
+        return {values, ordering, disclosures: new Map(disclosures)};
+    }
+
+    /**
+     * @param {HTMLElement} owner Свежая карточка.
+     * @param {object|undefined} draft Черновик того же пути.
+     */
+    restoreWorkDraft(owner, draft) {
+        if (!draft) {
+            return;
+        }
+        this.restoreWorkNeighbors(owner, draft);
+        const ownerTitle = owner.querySelector(disclosure);
+        workNodes(owner, null, disclosureControls).forEach(toggle => {
+            const open = draft.disclosures.get(toggle.id || toggle.getAttribute('aria-controls'));
+            const content = controlled(owner, toggle);
+            if (toggle !== ownerTitle && content && typeof open === 'boolean' && !toggle.closest(answerKey)) {
+                toggle.setAttribute('aria-expanded', String(open));
+                content.hidden = !open;
+            }
+        });
+    }
+
+    /**
+     * Фиксирует одно явное намерение до начала сетевого запроса.
+     *
+     * @param {HTMLButtonElement} button Активированное учебное действие.
+     */
+    startWork(button) {
+        if (!this.workEnabled || this.workRequest || button.disabled || !isVisible(button)) {
+            return;
+        }
+        const owner = button.closest(workOwner);
+        if (this.workVariantReads.has(owner)) {
+            return;
+        }
+        const operation = button.dataset.slWorkAction;
+        const step = stepOperations.includes(operation) ? button.closest(workStep) : null;
+        const ownerid = owner?.dataset.slWorkOwner;
+        const stepid = step?.dataset.slWorkStep;
+        const workversion = Number(owner?.dataset.slWorkVersion);
+        const slot = button.closest('[data-sl-work-slot]');
+        if (!slot || !isId(ownerid) || !isVersion(workversion) || !workOperations.includes(operation)
+                || (stepOperations.includes(operation) && (!isId(stepid) || !step.hasAttribute('data-sl-active-work-step')))) {
+            return;
+        }
+        this.workRetries.delete(owner);
+        this.clearWorkFeedback(slot);
+        try {
+            const {managedchoices, freechoices, blocks, key, missing} = this.workChoices(owner);
+            const request = {owner, step, slot, button, blocks, key};
+            if (missing) {
+                this.showWorkError(request, {reason: 'playerchoosevariant'});
+                return;
+            }
+            const requestid = [...window.crypto.getRandomValues(new Uint8Array(16))]
+                .map(byte => byte.toString(16).padStart(2, '0')).join('');
+            const input = button.hasAttribute('data-sl-work-collect') ? workInput(owner, step, this.dirty) : [];
+            const payload = {operation, page: this.page, contentid: this.contentid, ownerid,
+                ...(stepid ? {stepid} : {}), managedchoices, freechoices, viewnonce: this.viewnonce, workversion, requestid, input};
+            request.payload = payload;
+            request.body = new URLSearchParams({
+                id: this.cmid,
+                sesskey: this.root.dataset.slSesskey,
+                payload: JSON.stringify(payload),
+            });
+            this.sendWork(request);
+        } catch {
+            this.showWorkError({owner, step, slot, button}, {reason: 'playerworkfailed'});
+        }
+    }
+
+    /** @param {object} request Снимок первоначальной команды и DOM-области. @returns {boolean} */
+    acceptsWork(request) {
+        const {owner, step, button, payload} = request;
+        if (!this.live() || this.exited || request.invalidated || !this.root.contains(button) || !activePath(button)
+                || payload.page !== this.root.dataset.slLocator || payload.viewnonce !== this.root.dataset.slViewNonce
+                || payload.contentid !== this.root.dataset.slContentId || owner !== button.closest(workOwner)
+                || owner.dataset.slWorkOwner !== payload.ownerid || Number(owner.dataset.slWorkVersion) !== payload.workversion
+                || (step && (step !== button.closest(workStep) || step.dataset.slWorkStep !== payload.stepid))) {
+            return false;
+        }
+        return this.workChoices(owner).key === request.key;
+    }
+
+    /**
+     * Блокирует именно отправленную форму, сохраняя значение каждого контрола.
+     *
+     * @param {object} request Снимок отправляемой команды.
+     * @param {boolean} busy Включить ожидание.
+     */
+    setWorkBusy(request, busy) {
+        const {owner, step, slot} = request;
+        const region = step ?? owner;
+        if (busy) {
+            const orderingButtons = '[data-sl-ordering-editable="true"] button[type="button"]';
+            const inputs = workNodes(owner, step, `[data-sl-field], ${orderingButtons}`);
+            request.locked = [...new Set([...inputs, ...workNodes(owner, null, workAction)])].filter(control => !control.disabled);
+            request.locked.forEach(control => {
+                control.disabled = true;
+            });
+            region.setAttribute('aria-busy', 'true');
+            slot.querySelector('[data-sl-work-pending]').hidden = false;
+        } else if (request.locked) {
+            request.locked.forEach(control => {
+                control.disabled = false;
+            });
+            request.locked = null;
+            region.removeAttribute('aria-busy');
+            slot.querySelector('[data-sl-work-pending]').hidden = true;
+        }
+    }
+
+    /** @param {object} request Неизменяемый сетевой запрос и его локальная выдача. */
+    async sendWork(request) {
+        if (this.workRequest || !this.acceptsWork(request)) {
+            return;
+        }
+        this.workRequest = request;
+        this.workRetries.delete(request.owner);
+        this.clearWorkFeedback(request.slot);
+        this.setWorkBusy(request, true);
+        this.announce(request.slot.querySelector('[data-sl-work-pending]').textContent.trim());
+        try {
+            const reply = await fetch(this.checkUrl, {method: 'POST', credentials: 'same-origin', body: request.body});
+            const response = await reply.json();
+            this.setWorkBusy(request, false);
+            if (this.workRequest === request && this.acceptsWork(request)) {
+                if (response?.state === 'error') {
+                    this.showWorkError(request, response);
+                } else if (reply.ok) {
+                    this.acceptWorkResponse(request, response);
+                } else {
+                    throw new Error('Invalid lesson work response');
+                }
+            }
+        } catch {
+            if (this.workRequest === request && this.acceptsWork(request)) {
+                this.setWorkBusy(request, false);
+                this.showWorkError(request, {reason: 'playerworkfailed', retryable: true, refreshurl: this.canonical.href});
+            }
+        } finally {
+            this.setWorkBusy(request, false);
+            if (this.workRequest === request) {
+                this.workRequest = null;
+            }
+        }
+    }
+
+    /** @param {HTMLElement} slot Область кнопок, ожидающая подтверждение или повтор. */
+    clearWorkFeedback(slot) {
+        this.workFeedback.delete(slot);
+        slot.querySelector('[data-sl-work-feedback]').hidden = true;
+        slot.querySelector('[data-sl-work-retry]').hidden = true;
+        slot.querySelector('[data-sl-work-refresh]').hidden = true;
+    }
+
+    /** @param {string|null} href Предложенный сервером маршрут. @returns {URL|null} */
+    workRefreshUrl(href) {
+        try {
+            const url = lessonUrl(href, this.view, this.cmid);
+            const page = url?.searchParams.get('page') ?? '';
+            return (!page || isKey(page)) && isRefreshUrl(url, page) ? url : null;
+        } catch {
+            return null;
+        }
+    }
+
+    /**
+     * Оставляет форму на месте и показывает применимую локализованную причину.
+     *
+     * @param {object} request Команда и её текущая область.
+     * @param {object} response Локальная либо серверная ошибка.
+     */
+    showWorkError(request, response) {
+        const {owner, slot} = request;
+        const feedback = slot.querySelector('[data-sl-work-feedback]');
+        const retry = slot.querySelector('[data-sl-work-retry]');
+        const refresh = slot.querySelector('[data-sl-work-refresh]');
+        const url = this.workRefreshUrl(response.refreshurl) ?? (['denied', 'conflict'].includes(response.kind) ? this.view : null);
+        const reason = workReasons.includes(response.reason) ? response.reason : ({requesterror: 'playerworkinputerror',
+            lessonerror: 'playerworklessonerror'})[response.kind] ?? 'playerworkfailed';
+        if (response.retryable === true) {
+            this.workRetries.set(owner, request);
+            retry.hidden = false;
+        }
+        if (url) {
+            refresh.href = url.href;
+            refresh.hidden = false;
+        }
+        const status = ++this.statusVersion;
+        const current = {};
+        this.workFeedback.set(slot, current);
+        feedback.hidden = false;
+        const content = feedback.querySelector('[data-sl-work-error]');
+        content.textContent = feedback.dataset.slWorkFailure;
+        getString(reason, component).catch(() => feedback.dataset.slWorkFailure).then(message => {
+            if (this.workFeedback.get(slot) !== current || !this.live() || !this.root.contains(slot)) {
+                return;
+            }
+            content.textContent = message;
+            const field = this.workErrorField(request, response);
+            if (field && response.kind === 'requesterror') {
+                field.setAttribute('aria-invalid', 'true');
+                field.setAttribute('data-sl-work-invalid', '');
+            }
+            const heading = (request.step ?? owner).querySelector('[data-sl-title]');
+            const fallback = [retry, refresh, request.button, heading].find(element =>
+                isVisible(element) && this.root.contains(element) && !element.matches(':disabled'));
+            this.focus(field ?? fallback);
+            this.writeStatus(status, message);
+            return;
+        }).catch(() => this.writeStatus(status, content.textContent));
+    }
+
+    /**
+     * @param {object} request Команда.
+     * @param {object} response Ошибка.
+     * @returns {HTMLElement|null}
+     */
+    workErrorField(request, response) {
+        const node = workNodes(request.owner, request.step, widget)
+            .find(candidate => candidate.dataset.slNodeSource === response.nodeid);
+        if (!node) {
+            return null;
+        }
+        const input = isIndex(response.inputindex) ? `[data-sl-input-index="${response.inputindex}"]` : '';
+        const choice = isIndex(response.choiceindex) ? ` [data-sl-choice-index="${response.choiceindex}"]` : '';
+        const candidate = input ? [...node.querySelectorAll(`${input}${choice}`)].find(isVisible) : null;
+        if (candidate?.matches('input, textarea, button')) {
+            return candidate;
+        }
+        if (isVisible(candidate || node)) {
+            const target = candidate || node;
+            target.tabIndex = -1;
+            return target;
+        }
+        return null;
+    }
+
+    /**
+     * Проверяет общую оболочку результатов действия и чтения локального варианта.
+     *
+     * @param {HTMLElement} frame Инертный ответ.
+     * @param {HTMLElement} owner Предыдущая карточка.
+     * @param {string} page Подтверждённый локатор листа.
+     * @param {string} viewnonce Локатор просмотра.
+     * @returns {HTMLElement} Проверенная карточка до вставки.
+     */
+    readWorkCard(frame, owner, page, viewnonce) {
+        const card = frame.firstElementChild;
+        const current = card?.dataset.slWorkVersion;
+        const version = Number(current);
+        const pendingChoice = current === '' && !workNodes(card, null, `${workAction}, [data-sl-active-work-step]`).length;
+        if (frame.childElementCount !== 1 || frame.dataset.slPage !== page || frame.dataset.slViewNonce !== viewnonce
+                || card?.id !== owner.id || card.dataset.slWorkOwner !== owner.dataset.slWorkOwner
+                || (!pendingChoice && (!isVersion(version) || current !== String(version)))) {
+            throw new Error('Invalid lesson work card');
+        }
+        return card;
+    }
+
+    /**
+     * Проверяет версию, идентичность карточки, действия и применимую навигацию.
+     *
+     * @param {object} request Исходная команда.
+     * @param {object} response Серверный ответ.
+     */
+    acceptWorkResponse(request, response) {
+        const {payload, owner} = request;
+        if (!['accepted', 'replayed'].includes(response?.state) || response.requestid !== payload.requestid
+                || response.ownerid !== payload.ownerid || !['learner', 'preview'].includes(response.mode)) {
+            throw new Error('Unconfirmed lesson work');
+        }
+        if (response.workversion === null && response.cardhtml === null) {
+            const url = this.workRefreshUrl(response.refreshurl);
+            if (!url) {
+                throw new Error('Invalid lesson work refresh');
+            }
+            this.failRead(url);
+            return;
+        }
+        if (response.workversion !== payload.workversion + 1 || (response.stepid !== null && !isId(response.stepid))
+                || !Array.isArray(response.actions) || !response.actions.every(action => workOperations.includes(action))) {
+            throw new Error('Invalid lesson work version');
+        }
+        const frame = readWorkHtml(response.cardhtml, '[data-sl-work-response]');
+        const card = this.readWorkCard(frame, owner, payload.page, payload.viewnonce);
+        if (card.dataset.slWorkVersion !== String(response.workversion)) {
+            throw new Error('Invalid lesson work card version');
+        }
+        const actions = workNodes(card, null, workAction).map(button => button.dataset.slWorkAction);
+        const activeStep = workNodes(card, null, '[data-sl-active-work-step]')[0]?.dataset.slWorkStep ?? null;
+        if (activeStep !== response.stepid || actions.length !== response.actions.length
+                || response.actions.some(action => !actions.includes(action))) {
+            throw new Error('Invalid lesson work actions');
+        }
+        const guards = {
+            keep: readMap(frame.dataset.slKeepKeys, isKey),
+            branch: readMap(frame.dataset.slBranchKeys, isKey),
+            view: readMap(frame.dataset.slViewKeys, isKey),
+        };
+        this.replaceWork(request, card, guards, this.workNavigation(response.navigation));
+    }
+
+    /** @param {object|null} navigation Подтверждённое обновление меню. @returns {object|null} */
+    workNavigation(navigation) {
+        if (!navigation || navigation.basekey !== this.navKey) {
+            return null;
+        }
+        if (!isKey(navigation.key)) {
+            throw new Error('Invalid lesson work navigation');
+        }
+        const frame = readWorkHtml(navigation.html, '[data-sl-work-navigation]');
+        const slots = this.newNavigation({navKey: navigation.key,
+            select: frame.querySelector(':scope > [data-sl-fragment-select]'),
+            navigation: frame.querySelector(':scope > [data-sl-fragment-nav]')});
+        return slots && {...slots, key: navigation.key};
+    }
+
+    /**
+     * Сохраняет локальные черновики незатронутых шагов, владельцев и свободных панелей.
+     *
+     * @param {HTMLElement} owner Текущий общий владелец.
+     * @param {HTMLElement|null} step Точечная область текущего шага.
+     * @param {boolean} entire Сохранить только независимые вложенные работы.
+     * @returns {object} Редактируемые поля и размещения вне изменённой области.
+     */
+    workNeighbors(owner, step, entire) {
+        const outside = element => element.closest(workOwner) !== owner
+            || (step ? element.closest(workStep) !== step : !entire && !activePath(element));
+        const values = fields(owner).filter(outside).map(field => ({id: field.id, value: fieldValue(field),
+            dirty: this.dirty.has(field), nodeid: field.closest(widget)?.dataset.slNodeSource}));
+        const ordering = [...owner.querySelectorAll('[data-sl-ordering-editable="true"]')]
+            .filter(outside).flatMap(root => Ordering.capture(root));
+        return {values, ordering};
+    }
+
+    /**
+     * @param {HTMLElement} card Новая карточка.
+     * @param {object} neighbors Совместимые локальные черновики.
+     */
+    restoreWorkNeighbors(card, neighbors) {
+        for (const {id, value, dirty, nodeid} of neighbors.values) {
+            const field = document.getElementById(id);
+            if (field && card.contains(field) && isEditable(field) && activePath(field)
+                    && field.closest(widget)?.dataset.slNodeSource === nodeid) {
+                restoreField(field, value);
+                if (dirty && field.matches(textField)) {
+                    this.dirty.add(field);
+                }
+            }
+        }
+        Ordering.restore(card, neighbors.ordering);
+    }
+
+    /** @param {HTMLElement} region Область сброшенной работы. */
+    clearWorkMemory(region) {
+        const ids = new Set([...region.querySelectorAll('[id]')].map(element => element.id));
+        const prefixes = [...region.querySelectorAll(variant)].map(block => `${block.id}-panel-`);
+        for (const [id, record] of this.memory) {
+            if (record.path.some(branch => prefixes.some(prefix => branch.startsWith(prefix)))) {
+                this.memory.delete(id);
+                continue;
+            }
+            ids.forEach(address => {
+                record.values.delete(address);
+                record.disclosures.delete(address);
+            });
+            record.ordering = record.ordering.filter(state => !ids.has(state.widgetId));
+        }
+    }
+
+    /**
+     * Обновляет только принятую карточку с расположенными внутри неё действиями.
+     *
+     * @param {object} request Принятая команда и её прежняя область.
+     * @param {HTMLElement} card Проверенная новая оболочка.
+     * @param {object} guards Свежие ключи проекции вариантов.
+     * @param {object|null} navigation Согласованная навигация.
+     */
+    replaceWork(request, card, guards, navigation) {
+        const {owner, step, payload} = request;
+        const prior = new Set(workNodes(owner, null, answerKey).map(key => key.id));
+        const before = workNodes(owner, null, '[data-sl-active-work-step]')[0]?.id;
+        const neighbors = this.workNeighbors(owner, step, payload.operation === 'redo');
+        if (['redo', 'redostep'].includes(payload.operation)) {
+            this.clearWorkMemory(step ?? owner);
+            this.workVariantDrafts.delete(this.workDraftKey(payload.ownerid, payload));
+        }
+        const paused = this.pause(owner);
+        Media.dispose(owner);
+        Templates.replaceNode(owner, card.outerHTML, '');
+        const current = document.getElementById(card.id);
+        this.promoteTabs(current);
+        this.enableWork(current);
+        this.restoreWorkNeighbors(current, neighbors);
+        this.confirmWorkGuards(guards);
+        const navFocus = navigation && this.replaceNavigation(navigation);
+        if (navigation) {
+            this.navKey = navigation.key;
+            this.root.dataset.slNavKey = navigation.key;
+            this.updateLinks();
+        }
+        if (current.dataset.slCompleted === 'true' && this.root.dataset.slHideCompleted === 'true') {
+            current.dataset.slWorkKeepOpen = 'true';
+        }
+        const filterPaused = this.refreshFilter();
+        this.reportWork(request, current, prior, before, navFocus, paused || filterPaused);
+    }
+
+    /** @param {object} guards Ключи управляемых областей из принятого снимка. */
+    confirmWorkGuards(guards) {
+        this.root.querySelectorAll(managed).forEach(block => {
+            const id = block.dataset.slBlock;
+            const viewkey = guards.view.get(id);
+            if (guards.keep.has(id) && (block.dataset.slViewKey === (viewkey ?? ''))) {
+                block.dataset.slKeepKey = guards.keep.get(id);
+                block.dataset.slBranchKey = guards.branch.get(id) ?? '';
+            }
+        });
+    }
+
+    /**
+     * Переводит фокус к новому действию или шагу и объявляет единый подтверждённый итог.
+     *
+     * @param {object} request Принятая команда.
+     * @param {HTMLElement} card Действующая карточка.
+     * @param {Set<string>} prior До этого доступные авторские ключи.
+     * @param {string|undefined} before Прежний активный шаг.
+     * @param {HTMLElement|null} navFocus Точка фокуса обновлённой навигации.
+     * @param {boolean} paused Была фактическая автопауза.
+     */
+    reportWork(request, card, prior, before, navFocus, paused) {
+        const active = workNodes(card, null, '[data-sl-active-work-step]')[0];
+        const next = active && active.id !== before;
+        const scope = request.step && document.getElementById(request.step.id);
+        const result = workNodes(card, null, '[data-sl-work-result]')
+            .find(element => (scope && element.closest(workStep) === scope) || (!scope && !element.closest(workStep)));
+        const focus = next ? active.querySelector('[data-sl-title]') : workNodes(card, scope || null, workAction).find(isVisible);
+        this.focus(navFocus || focus || (isVisible(result) ? result : null) || card.querySelector('[data-sl-title]'));
+        const messages = [];
+        if (['redo', 'redostep'].includes(request.payload.operation)) {
+            messages.push(getString('playerworkreset', component));
+        } else if (result) {
+            messages.push(result.textContent.trim());
+        } else if (!next) {
+            messages.push(getString('playerworksaved', component));
+        }
+        if (next) {
+            messages.push(getString('playerstepopened', component));
+        }
+        if (workNodes(card, null, answerKey).some(key => !prior.has(key.id))) {
+            messages.push(getString('playeranswersavailable', component));
+        }
+        this.announceWithPause(Promise.all(messages).then(values => values.join(' ')), paused);
     }
 
     /** @returns {boolean} Идёт запись хотя бы одной настройки. */
@@ -810,16 +1721,17 @@ class Lesson {
             this.failRead();
             return;
         }
+        this.invalidateWork(block);
         this.navigation = null;
         const request = {intent: ++this.intent, cmid: this.cmid, page: this.page, block: blockId,
-            branch, keepKey, blockElement: block, link};
+            branch, keepKey, blockElement: block, link, viewnonce: this.viewnonce};
         this.request = request;
         this.focus(link);
         this.waiting(block);
         this.say('playervariantloading');
         Fragment.loadFragment(component, 'managed_variant', this.root.dataset.slContextid, {
             page: request.page, variant: encodeChoices(this.targetChoices(block, link)), block: blockId,
-            branch, keepkey: keepKey, navkey: this.navKey,
+            branch, keepkey: keepKey, navkey: this.navKey, ...(this.viewnonce ? {viewnonce: this.viewnonce} : {}),
         }).done((html, fragmentJavascript) => this.receive(request, html, fragmentJavascript)).fail(() => {
             if (this.accepts(request)) {
                 this.failRead();
@@ -947,6 +1859,7 @@ class Lesson {
         block.dataset.slSelectedBranch = selected ? request.branch : '';
         block.dataset.slBranchKey = response.branchKey ?? '';
         this.promoteTabs(block);
+        this.enableWork(block);
         this.restoreBranch(block, request.branch);
         this.confirmReplacement(block, response);
         const navFocus = navigation ? this.replaceNavigation(navigation) : null;
@@ -1047,8 +1960,9 @@ class Lesson {
         const values = new Map();
         for (const field of fields(previous)) {
             const value = fieldValue(field);
-            if (JSON.stringify(value) !== JSON.stringify(fieldValue(field, true))) {
-                values.set(field.id, value);
+            const dirty = this.dirty.has(field);
+            if (dirty || JSON.stringify(value) !== JSON.stringify(fieldValue(field, true))) {
+                values.set(field.id, {value, dirty});
             }
         }
         const disclosures = new Map([...previous.querySelectorAll(disclosureControls)].map(toggle => [
@@ -1079,7 +1993,11 @@ class Lesson {
         const scope = getOwned(block, panel).find(element => element.id === id);
         for (const field of fields(scope)) {
             if (previous.values.has(field.id)) {
-                restoreField(field, previous.values.get(field.id));
+                const {value, dirty} = previous.values.get(field.id);
+                restoreField(field, value);
+                if (dirty && field.matches(textField)) {
+                    this.dirty.add(field);
+                }
             }
         }
         scope.querySelectorAll(disclosureControls).forEach(toggle => {
@@ -1108,6 +2026,7 @@ class Lesson {
         }
         this.root.querySelectorAll(managed).forEach(element => {
             element.dataset.slKeepKey = response.keepKeys.get(element.dataset.slBlock) ?? '';
+            element.dataset.slViewKey = response.viewKeys.get(element.dataset.slBlock) ?? '';
         });
         for (const [pending, {previous}] of this.pendingBlocks) {
             if (this.root.contains(pending)) {
@@ -1186,6 +2105,10 @@ class Lesson {
         ++this.intent;
         ++this.statusVersion;
         this.memory.clear();
+        this.workRetries.clear();
+        this.workVariantReads.clear();
+        this.workVariantDrafts.clear();
+        this.workRequest = null;
         this.pendingBlocks.clear();
         this.request = null;
         this.navigation = null;

@@ -21,6 +21,7 @@ use mod_smoothlingua\local\content\revision_format;
 use mod_smoothlingua\local\content\staging;
 use mod_smoothlingua\local\content\text_storage;
 use mod_smoothlingua\local\import\placement;
+use mod_smoothlingua\local\player\work;
 
 /**
  * Подтверждает принадлежность XML и описи до создания нативного элемента курса.
@@ -432,6 +433,13 @@ final class restore_smoothlingua_prepare_structure_step extends restore_structur
     private function validate_published(array $files, bool $history): void {
         if ($this->instance['state'] === 'published') {
             if ($this->lesson === null || $this->content === null) {
+                throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
+            }
+            $format = $this->content['renderformat'] ?? null;
+            if ($format === 'legacy') {
+                throw new moodle_exception('restorereimportrequired', 'mod_smoothlingua');
+            }
+            if ($format !== revision_format::MULTIFILL->value) {
                 throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
             }
             return;
@@ -858,7 +866,8 @@ final class restore_smoothlingua_activity_structure_step extends restore_activit
     /** @param array $data Проверяемые поля экземпляра. */
     protected function process_smoothlingua(array $data): void {
         $fields = [
-            'id', 'archiveversion', 'state', 'historyincluded', 'name', 'intro', 'introformat', 'timecreated', 'timemodified',
+            'id', 'archiveversion', 'state', 'historyincluded', 'name', 'intro', 'introformat', 'completionalltasks',
+            'timecreated', 'timemodified',
         ];
         // В основном проходе Core не регистрирует собственную файловую опись как вложенный путь.
         unset($data['files']);
@@ -873,6 +882,7 @@ final class restore_smoothlingua_activity_structure_step extends restore_activit
             'name' => $this->plain_text($this->decode_text($data['name'] ?? null), 255),
             'intro' => $data['intro'] ?? null,
             'introformat' => (int) $format,
+            'completionalltasks' => $this->flag($data['completionalltasks'] ?? 0),
             'timecreated' => $this->number($data['timecreated'] ?? null),
             'timemodified' => $this->number($data['timemodified'] ?? null),
         ];
@@ -964,7 +974,7 @@ final class restore_smoothlingua_activity_structure_step extends restore_activit
         $created = $data['sourcecreatedat'] ?? '';
         $date = is_string($created)
             ? DateTimeImmutable::createFromFormat('!Y-m-d\TH:i:s\Z', $created, new DateTimeZone('UTC')) : false;
-        if (!is_string($format) || revision_format::tryFrom($format) === null || ($data['formatversion'] ?? null) !== '1.0'
+        if ($format !== revision_format::MULTIFILL->value || ($data['formatversion'] ?? null) !== '1.0'
                 || $date === false || $date->format('Y-m-d\TH:i:s\Z') !== $created) {
             throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
         }
@@ -1133,6 +1143,12 @@ final class restore_smoothlingua_activity_structure_step extends restore_activit
             return;
         }
         $attemptno = $this->number($data['attemptno'] ?? null, 1);
+        $steps = $this->decode_text($data['steps'] ?? null);
+        try {
+            work::decode_steps($steps);
+        } catch (UnexpectedValueException) {
+            throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
+        }
         $this->unique('attempt-user-no', $nodeid . ':' . $userid . ':' . $attemptno);
         $this->insert_mapped('smoothlingua_attempt', $oldid, [
             'nodeid' => $nodeid,
@@ -1144,6 +1160,8 @@ final class restore_smoothlingua_activity_structure_step extends restore_activit
             'timecreated' => $this->number($data['timecreated'] ?? null),
             'timemodified' => $this->number($data['timemodified'] ?? null),
             'timesubmitted' => $this->optional_number($data['timesubmitted'] ?? null),
+            'contentversion' => $this->optional_number($data['contentversion'] ?? null, 1),
+            'steps' => $steps,
         ], $nodeid);
     }
 
@@ -1166,6 +1184,12 @@ final class restore_smoothlingua_activity_structure_step extends restore_activit
         if ($correct !== null && $total !== null && $correct > $total) {
             throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
         }
+        $feedback = $this->decode_text($data['feedback'] ?? null);
+        try {
+            work::decode_feedback($feedback);
+        } catch (UnexpectedValueException) {
+            throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
+        }
         $this->unique('response-node', $attemptid . ':' . $nodeid);
         $this->insert_mapped('smoothlingua_response', $oldid, [
             'attemptid' => $attemptid,
@@ -1176,6 +1200,7 @@ final class restore_smoothlingua_activity_structure_step extends restore_activit
             'timechecked' => $this->optional_number($data['timechecked'] ?? null),
             'timecreated' => $this->number($data['timecreated'] ?? null),
             'timemodified' => $this->number($data['timemodified'] ?? null),
+            'feedback' => $feedback,
         ], $attemptid);
     }
 
@@ -1368,14 +1393,14 @@ final class restore_smoothlingua_activity_structure_step extends restore_activit
     /**
      * Декодирует канонические байты XML, сохраняя различие пустой строки и NULL.
      *
-     * @param string|null $encoded Значение собственного поля XML.
+     * @param mixed $encoded Значение собственного поля XML.
      * @return string|null Исходные хранимые байты.
      */
-    private function decode_text(?string $encoded): ?string {
+    private function decode_text(mixed $encoded): ?string {
         if ($encoded === null) {
             return null;
         }
-        if (!str_starts_with($encoded, 'b64:')) {
+        if (!is_string($encoded) || !str_starts_with($encoded, 'b64:')) {
             throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
         }
         $bytes = base64_decode(substr($encoded, 4), true);

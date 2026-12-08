@@ -105,21 +105,9 @@ final class multifill_markup {
     }
 
     /**
-     * Снимает экранирование и переводит подтверждённые позиции в отображаемые байты.
-     *
-     * @param string $text Хранимое тело в UTF-8.
-     * @param list<int> $gapoffsets Возрастающие байтовые позиции полей в хранимом теле.
-     * @return array{text:string,gapoffsets:list<int>}
-     * @throws \UnexpectedValueException При несогласованной позиции поля.
-     */
-    public static function project_body(string $text, array $gapoffsets): array {
-        return self::project_body_text($text, $gapoffsets, false);
-    }
-
-    /**
      * Проецирует собственные данные опубликованной ноды с адресами полей в отображаемых байтах.
      *
-     * @param revision_format $format Хранимый формат ревизии.
+     * @param revision_format $format Поддерживаемый формат ревизии в существующем вызове.
      * @param bool|null $checkable Опубликованный признак встроенных полей.
      * @param list<array{sortindex:int,datatype:string,datarole:?string,hint:?string,value:string|array|null}> $data
      *     Данные ноды в авторском порядке, включая непосредственные служебные строки подготовки.
@@ -128,8 +116,8 @@ final class multifill_markup {
      */
     public static function project_display(revision_format $format, ?bool $checkable, array $data): array {
         $inline = $checkable === true;
-        [$parts, $bodies, $offsets] = self::display_parts($format, $inline, $data);
-        if ($inline && $format === revision_format::MULTIFILL && (count($bodies) !== 1 || $offsets === [])) {
+        [$parts, $bodies, $offsets] = self::display_parts($inline, $data);
+        if ($inline && (count($bodies) !== 1 || $offsets === [])) {
             throw new \UnexpectedValueException('Invalid SmoothLingua prepared multifill bodies or gaps.');
         }
 
@@ -139,12 +127,8 @@ final class multifill_markup {
             if (!is_string($text) || preg_match('/(?:\A|[\r\n])[ \t]*@answer(?=\p{White_Space}|\z)/iur', $text) !== 0) {
                 throw new \UnexpectedValueException('Invalid SmoothLingua multifill body or answer directive.');
             }
-            if ($format === revision_format::LEGACY) {
-                [$text, $offsets] = self::legacy_body($text, $inline);
-            } else {
-                self::validate_prepared_body($text, $offsets, $inline);
-            }
-            $projected = self::project_body_text($text, $offsets, true);
+            self::validate_prepared_body($text, $offsets, $inline);
+            $projected = self::project_body($text, $offsets, indentedanswer: true);
             $parts[$index]['value'] = $projected['text'];
             if ($inline) {
                 foreach ($projected['gapoffsets'] as $byteoffset) {
@@ -165,20 +149,18 @@ final class multifill_markup {
     /**
      * Сохраняет авторские позиции видимых частей и собирает координаты подготовленных полей.
      *
-     * @param revision_format $format Хранимый формат ревизии.
      * @param bool $inline В ноде есть встроенные поля.
      * @param list<array> $data Данные в авторском порядке.
      * @return array{list<array>,list<int>,list<int>} Видимые части, индексы текстовых тел и сырые координаты.
      */
-    private static function display_parts(revision_format $format, bool $inline, array $data): array {
+    private static function display_parts(bool $inline, array $data): array {
         $parts = [];
         $bodies = [];
         $offsets = [];
         foreach ($data as $entry) {
             if ($entry['datarole'] === 'gap') {
                 if (
-                    !$inline || $format !== revision_format::MULTIFILL || $entry['datatype'] !== 'text'
-                    || $entry['value'] !== self::PLACEHOLDER || !is_int($entry['sortindex'])
+                    !$inline || $entry['datatype'] !== 'text' || $entry['value'] !== self::PLACEHOLDER || !is_int($entry['sortindex'])
                     || $entry['sortindex'] < self::GAP_SORT_BASE
                 ) {
                     throw new \UnexpectedValueException('Invalid SmoothLingua prepared multifill gap.');
@@ -187,7 +169,7 @@ final class multifill_markup {
                 continue;
             }
             if ($entry['datarole'] === 'multifillpart') {
-                if ($format !== revision_format::MULTIFILL || $entry['datatype'] !== 'text') {
+                if ($entry['datatype'] !== 'text') {
                     throw new \UnexpectedValueException('Invalid SmoothLingua prepared multifill part.');
                 }
                 if ($entry['hint'] === null || $entry['hint'] === '') {
@@ -222,34 +204,6 @@ final class multifill_markup {
             'hint' => $entry['hint'],
             'value' => $entry['datatype'] === 'collection' ? array_map(self::visible_data(...), $entry['value']) : $entry['value'],
         ];
-    }
-
-    /**
-     * Удаляет служебные пары из сырого тела и запоминает позиции оставшихся маркеров.
-     *
-     * @param string $text Исходное тело в UTF-8.
-     * @param bool $inline Обычный маркер нарушает форму встроенного поля.
-     * @return array{string,list<int>} Тело без служебных пар и координаты в его байтах.
-     */
-    private static function legacy_body(string $text, bool $inline): array {
-        $body = '';
-        $offsets = [];
-        foreach (self::tokens($text) as $token) {
-            if ($token['kind'] === 'error') {
-                throw new \UnexpectedValueException('Invalid SmoothLingua legacy multifill markup.');
-            }
-            if ($token['kind'] === 'answer') {
-                continue;
-            }
-            if ($token['kind'] === 'gap') {
-                if ($inline && !$token['marked']) {
-                    throw new \UnexpectedValueException('Missing SmoothLingua legacy multifill answer chain.');
-                }
-                $offsets[] = strlen($body);
-            }
-            $body .= substr($text, $token['start'], $token['end'] - $token['start']);
-        }
-        return [$body, $offsets];
     }
 
     /**
@@ -293,14 +247,15 @@ final class multifill_markup {
     }
 
     /**
-     * Переводит координаты через общее снятие экранирования в обоих путях чтения.
+     * Снимает экранирование и переводит подтверждённые позиции в отображаемые байты.
      *
      * @param string $text Хранимое тело в UTF-8.
      * @param list<int> $gapoffsets Возрастающие байтовые позиции полей.
      * @param bool $indentedanswer Разрешён отступ перед литеральным именем @answer.
      * @return array{text:string,gapoffsets:list<int>}
+     * @throws \UnexpectedValueException При несогласованной позиции поля.
      */
-    private static function project_body_text(string $text, array $gapoffsets, bool $indentedanswer): array {
+    public static function project_body(string $text, array $gapoffsets, bool $indentedanswer = false): array {
         if (!array_is_list($gapoffsets)) {
             throw new \UnexpectedValueException('Invalid SmoothLingua multifill gap offsets.');
         }

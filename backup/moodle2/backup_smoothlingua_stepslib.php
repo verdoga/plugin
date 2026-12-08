@@ -120,7 +120,8 @@ final class backup_smoothlingua_activity_structure_step extends backup_activity_
         [$instance, $lesson, $content] = $this->published_records($snapshot);
         $root = array_replace($root, (array) $instance, ['historyincluded' => (int) $userinfo]);
         $activity = new backup_smoothlingua_text_element('smoothlingua', ['id'], [
-            'archiveversion', 'state', 'historyincluded', 'name', 'intro', 'introformat', 'timecreated', 'timemodified',
+            'archiveversion', 'state', 'historyincluded', 'name', 'intro', 'introformat', 'completionalltasks',
+            'timecreated', 'timemodified',
         ], ['name']);
         $activity->set_source_array([$root]);
         $files = $this->add_collection($activity, 'files', 'file', self::FILE_FIELDS);
@@ -155,7 +156,7 @@ final class backup_smoothlingua_activity_structure_step extends backup_activity_
         $instance = $DB->get_record('smoothlingua', [
             'id' => $snapshot->instanceid, 'course' => $snapshot->courseid, 'lessonid' => $snapshot->lessonid,
             'deletioncmid' => null,
-        ], 'id,name,intro,introformat,timecreated,timemodified');
+        ], 'id,name,intro,introformat,completionalltasks,timecreated,timemodified');
         $lesson = $DB->get_record('smoothlingua_lesson', [
             'id' => $snapshot->lessonid, 'courseid' => $snapshot->courseid, 'currentcontentid' => $snapshot->contentid,
         ], 'id,sourceid,sourcekey,ordertext,scopeid');
@@ -163,7 +164,7 @@ final class backup_smoothlingua_activity_structure_step extends backup_activity_
             'id' => $snapshot->contentid, 'lessonid' => $snapshot->lessonid, 'status' => 'published',
         ], 'id,version,formatversion,renderformat,title,subtitle,linecount,sourcecreatedat');
         if ($instance === false || $lesson === false || $content === false
-                || revision_format::tryFrom($content->renderformat) === null) {
+                || $content->renderformat !== revision_format::MULTIFILL->value) {
             throw new moodle_exception('backupinvalidsnapshot', 'mod_smoothlingua');
         }
         $this->require_source_key($lesson, true);
@@ -412,10 +413,10 @@ final class backup_smoothlingua_activity_structure_step extends backup_activity_
         $this->require_history_owners($lessonid);
         $attempt = $this->add_collection($lesson, 'attempts', 'attempt', [
             'nodeid', 'userid', 'attemptno', 'iscomplete', 'ispeerreviewed', 'isteacherreviewed',
-            'timecreated', 'timemodified', 'timesubmitted',
-        ]);
+            'timecreated', 'timemodified', 'timesubmitted', 'contentversion', 'steps',
+        ], ['steps']);
         $attempt->set_source_sql("SELECT a.id,a.nodeid,a.userid,a.attemptno,a.iscomplete,a.ispeerreviewed,
-                                         a.isteacherreviewed,a.timecreated,a.timemodified,a.timesubmitted
+                                         a.isteacherreviewed,a.timecreated,a.timemodified,a.timesubmitted,a.contentversion,a.steps
                                     FROM {smoothlingua_attempt} a
                                     JOIN {smoothlingua_node} n ON n.id = a.nodeid
                                    WHERE n.lessonid = ?
@@ -423,8 +424,9 @@ final class backup_smoothlingua_activity_structure_step extends backup_activity_
         $attempt->annotate_ids('user', 'userid');
         $this->add_collection($lesson, 'responses', 'response', [
             'attemptid', 'nodeid', 'inputkind', 'correctunits', 'totalunits', 'timechecked', 'timecreated', 'timemodified',
-        ])->set_source_sql("SELECT r.id,r.attemptid,r.nodeid,r.inputkind,r.correctunits,r.totalunits,r.timechecked,
-                                   r.timecreated,r.timemodified
+            'feedback',
+        ], ['feedback'])->set_source_sql("SELECT r.id,r.attemptid,r.nodeid,r.inputkind,r.correctunits,r.totalunits,r.timechecked,
+                                   r.timecreated,r.timemodified,r.feedback
                               FROM {smoothlingua_response} r
                               JOIN {smoothlingua_attempt} a ON a.id = r.attemptid
                               JOIN {smoothlingua_node} n ON n.id = a.nodeid

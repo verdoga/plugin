@@ -115,28 +115,7 @@ Feature: Practise with local SmoothLingua fields and read my recorded work
     # nonempty updates after focus. Each meaningful action emits once, including identical successive reset messages.
     # Check that the ordinary bank count and every item have no additional live region or repeated spoken location.
     # Position 3 stays empty throughout. A dash denotes no item. Bank order is the original shuffle restricted to current members.
-    When I operate the SmoothLingua ordering in "Numbered places" by keyboard:
-      | control              | key    |
-      | Oak                  | Enter  |
-      | Oak                  | Space  |
-      | Ash                  | Space  |
-      | Move to Position 1   | Escape |
-      | Oak                  | Space  |
-      | Ash                  | Enter  |
-      | Move to Position 2   | Enter  |
-      | Oak                  | Space  |
-      | Move to Position 2   | Space  |
-      | Ash                  | Space  |
-      | Move to Position 1   | Enter  |
-      | Ash                  | Enter  |
-      | Move to Position 2   | Space  |
-      | Ash                  | Space  |
-      | Move to Position 2   | Enter  |
-      | Ash                  | Enter  |
-      | Return to Unassigned | Space  |
-      | Oak                  | Space  |
-      | Reset positions      | Enter  |
-      | Reset positions      | Space  |
+    When I operate the SmoothLingua ordering in "Numbered places" by keyboard using "numbered-keys"
     Then the SmoothLingua ordering operation trace in "Numbered places" should match:
       | focus           | selected | position 1 | position 2 | bank count | notice concerns                  |
       | Oak             | Oak      | -          | -          | 3          | Oak                              |
@@ -180,16 +159,7 @@ Feature: Practise with local SmoothLingua fields and read my recorded work
     And I remember the SmoothLingua ordering bank and item nodes in "Named groups"
     And I record the SmoothLingua learning state in "Field notebook"
     And I start observing SmoothLingua widget actions
-    When I operate the SmoothLingua ordering in "Named groups" by keyboard:
-      | control              | key   |
-      | Leaf (item 1)        | Enter |
-      | Move to 2            | Space |
-      | Leaf (item 2)        | Space |
-      | Move to 2            | Enter |
-      | Leaf (item 2)        | Enter |
-      | Move to 1            | Enter |
-      | Leaf (item 2)        | Enter |
-      | Return to Unassigned | Enter |
+    When I operate the SmoothLingua ordering in "Named groups" by keyboard using "named-keys"
     Then the SmoothLingua ordering operation trace in "Named groups" should match:
       | focus         | selected | group 2 | group 1 | bank count | notice concerns  |
       | Leaf (item 1) | 1        | -       | -       | 2          | Leaf             |
@@ -235,15 +205,7 @@ Feature: Practise with local SmoothLingua fields and read my recorded work
   Scenario: Read my last confirmed sparse work and distinguish zero checked units from unknown results
     # Prepare genuine 0.1.2 attempt, response and responsevalue rows before recording the state.
     # Robin also has an older accepted answer, a newer draft, and Wren has a different accepted answer.
-    Given the SmoothLingua widget lesson "Field notebook" has these recorded responses:
-      | learner | exercise        | attempt        | input | text               | mark  | correct | total | completed |
-      | robin   | Recorded sounds | older accepted | 2     | Old answer marker  | true  | 1       | 2     | 1         |
-      | robin   | Recorded sounds | last accepted  | 1     | First saved        | true  | 1       | 2     | 1         |
-      | robin   | Recorded sounds | last accepted  | 3     | Third saved        | false | 1       | 2     | 1         |
-      | robin   | Recorded sounds | newer draft    | 2     | Unsubmitted marker | NULL  | NULL    | NULL  | 0         |
-      | wren    | Recorded sounds | last accepted  | 2     | Other owner marker | true  | 1       | 1     | 1         |
-      | robin   | Manual report   | last accepted  | 1     | Manual observation | NULL  | 0       | 0     | 0         |
-      | robin   | Unknown report  | last accepted  | 1     | Unchecked note     | NULL  | NULL    | NULL  | 0         |
+    Given the SmoothLingua widget lesson "Field notebook" has these recorded responses using "recorded-responses"
     And I record the SmoothLingua learning state in "Field notebook"
     When I am on the "widgetlab" "activity" page logged in as "robin"
     And I press "Recorded sounds"
@@ -289,8 +251,10 @@ Feature: Practise with local SmoothLingua fields and read my recorded work
     And I record the SmoothLingua learning state in "Field notebook"
     When I am on the "widgetlab" "activity" page logged in as "robin"
     And I press "New home"
-    Then the SmoothLingua task "New home" should show one separate saved response for input "1" with text "Old notebook entry" from "old-home"
-    And every current SmoothLingua field in "New home" should be read-only and omit "Old notebook entry"
+    And the field "Notebook question" matches value ""
+    And I set the field "Notebook question" to "New notebook draft"
+    Then the field "Notebook question" matches value "New notebook draft"
+    And the SmoothLingua task "New home" should show one separate saved response for input "1" with text "Old notebook entry" from "old-home"
     And I should not see "Completed" in the "//*[@data-sl-entry='exercise'][.//button[contains(.,'New home')]]" "xpath_element"
     And the authenticated SmoothLingua document and player data should omit:
       | New owner's closed answer |
@@ -320,36 +284,40 @@ Feature: Practise with local SmoothLingua fields and read my recorded work
     And the field "Grove question" matches value ""
     And the SmoothLingua learning state in "Field notebook" should match the recorded state
 
-  Scenario: An older publication renders its ordinary text and isolates an invalid checkable sibling
-    # Retain the actual older format and imported checkable flags. The three bodies contain, respectively,
-    # an escaped literal and a completed chain, two valid chains, and a checkable plain marker with no chain.
-    Given the SmoothLingua widget lesson "Field notebook" has a legacy page with plain, inline and malformed blanks
+  Scenario: Prepared blanks render both field modes and isolate a corrupt sibling
+    Given the SmoothLingua widget lesson "Field notebook" has prepared blanks with one damaged sibling
     And I record the SmoothLingua learning state in "Field notebook"
     When I am on the "widgetlab" "activity" page logged in as "robin"
-    And I press "Legacy journal"
-    And I press "Legacy inline"
+    And I press "Prepared journal"
+    And I press "Prepared inline"
     And I press "Broken blanks"
-    Then the SmoothLingua native textarea in "Legacy journal" should contain exactly:
+    Then the SmoothLingua native textarea in "Prepared journal" should contain exactly:
       """
-      _____ {literal} _____
+      _____ {literal} _____ _____
       """
-    And the SmoothLingua inline phrase in "Legacy inline" should read exactly:
+    And the SmoothLingua inline phrase in "Prepared inline" should read exactly:
       """
       First [1] then [2].
       """
     And I should see "The fields for this exercise could not be displayed." in the "//*[@data-sl-entry='exercise'][.//button[contains(.,'Broken blanks')]]" "xpath_element"
     And the authenticated SmoothLingua document and player data should omit:
-      | LEGACY-KEY-ONE |
-      | LEGACY-KEY-TWO |
+      | PROJECTION-KEY-ONE |
+      | PROJECTION-KEY-TWO |
     And the SmoothLingua learning state in "Field notebook" should match the recorded state
+
+  Scenario: A historical publication requires reimport
+    Given the SmoothLingua lesson "Field notebook" points to an unsupported historical revision
+    When I log in as "robin"
+    Then reading the SmoothLingua lesson "Field notebook" should require reimport with "The lesson material needs to be updated. Contact your teacher." and omit "What grows here?"
+    When the SmoothLingua widget lesson is published as "Field notebook" in course "CEDAR"
+    And I am on the "widgetlab" "activity" page logged in as "robin"
+    And I press "Fieldwork"
+    Then I should see "What grows here?"
 
   Scenario: A saved erroneous choice and a saved group placement use their original instance numbers
     # Both checkbox labels are Leaf. Both item labels are Seed. Positions are 2, 1 in that authored order.
     # No extra group/placement marks are available from the legacy tables. Position 1 here means index, not label.
-    Given the SmoothLingua widget lesson "Field notebook" has these accepted choices and placements for "robin":
-      | exercise       | type           | input | choice | place | itemlabel | choicelabel | mark  | correct | total |
-      | Recorded check | multipleChoice | 1     | 2      |       |           | Leaf        | false | 0       | 1     |
-      | Recorded group | ordering       | 2     | 1      | 1     | Seed      | 2           | NULL  | NULL    | NULL  |
+    Given the SmoothLingua widget lesson "Field notebook" has these accepted choices and placements for "robin" using "recorded-choices"
     And I record the SmoothLingua learning state in "Field notebook"
     When I am on the "widgetlab" "activity" page logged in as "robin"
     And I press "Recorded check"

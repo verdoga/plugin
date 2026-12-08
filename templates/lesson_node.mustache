@@ -76,9 +76,17 @@
     }
 }}
 <div id="{{domid}}" class="mb-3" data-sl-entry="{{entry}}" data-sl-completed="{{completedvalue}}"
+    {{#workowner}}data-sl-work-owner="{{.}}" data-sl-work-version="{{workversion}}"{{/workowner}}
+    {{#interactiveowner}}data-sl-work-interactive{{/interactiveowner}}
+    {{#workstep}}data-sl-work-step="{{.}}"{{/workstep}}
+    {{#activeworkstep}}data-sl-active-work-step{{/activeworkstep}}
+    {{#hassourceid}}data-sl-node-source="{{nodeid}}"{{/hassourceid}}
+    {{#interactivewidget}}data-sl-widget{{/interactivewidget}}
+    {{#answerkey}}data-sl-answer-key{{/answerkey}}
     {{#variant}}
         data-sl-variant data-sl-block="{{blockid}}" data-sl-mode="{{#free}}free{{/free}}{{#managed}}managed{{/managed}}"
         data-sl-keep-key="{{keepkey}}" data-sl-branch-key="{{branchkey}}" data-sl-selected-branch="{{selectedbranch}}"
+        data-sl-view-key="{{viewkey}}"
     {{/variant}}
     {{#filtered}}hidden{{/filtered}}>
     {{#isvariants}}
@@ -127,9 +135,7 @@
         {{#hasdisclosure}}
             <div class="card-body" id="{{panelid}}"{{^expanded}} hidden{{/expanded}}>
         {{/hasdisclosure}}
-        {{#exerciseowner}}
-            {{#resulttext}}<p>{{.}}</p>{{/resulttext}}
-        {{/exerciseowner}}
+        {{#resulttext}}<p data-sl-work-result tabindex="-1">{{.}}</p>{{/resulttext}}
         {{#body}}
             {{> mod_smoothlingua/material }}
         {{/body}}
@@ -141,6 +147,36 @@
         {{#children}}
             {{> mod_smoothlingua/lesson_node }}
         {{/children}}
+        {{#interactiveowner}}
+            <div class="mt-2" data-sl-work-variant-status hidden>
+                <p class="mb-1" data-sl-work-variant-message tabindex="-1"
+                    data-sl-loading="{{#str}}playervariantloading, mod_smoothlingua{{/str}}"
+                    data-sl-failure="{{#str}}playervariantreadfailed, mod_smoothlingua{{/str}}"></p>
+                <button type="button" class="btn btn-secondary" data-sl-work-variant-retry hidden>
+                    {{#str}}playerworkretry, mod_smoothlingua{{/str}}
+                </button>
+                <a class="alert-link" data-sl-work-variant-refresh hidden>{{#str}}reload, core{{/str}}</a>
+            </div>
+        {{/interactiveowner}}
+        {{#hasactions}}
+            <div class="mt-3" data-sl-work-slot>
+                <div class="d-flex gap-2 flex-wrap">
+                    {{#actions}}
+                        <button type="button" class="btn btn-primary" data-sl-work-action="{{action}}"
+                            {{#collect}}data-sl-work-collect{{/collect}} aria-label="{{name}}" disabled>{{label}}</button>
+                    {{/actions}}
+                </div>
+                <p class="mt-2 mb-0" data-sl-work-pending hidden>{{#str}}playerworkpending, mod_smoothlingua{{/str}}</p>
+                <div class="alert alert-warning mt-2 mb-0" data-sl-work-feedback tabindex="-1"
+                    data-sl-work-failure="{{#str}}playerworkfailed, mod_smoothlingua{{/str}}" hidden>
+                    <p class="mb-0" data-sl-work-error></p>
+                    <button type="button" class="btn btn-secondary mt-2" data-sl-work-retry hidden>
+                        {{#str}}playerworkretry, mod_smoothlingua{{/str}}
+                    </button>
+                    <a class="alert-link" data-sl-work-refresh hidden>{{#str}}reload, core{{/str}}</a>
+                </div>
+            </div>
+        {{/hasactions}}
         {{#hasdisclosure}}
             </div>
             </div>

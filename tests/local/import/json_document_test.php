@@ -18,9 +18,12 @@ declare(strict_types=1);
 
 namespace mod_smoothlingua\local\import;
 
+use mod_smoothlingua\fixture_data;
 use core\exception\moodle_exception;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
+
+require_once(__DIR__ . '/../../fixture_data.php');
 
 /**
  * Проверки лексического индекса и возобновления чтения исходного JSON.
@@ -32,10 +35,6 @@ use PHPUnit\Framework\Attributes\DataProvider;
  */
 #[CoversClass(json_document::class)]
 final class json_document_test extends \basic_testcase {
-    /** @var string Документ с независимо размеченными полуинтервалами байтов. */
-    private const string SOURCE = " \n" . '{"я\/к" : [true,{"z":"ю\uD83D\uDE00\n"},false,null], '
-        . '"n":-9007199254740993.00E+02, "empty":{}, "list":[]}' . "\t";
-
     /** @var array<int,array> Смещение начала → тип, конец, границы ключа, дочерние смещения в порядке обхода. */
     private const array SPANS = [
         2 => ['object', 110, null, null, [14, 62, 96, 107]],
@@ -128,7 +127,7 @@ final class json_document_test extends \basic_testcase {
         self::assertSame([$keystart, $keyend], [$entry['keystart'], $entry['keyend']]);
         self::assertSame($type === 'boolean' ? $start === 15 : null, $entry['boolvalue']);
         if ($keystart !== null) {
-            $rawkey = substr(self::SOURCE, $keystart, $keyend - $keystart);
+            $rawkey = substr(fixture_data::bytes('phpunit/import/json-document-index.input'), $keystart, $keyend - $keystart);
             self::assertSame(json_decode($rawkey, flags: JSON_THROW_ON_ERROR), $document->key($token));
         }
         if ($type === 'string') {
@@ -160,7 +159,7 @@ final class json_document_test extends \basic_testcase {
 
     /** Каждая позиция, включая середину UTF-8, surrogate-пары и числа, становится точкой продолжения. */
     public function test_byte_slices_and_reopen_sealed_index(): void {
-        $path = $this->lesson(self::SOURCE);
+        $path = $this->lesson(fixture_data::bytes('phpunit/import/json-document-index.input'));
         $profile = ['maxsliceinputbytes' => 1] + self::PROFILE;
         $cursor = self::START;
         $pieceid = 1;
@@ -187,7 +186,7 @@ final class json_document_test extends \basic_testcase {
 
     /** Следы записи следующей порции, включая изменения прежних ссылок, устраняются при повторе. */
     public function test_replay_discards_uncommitted_container_links_and_trailing_bytes(): void {
-        $path = $this->lesson(self::SOURCE);
+        $path = $this->lesson(fixture_data::bytes('phpunit/import/json-document-index.input'));
         $cursor = self::START;
         $pieceid = 1;
         while ($cursor['inputoffset'] < 20) {
@@ -277,8 +276,8 @@ final class json_document_test extends \basic_testcase {
 
     /** При совпадении ID порции чужая подтверждённая точка остаётся пригодной для продолжения. */
     public function test_piece_collision_preserves_foreign_checkpoint(): void {
-        $foreign = $this->lesson(self::SOURCE, 1);
-        $path = $this->lesson(self::SOURCE, 2);
+        $foreign = $this->lesson(fixture_data::bytes('phpunit/import/json-document-index.input'), 1);
+        $path = $this->lesson(fixture_data::bytes('phpunit/import/json-document-index.input'), 2);
         $first = $this->advance($foreign, self::PROFILE, self::START, 1);
         $sidecar = $this->workdir . '/checkpoint/1.json';
         $before = hash_file('sha256', $sidecar);
@@ -292,7 +291,7 @@ final class json_document_test extends \basic_testcase {
     /** Потеря хотя бы одного подтверждённого байта или sidecar не должна приводить к seal. */
     #[DataProvider('partial_damage_provider')]
     public function test_missing_checkpoint_artifact(string $damage): void {
-        $path = $this->lesson(self::SOURCE);
+        $path = $this->lesson(fixture_data::bytes('phpunit/import/json-document-index.input'));
         $cursor = array_intersect_key($this->advance($path, self::PROFILE, self::START, 1), self::START);
         self::assertFalse($cursor['done']);
         self::assertGreaterThan(0, $cursor['outputoffset']);
@@ -317,8 +316,8 @@ final class json_document_test extends \basic_testcase {
 
     /** Подмена sidecar другой записью того же задания не разрешает восстановить чужой стек. */
     public function test_foreign_sidecar_with_matching_offsets_is_rejected(): void {
-        $path = $this->lesson(self::SOURCE);
-        $other = $this->lesson(self::SOURCE, 2);
+        $path = $this->lesson(fixture_data::bytes('phpunit/import/json-document-index.input'));
+        $other = $this->lesson(fixture_data::bytes('phpunit/import/json-document-index.input'), 2);
         $cursor = array_intersect_key($this->advance($path, self::PROFILE, self::START, 1), self::START);
         $foreign = $this->advance($other, self::PROFILE, self::START, 9);
         self::assertSame($cursor['inputoffset'], $foreign['inputoffset']);
@@ -360,7 +359,7 @@ final class json_document_test extends \basic_testcase {
 
     /** JSON Pointer экранирует имена после декодирования, числа остаются исходными ASCII-лексемами. */
     public function test_manifest_pointer_and_number_lexemes(): void {
-        $source = '{"a\/~b":[1.0,1e0,{"":90071992547409931234}],"":-0.00E-10,"string":"123","null":null}';
+        $source = fixture_data::bytes('phpunit/import/json-document-numbers.input');
         $path = $this->workdir . '/manifest.json';
         self::assertSame(strlen($source), file_put_contents($path, $source));
         $result = json_document::decode_manifest($path, self::PROFILE);
@@ -380,22 +379,27 @@ final class json_document_test extends \basic_testcase {
 
     /** @return array Синтаксические ошибки внутри объекта и на границе корня. */
     public static function malformed_provider(): array {
-        return [
-            'повтор декодированного имени' => ['{"n":{"é":0,"\u00e9":1}}'],
-            'неэкранированный перевод строки' => ["{\"x\":\"a\nb\"}"],
-            'повреждённая UTF-8' => ["{\"x\":\"\xc0\xaf\"}"],
-            'лишний старший суррогат' => ['{"x":"\uD800\u0041"}'],
-            'непарный младший суррогат' => ['{"x":"\uDC00"}'],
-            'ошибка escape' => ['{"x":"\q"}'],
-            'ведущий ноль' => ['{"n":01}'],
-            'нет цифры после точки' => ['{"n":3.}'],
-            'незавершённый показатель' => ['{"n":1e+}'],
-            'незавершённая константа' => ['{"x":tru}'],
-            'запятая без элемента' => ['{"x":[1,]}'],
-            'незакрытый контейнер' => ['{"x":[1]'],
-            'два корня' => ['{} {}'],
-            'пустой ввод' => [''],
+        $names = [
+            'повтор декодированного имени',
+            'неэкранированный перевод строки',
+            'повреждённая UTF-8',
+            'лишний старший суррогат',
+            'непарный младший суррогат',
+            'ошибка escape',
+            'ведущий ноль',
+            'нет цифры после точки',
+            'незавершённый показатель',
+            'незавершённая константа',
+            'запятая без элемента',
+            'незакрытый контейнер',
+            'два корня',
+            'пустой ввод',
         ];
+        $cases = [];
+        foreach ($names as $index => $name) {
+            $cases[$name] = [fixture_data::bytes(sprintf('phpunit/import/malformed-provider/%02d.input', $index + 1))];
+        }
+        return $cases;
     }
 
     /** Порционный reader выявляет ошибку даже в последнем фрагменте. */
@@ -439,7 +443,7 @@ final class json_document_test extends \basic_testcase {
 
     /** Исчерпанный бюджет сохраняет точку, свежий бюджет на том же входе позволяет продвинуться. */
     public function test_deferred_reuses_confirmed_checkpoint(): void {
-        $path = $this->lesson(self::SOURCE);
+        $path = $this->lesson(fixture_data::bytes('phpunit/import/json-document-index.input'));
         $cursor = array_intersect_key($this->advance($path, self::PROFILE, self::START, 1), self::START);
         $result = json_document::index($path, self::PROFILE, $cursor, 2, hrtime(true) - 1);
         self::assertSame('deferred', $result['status']);

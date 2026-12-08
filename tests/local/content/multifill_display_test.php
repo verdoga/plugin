@@ -157,24 +157,16 @@ final class multifill_display_test extends \basic_testcase {
         $hint['hint'] = $actual['data'][1]['hint'];
         $this->assert_projection([$body, $hint, $file], [[2, 1, 0], [2, 2, 8]], $actual);
 
-        $file['sortindex'] = 7;
-        $rows = [self::part(3, 'Я _____{secret-a}_'), $file, self::part(9, '_____{secret-b}{secret-c}')];
-        $actual = multifill_markup::project_display(revision_format::LEGACY, true, $rows);
-        $expected = [self::part(3, 'Я ______'), $file, self::part(9, '_____')];
-        $this->assert_projection($expected, [[3, 1, 3], [9, 2, 0]], $actual);
     }
 
     /**
-     * Старые флаги без явного true сохраняют обычное редактируемое содержимое.
+     * Флаги без явного true сохраняют обычное редактируемое содержимое.
      *
      * @return array<string,array{revision_format,?bool,string}>
      */
     public static function textarea_modes(): array {
-        $legacy = "_____{private-a}_____{private-b}{private-c}\n\n_____ <q> 0";
         $prepared = "__________\n\n_____ <q> 0";
         return [
-            'legacy null' => [revision_format::LEGACY, null, $legacy],
-            'legacy false' => [revision_format::LEGACY, false, $legacy],
             'prepared null' => [revision_format::MULTIFILL, null, $prepared],
             'prepared false' => [revision_format::MULTIFILL, false, $prepared],
         ];
@@ -206,21 +198,15 @@ final class multifill_display_test extends \basic_testcase {
             true,
             self::prepared($prefix . '_____', [strlen($prefix)]),
         ));
-        $this->assert_projection($expected, $locations, multifill_markup::project_display(
-            revision_format::LEGACY,
-            true,
-            [self::part(3, $prefix . '_____{PRIVATE}')],
-        ));
     }
 
     /**
-     * Повреждённые таблицы координат и сырые служебные цепочки из обоих форматов.
+     * Повреждённые таблицы координат и сырые служебные цепочки в подготовленном формате.
      *
      * @return array<string,array{revision_format,?bool,list<array>}>
      */
     public static function malformed_nodes(): array {
         $prepared = revision_format::MULTIFILL;
-        $legacy = revision_format::LEGACY;
         $command = "prefix\r\n \t@AnSwEr\u{2003}PRIVATE";
         return [
             'missing adjacent first' => [$prepared, true, self::prepared('__________', [5])],
@@ -240,13 +226,8 @@ final class multifill_display_test extends \basic_testcase {
             'unknown checkability with coordinates' => [$prepared, null, self::prepared('_____', [0])],
             'raw chain after adjacent fields' => [$prepared, true, self::prepared('__________{PRIVATE}', [0, 5])],
             'raw chain in textarea' => [$prepared, false, self::prepared('_____{PRIVATE}', [])],
-            'legacy mixed inline' => [$legacy, true, [self::part(0, '_____{PRIVATE} _____')]],
-            'legacy no fields' => [$legacy, true, [self::part(0, 'plain text')]],
-            'legacy broken later body' => [$legacy, true, [self::part(0, '_____{X}'), self::part(2, '_____{PRIVATE')]],
-            'legacy broken textarea' => [$legacy, null, [self::part(0, '_____{PRIVATE')]],
-            'legacy second body directive' => [$legacy, false, [self::part(0, 'safe'), self::part(2, $command)]],
             'prepared directive' => [$prepared, true, self::prepared("_____\r\n" . $command, [0])],
-            'command at end of line' => [$legacy, null, [self::part(0, "@answer\r\nPRIVATE")]],
+            'command at end of line' => [$prepared, null, [self::part(0, "@answer\r\nPRIVATE")]],
         ];
     }
 

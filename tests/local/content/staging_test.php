@@ -18,9 +18,12 @@ declare(strict_types=1);
 
 namespace mod_smoothlingua\local\content;
 
+use mod_smoothlingua\fixture_data;
 use core\exception\moodle_exception;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
+
+require_once(__DIR__ . '/../../fixture_data.php');
 
 /**
  * Проверки подготовки нормализованного урока и восстановления файла после остановки.
@@ -100,9 +103,9 @@ final class staging_test extends \advanced_testcase {
         $plan = $this->plan((int)$course->id, 'Lesson');
         $contentid = staging::begin($plan->id, '1.0');
         $this->assertSame($contentid, staging::begin($plan->id, '1.0'));
-        $this->assertSame($contentid, staging::begin($plan->id, '1.0', revision_format::LEGACY));
+        $this->assertSame($contentid, staging::begin($plan->id, '1.0', revision_format::MULTIFILL));
         $content = $DB->get_record('smoothlingua_content', ['id' => $contentid], '*', MUST_EXIST);
-        $this->assertSame('legacy', $content->renderformat);
+        $this->assertSame('multifill', $content->renderformat);
         $this->assertSame('1.0', $content->formatversion);
         $this->assertNull($DB->get_field('smoothlingua_lesson', 'currentcontentid', ['id' => $content->lessonid], MUST_EXIST));
         $this->assertEquals($content->lessonid, $DB->get_field('smoothlingua_imp_lesson', 'lessonid', ['id' => $plan->id]));
@@ -216,7 +219,7 @@ final class staging_test extends \advanced_testcase {
         return [['individual'], ['pair'], ['group']];
     }
 
-    /** Повтор по старому контракту не может изменить формат уже начатой multifill-ревизии. */
+    /** Повтор резервации сохраняет ID и отклоняет несовместимую сохранённую ревизию. */
     public function test_multifill_reservation_keeps_its_format_and_owner(): void {
         global $DB;
         $this->resetAfterTest();
@@ -224,13 +227,7 @@ final class staging_test extends \advanced_testcase {
         $course = $this->getDataGenerator()->create_course();
         $owner = $this->plan((int)$course->id, 'Multifill');
         $contentid = staging::begin($owner->id, '1.0', revision_format::MULTIFILL);
-
-        try {
-            staging::begin($owner->id, '1.0');
-            $this->fail('Повторная резервация приняла другой формат отображения.');
-        } catch (moodle_exception $exception) {
-            $this->assertSame('invalidcontentlink', $exception->errorcode);
-        }
+        $this->assertSame($contentid, staging::begin($owner->id, '1.0'));
 
         $content = $DB->get_record('smoothlingua_content', ['importlessonid' => $owner->id], '*', MUST_EXIST);
         $this->assertSame($contentid, (int)$content->id);
@@ -238,6 +235,16 @@ final class staging_test extends \advanced_testcase {
         $this->assertSame('1.0', $content->formatversion);
         $this->assertSame('building', $content->status);
         $this->assertSame($contentid, staging::begin($owner->id, '1.0', revision_format::MULTIFILL));
+
+        $DB->set_field('smoothlingua_content', 'renderformat', 'legacy', ['id' => $contentid]);
+        try {
+            staging::begin($owner->id, '1.0');
+            $this->fail('Повторная резервация приняла несовместимую сохранённую ревизию.');
+        } catch (moodle_exception $exception) {
+            $this->assertSame('invalidcontentlink', $exception->errorcode);
+        }
+        $content->renderformat = 'legacy';
+        $this->assertEquals($content, $DB->get_record('smoothlingua_content', ['importlessonid' => $owner->id], '*', MUST_EXIST));
     }
 
     /** Два живых задания не могут одновременно зарезервировать один урок. */
@@ -387,7 +394,7 @@ final class staging_test extends \advanced_testcase {
     /** Проверяет сигнатуру файла и учитывает роль настоящих субтитров. */
     public static function media_types(): array {
         $vtt = "WEBVTT\r\n\r\n00:00:00.000 --> 00:00:01.000\r\nТекст\r\n";
-        $gif = base64_decode('R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==', true);
+        $gif = fixture_data::bytes('assets/staging.gif');
         return [
             'изображение' => ['picture.gif', 'image/gif', 'body', $gif, 'image/gif'],
             'субтитры' => ['captions.vtt', 'text/vtt', 'subtitles', $vtt, 'text/vtt'],

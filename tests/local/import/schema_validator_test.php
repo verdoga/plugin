@@ -18,9 +18,12 @@ declare(strict_types=1);
 
 namespace mod_smoothlingua\local\import;
 
+use mod_smoothlingua\fixture_data;
 use core\exception\moodle_exception;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
+
+require_once(__DIR__ . '/../../fixture_data.php');
 
 /**
  * Проверки двух поставляемых схем и возобновления обхода урока.
@@ -69,83 +72,58 @@ final class schema_validator_test extends \advanced_testcase {
 
     /** @return \Generator<string,array{string,bool}> Полный манифест и ожидаемая валидность. */
     public static function manifest_cases(): \Generator {
-        $entry = self::listing();
-        $flat = ['title' => 'C', 'lessons' => [$entry], 'sections' => []];
-        $section = ['title' => 'S', 'lessons' => [$entry]];
-        $unit = ['title' => 'C', 'unit' => ['title' => 'U', 'lessons' => [], 'sections' => [$section]]];
-        yield 'flat with one unweighted lesson' => [self::json(self::manifest($flat)), true];
-        yield 'unit with section only' => [self::json(self::manifest($unit)), true];
-        yield 'mixed oneOf branches' => [self::json(self::manifest($flat + ['unit' => $unit['unit']])), false];
-        yield 'flat anyOf empty' => [self::json(self::manifest(array_replace($flat, ['lessons' => []]))), false];
-        $unit['unit']['sections'] = [];
-        yield 'unit anyOf empty' => [self::json(self::manifest($unit)), false];
-        $unit['unit']['sections'] = [$section];
-        $unit['unit']['sections'][0]['lessons'] = [];
-        yield 'empty section' => [self::json(self::manifest($unit)), false];
-        foreach ([
-            'blank title' => ['title', "\u{feff}\u{2028}", false],
-            'next line is not ECMAScript whitespace' => ['title', "\u{0085}", true],
-            'BOM in id' => ['id', "x\u{feff}y", false],
-            'control in id' => ['id', "x\0", false],
-            'empty id' => ['id', '', false],
-            'zero filename' => ['fileName', 'l000.json', false],
-            'four digit filename' => ['fileName', 'l1000.json', true],
-            'trailing newline' => ['fileName', "l001.json\n", false],
-            'zero weight' => ['order', '000', false],
-            'numeric weight' => ['order', 1, false],
-            'padded weight' => ['order', '00001', true],
-            'subtitle type' => ['subtitle', false, false],
-            'version minimum' => ['version', 0, false],
-            'line count minimum' => ['lineCount', -1, false],
-            'extra property' => ['other', 0, false],
-        ] as $label => [$key, $value, $valid]) {
-            $candidate = $flat;
-            $candidate['lessons'][0][$key] = $value;
-            yield $label => [self::json(self::manifest($candidate)), $valid];
-        }
-        $candidate = $flat;
-        unset($candidate['lessons'][0]['subtitle']);
-        yield 'required nullable property missing' => [self::json(self::manifest($candidate)), false];
-        $candidate = self::manifest($flat);
-        $candidate['formatVersion'] = '2.0';
-        yield 'wrong manifest version' => [self::json($candidate), false];
-        $flat['lessons'][] = array_replace($entry, ['id' => 'B', 'order' => '2']);
-        yield 'second lesson requires both weights' => [self::json(self::manifest($flat)), false];
-        $flat['lessons'][0]['order'] = '1';
-        yield 'second lesson weighted' => [self::json(self::manifest($flat)), true];
-        foreach ([' repeated', 'two  spaces', 'tail ', "A\tB", "A\nB"] as $name) {
-            $section['title'] = $name;
-            $flat['sections'] = [$section];
-            yield 'section spacing ' . bin2hex($name) => [self::json(self::manifest($flat)), false];
+        $expected = [
+            'flat with one unweighted lesson' => true,
+            'unit with section only' => true,
+            'mixed oneOf branches' => false,
+            'flat anyOf empty' => false,
+            'unit anyOf empty' => false,
+            'empty section' => false,
+            'blank title' => false,
+            'next line is not ECMAScript whitespace' => true,
+            'BOM in id' => false,
+            'control in id' => false,
+            'empty id' => false,
+            'zero filename' => false,
+            'four digit filename' => true,
+            'trailing newline' => false,
+            'zero weight' => false,
+            'numeric weight' => false,
+            'padded weight' => true,
+            'subtitle type' => false,
+            'version minimum' => false,
+            'line count minimum' => false,
+            'extra property' => false,
+            'required nullable property missing' => false,
+            'wrong manifest version' => false,
+            'second lesson requires both weights' => false,
+            'second lesson weighted' => true,
+            'section spacing 207265706561746564' => false,
+            'section spacing 74776f2020737061636573' => false,
+            'section spacing 7461696c20' => false,
+            'section spacing 410942' => false,
+            'section spacing 410a42' => false,
+        ];
+        $index = 0;
+        foreach ($expected as $name => $valid) {
+            yield $name => [fixture_data::bytes(sprintf('phpunit/import/manifest-cases/%02d.input', ++$index)), $valid];
         }
     }
 
     /** @return \Generator<string,array{string,bool}> Порядок свойств, числа и массивы при uniqueItems. */
     public static function unique_cases(): \Generator {
-        $first = array_replace(self::listing(), ['order' => '1', 'lineCount' => 'FIRST']);
-        $second = array_reverse(array_replace($first, ['lineCount' => 'SECOND']), true);
-        $section = ['title' => 'S', 'lessons' => [$first]];
-        $other = ['lessons' => [$second], 'title' => 'S'];
-        foreach (['flat', 'unit'] as $branch) {
-            foreach (['equal numbers' => ['1.00', '10e-1', false],
-                    'adjacent large integers' => ['9007199254740992', '9007199254740993', true]] as $label => $case) {
-                [$left, $right, $valid] = $case;
-                $body = ['title' => 'C', 'lessons' => [], 'sections' => [$section, $other]];
-                $course = $branch === 'unit' ? ['title' => 'course', 'unit' => $body] : $body;
-                $json = strtr(self::json(self::manifest($course)), ['"FIRST"' => $left, '"SECOND"' => $right]);
-                yield "$branch $label" => [$json, $valid];
-            }
+        $expected = [
+            'flat equal numbers' => false,
+            'flat adjacent large integers' => true,
+            'unit equal numbers' => false,
+            'unit adjacent large integers' => true,
+            'different order within nested arrays' => true,
+            'equal decoded strings and reordered keys' => false,
+        ];
+        $index = 0;
+        foreach ($expected as $name => $valid) {
+            yield $name => [fixture_data::bytes(sprintf('phpunit/import/unique-cases/%02d.input', ++$index)), $valid];
         }
-        $first['lineCount'] = 1;
-        $second = array_replace($first, ['id' => 'B', 'order' => '2']);
-        $course = ['title' => 'C', 'lessons' => [], 'sections' => [
-            ['title' => 'S', 'lessons' => [$first, $second]],
-            ['title' => 'S', 'lessons' => [$second, $first]],
-        ]];
-        yield 'different order within nested arrays' => [self::json(self::manifest($course)), true];
-        $course = ['title' => 'C', 'lessons' => [$first, array_reverse($first, true)], 'sections' => []];
-        $json = preg_replace('/猫/u', '\\u732b', self::json(self::manifest($course)), 1);
-        yield 'equal decoded strings and reordered keys' => [$json, false];
     }
 
     /** @param array<string,mixed> $node Узел на единственной странице. */
@@ -166,83 +144,70 @@ final class schema_validator_test extends \advanced_testcase {
 
     /** @return \Generator<string,array{string,bool}> Узлы, флаги, рекурсия и независимые аппликаторы. */
     public static function lesson_cases(): \Generator {
-        $option = self::data('text', 'option', 'A');
-        $options = self::data('collection', 'options', [$option, $option]);
-        $item = self::data('text', 'item', 'B');
-        $items = self::data('collection', 'items', [$item, $item]);
-        $position = self::data('text', 'position', 'C');
-        $positions = self::data('collection', 'positions', [$position, $position]);
-        $instruction = self::data('text', 'instruction', 'D');
-        $body = self::data('text', 'body', '');
-        $nochildrole = $body;
-        unset($nochildrole['role']);
-        $file = ['fileName' => 'voice.ogg', 'mimeType' => 'audio/ogg', 'content' => 'AA=='];
-        foreach (['step', 'variants', 'variant', 'heading', 'instruction', 'note', 'alt', 'script', 'hint',
-                'answerKey', 'example', 'wordList', 'table'] as $type) {
-            yield "ordinary node $type" => [self::json(self::lesson(self::node($type))), true];
+        $expected = [
+            'ordinary node step' => true,
+            'ordinary node variants' => true,
+            'ordinary node variant' => true,
+            'ordinary node heading' => true,
+            'ordinary node instruction' => true,
+            'ordinary node note' => true,
+            'ordinary node alt' => true,
+            'ordinary node script' => true,
+            'ordinary node hint' => true,
+            'ordinary node answerKey' => true,
+            'ordinary node example' => true,
+            'ordinary node wordList' => true,
+            'ordinary node table' => true,
+            'multifill checkable false' => true,
+            'task stepped true' => true,
+            'known node type' => true,
+            'unknown node enum' => false,
+            'task speaking false' => true,
+            'task checkable false schema' => false,
+            'unknown flag' => false,
+            'nonboolean flag' => false,
+            'question checkable' => true,
+            'question stepped' => false,
+            'ordinary maxProperties' => false,
+            'top level role required alongside ref' => false,
+            'top level singular forbidden alongside ref' => false,
+            'nested role optional' => true,
+            'nested instruction forbidden alongside ref' => false,
+            'child option outside options' => false,
+            'zero options required' => false,
+            'two options forbidden' => false,
+            'zero instructions permitted' => true,
+            'one instruction permitted' => true,
+            'two instructions forbidden' => false,
+            'options short collection' => false,
+            'options require option child' => false,
+            'instruction not contains' => false,
+            'options not contains' => false,
+            'positions not contains' => false,
+            'ordering positions optional' => true,
+            'ordering one positions' => true,
+            'ordering repeated positions' => false,
+            'ordering short items' => false,
+            'ordering requires items' => false,
+            'ordering repeated items' => false,
+            'matching one item' => true,
+            'matching empty items' => false,
+            'schema accepts embedded file' => true,
+            'embedded file requires string' => false,
+            'embedded file requires mimeType' => false,
+            'media does not apply array keyword to object' => true,
+            'data role enum' => false,
+            'data type enum' => false,
+            'data oneOf wrong value' => false,
+            'invalid answer type' => false,
+            'invalid nested node' => false,
+            'open object and arbitrary property order' => true,
+            'page missing required nullable title' => false,
+        ];
+        $index = 0;
+        foreach ($expected as $name => $valid) {
+            yield $name => [fixture_data::bytes(sprintf('phpunit/import/lesson-cases/%02d.input', ++$index)), $valid];
         }
-        foreach ([
-            'multifill checkable false' => [self::node('multifill', [], ['checkable' => false]), true],
-            'task stepped true' => [self::node('task', [], ['stepped' => true]), true],
-            'known node type' => [self::node(), true],
-            'unknown node enum' => [self::node('not-a-node'), false],
-            'task speaking false' => [self::node('task', [], ['speaking' => false]), true],
-            'task checkable false schema' => [self::node('task', [], ['checkable' => false]), false],
-            'unknown flag' => [self::node('task', [], ['other' => true]), false],
-            'nonboolean flag' => [self::node('task', [], ['speaking' => 0]), false],
-            'question checkable' => [self::node('question', [], ['checkable' => true]), true],
-            'question stepped' => [self::node('question', [], ['stepped' => false]), false],
-            'ordinary maxProperties' => [self::node('text', [], ['speaking' => false]), false],
-            'top level role required alongside ref' => [self::node('text', [$nochildrole]), false],
-            'top level singular forbidden alongside ref' => [self::node('text', [$item]), false],
-            'nested role optional' => [self::node('text', [self::data('collection', 'body', [$nochildrole])]), true],
-            'nested instruction forbidden alongside ref' => [
-                self::node('text', [self::data('collection', 'body', [$instruction])]), false,
-            ],
-            'child option outside options' => [self::node('text', [self::data('collection', 'body', [$option])]), false],
-            'zero options required' => [self::node('singleChoice'), false],
-            'two options forbidden' => [self::node('singleChoice', [$options, $options]), false],
-            'zero instructions permitted' => [self::node('multipleChoice', [$options]), true],
-            'one instruction permitted' => [self::node('singleChoice', [$instruction, $options]), true],
-            'two instructions forbidden' => [self::node('singleChoice', [$instruction, $options, $instruction]), false],
-            'options short collection' => [self::node('singleChoice', [self::data('collection', 'options', [$option])]), false],
-            'options require option child' => [
-                self::node('singleChoice', [self::data('collection', 'options', [$body, $body])]), false,
-            ],
-            'instruction not contains' => [self::node('question', [$instruction]), false],
-            'options not contains' => [self::node('text', [$options]), false],
-            'positions not contains' => [self::node('text', [$positions]), false],
-            'ordering positions optional' => [self::node('ordering', [$items]), true],
-            'ordering one positions' => [self::node('ordering', [$items, $positions]), true],
-            'ordering repeated positions' => [self::node('ordering', [$positions, $items, $positions]), false],
-            'ordering short items' => [self::node('ordering', [self::data('collection', 'items', [$item])]), false],
-            'ordering requires items' => [self::node('ordering', [$positions]), false],
-            'ordering repeated items' => [self::node('ordering', [$items, $items]), false],
-            'matching one item' => [self::node('matching', [$options, self::data('collection', 'items', [$item])]), true],
-            'matching empty items' => [self::node('matching', [$options, self::data('collection', 'items', [])]), false],
-            'schema accepts embedded file' => [self::node('media', [self::data('media', 'body', $file)]), true],
-            'embedded file requires string' => [
-                self::node('media', [self::data('media', 'body', array_replace($file, ['content' => false]))]), false,
-            ],
-            'embedded file requires mimeType' => [
-                self::node('media', [self::data('media', 'body', ['fileName' => 'a.bin', 'content' => ''])]), false,
-            ],
-            'media does not apply array keyword to object' => [
-                self::node('media', [self::data('media', 'body', $file + ['extra' => 1])]), true,
-            ],
-            'data role enum' => [self::node('text', [self::data('text', 'invalid', '')]), false],
-            'data type enum' => [self::node('text', [self::data('unknown', 'body', '')]), false],
-            'data oneOf wrong value' => [self::node('text', [self::data('text', 'body', [])]), false],
-            'invalid answer type' => [self::node('text', [array_replace($body, ['answers' => [false]])]), false],
-            'invalid nested node' => [array_replace(self::node(), ['nodes' => [self::node('unknown')]]), false],
-        ] as $label => [$node, $valid]) {
-            yield $label => [self::json(self::lesson($node)), $valid];
-        }
-        $doc = self::lesson(self::node());
-        $doc['document'] = array_reverse($doc['document'] + ['other' => [false, null]], true);
-        yield 'open object and arbitrary property order' => [self::json($doc), true];
-        unset($doc['document']['pages'][0]['title']);
-        yield 'page missing required nullable title' => [self::json($doc), false];
     }
 
     /** @return \Generator<string,array{string,bool}> Точные лексемы для целочисленного lineCount с minimum=0. */

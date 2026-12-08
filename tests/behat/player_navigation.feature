@@ -148,10 +148,7 @@ Feature: Read and navigate a published SmoothLingua lesson
   @javascript
   Scenario: Filter practice using the learner's confirmed exercise and review flags
     Given the SmoothLingua navigation lesson with title "Lesson Pine" is published as "Activity Maple" in course "CEDAR"
-    And the following SmoothLingua exercise attempts exist in "Activity Maple":
-      | username | exercise | completed | peerreviewed | teacherreviewed |
-      | robin    | oak      | 1         | 0            | 1               |
-      | robin    | elm      | 1         | 1            | 0               |
+    And the following SmoothLingua exercise attempts exist in "Activity Maple" using "practice-filters"
     And I record the SmoothLingua learning state in "Activity Maple"
     And I am on the "maple" "activity" page logged in as "robin"
     Then I should see "1 of 2 practice pages completed" in the "[role='main']" "css_element"
@@ -200,8 +197,10 @@ Feature: Read and navigate a published SmoothLingua lesson
     And I am on the "maple" "activity" page logged in as "robin"
     And the field "Hide completed" matches value "1"
     And the field "Automatically expand cards" matches value "1"
-    And I should see "Look for a second leaf."
+    And the browser accessibility tree should expose the heading "Step one" at level "5"
     And I should see "Look at the leaf margins."
+    And the browser accessibility tree should omit the heading "Step two"
+    And I should not see "Look for a second leaf."
     And I should not see "After both exercises."
     And I log out
     And I am on the "maple" "activity" page logged in as "wren"
@@ -253,10 +252,7 @@ Feature: Read and navigate a published SmoothLingua lesson
   @javascript
   Scenario: A completed later exercise hides only its preceding theory and the page tail
     Given the SmoothLingua navigation lesson with title "Lesson Pine" is published as "Activity Maple" in course "CEDAR"
-    And the following SmoothLingua exercise attempts exist in "Activity Maple":
-      | username | exercise | completed | peerreviewed | teacherreviewed |
-      | robin    | oak      | 0         | 0            | 0               |
-      | robin    | ash      | 1         | 1            | 1               |
+    And the following SmoothLingua exercise attempts exist in "Activity Maple" using "complete-later-exercise"
     And I am on the "maple" "activity" page logged in as "robin"
     And I should see "Peer review pending" in the "//*[@data-sl-entry='exercise'][.//button[contains(normalize-space(.),'Exercise Oak')]]" "xpath_element"
     And I should see "Teacher review pending" in the "//*[@data-sl-entry='exercise'][.//button[contains(normalize-space(.),'Exercise Oak')]]" "xpath_element"

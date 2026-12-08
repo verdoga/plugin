@@ -64,46 +64,50 @@
     {{#question}}
         <div class="mb-3">
             <label class="form-label" for="{{id}}">{{{label}}}</label>
-            <input type="text" class="form-control" id="{{id}}" value="{{{value}}}"
+            <input type="text" class="form-control" id="{{id}}" value="{{{value}}}" data-sl-input-index="{{inputindex}}"
                 {{#readonly}}readonly{{/readonly}}{{^readonly}}data-sl-field{{/readonly}}
                 {{#mark}}aria-describedby="{{id}}-mark"{{/mark}}>
-            {{#mark}}<p class="mt-1 mb-0" id="{{id}}-mark">{{.}}</p>{{/mark}}
+            {{#mark}}<p class="mt-1 mb-0" id="{{id}}-mark" data-sl-work-mark>{{.}}</p>{{/mark}}
         </div>
     {{/question}}
     {{#inline}}
         {{! Между сегментами видимы только пробелы и переносы автора. }}
         <p class="smoothlingua-inline-text">{{#segments}}{{{text}}}{{#gap}}<input
             type="text" class="form-control d-inline-block smoothlingua-inline-gap" id="{{id}}" value="{{{value}}}"
+            data-sl-input-index="{{inputindex}}" {{#mark}}aria-describedby="{{id}}-mark"{{/mark}}
             {{#readonly}}readonly{{/readonly}}{{^readonly}}data-sl-field{{/readonly}}>{{#mark}}<span
-            class="mx-1 fw-semibold">{{.}}</span>{{/mark}}{{/gap}}{{/segments}}</p>
+            class="mx-1 fw-semibold" id="{{id}}-mark" data-sl-work-mark>{{.}}</span>{{/mark}}{{/gap}}{{/segments}}</p>
     {{/inline}}
     {{#textarea}}
         <div class="mb-3">
             <label class="form-label" for="{{id}}">{{{label}}}</label>
             {{! Ссылка на LF оставляет значение на той же строке шаблона. HTML-парсер пропускает этот LF. }}
-            <textarea class="form-control" id="{{id}}" rows="4"
+            <textarea class="form-control" id="{{id}}" rows="4" data-sl-input-index="{{inputindex}}"
                 {{#readonly}}readonly{{/readonly}}{{^readonly}}data-sl-field{{/readonly}}
                 {{#mark}}aria-describedby="{{id}}-mark"{{/mark}}>&#10;{{{value}}}</textarea>
-            {{#mark}}<p class="mt-1 mb-0" id="{{id}}-mark">{{.}}</p>{{/mark}}
+            {{#mark}}<p class="mt-1 mb-0" id="{{id}}-mark" data-sl-work-mark>{{.}}</p>{{/mark}}
         </div>
     {{/textarea}}
     {{#groups}}
-        <fieldset class="mb-3"
-            {{#hashint}}aria-describedby="{{name}}-hint{{#mark}} {{name}}-mark{{/mark}}"{{/hashint}}
-            {{^hashint}}{{#mark}}aria-describedby="{{name}}-mark"{{/mark}}{{/hashint}}>
+        <fieldset class="mb-3" data-sl-input-index="{{inputindex}}"
+            {{#description}}aria-describedby="{{.}}"{{/description}}>
             <legend class="form-label fs-6">{{{legend}}}</legend>
             {{#hashint}}<p class="fst-italic mb-2" id="{{name}}-hint">{{{hint}}}</p>{{/hashint}}
-            {{#mark}}<p class="mb-2" id="{{name}}-mark">{{.}}</p>{{/mark}}
+            {{#mark}}<p class="mb-2" id="{{name}}-mark" data-sl-work-mark>{{.}}</p>{{/mark}}
+            {{#incomplete}}<p class="mb-2" id="{{name}}-incomplete" data-sl-work-mark>
+                {{#str}}responseincomplete, mod_smoothlingua{{/str}}
+            </p>{{/incomplete}}
             {{#choices}}
                 <div class="form-check">
                     <input type="{{#checkbox}}checkbox{{/checkbox}}{{^checkbox}}radio{{/checkbox}}"
                         class="form-check-input" id="{{id}}" name="{{name}}" value="{{choiceindex}}"
+                        data-sl-choice-index="{{choiceindex}}"
                         {{#checked}}checked{{/checked}} {{#disabled}}disabled{{/disabled}}{{^disabled}}data-sl-field{{/disabled}}
                         {{#accessiblelabel}}aria-label="{{{.}}}"{{/accessiblelabel}}
                         {{#hashint}}aria-describedby="{{id}}-hint{{#mark}} {{id}}-mark{{/mark}}"{{/hashint}}
                         {{^hashint}}{{#mark}}aria-describedby="{{id}}-mark"{{/mark}}{{/hashint}}>
                     <label class="form-check-label" for="{{id}}">{{{label}}}</label>
-                    {{#mark}}<span class="ms-1" id="{{id}}-mark">{{.}}</span>{{/mark}}
+                    {{#mark}}<span class="ms-1" id="{{id}}-mark" data-sl-work-mark>{{.}}</span>{{/mark}}
                     {{#hashint}}<p class="fst-italic mb-1" id="{{id}}-hint">{{{hint}}}</p>{{/hashint}}
                 </div>
             {{/choices}}
@@ -117,14 +121,15 @@
     {{/material}}
 {{/parts}}
 {{#resulttext}}
-    <p>{{.}}</p>
+    <p data-sl-work-result tabindex="-1">{{.}}</p>
 {{/resulttext}}
 {{#historyrows}}
-    <div class="mb-3">
+    <div class="mb-3" data-sl-work-history="{{scope}}" {{#inputindex}}data-sl-history-input="{{.}}"{{/inputindex}}
+        {{#choiceindex}}data-sl-history-choice="{{.}}"{{/choiceindex}} {{#placeindex}}data-sl-history-place="{{.}}"{{/placeindex}}>
         <p class="fw-semibold mb-1">{{{label}}}</p>
         {{#details}}
             <p class="smoothlingua-saved-response mb-1">{{{text}}}</p>
         {{/details}}
-        {{#mark}}<p class="mb-1">{{.}}</p>{{/mark}}
+        {{#mark}}<p class="mb-1" data-sl-work-mark>{{.}}</p>{{/mark}}
     </div>
 {{/historyrows}}

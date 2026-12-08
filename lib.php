@@ -25,6 +25,7 @@
 declare(strict_types=1);
 
 use core\lock\lock_config;
+use core_course\cached_cm_info;
 use mod_smoothlingua\event\lesson_read_failed;
 use mod_smoothlingua\local\content\asset_file;
 use mod_smoothlingua\local\content\cleanup;
@@ -44,10 +45,41 @@ defined('MOODLE_INTERNAL') || die();
  */
 function smoothlingua_supports($feature) {
     return match ($feature) {
-        FEATURE_MOD_INTRO, FEATURE_SHOW_DESCRIPTION, FEATURE_BACKUP_MOODLE2 => true,
+        FEATURE_MOD_INTRO, FEATURE_SHOW_DESCRIPTION, FEATURE_BACKUP_MOODLE2,
+        FEATURE_COMPLETION_HAS_RULES, FEATURE_COMPLETION_TRACKS_VIEWS => true,
         FEATURE_MOD_PURPOSE => MOD_PURPOSE_CONTENT,
         default => null,
     };
+}
+
+/**
+ * Публикует настройку своего условия завершения в кэше элемента курса.
+ *
+ * @param stdClass $coursemodule Запись элемента курса от Moodle.
+ * @return cached_cm_info|null Данные экземпляра для кэша курса.
+ */
+function smoothlingua_get_coursemodule_info(stdClass $coursemodule): ?cached_cm_info {
+    global $CFG, $DB;
+
+    require_once($CFG->libdir . '/completionlib.php');
+
+    $instance = $DB->get_record('smoothlingua', [
+        'id' => $coursemodule->instance,
+        'course' => $coursemodule->course,
+    ], 'name,intro,introformat,completionalltasks');
+    if ($instance === false) {
+        return null;
+    }
+
+    $info = new cached_cm_info();
+    $info->name = $instance->name;
+    if (!empty($coursemodule->showdescription)) {
+        $info->content = format_module_intro('smoothlingua', $instance, $coursemodule->id, false);
+    }
+    if ((int) $coursemodule->completion === COMPLETION_TRACKING_AUTOMATIC) {
+        $info->customdata['customcompletionrules']['completionalltasks'] = (int) $instance->completionalltasks;
+    }
+    return $info;
 }
 
 /**
@@ -82,6 +114,7 @@ function smoothlingua_add_instance($data, $mform = null) {
         'name' => $data->name,
         'intro' => $data->intro,
         'introformat' => (int) $data->introformat,
+        'completionalltasks' => (int) !empty($data->completionalltasks),
         'timecreated' => $now,
         'timemodified' => $now,
     ]);
@@ -253,13 +286,17 @@ function smoothlingua_save_instance_edit(stdClass $owner, stdClass $data): bool 
     if ((int) $owner->cmdeleting !== 0 || (int) $owner->coursedeleting !== 0) {
         return false;
     }
-    return $DB->update_record('smoothlingua', [
+    $record = [
         'id' => $owner->id,
         'name' => $data->name,
         'intro' => $data->intro,
         'introformat' => (int) $data->introformat,
         'timemodified' => time(),
-    ]);
+    ];
+    if (isset($data->completionalltasks)) {
+        $record['completionalltasks'] = (int) !empty($data->completionalltasks);
+    }
+    return $DB->update_record('smoothlingua', $record);
 }
 
 /**
@@ -347,20 +384,7 @@ function mod_smoothlingua_user_preferences(): array {
 function mod_smoothlingua_output_fragment_managed_variant(array $args): string {
     global $CFG, $PAGE, $USER;
 
-    $context = $args['context'] ?? null;
-    if (!$context instanceof context_module || $context->instanceid <= 0) {
-        throw new moodle_exception('invalidcoursemodule');
-    }
-
-    [$course, $cm] = get_course_and_cm_from_cmid($context->instanceid, 'smoothlingua');
-    $coursecontext = $context->get_course_context(false);
-    if ((int) $cm->id !== (int) $context->instanceid || (int) $cm->context->id !== $context->id || (int) $cm->instance <= 0
-            || (int) $cm->course !== (int) $course->id
-            || !$coursecontext instanceof context_course || (int) $coursecontext->instanceid !== (int) $course->id) {
-        throw new moodle_exception('invalidcoursemodule');
-    }
-    require_login($course, false, $cm, false, true);
-    require_capability('mod/smoothlingua:view', $context);
+    [$course, $cm, $context] = smoothlingua_require_fragment_module($args['context'] ?? null);
 
     [$route, $pick] = smoothlingua_parse_managed_fragment($args);
     try {
@@ -392,12 +416,158 @@ function mod_smoothlingua_output_fragment_managed_variant(array $args): string {
 }
 
 /**
+ * Читает одну карточку в действующем интерактивном просмотре после локального выбора ветви.
+ *
+ * @param array $args Аргументы Fragment API с контекстом, установленным ядром.
+ * @return string Карточка или указание открыть допущенный элемент заново.
+ */
+function mod_smoothlingua_output_fragment_work_variant(array $args): string {
+    global $PAGE, $USER;
+
+    [, $cm, $context] = smoothlingua_require_fragment_module($args['context'] ?? null);
+    $userid = (int) $USER->id;
+    if ($userid > 0 && !isguestuser($userid) && has_any_capability(
+        ['mod/smoothlingua:viewallvariants', 'mod/smoothlingua:submit'],
+        $context,
+        $userid,
+    )) {
+        $request = smoothlingua_parse_work_variant_fragment($args);
+        if ($request !== null) {
+            return page_view::prepare_work_variant($cm, $context, $userid, $request);
+        }
+    }
+
+    $url = new moodle_url('/mod/smoothlingua/view.php', ['id' => $cm->id]);
+    return $PAGE->get_renderer('core')->render_from_template('mod_smoothlingua/lesson_managed_fragment', [
+        'workresponse' => true,
+        'refreshurl' => $url->out(false),
+    ]);
+}
+
+/**
+ * Разрешает только реальный модуль из контекста Fragment API.
+ *
+ * @internal
+ * @param mixed $context Контекст, переданный ядром.
+ * @return array{stdClass,cm_info,context_module} Допущенные курс, элемент и его контекст.
+ */
+function smoothlingua_require_fragment_module(mixed $context): array {
+    if (!$context instanceof context_module || $context->instanceid <= 0) {
+        throw new moodle_exception('invalidcoursemodule');
+    }
+    [$course, $cm] = get_course_and_cm_from_cmid($context->instanceid, 'smoothlingua');
+    $coursecontext = $context->get_course_context(false);
+    if ((int) $cm->id !== (int) $context->instanceid || (int) $cm->context->id !== $context->id || (int) $cm->instance <= 0
+            || (int) $cm->course !== (int) $course->id
+            || !$coursecontext instanceof context_course || (int) $coursecontext->instanceid !== (int) $course->id) {
+        throw new moodle_exception('invalidcoursemodule');
+    }
+    require_login($course, false, $cm, false, true);
+    require_capability('mod/smoothlingua:view', $context);
+    return [$course, $cm, $context];
+}
+
+/**
+ * Принимает ровно координаты чтения и проверяет форму обоих списков ветвей.
+ *
+ * @internal
+ * @param array $args Сырые аргументы Fragment API.
+ * @return array|null Типизированный запрос или неверная форма.
+ */
+function smoothlingua_parse_work_variant_fragment(array $args): ?array {
+    $keys = ['page', 'contentid', 'ownerid', 'viewnonce', 'managedchoices', 'freechoices'];
+    if (count($args) !== count($keys) + 1) {
+        return null;
+    }
+    foreach ($keys as $key) {
+        if (!is_string($args[$key] ?? null)) {
+            return null;
+        }
+    }
+    if (preg_match('/\A[0-9a-f]{64}\z/', $args['page']) !== 1 || preg_match('/\A[0-9a-f]{32}\z/', $args['viewnonce']) !== 1) {
+        return null;
+    }
+    $contentid = smoothlingua_work_variant_id($args['contentid']);
+    $ownerid = smoothlingua_work_variant_id($args['ownerid']);
+    $managed = smoothlingua_parse_work_variant_choices($args['managedchoices'], true);
+    $free = smoothlingua_parse_work_variant_choices($args['freechoices'], false);
+    if ($contentid === null || $ownerid === null || $managed === null || $free === null
+            || array_intersect_key($managed, $free) !== []) {
+        return null;
+    }
+    return [
+        'page' => $args['page'],
+        'contentid' => $contentid,
+        'ownerid' => $ownerid,
+        'viewnonce' => $args['viewnonce'],
+        'managedchoices' => array_values($managed),
+        'freechoices' => array_values($free),
+    ];
+}
+
+/**
+ * Принимает список пар и индексирует его точными ID без повторов.
+ *
+ * @internal
+ * @param string $raw Список JSON с транспортным пределом в байтах.
+ * @param bool $managed Обязателен ли ключ управляемой пары.
+ * @return array<int,array{blockid:int,branchid:int,viewkey?:string}>|null Пары по ID блока или неверная форма.
+ */
+function smoothlingua_parse_work_variant_choices(string $raw, bool $managed): ?array {
+    if (strlen($raw) > 65_536) {
+        return null;
+    }
+    try {
+        $items = json_decode($raw, false, 4, JSON_THROW_ON_ERROR);
+    } catch (JsonException) {
+        return null;
+    }
+    if (!is_array($items)) {
+        return null;
+    }
+    $choices = [];
+    foreach ($items as $item) {
+        if (!$item instanceof stdClass || count((array) $item) !== ($managed ? 3 : 2)) {
+            return null;
+        }
+        $blockid = smoothlingua_work_variant_id($item->blockid ?? null);
+        $branchid = smoothlingua_work_variant_id($item->branchid ?? null);
+        if ($blockid === null || $branchid === null || isset($choices[$blockid])) {
+            return null;
+        }
+        $pair = ['blockid' => $blockid, 'branchid' => $branchid];
+        if ($managed) {
+            if (!is_string($item->viewkey ?? null) || preg_match('/\A[0-9a-f]{64}\z/', $item->viewkey) !== 1) {
+                return null;
+            }
+            $pair['viewkey'] = $item->viewkey;
+        }
+        $choices[$blockid] = $pair;
+    }
+    return $choices;
+}
+
+/**
+ * Преобразует только канонический положительный идентификатор Moodle.
+ *
+ * @internal
+ * @param mixed $value Исходная строка транспорта.
+ * @return int|null ID без переполнения или неверная форма.
+ */
+function smoothlingua_work_variant_id(mixed $value): ?int {
+    if (!is_string($value) || preg_match('/\A[1-9][0-9]{0,18}\z/', $value) !== 1 || (string) (int) $value !== $value) {
+        return null;
+    }
+    return (int) $value;
+}
+
+/**
  * Разбирает маршрут фрагмента и сверяет его целевую пару до чтения урока.
  *
  * @internal
  * @param array $args Именованные аргументы Fragment API.
  * @return array{array{sourceid:?string,locator:?string,choices:array<int,int>},
- *     array{block:int,branch:int,keepkey:string,navkey:string}} Маршрут и подтверждённая форма выбора.
+ *     array{block:int,branch:int,keepkey:string,navkey:string,viewnonce?:string}} Маршрут и подтверждённая форма выбора.
  */
 function smoothlingua_parse_managed_fragment(array $args): array {
     foreach (['page', 'variant', 'block', 'branch', 'keepkey', 'navkey'] as $key) {
@@ -418,7 +588,15 @@ function smoothlingua_parse_managed_fragment(array $args): array {
             || ($route['choices'][$block] ?? null) !== $branch) {
         throw new moodle_exception('lessonpageinvalid', 'mod_smoothlingua');
     }
-    return [$route, ['block' => $block, 'branch' => $branch, 'keepkey' => $args['keepkey'], 'navkey' => $args['navkey']]];
+    $pick = ['block' => $block, 'branch' => $branch, 'keepkey' => $args['keepkey'], 'navkey' => $args['navkey']];
+    if (array_key_exists('viewnonce', $args)) {
+        $nonce = $args['viewnonce'];
+        if (!is_string($nonce) || preg_match('/\A[0-9a-f]{32}\z/', $nonce) !== 1) {
+            throw new moodle_exception('lessonpageinvalid', 'mod_smoothlingua');
+        }
+        $pick['viewnonce'] = $nonce;
+    }
+    return [$route, $pick];
 }
 
 /**
@@ -437,8 +615,8 @@ function smoothlingua_log_managed_fragment_failure(context_module $context, mood
         'lessonpageinvalid' => ['denied', 'invalidcontent'],
         'lessonpagenotfound', 'lessonvariantunavailable' => ['denied', 'notavailable'],
         'lessonunpublished' => ['denied', 'unpublished'],
-        'lessonchanged' => ['operationfailure', 'changed'],
-        'invalidcontentlink', 'identitycollision' => ['contentreadfailure', 'invalidcontent'],
+        'lessonchanged', 'viewexpired' => ['operationfailure', 'changed'],
+        'invalidcontentlink', 'identitycollision', 'lessonreimportrequired' => ['contentreadfailure', 'invalidcontent'],
         default => null,
     };
     if ($diagnosis === null) {

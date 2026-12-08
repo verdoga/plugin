@@ -18,9 +18,12 @@ declare(strict_types=1);
 
 namespace mod_smoothlingua\local\import;
 
+use mod_smoothlingua\fixture_data;
 use core\exception\moodle_exception;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
+
+require_once(__DIR__ . '/../../fixture_data.php');
 
 /**
  * Проверки передачи метаданных, дерева и файлов между порциями подготовки.
@@ -184,15 +187,8 @@ final class lesson_reader_test extends \basic_testcase {
 
     /** Родительские координаты, точные тексты, отсутствующие поля и порядок остаются теми же после перезапуска. */
     public function test_emit_preorder_and_resume_after_asset(): void {
-        $leaf = ['hint' => " \n", 'answers' => ['', ' X ', ' X '], 'value' => '', 'type' => 'text'];
-        $collection = ['hint' => '', 'answers' => [], 'value' => [$leaf], 'type' => 'collection', 'role' => 'body'];
-        $asset = ['content' => '/w==', 'mimeType' => 'text/vtt', 'fileName' => 'S.vtt'];
-        $media = ['role' => 'subtitles', 'value' => $asset, 'hint' => '', 'answers' => [], 'type' => 'media'];
-        $child = ['nodes' => [], 'data' => [$collection, $media], 'flags' => ['checkable' => false],
-            'type' => 'question', 'id' => 'n'];
-        $parent = ['nodes' => [$child], 'flags' => ['speaking' => true], 'id' => 'N', 'type' => 'task', 'data' => []];
-        $path = $this->seal(self::document([['nodes' => [$parent], 'title' => '', 'id' => '頁'],
-            ['id' => '', 'nodes' => [], 'title' => null]]));
+        $fixture = fixture_data::cases('phpunit/import/lesson-preorder.json', ['pages']);
+        $path = $this->seal(self::document($fixture['pages']));
         $this->validate_lesson($path, []);
         $records = [];
         $cursor = self::START;

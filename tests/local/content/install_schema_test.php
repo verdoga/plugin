@@ -46,6 +46,7 @@ final class install_schema_test extends advanced_testcase {
             'name' => ['C', 255, true, null],
             'intro' => ['X', null, false, null],
             'introformat' => ['I', 10, true, '0'],
+            'completionalltasks' => ['I', 1, true, '0'],
             'timecreated' => ['I', 10, true, null],
             'timemodified' => ['I', 10, true, null],
         ],
@@ -80,7 +81,7 @@ final class install_schema_test extends advanced_testcase {
             'importlessonid' => ['I', 10, false, null],
             'version' => ['I', 10, true, null],
             'formatversion' => ['C', 16, true, null],
-            'renderformat' => ['C', 16, true, 'legacy'],
+            'renderformat' => ['C', 16, true, 'multifill'],
             'title' => ['X', null, true, null],
             'subtitle' => ['X', null, false, null],
             'linecount' => ['I', 10, true, null],
@@ -143,6 +144,10 @@ final class install_schema_test extends advanced_testcase {
             'timecreated' => ['I', 10, true, null],
             'timemodified' => ['I', 10, true, null],
             'timesubmitted' => ['I', 10, false, null],
+            'submissionkey' => ['C', 32, false, null],
+            'submissionhash' => ['C', 64, false, null],
+            'contentversion' => ['I', 10, false, null],
+            'steps' => ['X', null, false, null],
         ],
         'smoothlingua_response' => [
             'attemptid' => ['I', 10, true, null],
@@ -153,6 +158,7 @@ final class install_schema_test extends advanced_testcase {
             'timechecked' => ['I', 10, false, null],
             'timecreated' => ['I', 10, true, null],
             'timemodified' => ['I', 10, true, null],
+            'feedback' => ['X', null, false, null],
         ],
         'smoothlingua_responsevalue' => [
             'responseid' => ['I', 10, true, null],
@@ -291,6 +297,9 @@ final class install_schema_test extends advanced_testcase {
         'smoothlingua_data' => [
             'nodecontent-parent-sort' => 'nodecontentid,parentid,sortindex',
         ],
+        'smoothlingua_attempt' => [
+            'node-user-submission' => 'nodeid,userid,submissionkey',
+        ],
         'smoothlingua_response' => [
             'node-attempt' => 'nodeid,attemptid',
         ],
@@ -411,9 +420,9 @@ final class install_schema_test extends advanced_testcase {
     public function test_installed_release(): void {
         $plugin = \core\plugin_manager::instance()->get_present_plugins('mod')['smoothlingua'];
         self::assertSame('mod_smoothlingua', $plugin->component);
-        self::assertSame('0.2.0', $plugin->release);
+        self::assertSame('0.2.1', $plugin->release);
         self::assertSame(2026100500, $plugin->requires);
-        self::assertSame(2026120702, $plugin->version);
+        self::assertSame(2026120800, $plugin->version);
         self::assertSame((string) $plugin->version, get_config('mod_smoothlingua', 'version'));
     }
 
@@ -439,7 +448,7 @@ final class install_schema_test extends advanced_testcase {
             $contentid = $DB->insert_record('smoothlingua_content', $revision);
             $DB->set_field('smoothlingua_lesson', 'currentcontentid', $contentid, ['id' => $revision['lessonid']]);
         }
-        $detached = ['importlessonid' => null, 'renderformat' => 'legacy'];
+        $detached = ['importlessonid' => null, 'renderformat' => 'multifill'];
         self::assertSame(2, $DB->count_records('smoothlingua_content', $detached));
 
         $revision['version'] = 2;
@@ -552,7 +561,7 @@ final class install_schema_test extends advanced_testcase {
         self::assertTrue($file->fileExists(), $path);
         self::assertTrue($file->loadXMLStructure(), $path);
         $schema = $file->getStructure();
-        self::assertSame('20261207', $schema->getVersion());
+        self::assertSame('20261208', $schema->getVersion());
         $provenance = $schema->getTable('smoothlingua_content')->getKey('importlessonid');
         self::assertInstanceOf(\xmldb_key::class, $provenance);
         self::assertSame(XMLDB_KEY_FOREIGN_UNIQUE, $provenance->getType());

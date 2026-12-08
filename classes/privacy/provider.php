@@ -36,6 +36,7 @@ use core_privacy\local\request\writer;
 use mod_smoothlingua\local\content\deletion_fence;
 use mod_smoothlingua\local\content\text_storage;
 use mod_smoothlingua\local\import\workflow;
+use mod_smoothlingua\local\player\work;
 use moodle_exception;
 use stdClass;
 use Throwable;
@@ -70,10 +71,11 @@ final class provider implements metadata_provider, request_provider, core_userli
     private const array PERSONAL_FIELDS = [
         'smoothlingua_attempt' => [
             'nodeid', 'userid', 'attemptno', 'iscomplete', 'ispeerreviewed', 'isteacherreviewed',
-            'timecreated', 'timemodified', 'timesubmitted',
+            'timecreated', 'timemodified', 'timesubmitted', 'contentversion', 'steps',
         ],
         'smoothlingua_response' => [
             'attemptid', 'nodeid', 'inputkind', 'correctunits', 'totalunits', 'timechecked', 'timecreated', 'timemodified',
+            'feedback',
         ],
         'smoothlingua_responsevalue' => [
             'responseid', 'sortindex', 'inputindex', 'choiceindex', 'placeindex',
@@ -366,6 +368,8 @@ final class provider implements metadata_provider, request_provider, core_userli
             'timecreated' => transform::datetime($attempt->timecreated),
             'timemodified' => transform::datetime($attempt->timemodified),
             'timesubmitted' => self::optional_datetime($attempt->timesubmitted),
+            'contentversion' => $attempt->contentversion === null ? null : (int) $attempt->contentversion,
+            'steps' => work::decode_steps($attempt->steps),
         ];
     }
 
@@ -393,6 +397,7 @@ final class provider implements metadata_provider, request_provider, core_userli
             $response->timecreated = transform::datetime($response->timecreated);
             $response->timemodified = transform::datetime($response->timemodified);
             $response->timechecked = self::optional_datetime($response->timechecked);
+            $response->feedback = work::decode_feedback($response->feedback);
             $response->values = self::export_response_values($response->id);
             $responses[] = $response;
         }

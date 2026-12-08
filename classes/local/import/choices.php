@@ -50,7 +50,7 @@ final class choices {
      * @param int $userid Инициатор, установленный точкой входа.
      * @param int $choiceversion Версия показанной формы.
      * @param array $choice Значения формы.
-     * @return string Принятый выбор, точный повтор или устаревшая форма.
+     * @return string Принятый выбор, точный повтор, устаревшая форма или закрытое задание.
      */
     public static function submit(int $importid, int $userid, int $choiceversion, array $choice): string {
         global $DB;
@@ -230,6 +230,9 @@ final class choices {
         if ($job->status !== 'awaitingchoice' || $job->phase !== 'planning' || $job->pendingaction !== $choice['type']
                 || $job->activepieceid !== null || $job->terminaltarget !== null) {
             return 'stale';
+        }
+        if (workflow::reject_waiting_choice_format($job)) {
+            return 'rejected';
         }
 
         $sectionupdates = null;

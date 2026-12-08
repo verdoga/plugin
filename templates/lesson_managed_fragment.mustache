@@ -60,6 +60,30 @@
         "navigation": false
     }
 }}
+{{#workresponse}}
+    {{#refreshurl}}
+        <div data-sl-work-response data-sl-refresh-url="{{.}}" data-sl-reason="{{reason}}"></div>
+    {{/refreshurl}}
+    {{#card}}
+        <div data-sl-work-response data-sl-page="{{page}}" data-sl-view-nonce="{{viewnonce}}"
+            data-sl-keep-keys="{{keepkeysjson}}" data-sl-branch-keys="{{branchkeysjson}}" data-sl-view-keys="{{viewkeysjson}}">
+            {{> mod_smoothlingua/lesson_node }}
+        </div>
+    {{/card}}
+    {{#worknavigation}}
+        <div data-sl-work-navigation>
+            <div data-sl-fragment-select>
+                {{> mod_smoothlingua/lesson_page_select }}
+            </div>
+            <div data-sl-fragment-nav>
+                {{#navigation}}
+                    {{> mod_smoothlingua/lesson_navigation }}
+                {{/navigation}}
+            </div>
+        </div>
+    {{/worknavigation}}
+{{/workresponse}}
+{{^workresponse}}
 <div data-sl-fragment
     data-sl-outcome="{{outcome}}"
     data-sl-page="{{page}}"
@@ -69,6 +93,7 @@
     data-sl-choices="{{selectedchoicesjson}}"
     data-sl-keep-keys="{{keepkeysjson}}"
     data-sl-nav-key="{{navkey}}"
+    data-sl-view-nonce="{{viewnonce}}" data-sl-view-keys="{{viewkeysjson}}"
     data-sl-branch-key="{{branchkey}}"{{#reason}}
     data-sl-reason="{{.}}"{{/reason}}>
     {{#reason}}
@@ -107,3 +132,4 @@
         {{/navchanged}}
     {{/refresh}}
 </div>
+{{/workresponse}}

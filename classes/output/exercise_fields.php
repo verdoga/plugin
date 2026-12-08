@@ -46,6 +46,8 @@ final class exercise_fields {
     private readonly ?string $multifillmode;
     /** @var bool История работы у прежнего владельца. */
     private readonly bool $historical;
+    /** @var bool Доступна новая форма при наличии отдельно показанной истории. */
+    private readonly bool $editable;
 
     /**
      * Индексирует подтверждённые строки одного упражнения.
@@ -61,6 +63,7 @@ final class exercise_fields {
     ) {
         $this->inputkind = $work['inputkind'] ?? null;
         $this->historical = ($work['historical'] ?? false) === true;
+        $this->editable = $work === null || ($work['editable'] ?? false) === true;
         $values = $work['values'] ?? [];
         usort($values, static fn(array $a, array $b): int => $a['sortindex'] <=> $b['sortindex']);
         $this->values = $values;
@@ -276,7 +279,7 @@ final class exercise_fields {
             'id' => "$this->domid-input-$input",
             'inputindex' => $input,
             'value' => self::literal($value),
-            'readonly' => $this->work !== null,
+            'readonly' => !$this->editable,
             'mark' => $mark,
         ];
     }
@@ -337,19 +340,29 @@ final class exercise_fields {
                 'hint' => self::literal($hint),
                 'hashint' => $hint !== '',
                 'checked' => $checked,
-                'disabled' => $this->work !== null,
+                'disabled' => !$this->editable,
                 'checkbox' => $checkbox,
                 'mark' => $checked ? $this->bind_value('choice', $value) : null,
             ];
         }
         $hint = $item['hint'] ?? '';
+        $compatible = $this->compatible_group($input, $item['value']);
+        $mark = $compatible ? $this->take_mark('group', $input) : null;
+        $incomplete = $checkbox && $compatible && ($this->work['incomplete'] ?? false) === true;
+        $description = array_filter([
+            $hint !== '' ? "$name-hint" : null,
+            $mark !== null ? "$name-mark" : null,
+            $incomplete ? "$name-incomplete" : null,
+        ]);
         return [
             'legend' => self::literal($legend),
             'name' => $name,
             'inputindex' => $input,
             'hint' => self::literal($hint),
             'hashint' => $hint !== '',
-            'mark' => $this->compatible_group($input, $item['value']) ? $this->take_mark('group', $input) : null,
+            'mark' => $mark,
+            'incomplete' => $incomplete,
+            'description' => implode(' ', $description),
             'choices' => $choices,
         ];
     }
@@ -405,7 +418,7 @@ final class exercise_fields {
             $destinations[$index]['items'] = self::placement_order($entries);
         }
         $domid = "$this->domid-ordering";
-        $editable = $this->work === null;
+        $editable = $this->editable;
         if ($editable && count($bank) > 1) {
             // Повторный рендер той же ноды сохраняет исходный порядок для возврата и сброса.
             $ranks = [];
@@ -693,7 +706,7 @@ final class exercise_fields {
      * @return bool Работа принадлежит текущему владельцу и не подтверждает другой вид поля.
      */
     private function compatible_work(): bool {
-        return $this->work !== null && !$this->historical && ($this->inputkind === null || $this->inputkind === $this->type);
+        return !$this->editable && !$this->historical && ($this->inputkind === null || $this->inputkind === $this->type);
     }
 
     /**
@@ -704,7 +717,7 @@ final class exercise_fields {
      * @return int|null Индекс единственной сопоставимой строки.
      */
     private function candidate(int $input, ?int $choice = null): ?int {
-        if ($this->historical || $this->inputkind !== $this->type) {
+        if ($this->editable || $this->historical || $this->inputkind !== $this->type) {
             return null;
         }
         $indexes = $choice === null ? ($this->byinput[$input] ?? []) : ($this->bychoice[$input][$choice] ?? []);
@@ -851,6 +864,9 @@ final class exercise_fields {
             $choice = $entry['choiceindex'] ?? null;
             $details = $this->history_details($scope, $input, $choice, []);
             $history[] = self::history_row($scope, $input, $choice, null, $details, self::string('response' . $entry['mark']));
+        }
+        if ($this->historical && ($this->work['incomplete'] ?? false) === true) {
+            $history[] = self::history_row('group', 1, null, null, [self::string('responseincomplete')]);
         }
         return $history;
     }

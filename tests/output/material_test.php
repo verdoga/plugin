@@ -18,6 +18,7 @@ declare(strict_types=1);
 
 namespace mod_smoothlingua\output;
 
+use mod_smoothlingua\fixture_data;
 use core\context\module;
 use core\output\core_renderer;
 use core\plugininfo\media;
@@ -27,6 +28,8 @@ use DOMXPath;
 use moodle_url;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
+
+require_once(__DIR__ . '/../fixture_data.php');
 
 /**
  * Проверяет показ принятого материала и только принадлежащих ему вложений.
@@ -146,13 +149,9 @@ final class material_test extends \advanced_testcase {
         \core_filters\filter_manager::reset_caches();
 
         $title = 'Unit &#65; / &#x42; / <em>Name</em>';
-        $lines = [
-            '<STRONG>Дом <em>и <u>сад</u></em></STRONG> & дом', '', '  ', '<BR>', '<br>',
-            '\<em\>буквально\</em\>', '0', 'https://example.org/lesson',
-        ];
         $node = $this->node('text', [
             $this->datum(0, 'text', 'title', $title),
-            $this->datum(1, 'text', 'body', implode("\r\n", $lines)),
+            $this->datum(1, 'text', 'body', fixture_data::bytes('phpunit/output/literal-material.dsl')),
         ]);
         $card = material::project($node, [], 'text-unit', $context, null);
         self::assertSame($title, $card['title']);
@@ -204,16 +203,7 @@ final class material_test extends \advanced_testcase {
 
     /** @return list<array> Две глубины групп с повторной подсказкой и непоследовательными исходными позициями. */
     private function nested_data(): array {
-        return [
-            $this->datum(2, 'text', 'body', 'A & &#65;', 'Hint A'),
-            $this->datum(4, 'collection', 'body', [
-                $this->datum(0, 'collection', null, [
-                    $this->datum(0, 'text', null, 'B <em>literal</em>', 'Same hint'),
-                ], 'Inner hint'),
-                $this->datum(1, 'text', null, 'D', '0'),
-            ], 'Outer hint'),
-            $this->datum(9, 'text', 'body', '0', 'Same hint'),
-        ];
+        return fixture_data::json('phpunit/output/nested-material.json');
     }
 
     /** Даже после фильтрации полей виджета остаются исходные позиции и собственные подсказки. */
@@ -267,7 +257,7 @@ final class material_test extends \advanced_testcase {
             $this->datum(1, 'text', 'body', 'Associated prose'),
         ];
         if ($hassource) {
-            $audio = $this->asset(120, 'Recording.mp3', 'asset.mp3', 'audio/mpeg', "ID3\x04\x00\x00\x00\x00\x00\x00", true);
+            $audio = $this->asset(120, 'Recording.mp3', 'asset.mp3', 'audio/mpeg', fixture_data::bytes('assets/output-id3.mp3'), true);
             $data[] = $this->datum(2, 'media', 'body', $audio);
         }
         $node = $this->node('media', $data);
@@ -387,10 +377,10 @@ final class material_test extends \advanced_testcase {
     private function audio_card(int $id, string $line): array {
         $base = 'Empower Starter Class Audio Track 02.21';
         $assetid = $id * 10;
-        $audio = $this->asset($assetid, $base . '.mp3', 'asset.mp3', 'audio/mpeg', "ID3\x04\x00\x00\x00\x00\x00\x00", true);
+        $audio = $this->asset($assetid, $base . '.mp3', 'asset.mp3', 'audio/mpeg', fixture_data::bytes('assets/output-id3.mp3'), true);
         $txt = $this->asset($assetid + 1, $base . '.txt', 'asset.txt', 'text/plain', "\xEF\xBB\xBF" . $line . "\r\n0", true);
         $vtt = $this->asset($assetid + 2, $base . '.vtt', 'asset.vtt', 'text/vtt',
-            "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nCaption\n", true);
+            fixture_data::bytes('assets/output-caption.vtt'), true);
         return $this->node('media', [
             $this->datum(0, 'media', 'body', $audio),
             $this->datum(1, 'media', 'script', $txt),
@@ -520,7 +510,7 @@ final class material_test extends \advanced_testcase {
     /** У видео с авторской расшифровкой нет скачивания вымышленного TXT или VTT. */
     public function test_inline_video_script_does_not_invent_transcript_or_track_downloads(): void {
         media::set_enabled_plugins([]);
-        $file = $this->asset(51, 'Film &#65;.mp4', 'asset.mp4', 'video/mp4', "\x00\x00\x00\x18ftypisom", true);
+        $file = $this->asset(51, 'Film &#65;.mp4', 'asset.mp4', 'video/mp4', fixture_data::bytes('assets/output-video.mp4'), true);
         $node = $this->node('media', [
             $this->datum(0, 'media', 'body', $file), $this->datum(1, 'text', 'script', 'Inline &#65;'),
         ]);
@@ -543,7 +533,7 @@ final class material_test extends \advanced_testcase {
 
     /** Только подтверждённая каноническая связь переносит длинное описание к изображению. */
     public function test_image_description_requires_matching_altcandidate(): void {
-        $png = base64_decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jC9sAAAAASUVORK5CYII=', true);
+        $png = fixture_data::bytes('assets/material.png');
         $image = $this->asset(81, 'Plan &#65;.png', 'asset.png', 'image/png', $png, true);
         $node = $this->node('media', [$this->datum(0, 'media', 'body', $image)]);
         $alt = $this->node('alt', [$this->datum(0, 'text', 'body', 'Across &#65; & <em>left</em>')], 13);
@@ -605,7 +595,7 @@ final class material_test extends \advanced_testcase {
             'assetid' => 91, 'sourcefilename' => 'Lost &#65;.pdf', 'mimetype' => null, 'filesize' => null,
             'file' => null, 'url' => null, 'downloadurl' => null,
         ];
-        $safe = $this->asset(92, '0', 'asset', 'application/octet-stream', "0\x00\x01", false);
+        $safe = $this->asset(92, '0', 'asset', 'application/octet-stream', fixture_data::bytes('assets/output-opaque.bin'), false);
         $parts = material::project_data([
             $this->datum(3, 'media', 'body', $missing, 'First file hint'),
             $this->datum(9, 'media', 'body', $safe, 'Keep hint'),
@@ -630,7 +620,7 @@ final class material_test extends \advanced_testcase {
     public function test_invalid_transcript_encoding_retains_own_download_and_valid_track(): void {
         media::set_enabled_plugins([]);
         $node = $this->audio_card(12, 'Unused old transcript');
-        $bad = $this->asset(205, 'Broken transcript.txt', 'asset.txt', 'text/plain', "Broken\xC3\x28 bytes", true);
+        $bad = $this->asset(205, 'Broken transcript.txt', 'asset.txt', 'text/plain', fixture_data::bytes('assets/output-broken-transcript.txt'), true);
         $node['data'][1]['value'] = $bad;
         $card = material::project($node, [], 'audio-encoding', $this->context, $this->card_url($node));
         $html = $card['menuhtml'] . $this->output->render_from_template('mod_smoothlingua/material', ['parts' => $card['parts']]);

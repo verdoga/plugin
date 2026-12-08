@@ -68,29 +68,6 @@ final class display_reader_test extends \advanced_testcase {
         }
     }
 
-    /** По нескольким старым частям нумерация сквозная, смещение локально каждой части. */
-    public function test_project_display_legacy_checked(): void {
-        $raw = [
-            self::part(2, 'Я \_____ _____{PRIVATE}{SECOND}', hint: 'first hint'),
-            self::part(4, "🙂\n_____{LAST}_", hint: 'second hint'),
-        ];
-        $this->assert_projection([
-            'data' => [self::part(2, 'Я _____ _____', hint: 'first hint'), self::part(4, "🙂\n______", hint: 'second hint')],
-            'gaps' => [self::gap(2, 1, 9), self::gap(4, 2, 5)],
-        ], multifill_markup::project_display(revision_format::LEGACY, true, $raw));
-    }
-
-    /** Экранированная команда раскрывается один раз, цепочка исключается и при старом NULL-флаге. */
-    public function test_project_display_legacy_editable(): void {
-        $stored = "\t\\@AnSwEr visible\r\n@answering visible\nSee @answer today\n\\{L\\} \\___ _____{PRIVATE} _____";
-        $visible = "\t@AnSwEr visible\r\n@answering visible\nSee @answer today\n{L} ___ _____ _____";
-        foreach ([null, false] as $checked) {
-            $this->assert_projection([
-                'data' => [self::part(0, $visible), self::part(1, '')], 'gaps' => [],
-            ], multifill_markup::project_display(revision_format::LEGACY, $checked, [self::part(0, $stored), self::part(1, '')]));
-        }
-    }
-
     /** Соседние подготовленные поля, одиночный суффикс и литеральная серия имеют разную форму в хранилище. */
     public function test_project_display_prepared_uses_stored_byte_intervals(): void {
         $raw = [
@@ -122,17 +99,9 @@ final class display_reader_test extends \advanced_testcase {
      * @return array<string,array{revision_format,?bool,list<array>}>
      */
     public static function corrupt_display_provider(): array {
-        $legacy = revision_format::LEGACY;
         $prepared = revision_format::MULTIFILL;
         $first = self::part(self::GAP_BASE, '_____', 'gap');
         return [
-            'legacy checked without chain' => [$legacy, true, [self::part(1, '_____')]],
-            'legacy checked mixed' => [$legacy, true, [self::part(1, '_____{PRIVATE} _____')]],
-            'legacy unterminated later body' => [$legacy, null, [self::part(1, 'ok'), self::part(2, '_____{PRIVATE')]],
-            'legacy short raw marker' => [$legacy, false, [self::part(1, '___')]],
-            'legacy raw command in later body' => [$legacy, false, [
-                self::part(1, 'ok'), self::part(2, "visible\r\n \t@AnSwEr\u{00a0}PRIVATE"),
-            ]],
             'prepared raw command' => [$prepared, true, [self::part(1, "_____\n@answer PRIVATE"), $first]],
             'prepared adjacent missing second' => [$prepared, true, [self::part(1, '__________'), $first]],
             'prepared separated missing second' => [$prepared, true, [self::part(1, '_____ _____'), $first]],
@@ -319,7 +288,7 @@ final class display_reader_test extends \advanced_testcase {
     public function test_reader_image_alt_uses_import_mime(string $declared, ?string $competitor): void {
         [$lessonid, $cm] = $this->activity();
         $contextid = (int) context_module::instance($cm->id)->id;
-        [$oldid, $oldpage] = $this->revision($lessonid, 1, revision_format::LEGACY);
+        [$oldid, $oldpage] = $this->revision($lessonid, 1, revision_format::MULTIFILL);
         $this->place($lessonid, $oldid, $oldpage, 'picture', 'media', 0);
         [$contentid, $pageid] = $this->revision($lessonid, 2, revision_format::MULTIFILL);
         $picture = $this->place($lessonid, $contentid, $pageid, 'picture', 'media', 0);
@@ -448,7 +417,7 @@ final class display_reader_test extends \advanced_testcase {
     public function test_reader_node_titles_only_decode_first_matching_value(): void {
         global $DB;
         [$lessonid, $cm] = $this->activity();
-        [$id, $page] = $this->revision($lessonid, 1, revision_format::LEGACY);
+        [$id, $page] = $this->revision($lessonid, 1, revision_format::MULTIFILL);
         $scope = $this->place($lessonid, $id, $page, 'choices', 'variants', 0);
         $branch = $this->place($lessonid, $id, $page, 'branch', 'variant', 1, parent: $scope);
         $first = $this->datum($branch, 0, 'title', null);
@@ -470,7 +439,7 @@ final class display_reader_test extends \advanced_testcase {
     public function test_reader_node_titles_keep_revision_and_placement_binding(): void {
         global $DB;
         [$lessonid, $cm] = $this->activity();
-        [$oldid, $oldpage] = $this->revision($lessonid, 1, revision_format::LEGACY);
+        [$oldid, $oldpage] = $this->revision($lessonid, 1, revision_format::MULTIFILL);
         $oldscope = $this->place($lessonid, $oldid, $oldpage, 'choices', 'variants', 0);
         $old = $this->place($lessonid, $oldid, $oldpage, 'branch', 'variant', 1, parent: $oldscope);
         $this->datum($old, 0, 'title', 'old');
@@ -498,17 +467,17 @@ final class display_reader_test extends \advanced_testcase {
     /** Смена указателя не подменяет данные уже прочитанного дерева. */
     public function test_reader_topology_and_pinned_lookups(): void {
         [$lessonid, $cm] = $this->activity();
-        [$oldid, $oldpage] = $this->revision($lessonid, 1, revision_format::LEGACY);
+        [$oldid, $oldpage] = $this->revision($lessonid, 1, revision_format::MULTIFILL);
         $this->page($oldid, '', 1);
         $parent = $this->place($lessonid, $oldid, $oldpage, 'task', 'task', 0);
         $sourceid = "N\0+Й";
         $child = $this->place($lessonid, $oldid, $oldpage, $sourceid, 'multifill', 1, parent: $parent);
-        $this->datum($child, 0, 'body', 'old _____{PRIVATE}');
+        $this->datum($child, 0, 'body', 'old _____');
         $media = $this->place($lessonid, $oldid, $oldpage, 'attachment', 'media', 2);
         $oldasset = $this->asset($media, 'old.txt');
 
         $pin = reader::read_display_publication($cm);
-        $this->assertSame(revision_format::LEGACY, $pin['format']);
+        $this->assertSame(revision_format::MULTIFILL, $pin['format']);
         $this->assertSame([self::PAGE, ''], array_column($pin['pages'], 'sourceid'));
         $this->assertSame(['task', $sourceid, 'attachment'], array_column($pin['placements'], 'sourceid'));
         $placements = array_column($pin['placements'], null, 'placementid');
@@ -540,22 +509,32 @@ final class display_reader_test extends \advanced_testcase {
         $this->assertNull(reader::read_display_asset($next, $oldasset));
     }
 
-    /** Старая точка возвращает сохранённые байты, новая — безопасный материал того же Node.id. */
-    public function test_reader_legacy_compatibility_and_local_corruption(): void {
+    /** Обе проекции подтверждают подготовленные координаты и локализуют повреждение соседней ноды. */
+    public function test_reader_prepared_projection_and_local_corruption(): void {
         global $DB;
         [$lessonid, $cm] = $this->activity();
-        [$contentid, $pageid] = $this->revision($lessonid, 1, revision_format::LEGACY);
+        [$contentid, $pageid] = $this->revision($lessonid, 1, revision_format::MULTIFILL);
         $good = $this->place($lessonid, $contentid, $pageid, 'good', 'multifill', 0, true);
         $bad = $this->place($lessonid, $contentid, $pageid, 'bad', 'multifill', 1, false);
-        $stored = 'Я \___ _____{PRIVATE}';
-        $datum = $this->datum($good, 0, 'body', $stored);
+        $stored = 'Я \___ _____';
+        $this->datum($good, 0, 'body', $stored);
+        $datum = $this->datum($good, self::GAP_BASE + 8, 'gap', '_____');
         $DB->insert_record('smoothlingua_answerkey', ['dataid' => $datum, 'sortindex' => 0, 'answertext' => 'OLD-KEY']);
         $this->datum($bad, 0, 'body', 'visible first');
-        $this->datum($bad, 1, 'body', "visible\n\t@Answer PRIVATE");
         $passive = $this->place($lessonid, $contentid, $pageid, 'text', 'text', 2);
         $collection = $this->datum($passive, 0, 'body', null, 'collection', hint: 'context');
         $this->datum($passive, 2, null, 'last', parent: $collection);
         $this->datum($passive, 1, null, "one\0", parent: $collection, hint: 'first hint');
+
+        $lesson = reader::read_lesson((int) $cm->id);
+        $this->assertSame(hash('sha256', self::PAGE), $lesson['pages'][0]['locator']);
+        $original = reader::read_page((int) $cm->id, self::PAGE)['nodes'][0];
+        $this->assertSame([['dataid' => $datum, 'inputindex' => 1, 'byteoffset' => 7]], $original['gaps']);
+        $this->assertSame('Я ___ _____', $original['data'][0]['value']);
+        $this->assertSame($original['nodeid'], reader::resolve_node_id((int) $cm->id, 'good'));
+        $this->assertNull(reader::read_latest_response((int) $cm->id, $original['nodeid']));
+        $this->assertSame(['OLD-KEY'], reader::read_answer_keys((int) $cm->id, $original['nodeid'])[1]['answers']);
+        $this->datum($bad, 1, 'body', "visible\n\t@Answer PRIVATE");
 
         $pin = reader::read_display_publication($cm);
         $rows = reader::read_display_data($pin, [$good, $bad, $passive], (int) context_module::instance($cm->id)->id);
@@ -568,18 +547,11 @@ final class display_reader_test extends \advanced_testcase {
         $this->assertSame([null, null], array_column($children, 'datarole'));
         $this->assertSame(["one\0", 'last'], array_column($children, 'value'));
         $this->assertSame('first hint', $children[0]['hint']);
-        $lesson = reader::read_lesson((int) $cm->id);
-        $this->assertSame(hash('sha256', self::PAGE), $lesson['pages'][0]['locator']);
-        $original = reader::read_page((int) $cm->id, self::PAGE)['nodes'][0];
-        $this->assertArrayNotHasKey('gaps', $original);
-        $this->assertSame($stored, $original['data'][0]['value']);
-        $this->assertSame($original['nodeid'], reader::resolve_node_id((int) $cm->id, 'good'));
-        $this->assertNull(reader::read_latest_response((int) $cm->id, $original['nodeid']));
-        $this->assertSame(['OLD-KEY'], reader::read_answer_keys((int) $cm->id, $original['nodeid'])[0]['answers']);
     }
 
     /** Утрата соседней записи поля закрывает только повреждённую ноду. */
     public function test_reader_prepared_gap_loss_and_old_coordinates(): void {
+        global $DB;
         [$lessonid, $cm] = $this->activity();
         [$contentid, $pageid] = $this->revision($lessonid, 1, revision_format::MULTIFILL);
         $good = $this->place($lessonid, $contentid, $pageid, 'both', 'multifill', 0, true);
@@ -590,6 +562,14 @@ final class display_reader_test extends \advanced_testcase {
         $second = $this->datum($good, self::GAP_BASE + 5, 'gap', '_____');
         $first = $this->datum($good, self::GAP_BASE, 'gap', '_____');
         $this->datum($bad, self::GAP_BASE, 'gap', '_____');
+        $lost = $this->datum($bad, self::GAP_BASE + 5, 'gap', '_____');
+
+        $pagegaps = reader::read_page((int) $cm->id, self::PAGE)['nodes'][0]['gaps'];
+        $this->assert_projection([
+            ['dataid' => $first, 'inputindex' => 1, 'byteoffset' => 0],
+            ['dataid' => $second, 'inputindex' => 2, 'byteoffset' => 5],
+        ], $pagegaps);
+        $DB->delete_records('smoothlingua_data', ['id' => $lost]);
 
         $pin = reader::read_display_publication($cm);
         $rows = reader::read_display_data($pin, [$bad, $good], (int) context_module::instance($cm->id)->id);
@@ -597,11 +577,6 @@ final class display_reader_test extends \advanced_testcase {
             'data' => [self::part(2, '__________')], 'gaps' => [self::gap(2, 1, 0), self::gap(2, 2, 5)], 'widgeterror' => false,
         ], $rows[$good]);
         $this->assert_projection(['data' => [], 'gaps' => [], 'widgeterror' => true], $rows[$bad]);
-        $legacy = reader::read_page((int) $cm->id, self::PAGE)['nodes'][0]['gaps'];
-        $this->assert_projection([
-            ['dataid' => $first, 'inputindex' => 1, 'byteoffset' => 0],
-            ['dataid' => $second, 'inputindex' => 2, 'byteoffset' => 5],
-        ], $legacy);
     }
 
     /** Ошибка связей или несовпадение точного хеша исключают выдачу повреждённого дерева. */
@@ -609,7 +584,7 @@ final class display_reader_test extends \advanced_testcase {
     public function test_reader_rejects_invalid_topology(string $damage): void {
         global $DB;
         [$lessonid, $cm] = $this->activity();
-        [$contentid, $pageid] = $this->revision($lessonid, 1, revision_format::LEGACY);
+        [$contentid, $pageid] = $this->revision($lessonid, 1, revision_format::MULTIFILL);
         $parent = $this->place($lessonid, $contentid, $pageid, 'parent', 'task', 0);
         $child = $this->place($lessonid, $contentid, $pageid, 'child', 'text', 1, parent: $parent);
         switch ($damage) {

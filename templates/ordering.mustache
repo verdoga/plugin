@@ -74,7 +74,8 @@
                             <button type="button" class="btn btn-outline-secondary text-start text-break"
                                     id="{{domid}}-input-{{inputindex}}" data-sl-ordering-select aria-pressed="false"
                                     aria-label="{{{accessiblelabel}}}"
-                                    {{#hashint}}aria-describedby="{{domid}}-input-{{inputindex}}-hint"{{/hashint}}>
+                                    {{#hashint}}aria-describedby="{{domid}}-input-{{inputindex}}-hint{{#mark}} {{domid}}-input-{{inputindex}}-mark{{/mark}}"{{/hashint}}
+                                    {{^hashint}}{{#mark}}aria-describedby="{{domid}}-input-{{inputindex}}-mark"{{/mark}}{{/hashint}}>
                                 {{{label}}}
                             </button>
                         {{/editable}}
@@ -85,7 +86,7 @@
                             <small class="d-block fst-italic text-break" id="{{domid}}-input-{{inputindex}}-hint">{{{hint}}}</small>
                         {{/hashint}}
                         {{#mark}}
-                            <small class="d-block">{{mark}}</small>
+                            <small class="d-block" id="{{domid}}-input-{{inputindex}}-mark" data-sl-work-mark>{{mark}}</small>
                         {{/mark}}
                     </li>
                 {{/bank}}
@@ -110,12 +111,13 @@
                             <p class="small fst-italic mb-1 text-break" id="{{domid}}-choice-{{choiceindex}}-hint">{{{hint}}}</p>
                         {{/hashint}}
                         {{#mark}}
-                            <p class="small mb-1">{{mark}}</p>
+                            <p class="small mb-1" id="{{domid}}-choice-{{choiceindex}}-mark" data-sl-work-mark>{{mark}}</p>
                         {{/mark}}
                         {{#editable}}
                             <button type="button" class="btn btn-secondary text-start text-break mb-2"
                                     id="{{domid}}-choice-{{choiceindex}}" data-sl-ordering-target
-                                    {{#hashint}}aria-describedby="{{domid}}-choice-{{choiceindex}}-hint"{{/hashint}}>
+                                    {{#hashint}}aria-describedby="{{domid}}-choice-{{choiceindex}}-hint{{#mark}} {{domid}}-choice-{{choiceindex}}-mark{{/mark}}"{{/hashint}}
+                                    {{^hashint}}{{#mark}}aria-describedby="{{domid}}-choice-{{choiceindex}}-mark"{{/mark}}{{/hashint}}>
                                 {{{actionlabel}}}
                             </button>
                         {{/editable}}
@@ -127,7 +129,8 @@
                                         <button type="button" class="btn btn-outline-secondary text-start text-break"
                                                 id="{{domid}}-input-{{inputindex}}" data-sl-ordering-select aria-pressed="false"
                                                 aria-label="{{{accessiblelabel}}}"
-                                                {{#hashint}}aria-describedby="{{domid}}-input-{{inputindex}}-hint"{{/hashint}}>
+                                                {{#hashint}}aria-describedby="{{domid}}-input-{{inputindex}}-hint{{#mark}} {{domid}}-input-{{inputindex}}-mark{{/mark}}"{{/hashint}}
+                                                {{^hashint}}{{#mark}}aria-describedby="{{domid}}-input-{{inputindex}}-mark"{{/mark}}{{/hashint}}>
                                             {{{label}}}
                                         </button>
                                     {{/editable}}
@@ -139,7 +142,7 @@
                                                 id="{{domid}}-input-{{inputindex}}-hint">{{{hint}}}</small>
                                     {{/hashint}}
                                     {{#mark}}
-                                        <small class="d-block">{{mark}}</small>
+                                        <small class="d-block" id="{{domid}}-input-{{inputindex}}-mark" data-sl-work-mark>{{mark}}</small>
                                     {{/mark}}
                                 </li>
                             {{/items}}

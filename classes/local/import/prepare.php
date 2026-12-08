@@ -114,6 +114,13 @@ final class prepare {
      * @return Result Контрольная точка для worker.
      */
     private function execute(): array {
+        $issue = workflow::import_format_issue((int) $this->job->id, $this->piece);
+        if ($issue !== null) {
+            throw new moodle_exception($issue, 'mod_smoothlingua', '', [
+                'operation' => $this->piece->phase,
+                'reason' => 'importformat',
+            ]);
+        }
         return match ($this->piece->phase) {
             'copyzip', 'zipindex' => $this->scan_archive(),
             'extractmanifest', 'extractlesson' => $this->extract_json(),
@@ -152,15 +159,10 @@ final class prepare {
             return $this->continue_stream($reader->index_zip($cursor, $this->deadlinens), 'extractmanifest');
         }
 
-        // Метка формата остаётся в порции B, файловая копия использует прежний курсор A.
-        $multifill = $cursor['cursorstate'] === multifill_preparation::IMPORT_CURSOR;
-        if ($multifill) {
-            $cursor['cursorstate'] = $cursor['inputoffset'] === 0 ? null : 'copy';
-        }
+        // Метка формата остаётся в порции B, а копирование использует курсор файлового протокола A.
+        $cursor['cursorstate'] = $cursor['inputoffset'] === 0 ? null : 'copy';
         $checkpoint = $reader->copy_zip($this->archive(), $cursor, $this->deadlinens);
-        if ($multifill && $checkpoint['status'] !== 'deferred') {
-            $checkpoint['cursorstate'] = multifill_preparation::IMPORT_CURSOR;
-        }
+        $checkpoint['cursorstate'] = multifill_preparation::IMPORT_CURSOR;
         return $this->continue_stream($checkpoint, 'zipindex');
     }
 
@@ -433,7 +435,7 @@ final class prepare {
         global $DB;
 
         $lesson = $this->selected_lesson();
-        staging::begin((int) $lesson->id, '1.0', $this->render_format());
+        staging::begin((int) $lesson->id, '1.0');
         $DB->set_field('smoothlingua_imp_lesson', 'status', 'building', ['id' => $lesson->id]);
         $next = $this->next_reservation($lesson->sourcekey);
         if ($next !== null) {
@@ -578,13 +580,10 @@ final class prepare {
         global $DB;
 
         $lesson = $this->selected_lesson();
-        $multifill = $this->render_format() === revision_format::MULTIFILL;
-        $contentid = $this->content_id($lesson, building: $multifill);
-        if ($multifill) {
-            $result = $this->prepare_multifill($lesson, $contentid);
-            if ($result !== null) {
-                return $result;
-            }
+        $contentid = $this->content_id($lesson, building: true);
+        $result = $this->prepare_multifill($lesson, $contentid);
+        if ($result !== null) {
+            return $result;
         }
         staging::mark_ready($contentid);
         $DB->update_record('smoothlingua_imp_lesson', [
@@ -598,20 +597,6 @@ final class prepare {
         }
         $this->require_all_lessons('timeprepared');
         return $this->result('done', 'coursepreflight');
-    }
-
-    /**
-     * Определяет формат ревизии по первой подтверждённой порции копирования архива.
-     *
-     * @return revision_format Формат для резервации и подготовки уроков задания.
-     */
-    private function render_format(): revision_format {
-        global $DB;
-
-        $cursorstate = $DB->get_field('smoothlingua_imp_piece', 'cursorstate', [
-            'importid' => $this->job->id, 'sortindex' => 1, 'phase' => 'copyzip', 'status' => 'done',
-        ]);
-        return $cursorstate === multifill_preparation::IMPORT_CURSOR ? revision_format::MULTIFILL : revision_format::LEGACY;
     }
 
     /**
@@ -714,8 +699,9 @@ final class prepare {
     private function stage_module(): array {
         $this->require_all_lessons('timeprepared');
         $lesson = $this->selected_lesson();
+        $contentid = $this->content_id($lesson);
         publisher::stage_module((int) $lesson->id);
-        $phase = $this->next_asset_id($this->content_id($lesson)) === null ? 'switchlesson' : 'copyasset';
+        $phase = $this->next_asset_id($contentid) === null ? 'switchlesson' : 'copyasset';
         return $this->result('done', $phase, $this->lesson_position($lesson));
     }
 
@@ -748,6 +734,7 @@ final class prepare {
     private function switch_lesson(): array {
         $this->require_all_lessons('timeprepared');
         $lesson = $this->selected_lesson();
+        $this->content_id($lesson);
         publisher::switch_lesson((int) $lesson->id);
         $next = $this->next_lesson($lesson);
         if ($next !== null) {
@@ -860,11 +847,11 @@ final class prepare {
         if ($building) {
             $conditions['status'] = 'building';
         }
-        $id = (int) $DB->get_field('smoothlingua_content', 'id', $conditions);
-        if ($id <= 0) {
+        $content = $DB->get_record('smoothlingua_content', $conditions, 'id,renderformat');
+        if ($content === false || $content->renderformat !== revision_format::MULTIFILL->value) {
             $this->missing('content');
         }
-        return $id;
+        return (int) $content->id;
     }
 
     /**

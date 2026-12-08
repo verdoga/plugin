@@ -61,6 +61,25 @@ final class restore_activity_task_test extends \advanced_testcase {
         require_once($CFG->dirroot . '/backup/util/includes/restore_includes.php');
     }
 
+    /** Архив с прежним форматом отклоняется до записи графа и чтения вложений. */
+    public function test_old_archive_requires_reimport_before_restoring_payload(): void {
+        $source = $this->lesson();
+        $archive = $this->backup($source);
+        $target = $this->getDataGenerator()->create_course(['format' => 'topics']);
+        $before = $this->state((int) $target->id);
+        $controller = $this->controller($archive, (int) $target->id, damage: 'legacy');
+        $probe = $this->observe($controller, $source);
+
+        try {
+            $this->assert_rejection($controller, 'restorereimportrequired');
+            self::assertFalse($probe->started);
+            self::assertSame($before, $this->state((int) $target->id));
+            self::assertSame(self::MEDIA, $this->asset($source->cmid, $source->assetid)->get_content());
+        } finally {
+            $this->finish_failed_restore($controller);
+        }
+    }
+
     /** Занятый в другом курсе ID сохраняет владельца, файлы и целевой раздел. */
     public function test_live_owner_rejects_restore_before_module_info(): void {
         global $DB;
@@ -265,7 +284,7 @@ final class restore_activity_task_test extends \advanced_testcase {
         ]);
         $contentid = (int) $DB->insert_record('smoothlingua_content', $header + [
             'lessonid' => $lessonid, 'importlessonid' => $planid, 'formatversion' => '1.0',
-            'renderformat' => 'legacy', 'status' => 'ready',
+            'renderformat' => 'multifill', 'status' => 'ready',
         ]);
         $info = add_moduleinfo((object) [
             'course' => (int) $course->id, 'module' => $DB->get_field('modules', 'id', ['name' => 'smoothlingua'], MUST_EXIST),
@@ -358,7 +377,9 @@ final class restore_activity_task_test extends \advanced_testcase {
         $tempdir = restore_controller::get_tempdir_name($courseid, $USER->id);
         $path = make_backup_temp_directory($tempdir);
         get_file_packer('application/vnd.moodle.backup')->extract_to_pathname($archive, $path);
-        if ($damage !== null) {
+        if ($damage === 'legacy') {
+            $this->mark_archive_legacy($path);
+        } else if ($damage !== null) {
             $this->damage_media($path, $damage);
         }
         $controller = new restore_controller(
@@ -367,6 +388,19 @@ final class restore_activity_task_test extends \advanced_testcase {
         $controller->execute_precheck($droptemptables);
         self::assertEmpty($controller->get_precheck_results()['errors'] ?? []);
         return $controller;
+    }
+
+    /** Воспроизводит архив прежнего формата на копии XML штатного Backup. */
+    private function mark_archive_legacy(string $path): void {
+        $files = glob($path . '/activities/smoothlingua_*/smoothlingua.xml');
+        self::assertCount(1, $files);
+        $xml = new \DOMDocument();
+        self::assertTrue($xml->load($files[0]));
+        $format = (new \DOMXPath($xml))->query('/activity/smoothlingua/lesson/content/renderformat');
+        self::assertCount(1, $format);
+        self::assertSame('multifill', $format->item(0)->textContent);
+        $format->item(0)->textContent = 'legacy';
+        self::assertNotFalse($xml->save($files[0]));
     }
 
     /** Меняет одну запись или один blob только в рабочей копии архива. */

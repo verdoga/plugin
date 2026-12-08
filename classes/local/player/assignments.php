@@ -70,10 +70,39 @@ final class assignments {
             return ['visible' => [], 'scopes' => []];
         }
 
-        $placements = $publication['placements'];
+        $preview = has_capability('mod/smoothlingua:viewallvariants', $context, $userid);
+        return self::resolve_scopes($cm, $publication['placements'], $binding, $preview);
+    }
+
+    /**
+     * Разрешает личный маршрут для условия выполнения Moodle.
+     *
+     * @param cm_info $cm Элемент курса, разрешённый для проверяемого пользователя.
+     * @param array $publication Зафиксированная публикация от reader.
+     * @param int $userid Пользователь из условия Moodle.
+     * @return array{visible:array<int,true>,scopes:array<int,array{state:string,branches:list<int>,assignments:list<array>}>}
+     */
+    public static function resolve_progress(cm_info $cm, array $publication, int $userid): array {
+        $binding = self::publication_binding($cm, $cm->context, $publication, $userid);
+        if ($binding === null) {
+            return ['visible' => [], 'scopes' => []];
+        }
+
+        return self::resolve_scopes($cm, $publication['placements'], $binding, preview: false);
+    }
+
+    /**
+     * Применяет подтверждённые или неизвестные факты назначения к зафиксированному дереву.
+     *
+     * @param cm_info $cm Элемент курса.
+     * @param list<array> $placements Топология публикации.
+     * @param array $binding Проверенный контекст пользователя и публикации.
+     * @param bool $preview Разрешить расширенный служебный просмотр.
+     * @return array{visible:array<int,true>,scopes:array<int,array>} Допущенная топология и области.
+     */
+    private static function resolve_scopes(cm_info $cm, array $placements, array $binding, bool $preview): array {
         $scopes = self::authored_scopes($placements);
         [$state, $responses] = self::read_assignments($binding, array_values($scopes));
-        $preview = has_capability('mod/smoothlingua:viewallvariants', $context, $userid);
         return self::apply_scopes($cm, $binding, $placements, $scopes, $state, $responses, $preview);
     }
 
@@ -137,7 +166,20 @@ final class assignments {
     private static function binding(cm_info $cm, context_module $context, array $publication, int $userid): ?array {
         global $USER;
 
-        if ($userid <= 0 || $userid !== (int) $USER->id || $userid !== (int) $cm->get_modinfo()->get_user_id()
+        return $userid === (int) $USER->id ? self::publication_binding($cm, $context, $publication, $userid) : null;
+    }
+
+    /**
+     * Сверяет пользователя modinfo и метаданные публикации с текущим элементом курса.
+     *
+     * @param cm_info $cm Элемент курса.
+     * @param context_module $context Его модульный контекст.
+     * @param array $publication Зафиксированная публикация.
+     * @param int $userid Пользователь из modinfo.
+     * @return array{courseid:int,cmid:int,lessonid:int,lessonsourceid:string,userid:int,groupingid:int,groupmode:int}|null
+     */
+    private static function publication_binding(cm_info $cm, context_module $context, array $publication, int $userid): ?array {
+        if ($userid <= 0 || $userid !== (int) $cm->get_modinfo()->get_user_id()
                 || $cm->modname !== 'smoothlingua' || $cm->deletioninprogress || !$cm->uservisible
                 || (int) $context->instanceid !== (int) $cm->id || (int) $context->id !== (int) $cm->context->id
                 || !self::matches($publication, [
@@ -206,10 +248,12 @@ final class assignments {
      * @return array{0:string,1:array} Состояние подключения и ответы областей.
      */
     private static function read_assignments(array $context, array $scopes): array {
+        global $USER;
+
         if ($scopes === []) {
             return ['unbound', []];
         }
-        if (isguestuser($context['userid'])) {
+        if ($context['userid'] !== (int) $USER->id || isguestuser($context['userid'])) {
             $component = get_config('mod_smoothlingua', 'assignmentsprovider');
             return [$component === false || $component === '' ? 'unbound' : 'unavailable', []];
         }

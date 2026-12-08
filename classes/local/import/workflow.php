@@ -19,6 +19,7 @@ declare(strict_types=1);
 namespace mod_smoothlingua\local\import;
 
 use core\lock\lock_config;
+use mod_smoothlingua\local\content\multifill_preparation;
 use stdClass;
 use Throwable;
 
@@ -72,6 +73,55 @@ final class workflow {
 
     /** @var int Задержка до новой серии уборки в секундах. */
     private const int CLEANUP_DELAY = 900;
+
+    /**
+     * Проверяет квитанцию копирования ZIP под блокировкой задания.
+     *
+     * @param int $importid Задание, которому принадлежит первая порция.
+     * @param stdClass|null $piece Допущенная активная порция или NULL при ожидании выбора.
+     * @return string|null Диагностика старого задания или повреждённой квитанции.
+     */
+    public static function import_format_issue(int $importid, ?stdClass $piece): ?string {
+        global $DB;
+
+        $first = $DB->get_record(
+            'smoothlingua_imp_piece',
+            ['importid' => $importid, 'sortindex' => 1],
+            'id, phase, status, cursorstate',
+        );
+        if ($first === false || $first->phase !== 'copyzip') {
+            return 'importworkspacemissing';
+        }
+        $activefirst = $piece !== null && (int) $first->id === (int) $piece->id;
+        $allowedstatus = $activefirst ? ['queued', 'running', 'retrying'] : ['done'];
+        if (!in_array($first->status, $allowedstatus, true)) {
+            return 'importworkspacemissing';
+        }
+        if ($piece !== null && $piece->phase === 'copyzip' && $piece->cursorstate !== $first->cursorstate) {
+            return 'importworkspacemissing';
+        }
+        return match ($first->cursorstate) {
+            multifill_preparation::IMPORT_CURSOR => null,
+            'copy' => 'importreimportrequired',
+            null => $activefirst ? 'importreimportrequired' : 'importworkspacemissing',
+            default => 'importworkspacemissing',
+        };
+    }
+
+    /**
+     * Закрывает задание без активной порции перед записью выбора под job lock.
+     *
+     * @param stdClass $job Задание с подтверждённым ожиданием выбора.
+     * @return bool Задание переведено к уборке из-за формата импорта.
+     */
+    public static function reject_waiting_choice_format(stdClass $job): bool {
+        $issue = self::import_format_issue((int) $job->id, null);
+        if ($issue === null) {
+            return false;
+        }
+        self::cancel_locked($job, $issue, ['operation' => 'copyzip', 'reason' => 'importformat']);
+        return true;
+    }
 
     /**
      * Подтверждает результат порции и продолжение одним коммитом.

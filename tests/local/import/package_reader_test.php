@@ -18,10 +18,13 @@ declare(strict_types=1);
 
 namespace mod_smoothlingua\local\import;
 
+use mod_smoothlingua\fixture_data;
 use core\exception\moodle_exception;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
 use ZipArchive;
+
+require_once(__DIR__ . '/../../fixture_data.php');
 
 /**
  * Проверки публичного контракта рабочей копии пакета и каталога ZIP.
@@ -265,7 +268,7 @@ final class package_reader_test extends \advanced_testcase {
     /** Проверяет порядок физического каталога и выборочное извлечение из обоих методов ZIP. */
     #[DataProvider('methods')]
     public function test_index_and_selected_entry(int $method): void {
-        $entries = ['l1000.json' => '{"n":1000}', 'l999.json' => '{"n":999}', 'manifest.json' => '{"m":1}'];
+        $entries = fixture_data::cases('phpunit/import/zip-selected-entries.json', ['l1000.json', 'l999.json', 'manifest.json']);
         $reader = $this->reader();
         $this->copy($reader, $this->zip($entries, $method));
         $point = $reader->index_zip(self::START, self::deadline());
@@ -408,15 +411,15 @@ final class package_reader_test extends \advanced_testcase {
 
     /** @return array<string,array{string}> Имена, не соответствующие буквальному контракту архива. */
     public static function badnames(): array {
-        return [
-            'регистр' => ['L004.json'],
-            'папка' => ['lessons/'],
-            'вложенное имя' => ['lessons/l004.json'],
-            'обратная косая черта' => ['lessons\\l004.json'],
-            'лишний файл' => ['notes.txt'],
-            'нулевой номер' => ['l000.json'],
-            'неверное дополнение нулями' => ['l0004.json'],
-        ];
+        return fixture_data::cases('phpunit/import/zip-entry-names.json', [
+            'регистр',
+            'папка',
+            'вложенное имя',
+            'обратная косая черта',
+            'лишний файл',
+            'нулевой номер',
+            'неверное дополнение нулями',
+        ]);
     }
 
     /** Режим Unix и шифрование проверяются даже у записи с допустимым буквальным именем. */

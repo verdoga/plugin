@@ -66,14 +66,14 @@ $instance = $DB->get_record('smoothlingua', ['id' => $cm->instance, 'course' => 
 
 try {
     $route = page_view::parse_request($_GET);
-    $prepared = page_view::prepare($cm, $context, (int) $USER->id, $route);
+    $prepared = page_view::prepare($cm, $context, (int) $USER->id, $route, openview: true);
 } catch (moodle_exception $exception) {
     $diagnosis = $exception->module === 'mod_smoothlingua' ? match ($exception->errorcode) {
         'lessonpageinvalid' => ['denied', 'invalidcontent'],
         'lessonpagenotfound', 'lessonvariantunavailable' => ['denied', 'notavailable'],
         'lessonunpublished' => ['denied', 'unpublished'],
         'lessonchanged' => ['operationfailure', 'changed'],
-        'invalidcontentlink' => ['contentreadfailure', 'invalidcontent'],
+        'invalidcontentlink', 'lessonreimportrequired' => ['contentreadfailure', 'invalidcontent'],
         default => null,
     } : null;
     if ($diagnosis === null) {
@@ -91,7 +91,16 @@ try {
         ],
     ])->trigger();
     if ($exception->link === '') {
-        $fallbackurl = in_array($exception->errorcode, ['lessonunpublished', 'invalidcontentlink'], true) ? $courseurl : $viewurl;
+        $fallbackurl = match ($exception->errorcode) {
+            'lessonunpublished', 'invalidcontentlink', 'lessonreimportrequired' => $courseurl,
+            default => $viewurl,
+        };
+        if ($exception->errorcode === 'lessonreimportrequired' && has_all_capabilities(
+            ['moodle/site:config', 'mod/smoothlingua:import'],
+            context_system::instance(),
+        )) {
+            $fallbackurl = new moodle_url('/mod/smoothlingua/imports.php');
+        }
         $exception->link = $fallbackurl->out(false);
     }
     throw $exception;
@@ -159,6 +168,10 @@ foreach ($prepared['failures'] as $failure) {
 $event = course_module_viewed::create(['context' => $context, 'objectid' => (int) $instance->id]);
 $event->add_record_snapshot('smoothlingua', $instance);
 $event->trigger();
+
+if ($page !== null && !isguestuser() && !has_capability('mod/smoothlingua:viewallvariants', $context)) {
+    (new completion_info($course))->set_module_viewed($cm);
+}
 
 echo $output->header();
 echo $lessonhtml;

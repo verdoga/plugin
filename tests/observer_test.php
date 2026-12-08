@@ -73,7 +73,7 @@ final class observer_test extends \advanced_testcase {
             'sourcekey' => identity::lesson_key($sourceid),
         ]);
         $contentid = (int) $DB->insert_record('smoothlingua_content', [
-            'lessonid' => $lessonid, 'version' => 1, 'formatversion' => '1.0', 'renderformat' => 'legacy',
+            'lessonid' => $lessonid, 'version' => 1, 'formatversion' => '1.0', 'renderformat' => 'multifill',
             'title' => $sourceid, 'linecount' => 1, 'sourcecreatedat' => '2025-03-02T03:04:05Z', 'status' => 'published',
         ]);
         $DB->set_field('smoothlingua_lesson', 'currentcontentid', $contentid, ['id' => $lessonid]);
@@ -115,6 +115,20 @@ final class observer_test extends \advanced_testcase {
 
         $this->assertFalse($DB->record_exists('smoothlingua', ['id' => $lesson->instanceid]));
         $this->assertFalse($DB->record_exists('smoothlingua_lesson', ['id' => $lesson->lessonid]));
+    }
+
+    /** Core удаляет неподдерживаемую ревизию при выключенной корзине. */
+    public function test_unsupported_publication_can_be_deleted_without_recycle_bin(): void {
+        global $DB;
+
+        $course = $this->getDataGenerator()->create_course(['format' => 'topics']);
+        $lesson = $this->published($course, course_create_section($course), 'Historical activity');
+        $DB->set_field('smoothlingua_content', 'renderformat', 'legacy', [
+            'id' => $lesson->contentid, 'lessonid' => $lesson->lessonid,
+        ]);
+        formatactions::cm($course)->delete($lesson->cmid);
+        $this->assert_released($lesson);
+        $this->assertFalse($DB->record_exists('course_modules', ['id' => $lesson->cmid]));
     }
 
     /** Оба исхода настоящей внешней транзакции удаления. */

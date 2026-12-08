@@ -19,12 +19,14 @@ declare(strict_types=1);
 use Behat\Gherkin\Node\PyStringNode;
 use Behat\Gherkin\Node\TableNode;
 use Facebook\WebDriver\Chrome\ChromeDevToolsDriver;
+use mod_smoothlingua\fixture_data;
 use mod_smoothlingua\local\import\choices;
 use mod_smoothlingua\local\import\deadline;
 use mod_smoothlingua\local\import\submissions;
 use mod_smoothlingua\local\import\worker;
 
 require_once(__DIR__ . '/../../../../lib/behat/behat_base.php');
+require_once(__DIR__ . '/../fixture_data.php');
 
 /**
  * Публикует учебные примеры и наблюдает за работой учащегося в Moodle.
@@ -90,41 +92,30 @@ final class behat_mod_smoothlingua extends behat_base {
         return $this->node($id, $type, [$this->datum('body', $text)]);
     }
 
-    /** Коллекция с самостоятельными подсказками элементов в исходном порядке. */
-    private function collection(string $role, array $values, array $hints = []): array {
-        $elementrole = ['options' => 'option', 'items' => 'item', 'positions' => 'position'][$role];
-        $items = [];
-        foreach ($values as $index => $value) {
-            $items[] = $this->datum($elementrole, $value, $hints[$index] ?? '');
-        }
-        return ['type' => 'collection', 'role' => $role, 'value' => $items, 'answers' => [], 'hint' => ''];
-    }
-
-    /** Вложение без зависимости от внешнего сервера или пользовательских файлов. */
-    private function media(string $role, string $name, string $mime, string $bytes, string $hint = ''): array {
-        return ['type' => 'media', 'role' => $role, 'value' => [
-            'fileName' => $name, 'mimeType' => $mime, 'content' => base64_encode($bytes),
-        ], 'answers' => [], 'hint' => $hint];
-    }
-
     /** Создаёт страницу с явным исходным идентификатором. */
     private function page(string $id, ?string $title, array $nodes): array {
         return compact('id', 'title', 'nodes');
     }
 
-    /** Прогоняет только активные порции своего задания через штатный исполнитель импортёра. */
-    private function finish_import(int $jobid, int $courseid, int $userid): void {
+    /**
+     * Прогоняет активные порции своего задания через штатный исполнитель импортёра.
+     *
+     * @param int $jobid Идентификатор принятого импорта.
+     * @param int $courseid Идентификатор ожидаемого курса.
+     * @param int $userid Пользователь, принявший пакет.
+     * @param array<int,int> $scopesections Идентификаторы разделов по sortindex ожидаемых выборов scope.
+     */
+    public function finish_import(int $jobid, int $courseid, int $userid, array $scopesections = []): void {
         global $DB;
+        $this->fixture_site();
         for ($count = 0; $count < 5000; $count++) {
-            $job = $DB->get_record('smoothlingua_import', ['id' => $jobid], '*', MUST_EXIST);
+            $job = $DB->get_record('smoothlingua_import', ['id' => $jobid, 'userid' => $userid], '*', MUST_EXIST);
             if ($job->status === 'done') {
                 $this->check((bool) $job->timecleaned, 'Import cleanup did not finish.');
                 return;
             }
-            if ($job->status === 'awaitingchoice' && $job->pendingaction === 'root') {
-                $section = $DB->get_field('course_sections', 'id', ['course' => $courseid, 'section' => 0], MUST_EXIST);
-                $accepted = choices::submit($jobid, $userid, (int) $job->choiceversion, ['type' => 'root', 'sectionid' => (int) $section]);
-                $this->check($accepted === 'accepted', 'The importer rejected the course section.');
+            if ($job->status === 'awaitingchoice' && in_array($job->pendingaction, ['root', 'scope'], true)) {
+                $this->choose_import_section($job, $courseid, $userid, $scopesections);
                 continue;
             }
             $this->check(in_array($job->status, ['queued', 'running'], true),
@@ -144,6 +135,23 @@ final class behat_mod_smoothlingua extends behat_base {
         throw new RuntimeException('The synthetic import exceeded its checkpoint limit.');
     }
 
+    /** Подтверждает обычный корневой раздел или явную привязку для данного плана импорта. */
+    private function choose_import_section(stdClass $job, int $courseid, int $userid, array $scopesections): void {
+        global $DB;
+        if ($job->pendingaction === 'root') {
+            $sectionid = $DB->get_field('course_sections', 'id', ['course' => $courseid, 'section' => 0], MUST_EXIST);
+            $choice = ['type' => 'root', 'sectionid' => (int) $sectionid];
+        } else {
+            $scopeid = (int) $job->choicescopeid;
+            $sortindex = $DB->get_field('smoothlingua_imp_scope', 'sortindex', ['id' => $scopeid, 'importid' => $job->id], MUST_EXIST);
+            $sectionid = $scopesections[(int) $sortindex] ?? null;
+            $this->check(is_int($sectionid) && $sectionid > 0, "No Behat section for import scope $sortindex.");
+            $choice = ['type' => 'scope', 'planscopeid' => $scopeid, 'sectionid' => $sectionid];
+        }
+        $accepted = choices::submit((int) $job->id, $userid, (int) $job->choiceversion, $choice);
+        $this->check($accepted === 'accepted', 'The importer rejected the course section.');
+    }
+
     /** Упаковывает один документ штатного manifest/lesson формата в черновую область. */
     private function submit_document(stdClass $course, array $doc, int $userid): int {
         $info = $doc;
@@ -159,6 +167,50 @@ final class behat_mod_smoothlingua extends behat_base {
         ], \core\context\user::instance($userid)->id, 'user', 'draft', $draft, '/', 'fixture.zip', $userid);
         $this->check($file instanceof stored_file, 'The fixture package could not be created.');
         return submissions::accept($userid, $draft);
+    }
+
+    /**
+     * @Given /^the SmoothLingua submission fixture "([a-z0-9-]+)" is published as "([^"]+)" in course "([^"]+)"$/
+     */
+    public function submission_fixture(string $key, string $name, string $course): void {
+        $this->publish_fixture('submission/' . $key, $name, $course, $name);
+    }
+
+    /** Публикует исходное дерево корпуса, сохраняя обычную сборку и импорт ZIP. */
+    private function publish_fixture(string $scenario, string $name, string $course, string $title): void {
+        $key = "behat/$scenario.json";
+        $document = fixture_data::json($key);
+        if (!is_string($document['id'] ?? null) || !array_key_exists('subtitle', $document)
+                || !is_array($document['pages'] ?? null) || $document['pages'] === []) {
+            throw fixture_data::missing($key, 'ожидаются идентификатор, подзаголовок и страницы');
+        }
+        $pages = $document['pages'];
+        foreach ($pages as &$page) {
+            $page['nodes'] = $this->fixture_nodes($page['nodes']);
+        }
+        $this->publish($name, $course, $document['id'], $title, $pages, $document['subtitle']);
+    }
+
+    /** Вкладывает байты файлов и восстанавливает объект flags по входной схеме Lesson. */
+    private function fixture_nodes(array $nodes): array {
+        foreach ($nodes as &$node) {
+            $node['flags'] = (object) $node['flags'];
+            $node['nodes'] = $this->fixture_nodes($node['nodes']);
+            foreach ($node['data'] as &$data) {
+                if ($data['type'] !== 'media') {
+                    continue;
+                }
+                $source = $data['value']['source'];
+                $bytes = match ($source) {
+                    'pcm' => $this->wav(),
+                    'truncated-pcm' => substr($this->wav(), 0, 40),
+                    default => fixture_data::bytes('assets/behat/' . $source),
+                };
+                $data['value']['content'] = base64_encode($bytes);
+                unset($data['value']['source']);
+            }
+        }
+        return $nodes;
     }
 
     /** Публикует новую версию. Формат singleactivity включается после импорта, который принимает только topics. */
@@ -211,35 +263,7 @@ final class behat_mod_smoothlingua extends behat_base {
      * @Given /^the SmoothLingua navigation lesson with title "([^"]*)" is published as "([^"]+)" in course "([^"]+)"$/
      */
     public function navigation_lesson(string $title, string $name, string $course): void {
-        $step = $this->titled('step-one', 'step', 'Step one', [
-            $this->node('positions', 'ordering', [$this->collection('items', ['Birch', 'Oak'])]),
-            $this->body('leaf-margins', 'hint', 'Look at the leaf margins.'),
-        ]);
-        $first = [
-            $this->body('note', 'note', 'A note before practice.'),
-            $this->titled('oak', 'task', 'Exercise Oak', [
-                $step, $this->titled('step-two', 'step', 'Step two', [$this->body('second-leaf', 'text', 'Look for a second leaf.')]),
-                $this->body('oak-question', 'question', 'Which leaf?'),
-            ], ['stepped' => true]),
-            $this->body('between', 'text', 'Between the exercises.'),
-            $this->titled('ash', 'task', 'Exercise Ash', [$this->node('ash-choice', 'singleChoice', [
-                $this->collection('options', ['Ash', 'Oak']),
-            ], [], ['checkable' => true])]),
-            $this->body('after', 'text', 'After both exercises.'),
-        ];
-        $routes = [];
-        foreach (['East', 'West', 'North'] as $label) {
-            $side = strtolower($label);
-            $routes[] = $this->titled($side, 'variant', $label, [$this->body($side . '-walk', 'text', "Walk $side.")]);
-        }
-        $pages = [
-            $this->page('birch', 'Page Birch', $first),
-            $this->page('Birch +/%2B', null, [$this->titled('elm', 'task', 'Exercise Elm', [$this->body('elm-question', 'question', 'Which tree?')])]),
-            $this->page('zero', '0', [$this->body('theory', 'text', 'Only theory on this page.')]),
-            $this->page('quiet', 'Quiet page', []),
-            $this->page('routes', 'Routes', [$this->node('routes-variants', 'variants', [], $routes)]),
-        ];
-        $this->publish($name, $course, 'maple', $title === '' ? $name : $title, $pages, 'Under the canopy');
+        $this->publish_fixture('navigation', $name, $course, $title === '' ? $name : $title);
         if ($title === '') {
             // Манифест требует непустой title. Пустое поле поддерживает сама историческая таблица публикации.
             global $DB;
@@ -279,19 +303,34 @@ final class behat_mod_smoothlingua extends behat_base {
     }
 
     /**
-     * @Given /^the following SmoothLingua exercise attempts exist in "([^"]+)":$/
+     * @Given /^the following SmoothLingua exercise attempts exist in "([^"]+)" using "([a-z-]+)"$/
      */
-    public function attempts(string $name, TableNode $table): void {
-        foreach ($table->getHash() as $row) {
+    public function attempts(string $name, string $input): void {
+        foreach ($this->input_rows($input, ['username', 'exercise', 'completed', 'peerreviewed', 'teacherreviewed']) as $row) {
             $attempt = $this->attempt($name, $row['exercise'], $row['username'], 1, true, [
                 'iscomplete' => (int) $row['completed'], 'ispeerreviewed' => (int) $row['peerreviewed'],
                 'isteacherreviewed' => (int) $row['teacherreviewed'],
             ]);
             if (in_array($row['exercise'], ['oak', 'elm'], true)) {
                 $response = $this->response($name, $row['exercise'] . '-question', $attempt, 'question', null, null);
-                $this->value($response, 1, ['textvalue' => 'A recorded leaf observation.']);
+                $this->value($response, 1, ['textvalue' => fixture_data::cases('behat/revisions.json', ['recorded-observation'])['recorded-observation']]);
             }
         }
+    }
+
+    /** Читает полные строки входной таблицы до выполнения первого действия сценария. */
+    private function input_rows(string $input, array $columns): array {
+        $key = "behat/$input.json";
+        $rows = fixture_data::json($key);
+        if (!is_array($rows) || !array_is_list($rows) || $rows === []) {
+            throw fixture_data::missing($key, 'ожидается непустая таблица');
+        }
+        foreach ($rows as $row) {
+            if (!is_array($row) || array_keys($row) !== $columns || count(array_filter($row, 'is_string')) !== count($columns)) {
+                throw fixture_data::missing($key, 'неверный набор столбцов');
+            }
+        }
+        return $rows;
     }
 
     /** Детерминированный снимок изолированной базы включает исходные значения строк, оценки и completion. */
@@ -360,54 +399,7 @@ final class behat_mod_smoothlingua extends behat_base {
      * @Given /^the SmoothLingua widget lesson is published as "([^"]+)" in course "([^"]+)"$/
      */
     public function widget_lesson(string $name, string $course): void {
-        $question = $this->body('field-question', 'question', 'What grows here?');
-        $single = $this->node('single', 'singleChoice', [$this->datum('instruction', 'Pick one'),
-            $this->collection('options', ['Oak', 'Ash', 'Ash'], ['Oak clue', 'First ash', 'Second ash'])]);
-        $multiple = $this->node('multiple', 'multipleChoice', [$this->datum('instruction', 'More than one'),
-            $this->collection('options', ['Leaf', 'Leaf', 'Fruit'], ['Leaf clue', 'Leaf clue', 'Fruit clue'])]);
-        $matching = $this->node('match', 'matching', [$this->collection('items', ['Upper branch', 'Lower branch', 'Last branch']),
-            $this->collection('options', ['Green', 'Gold'], ['Green clue', 'Gold clue'])]);
-        $file = $this->media('body', 'sample.txt', 'text/plain', 'sample', 'media hint');
-        $file['answers'] = ['media-key'];
-        $tasks = [
-            $this->titled('journal', 'task', 'Journal', [$this->node('journal-input', 'multifill', [
-                $this->datum('body', "\nFirst _____\n", 'Journal hint'), $this->datum('body', 'Last line'),
-            ]), $this->body('journal-note', 'text', 'Notes after the journal')]),
-            $this->titled('fieldwork', 'task', 'Fieldwork', [$question, $single, $multiple, $matching]),
-            $this->titled('numbered', 'task', 'Numbered places', [$this->node('numbered-order', 'ordering', [
-                $this->collection('items', ['Oak', 'Ash', 'Elm']),
-            ])]),
-            $this->titled('named', 'task', 'Named groups', [$this->node('named-order', 'ordering', [
-                $this->collection('items', ['Leaf', 'Leaf'], ['First leaf clue', 'Second leaf clue']),
-                $this->collection('positions', ['2', '1'], ['First group clue', 'Second group clue']),
-            ])]),
-            $this->titled('attached', 'task', 'Attached worksheet', [$this->node('sheet', 'multifill', [
-                $this->datum('body', '_____{first} / _____{second}'), $file,
-            ]), $this->node('guide', 'text', [$this->datum('title', 'Field guide'), $this->datum('body', 'Field guide contents.')]),
-                $this->body('sheet-key', 'answerKey', 'Closed key marker')]),
-            $this->titled('recorded-sounds', 'task', 'Recorded sounds', [
-                $this->body('recorded-sounds-input', 'multifill', '_____{one} _____{two} _____{three}'),
-            ]),
-            $this->titled('recorded-check', 'task', 'Recorded check', [$this->node('recorded-check-input', 'multipleChoice', [
-                $this->collection('options', ['Leaf', 'Leaf']),
-            ])]),
-            $this->titled('recorded-group', 'task', 'Recorded group', [$this->node('recorded-group-input', 'ordering', [
-                $this->collection('items', ['Seed', 'Seed']), $this->collection('positions', ['2', '1']),
-            ])]),
-        ];
-        foreach (['Manual report', 'Unknown report'] as $label) {
-            $id = $this->slug($label);
-            $tasks[] = $this->titled($id, 'task', $label, [$this->body($id . '-input', 'question', $label . ' response')]);
-        }
-        $variants = [];
-        foreach (['Grove', 'Brook'] as $label) {
-            $id = strtolower($label);
-            $variants[] = $this->titled($id, 'variant', $label, [
-                $this->titled($id . '-notes', 'task', $label . ' notes', [$this->body($id . '-input', 'question', $label . ' question')]),
-            ]);
-        }
-        $tasks[] = $this->node('paths', 'variants', [], $variants);
-        $this->publish($name, $course, 'widgetlab', $name, [$this->page('field', 'Field notebook', $tasks)]);
+        $this->publish_fixture('widgets', $name, $course, $name);
     }
 
     /** Переводит метки фиксированного английского корпуса в исходные ключи. */
@@ -431,11 +423,11 @@ final class behat_mod_smoothlingua extends behat_base {
     }
 
     /**
-     * @Given /^the SmoothLingua widget lesson "([^"]+)" has these recorded responses:$/
+     * @Given /^the SmoothLingua widget lesson "([^"]+)" has these recorded responses using "([a-z-]+)"$/
      */
-    public function recorded_responses(string $name, TableNode $table): void {
+    public function recorded_responses(string $name, string $input): void {
         $responses = [];
-        foreach ($table->getHash() as $row) {
+        foreach ($this->input_rows($input, ['learner', 'exercise', 'attempt', 'input', 'text', 'mark', 'correct', 'total', 'completed']) as $row) {
             $owner = $this->slug($row['exercise']);
             $number = ['older accepted' => 1, 'last accepted' => 2, 'newer draft' => 3][$row['attempt']];
             $key = $owner . '/' . $row['learner'] . '/' . $number;
@@ -450,10 +442,10 @@ final class behat_mod_smoothlingua extends behat_base {
     }
 
     /**
-     * @Given /^the SmoothLingua widget lesson "([^"]+)" has these accepted choices and placements for "([^"]+)":$/
+     * @Given /^the SmoothLingua widget lesson "([^"]+)" has these accepted choices and placements for "([^"]+)" using "([a-z-]+)"$/
      */
-    public function recorded_choices(string $name, string $username, TableNode $table): void {
-        foreach ($table->getHash() as $row) {
+    public function recorded_choices(string $name, string $username, string $input): void {
+        foreach ($this->input_rows($input, ['exercise', 'type', 'input', 'choice', 'place', 'itemlabel', 'choicelabel', 'mark', 'correct', 'total']) as $row) {
             $owner = $this->slug($row['exercise']);
             $attempt = $this->attempt($name, $owner, $username, 1, true);
             $response = $this->response($name, $owner . '-input', $attempt, $row['type'],
@@ -476,7 +468,7 @@ final class behat_mod_smoothlingua extends behat_base {
     public function change_mode(string $name, string $before, string $after, string $title, string $answer, string $index): void {
         $this->check($before !== $after, 'Expected a change of input mode.');
         foreach ([$before, $after] as $i => $mode) {
-            $node = $this->body('changing-input', 'multifill', $mode === 'inline' ? 'First _____{seed}' : 'Observation _____');
+            $node = $this->body('changing-input', 'multifill', fixture_data::cases('behat/revisions.json', [$mode])[$mode]);
             $this->republish($name, [$this->titled('changing', 'task', $title, [$node])]);
             if ($i === 0) {
                 $attempt = $this->attempt($name, 'changing', 'robin', 1, true);
@@ -489,12 +481,13 @@ final class behat_mod_smoothlingua extends behat_base {
      * @Given /^the SmoothLingua widget lesson "([^"]+)" moves a previously recorded question from "([^"]+)" to "([^"]+)" for "([^"]+)"$/
      */
     public function move_question(string $name, string $before, string $after, string $username): void {
-        $question = $this->body('moved-input', 'question', 'Notebook question');
+        $input = fixture_data::cases('behat/revisions.json', ['moved-question', 'moved-answer', 'new-owner-key']);
+        $question = $this->body('moved-input', 'question', $input['moved-question']);
         $this->republish($name, [$this->titled('old-home', 'task', $before, [$question]), $this->titled('new-home', 'task', $after)]);
         $attempt = $this->attempt($name, 'old-home', $username, 1, true, ['iscomplete' => 1]);
-        $this->value($this->response($name, 'moved-input', $attempt, 'question', null, null), 1, ['textvalue' => 'Old notebook entry']);
+        $this->value($this->response($name, 'moved-input', $attempt, 'question', null, null), 1, ['textvalue' => $input['moved-answer']]);
         $this->republish($name, [$this->titled('old-home', 'task', $before), $this->titled('new-home', 'task', $after,
-            [$question, $this->body('new-key', 'answerKey', "New owner's closed answer")])]);
+            [$question, $this->body('new-key', 'answerKey', $input['new-owner-key'])])]);
     }
 
     /** Выполняет наблюдение в пределах элемента, выбранного семантическим заголовком упражнения. */
@@ -730,67 +723,11 @@ JS);
             . 'data' . pack('V', strlen($bytes)) . $bytes;
     }
 
-    /** Авторская аудио- или видеокарточка, все вложения принадлежат именно её ноде. */
-    private function av(string $id, string $title, string $filename, string $mime, string $bytes, ?string $script, ?string $cue): array {
-        $data = [$this->datum('title', $title), $this->media('body', $filename, $mime, $bytes)];
-        if ($script !== null) {
-            $data[] = $this->media('script', $id === 'broken-script' ? 'missing.txt' : 'lines.txt', 'text/plain', "\xEF\xBB\xBF" . $script . "\r\n");
-        }
-        if ($cue !== null) {
-            $data[] = $this->media('subtitles', 'cues.vtt', 'text/vtt', "WEBVTT\n\n00:00:02.000 --> 00:00:05.000\n$cue\n");
-        }
-        return $this->node($id, 'media', $data);
-    }
-
     /**
      * @Given /^the SmoothLingua materials lesson is published as "([^"]+)" in course "([^"]+)"$/
      */
     public function materials_lesson(string $name, string $course): void {
-        global $CFG;
-        $wav = $this->wav();
-        $mp4 = file_get_contents($CFG->dirroot . '/lib/editor/tiny/tests/behat/fixtures/moodle-logo.mp4');
-        $this->check(is_string($mp4) && $mp4 !== '', 'Missing Moodle Tiny media fixture.');
-        $title = 'Unit &#65; / &#x42; / <em>Name</em>';
-        $collection = ['role' => 'body', 'type' => 'collection', 'answers' => [], 'hint' => 'Outer hint', 'value' => [
-            $this->datum('body', 'A', 'First hint'),
-            ['type' => 'collection', 'answers' => [], 'hint' => 'Inner collection hint', 'value' => [
-                ['type' => 'text', 'value' => 'B', 'answers' => [], 'hint' => 'Inner hint'],
-            ]], $this->datum('body', 'C'),
-        ]];
-        $listen = $this->av('listen', 'Bell recording', 'Bell recording.wav', 'audio/wav', $wav,
-            "Robin heard the bell.\r\nThe next sound was quiet.", 'Bell at three.');
-        $video = $this->av('video', 'Leaf film', 'Эпизод "А" 01.mp4', 'video/mp4', $mp4, 'Jay watched the leaves.', 'Leaf at three.');
-        $written = $this->av('written', 'Written recording', 'written.wav', 'audio/wav', $wav, null, null);
-        $written['data'][] = $this->datum('script', 'Written directly on this card.');
-        $tasks = [
-            $this->node('table', 'table', [$this->datum('title', $title), $this->datum('body', "| H1 || H2 |\n| A || B |\n---\n| x\\|y || <first|second> |")]),
-            $this->node('headerless', 'table', [$this->datum('title', 'Everyday words'), $this->datum('body', "\\---\n0")]),
-            $this->node('prose', 'text', [$this->datum('title', $title),
-                $this->datum('body', "<STRONG>Дом <em>и <u>сад</u></em></STRONG> & дом\n\n<BR>\n<br>\n\\<em\\>буквально\\</em\\>\nФинал.")]),
-            $this->node('numeric', 'text', [$this->datum('title', '0'), $this->datum('body', '0', '0')]),
-            $this->node('collection', 'text', [$this->datum('title', 'A small collection'), $collection]),
-            $this->node('leaf-file', 'media', [$this->media('body', 'Leaf &#65;.bin', 'application/octet-stream', "Leaf\x00")]),
-            $this->node('zero-file', 'media', [$this->media('body', '0', 'application/octet-stream', "Zero\x00")]),
-            $this->node('unequal-table', 'table', [$this->datum('title', 'Unequal columns'), $this->datum('body', "A|B\nC")]),
-            $this->av('broken-script', 'Transcript unavailable', 'quiet.wav', 'audio/wav', $wav, 'Missing text.', null),
-            $this->av('damaged-audio', 'Damaged sound', 'Damaged sound.wav', 'audio/wav', substr($wav, 0, 40), null, null),
-            $this->titled('listening-practice', 'task', 'Listening practice', [
-                $listen, $this->body('listen-observation', 'question', 'Observation'),
-            ]),
-            $video, $written,
-            $this->av('bare-audio', 'Bare audio', 'bare.wav', 'audio/wav', $wav, null, null),
-            $this->av('script-audio', 'Audio with script', 'script.wav', 'audio/wav', $wav, 'Independent transcript.', null),
-            $this->av('track-audio', 'Audio with subtitles', 'track.wav', 'audio/wav', $wav, null, 'Independent cue.'),
-            $this->node('directions', 'variants', [], [
-                $this->titled('north', 'variant', 'North', [$this->av('north-audio', 'Northern audio', 'north.wav', 'audio/wav', $wav, 'Northern transcript.', null)]),
-                $this->titled('south', 'variant', 'South', [$this->body('southern-text', 'text', 'Southern view.')]),
-            ]),
-            $this->body('neighbour', 'text', 'Neighbour marker'),
-            $this->titled('protected', 'task', 'Private practice', [$this->node('private-key', 'answerKey', [
-                $this->datum('body', 'Unreleased answer text'), $this->media('body', 'Private key file.txt', 'text/plain', 'A private key.'),
-            ])]),
-        ];
-        $this->publish($name, $course, 'materials', $name, [$this->page('materials-page', 'Materials', $tasks)]);
+        $this->publish_fixture('materials', $name, $course, $name);
     }
 
     /** Возвращает текущее подготовленное содержимое ноды по привязке к публикации. */
@@ -884,32 +821,12 @@ JS, [$this->subtitleurl]);
         $this->fixture_site();
         $component = '\local_smoothlingua_displayqa\smoothlingua\assignment_provider';
         $this->check(class_exists($component) && $component::on_stand(), 'Install the controlled QA provider on its isolated Behat site.');
-        $branches = [];
-        foreach (['A', 'B'] as $label) {
-            $id = strtolower($label);
-            $branches[] = $this->titled($id, 'variant', $label, [
-                $this->body("material-$id", 'text', "$label material"),
-                $this->titled("practice-$id", 'task', "Practice $label", [
-                    $this->body("question-$id", 'question', 'Branch question'),
-                    $this->node("order-$id", 'ordering', [$this->collection('items', ['Oak', 'Ash']), $this->collection('positions', ['Canopy', 'Path'])]),
-                ]),
-                $this->titled("talk-$id", 'task', "Speaking $label", [$this->body("prompt-$id", 'text', "Read aloud in $label.")], ['speaking' => true]),
-                $this->av("player-$id", "Branch $label recording", "branch-$id.wav", 'audio/wav', $this->wav(), "Branch $label transcript.", "$label caption."),
-            ]);
-        }
-        $base = [
-            $this->titled('common', 'task', 'Common input', [$this->body('common-question', 'question', 'Common question'),
-                $this->node('common-hint', 'hint', [$this->datum('title', 'Common hint'), $this->datum('body', 'Common hint body')])]),
-            $this->titled('recorded', 'task', 'Recorded work', [$this->body('recorded-question', 'question', 'Recorded question')]),
-            $this->node('branches', 'variants', [], $branches),
-        ];
-        $this->publish($name, $course, 'managedab', $name, [$this->page('first', 'Common practice', $base),
-            $this->page('later', 'Later practice', [$this->titled('later-practice', 'task', 'Later practice', [$this->body('later-q', 'question', 'Later question')])])]);
+        $this->publish_fixture('managed', $name, $course, $name);
         $lesson = $this->lessons[$name];
         \core_courseformat\formatactions::cm($lesson->courseid)->set_groupmode($lesson->cmid, SEPARATEGROUPS);
         $this->enable_reviews($lesson->courseid);
         $attempt = $this->attempt($name, 'recorded', $username, 1, true);
-        $this->value($this->response($name, 'recorded-question', $attempt, 'question', null, null), 1, ['textvalue' => 'Recorded']);
+        $this->value($this->response($name, 'recorded-question', $attempt, 'question', null, null), 1, ['textvalue' => fixture_data::cases('behat/revisions.json', ['managed-recorded'])['managed-recorded']]);
         $this->attempt($name, 'later-practice', $username, 1, true);
         $scope = $this->nodeid($name, 'branches');
         $userid = (int) $DB->get_field('user', 'id', ['username' => $username], MUST_EXIST);
@@ -1798,28 +1715,47 @@ JS, [$cue]);
     }
 
     /**
-     * @Given /^the SmoothLingua widget lesson "([^"]+)" has a legacy page with plain, inline and malformed blanks$/
+     * @Given /^the SmoothLingua widget lesson "([^"]+)" has prepared blanks with one damaged sibling$/
      */
-    public function legacy_widgets(string $name): void {
+    public function prepared_widgets(string $name): void {
         global $DB;
-        $tasks = [];
-        $bodies = ['Legacy journal' => '\\_____ \\{literal\\} _____{LEGACY-KEY-ONE}',
-            'Legacy inline' => 'First _____{LEGACY-KEY-ONE} then _____{LEGACY-KEY-TWO}.', 'Broken blanks' => 'Missing _____'];
-        foreach ($bodies as $label => $raw) {
-            $id = $this->slug($label);
-            $tasks[] = $this->titled($id, 'task', $label, [$this->body($id . '-input', 'multifill', 'Former input')]);
-        }
-        $this->republish($name, $tasks);
         $lesson = $this->lessons[$name];
-        $content = $DB->get_field('smoothlingua_lesson', 'currentcontentid', ['id' => $lesson->lessonid], MUST_EXIST);
-        $transaction = $DB->start_delegated_transaction();
-        $DB->set_field('smoothlingua_content', 'renderformat', 'legacy', ['id' => $content, 'lessonid' => $lesson->lessonid]);
-        foreach ($bodies as $label => $raw) {
-            $placement = $DB->get_record('smoothlingua_nodecontent', ['contentid' => $content, 'nodeid' => $this->nodeid($name, $this->slug($label) . '-input')], '*', MUST_EXIST);
-            $DB->set_field('smoothlingua_nodecontent', 'checkable', (int) ($label !== 'Legacy journal'), ['id' => $placement->id]);
-            $DB->set_field('smoothlingua_data', 'textvalue', $raw, ['nodecontentid' => $placement->id, 'datarole' => 'body', 'parentid' => null]);
-        }
-        $transaction->allow_commit();
+        $this->publish_fixture('prepared-widgets', $name, $lesson->shortcourse, $lesson->doc['title']);
+        $contentid = $DB->get_field('smoothlingua_lesson', 'currentcontentid', ['id' => $lesson->lessonid], MUST_EXIST);
+        $placement = $DB->get_field('smoothlingua_nodecontent', 'id', [
+            'contentid' => $contentid, 'nodeid' => $this->nodeid($name, 'broken-blanks-input'),
+        ], MUST_EXIST);
+        $DB->delete_records('smoothlingua_data', ['nodecontentid' => $placement, 'datarole' => 'gap']);
+    }
+
+    /**
+     * @Given /^the SmoothLingua lesson "([^"]+)" points to an unsupported historical revision$/
+     */
+    public function unsupported_revision(string $name): void {
+        global $DB;
+        $this->fixture_site();
+        $lessonid = $this->lessons[$name]->lessonid;
+        $contentid = $DB->get_field('smoothlingua_lesson', 'currentcontentid', ['id' => $lessonid], MUST_EXIST);
+        $DB->set_field('smoothlingua_content', 'renderformat', 'legacy', ['id' => $contentid, 'lessonid' => $lessonid]);
+    }
+
+    /**
+     * Проверяет ожидаемую страницу ошибки Moodle, сохраняя исходный документ для hooks Behat.
+     *
+     * @Then /^reading the SmoothLingua lesson "([^"]+)" should require reimport with "([^"]+)" and omit "([^"]+)"$/
+     */
+    public function reimport_required(string $name, string $message, string $prompt): void {
+        $url = new moodle_url('/mod/smoothlingua/view.php', ['id' => $this->lessons[$name]->cmid]);
+        $address = $url->out(false);
+        $response = $this->http_read($address);
+        $doc = \Dom\HTMLDocument::createFromString($response['text'], LIBXML_NOERROR, 'UTF-8');
+        $error = $doc->querySelector('div[data-rel="fatalerror"]');
+        $text = $error?->querySelector('.errormessage')?->textContent;
+        $link = $error?->querySelector('.errorcode a')?->getAttribute('href');
+        $this->check($response['status'] === 404 && $response['url'] === $address && $text === $message
+            && str_ends_with($link ?? '', '/error/mod_smoothlingua/lessonreimportrequired'), 'Expected the Moodle reimport error.');
+        $this->check($doc->querySelector('[data-sl-lesson]') === null && !str_contains($response['text'], $prompt),
+            'The refused publication exposed lesson content.');
     }
 
     /**
@@ -1940,10 +1876,10 @@ JS);
     }
 
     /**
-     * @When /^I operate the SmoothLingua ordering in "([^"]+)" by keyboard:$/
+     * @When /^I operate the SmoothLingua ordering in "([^"]+)" by keyboard using "([a-z-]+)"$/
      */
-    public function order_keys(string $title, TableNode $table): void {
-        foreach ($table->getHash() as $row) {
+    public function order_keys(string $title, string $input): void {
+        foreach ($this->input_rows($input, ['control', 'key']) as $row) {
             $name = $row['control'];
             $target = $this->exercise_js($title, "return [...el.querySelectorAll('button')].find(b =>
                 (b.getAttribute('aria-label') || b.innerText || '').trim().replace(/\\s+/g,' ') === args[0]) || null;", [$name]);

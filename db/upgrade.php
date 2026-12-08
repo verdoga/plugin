@@ -30,7 +30,7 @@ use mod_smoothlingua\task\purge_import_logs;
 defined('MOODLE_INTERNAL') || die();
 
 /**
- * Переносит формат ревизий в постоянную схему до подключения очистки журнала.
+ * Последовательно применяет шаги обновления модуля.
  *
  * @param int|float|string $oldversion Установленная числовая версия модуля.
  * @return bool Признак завершённого обновления.
@@ -38,26 +38,41 @@ defined('MOODLE_INTERNAL') || die();
 function xmldb_smoothlingua_upgrade($oldversion): bool {
     global $DB;
 
-    if ($oldversion >= 2026120701) {
-        return true;
+    if ($oldversion < 2026120701) {
+        mod_smoothlingua_upgrade_012($DB);
+        upgrade_mod_savepoint(true, 2026120701, 'smoothlingua');
     }
 
-    $dbman = $DB->get_manager();
+    if ($oldversion < 2026120800) {
+        mod_smoothlingua_upgrade_021($DB);
+        upgrade_mod_savepoint(true, 2026120800, 'smoothlingua');
+    }
+
+    return true;
+}
+
+/**
+ * Переносит формат ревизий в постоянную схему до подключения очистки журнала.
+ *
+ * @param moodle_database $db База данных Moodle.
+ */
+function mod_smoothlingua_upgrade_012(moodle_database $db): void {
+    $dbman = $db->get_manager();
     $content = new xmldb_table('smoothlingua_content');
     $renderformat = new xmldb_field('renderformat', XMLDB_TYPE_CHAR, '16', null, XMLDB_NOTNULL, null, 'legacy', 'formatversion');
     if (!$dbman->field_exists($content, $renderformat)) {
         $dbman->add_field($content, $renderformat);
     }
-    mod_smoothlingua_upgrade_backfill_renderformat($DB);
-    mod_smoothlingua_upgrade_allow_detached_revisions($DB, $content);
+    mod_smoothlingua_upgrade_backfill_renderformat($db);
+    mod_smoothlingua_upgrade_allow_detached_revisions($db, $content);
 
     $module = new xmldb_table('smoothlingua');
     $deletioncmid = new xmldb_field('deletioncmid', XMLDB_TYPE_INTEGER, '10', null, null, null, null, 'lessonid');
     if (!$dbman->field_exists($module, $deletioncmid)) {
         $dbman->add_field($module, $deletioncmid);
     }
-    mod_smoothlingua_upgrade_add_012_indexes($DB);
-    mod_smoothlingua_upgrade_verify_012_fields($DB);
+    mod_smoothlingua_upgrade_add_012_indexes($db);
+    mod_smoothlingua_upgrade_verify_012_fields($db);
 
     // Задача должна существовать уже в момент записи версии, даже если Core остановится сразу после savepoint.
     if (manager::get_scheduled_task(purge_import_logs::class) === false) {
@@ -66,8 +81,46 @@ function xmldb_smoothlingua_upgrade($oldversion): bool {
             throw new upgrade_exception('mod_smoothlingua', 2026120701, 'Scheduled task purge_import_logs is missing');
         }
     }
-    upgrade_mod_savepoint(true, 2026120701, 'smoothlingua');
-    return true;
+}
+
+/**
+ * Добавляет поддержку итоговых сдач и меняет значение формата для новых ревизий.
+ *
+ * @param moodle_database $db База данных Moodle.
+ */
+function mod_smoothlingua_upgrade_021(moodle_database $db): void {
+    $dbman = $db->get_manager();
+    $content = new xmldb_table('smoothlingua_content');
+    $renderformat = new xmldb_field('renderformat', XMLDB_TYPE_CHAR, '16', null, XMLDB_NOTNULL, null, 'multifill', 'formatversion');
+    $dbman->change_field_default($content, $renderformat);
+
+    $fields = [
+        'smoothlingua' => [
+            new xmldb_field('completionalltasks', XMLDB_TYPE_INTEGER, '1', null, XMLDB_NOTNULL, null, '0', 'introformat'),
+        ],
+        'smoothlingua_attempt' => [
+            new xmldb_field('submissionkey', XMLDB_TYPE_CHAR, '32', null, null, null, null, 'timesubmitted'),
+            new xmldb_field('submissionhash', XMLDB_TYPE_CHAR, '64', null, null, null, null, 'submissionkey'),
+            new xmldb_field('contentversion', XMLDB_TYPE_INTEGER, '10', null, null, null, null, 'submissionhash'),
+            new xmldb_field('steps', XMLDB_TYPE_TEXT, null, null, null, null, null, 'contentversion'),
+        ],
+        'smoothlingua_response' => [
+            new xmldb_field('feedback', XMLDB_TYPE_TEXT, null, null, null, null, null, 'timemodified'),
+        ],
+    ];
+    foreach ($fields as $tablename => $definitions) {
+        $table = new xmldb_table($tablename);
+        foreach ($definitions as $field) {
+            if (!$dbman->field_exists($table, $field)) {
+                $dbman->add_field($table, $field);
+            }
+        }
+    }
+    $attempt = new xmldb_table('smoothlingua_attempt');
+    $index = new xmldb_index('node-user-submission', XMLDB_INDEX_NOTUNIQUE, ['nodeid', 'userid', 'submissionkey']);
+    if (!$dbman->index_exists($attempt, $index)) {
+        $dbman->add_index($attempt, $index);
+    }
 }
 
 /**

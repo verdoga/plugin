@@ -659,7 +659,7 @@ final class deletion_fence {
      * Проверяет собственную опубликованную текущую ревизию.
      *
      * @param stdClass $target Живая цель с текущим указателем.
-     * @return bool Указатель ведёт в поддерживаемую опубликованную ревизию урока.
+     * @return bool Указатель ведёт в опубликованную ревизию этого урока.
      */
     private static function is_published(stdClass $target): bool {
         global $DB;
@@ -667,10 +667,9 @@ final class deletion_fence {
         if ($target->deletioncmid !== null) {
             return false;
         }
-        $format = $DB->get_field('smoothlingua_content', 'renderformat', [
+        return $DB->record_exists('smoothlingua_content', [
             'id' => $target->currentcontentid, 'lessonid' => $target->lessonid, 'status' => 'published',
         ]);
-        return $format !== false && revision_format::tryFrom($format) !== null;
     }
 
     /**

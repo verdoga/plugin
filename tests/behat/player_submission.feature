@@ -1,0 +1,380 @@
+@mod_smoothlingua @mod_smoothlingua_submission @javascript
+Feature: A learner submits SmoothLingua work through the lesson player
+
+  Background:
+    Given the following "courses" exist:
+      | fullname          | shortname | format | enablecompletion | showcompletionconditions |
+      | Submission course | SUB       | topics | 1                | 1                        |
+    And the following "users" exist:
+      | username | firstname | lastname |
+      | robin    | Robin     | Reed     |
+      | teacher  | Morgan    | Moss     |
+    And the following "course enrolments" exist:
+      | user    | course | role           |
+      | robin   | SUB    | student        |
+      | teacher | SUB    | editingteacher |
+
+  @b03
+  Scenario: A text submission preserves significant characters and the original learner input
+    Given the SmoothLingua submission fixture "normalization" is published as "Text checks" in course "SUB"
+    And I am on the "SLN1" "activity" page logged in as "robin"
+    And I open SmoothLingua work "norm-owner"
+    When I enter the SmoothLingua submission input "text_case"
+    And I activate "Done" in SmoothLingua work "norm-owner"
+    Then SmoothLingua work "norm-owner" should show the score "3 of 7 correct (42.86%)"
+    And the SmoothLingua text feedback should match:
+      | node         | input | mark      |
+      | norm-unicode | 1     | Correct   |
+      | norm-punct   | 1     | Correct   |
+      | norm-exact   | 1     | Correct   |
+      | norm-other   | 1     | Incorrect |
+      | norm-accent  | 1     | Incorrect |
+      | norm-digit   | 1     | Incorrect |
+      | norm-symbol  | 1     | Incorrect |
+    When I reload the page
+    And I open SmoothLingua work "norm-owner"
+    Then the saved SmoothLingua fields should match submission input "text_case"
+    And SmoothLingua work "norm-owner" should show the score "3 of 7 correct (42.86%)"
+
+  @b05
+  Scenario: Ordinary Done saves a partial score, the original gaps and an independent free answer
+    Given the SmoothLingua submission fixture "partial" is published as "Partial work" in course "SUB"
+    And I am on the "SLP1" "activity" page logged in as "robin"
+    And I open SmoothLingua work "partial-owner"
+    And I enter "cedar" in input "1" of SmoothLingua node "partial-1"
+    And I enter "cedar" in input "1" of SmoothLingua node "partial-2"
+    And I enter "cedar" in input "1" of SmoothLingua node "partial-3"
+    And I enter "willow" in input "1" of SmoothLingua node "partial-4"
+    And I enter "A note for the field journal" in input "1" of SmoothLingua node "partial-free"
+    And the authenticated SmoothLingua document and player data should omit:
+      | Partial author explanation |
+    When I activate "Done" in SmoothLingua work "partial-owner"
+    Then SmoothLingua work "partial-owner" should show the score "3 of 5 correct (60.00%)"
+    And SmoothLingua work "partial-owner" should be completed
+    And I reload the page
+    And I open SmoothLingua work "partial-owner"
+    And SmoothLingua work "partial-owner" should show the score "3 of 5 correct (60.00%)"
+    And the SmoothLingua text feedback should match:
+      | node      | input | mark      |
+      | partial-1 | 1     | Correct   |
+      | partial-2 | 1     | Correct   |
+      | partial-3 | 1     | Correct   |
+      | partial-4 | 1     | Incorrect |
+      | partial-5 | 1     | Missing   |
+    And SmoothLingua input "1" of "partial-5" should be read-only with value ""
+    And SmoothLingua input "1" of "partial-free" should be read-only with value "A note for the field journal"
+    And I open the SmoothLingua Answers "partial-key"
+    And I should see "Partial author explanation"
+    And SmoothLingua has "1" submitted attempts for "robin" in activity "SLP1"
+
+  @work_error_focus
+  Scenario: Empty keyboard submission announces the error and returns focus to Done
+    Given the SmoothLingua submission fixture "partial" is published as "Partial work" in course "SUB"
+    And I am on the "SLP1" "activity" page logged in as "robin"
+    And I open SmoothLingua work "partial-owner"
+    And "Done" should be available in SmoothLingua work "partial-owner"
+    And I observe SmoothLingua submission requests
+    And I set the focus on the "[data-sl-node-source='partial-owner'] button[data-sl-work-action='submit']" "css_element"
+    When I press the enter key
+    Then I should see "Enter an answer, choose an option, or place an item before continuing." in the "[data-sl-node-source='partial-owner'] [data-sl-work-feedback]:not([hidden]) [data-sl-work-error]" "css_element"
+    And "//*[@data-sl-status][@role='status'][count(//*[@data-sl-status])=1]" "xpath_element" should exist
+    And I should see "Enter an answer, choose an option, or place an item before continuing." in the "[data-sl-status][role='status'][aria-live='polite'][aria-atomic='true']" "css_element"
+    And the focused element is "[data-sl-node-source='partial-owner'] button[data-sl-work-action='submit']:enabled" "css_element"
+    And the browser should have made "1" SmoothLingua submission requests
+    And SmoothLingua has "0" submitted attempts for "robin" in activity "SLP1"
+    When I enter "cedar" in input "1" of SmoothLingua node "partial-1"
+    And I activate "Done" in SmoothLingua work "partial-owner"
+    Then SmoothLingua work "partial-owner" should show the score "1 of 5 correct (20.00%)"
+    And SmoothLingua has "1" submitted attempts for "robin" in activity "SLP1"
+
+  @b06
+  Scenario Outline: A radio submission uses the authored number after a visual reorder
+    Given the SmoothLingua submission fixture "choices" is published as "Choice instances" in course "SUB"
+    And I am on the "SLC1" "activity" page logged in as "robin"
+    And I open SmoothLingua work "single-owner"
+    And I reverse the visible radio instances in SmoothLingua node "single-widget"
+    And I observe SmoothLingua submission requests
+    When I choose option "<first>" for input "1" of SmoothLingua node "single-widget"
+    And I choose option "<last>" for input "1" of SmoothLingua node "single-widget"
+    Then only original options "<last>" should be selected for input "1" of "single-widget"
+    When I activate "Done" in SmoothLingua work "single-owner"
+    Then SmoothLingua work "single-owner" should show the score "<score>"
+    And the SmoothLingua submission should contain choice "<last>" for input "1" of "single-widget"
+    When I reload the page
+    And I open SmoothLingua work "single-owner"
+    Then only original options "<last>" should be selected for input "1" of "single-widget"
+    And SmoothLingua work "single-owner" should show the score "<score>"
+
+    Examples:
+      | first | last | score                   |
+      | 2     | 1    | 1 of 1 correct (100.00%) |
+      | 1     | 2    | 0 of 1 correct (0.00%)   |
+
+  @b07
+  Scenario Outline: Multiple choice grades the complete set of original instances
+    Given the SmoothLingua submission fixture "choices" is published as "Choice instances" in course "SUB"
+    And I am on the "SLC1" "activity" page logged in as "robin"
+    And I open SmoothLingua work "multiple-owner"
+    When I choose original options "<selected>" of SmoothLingua node "multiple-widget"
+    And I activate "Done" in SmoothLingua work "multiple-owner"
+    Then SmoothLingua work "multiple-owner" should show the score "<score>"
+    And the SmoothLingua multiple choice "multiple-widget" should show "<feedback>"
+    When I reload the page
+    And I open SmoothLingua work "multiple-owner"
+    Then only original options "<selected>" should be selected for input "1" of "multiple-widget"
+    And the SmoothLingua multiple choice "multiple-widget" should show "<feedback>"
+    And SmoothLingua work "multiple-owner" should show the score "<score>"
+
+    Examples:
+      | selected | score                   | feedback |
+      | 1,2      | 1 of 1 correct (100.00%) | complete |
+      | 1        | 0 of 1 correct (0.00%)   | missing  |
+      | 1,2,3    | 0 of 1 correct (0.00%)   | excess   |
+
+  @b08
+  Scenario: Matching groups can select the same authored option independently
+    Given the SmoothLingua submission fixture "choices" is published as "Choice instances" in course "SUB"
+    And I am on the "SLC1" "activity" page logged in as "robin"
+    And I open SmoothLingua work "matching-owner"
+    And I observe SmoothLingua submission requests
+    When I choose option "1" for input "1" of SmoothLingua node "matching-widget"
+    And I choose option "2" for input "2" of SmoothLingua node "matching-widget"
+    And I choose option "1" for input "2" of SmoothLingua node "matching-widget"
+    Then only original options "1" should be selected for input "1" of "matching-widget"
+    And only original options "1" should be selected for input "2" of "matching-widget"
+    When I activate "Done" in SmoothLingua work "matching-owner"
+    Then SmoothLingua work "matching-owner" should show the score "2 of 3 correct (66.67%)"
+    And the SmoothLingua submission should contain choice "1" for input "1" of "matching-widget"
+    And the SmoothLingua submission should contain choice "1" for input "2" of "matching-widget"
+    And the SmoothLingua group feedback in "matching-widget" should match:
+      | input | choice | mark    |
+      | 1     | 1      | Correct |
+      | 2     | 1      | Correct |
+      | 3     |        | Missing |
+
+  @b09
+  Scenario Outline: Numbered ordering credits interchangeable instances and retains empty positions
+    Given the SmoothLingua submission fixture "ordering" is published as "Ordering instances" in course "SUB"
+    And I am on the "SLO1" "activity" page logged in as "robin"
+    And I open SmoothLingua work "numbered-owner"
+    When I exercise the numbered SmoothLingua ordering controls in "numbered-widget"
+    And I place original SmoothLingua items "<placements>" in "numbered-widget"
+    And I activate "Done" in SmoothLingua work "numbered-owner"
+    Then SmoothLingua work "numbered-owner" should show the score "<score>"
+    And the SmoothLingua ordering "numbered-widget" should show "<layout>"
+    And the SmoothLingua numbered feedback in "numbered-widget" should show "<feedback>"
+    When I reload the page
+    And I open SmoothLingua work "numbered-owner"
+    Then the SmoothLingua ordering "numbered-widget" should show "<layout>"
+    And the SmoothLingua numbered feedback in "numbered-widget" should show "<feedback>"
+
+    Examples:
+      | placements | score                   | layout | feedback |
+      | 1:1,2:2    | 2 of 2 correct (100.00%) | 1/2    | full     |
+      | 1:1        | 1 of 2 correct (50.00%)  | 1/-    | partial  |
+
+  @b10
+  Scenario: Reversing the stored order within one named group keeps its full score
+    Given the SmoothLingua submission fixture "ordering" is published as "Ordering instances" in course "SUB"
+    And I am on the "SLO1" "activity" page logged in as "robin"
+    And I open SmoothLingua work "named-owner"
+    When I place original SmoothLingua items "1:1,2:1" in "named-widget"
+    And I activate "Done" in SmoothLingua work "named-owner"
+    Then SmoothLingua work "named-owner" should show the score "2 of 2 correct (100.00%)"
+    And the SmoothLingua ordering "named-widget" should show "1,2/-"
+    When I reload the page
+    And I open SmoothLingua work "named-owner"
+    Then the SmoothLingua ordering "named-widget" should show "1,2/-"
+    When I activate "Redo" in SmoothLingua work "named-owner"
+    And I place original SmoothLingua items "2:1,1:1" in "named-widget"
+    And I activate "Done" in SmoothLingua work "named-owner"
+    Then SmoothLingua work "named-owner" should show the score "2 of 2 correct (100.00%)"
+    When I reload the page
+    And I open SmoothLingua work "named-owner"
+    Then the SmoothLingua ordering "named-widget" should show "2,1/-"
+    And SmoothLingua has "2" submitted attempts for "robin" in activity "SLO1"
+
+  @b13
+  Scenario Outline: A definition error is local and preserves the unsaved value
+    Given the SmoothLingua submission fixture "errors" is published as "Definition errors" in course "SUB"
+    And I am on the "SLE1" "activity" page logged in as "robin"
+    And I open SmoothLingua work "valid-owner"
+    And I enter "cedar" in input "1" of SmoothLingua node "valid-question"
+    And I activate "Done" in SmoothLingua work "valid-owner"
+    And SmoothLingua work "valid-owner" should show the score "1 of 1 correct (100.00%)"
+    When I open SmoothLingua work "<owner>"
+    And I enter the SmoothLingua erroneous definition input "<node>"
+    And I activate "Done" in SmoothLingua work "<owner>"
+    Then SmoothLingua work "<owner>" should show the submission feedback "lessonerror"
+    And the SmoothLingua erroneous definition input "<node>" should remain in the form
+    And SmoothLingua work "valid-owner" should be completed
+    And SmoothLingua has "1" submitted attempts for "robin" in activity "SLE1"
+
+    Examples:
+      | owner              | node         |
+      | bad-question-owner | bad-question |
+      | bad-matching-owner | bad-matching |
+
+  @b14
+  Scenario: Revised keys apply to a new attempt while the saved score belongs to the old publication
+    Given the SmoothLingua submission fixture "revision-before" is published as "Revision work" in course "SUB"
+    And I am on the "SLR1" "activity" page logged in as "robin"
+    And I open SmoothLingua work "revision-owner"
+    And I enter "cedar" in input "1" of SmoothLingua node "revision-question"
+    And I activate "Done" in SmoothLingua work "revision-owner"
+    And SmoothLingua work "revision-owner" should show the score "1 of 1 correct (100.00%)"
+    And I activate "Redo" in SmoothLingua work "revision-owner"
+    And I enter "cedar" in input "1" of SmoothLingua node "revision-question"
+    When the SmoothLingua submission fixture "revision-after" is published as "Revision work" in course "SUB"
+    And I activate "Done" in SmoothLingua work "revision-owner"
+    Then SmoothLingua work "revision-owner" should offer the current lesson
+    And SmoothLingua has "1" submitted attempts for "robin" in activity "SLR1"
+    When I follow the current SmoothLingua lesson from work "revision-owner"
+    And I open SmoothLingua work "revision-owner"
+    Then SmoothLingua saved input "1" of "revision-question" should show "cedar" with mark "Correct"
+    And SmoothLingua input "1" of "revision-question" should be read-only with value ""
+    And SmoothLingua work "revision-owner" should show the score "1 of 1 correct (100.00%)"
+    When I activate "Redo" in SmoothLingua work "revision-owner"
+    And I enter "cedar" in input "1" of SmoothLingua node "revision-question"
+    And I activate "Done" in SmoothLingua work "revision-owner"
+    Then SmoothLingua work "revision-owner" should show the score "0 of 1 correct (0.00%)"
+    And SmoothLingua activity "SLR1" should have these saved scores for "robin":
+      | correct | total |
+      | 1       | 1     |
+      | 0       | 1     |
+
+  @b16
+  Scenario: Ordinary re-submission changes the page progress and the Moodle activity completion report
+    Given the SmoothLingua submission fixture "threshold" is published as "Threshold practice" in course "SUB"
+    And SmoothLingua activity "SLT1" uses automatic completion for "all tasks"
+    And I am on the "Submission course" course page logged in as "robin"
+    And I follow "Threshold practice"
+    And I open SmoothLingua work "threshold-owner"
+    When I enter "cedar" in input "1" of SmoothLingua node "threshold-1"
+    And I enter "cedar" in input "1" of SmoothLingua node "threshold-2"
+    And I activate "Done" in SmoothLingua work "threshold-owner"
+    Then SmoothLingua work "threshold-owner" should show the score "2 of 4 correct (50.00%)"
+    And SmoothLingua work "threshold-owner" should be not completed
+    And I open the SmoothLingua Answers "threshold-key"
+    And I should see "Threshold author key"
+    When I activate "Redo" in SmoothLingua work "threshold-owner"
+    And I enter "cedar" in input "1" of SmoothLingua node "threshold-1"
+    And I enter "cedar" in input "1" of SmoothLingua node "threshold-2"
+    And I enter "cedar" in input "1" of SmoothLingua node "threshold-3"
+    And I enter "cedar" in input "1" of SmoothLingua node "threshold-4"
+    And I activate "Done" in SmoothLingua work "threshold-owner"
+    Then SmoothLingua work "threshold-owner" should show the score "4 of 4 correct (100.00%)"
+    And SmoothLingua work "threshold-owner" should be completed
+    And SmoothLingua page "Threshold practice" should be completed in both page navigations
+    And I log out
+    And I am on the "Submission course" course page logged in as "teacher"
+    And "Robin Reed" user has completed "Threshold practice" activity
+    And I log out
+    And I am on the "SLT1" "activity" page logged in as "robin"
+    And I open SmoothLingua work "threshold-owner"
+    When I activate "Redo" in SmoothLingua work "threshold-owner"
+    Then "Done" should be available in SmoothLingua work "threshold-owner"
+    And SmoothLingua work "threshold-owner" should be completed
+    And the authenticated SmoothLingua document and player data should omit:
+      | Threshold author key |
+    When I reload the page
+    And I open SmoothLingua work "threshold-owner"
+    Then SmoothLingua work "threshold-owner" should show the score "4 of 4 correct (100.00%)"
+    When I activate "Redo" in SmoothLingua work "threshold-owner"
+    And I enter "cedar" in input "1" of SmoothLingua node "threshold-1"
+    And I activate "Done" in SmoothLingua work "threshold-owner"
+    Then SmoothLingua work "threshold-owner" should show the score "1 of 4 correct (25.00%)"
+    And SmoothLingua work "threshold-owner" should be not completed
+    And SmoothLingua page "Threshold practice" should be not completed in both page navigations
+    And SmoothLingua has "3" submitted attempts for "robin" in activity "SLT1"
+    When I log out
+    And I am on the "Submission course" course page logged in as "teacher"
+    Then "Robin Reed" user has not completed "Threshold practice" activity
+
+  @b28
+  Scenario Outline: A retry after a broken exchange confirms exactly one new attempt
+    Given the SmoothLingua submission fixture "retry" is published as "Retry practice" in course "SUB"
+    And I am on the "SLI1" "activity" page logged in as "robin"
+    And I open SmoothLingua work "retry-owner"
+    And I enter "cedar" in input "1" of SmoothLingua node "retry-value"
+    And I activate "Done" in SmoothLingua work "retry-owner"
+    And SmoothLingua work "retry-owner" should show the score "1 of 1 correct (100.00%)"
+    And I activate "Redo" in SmoothLingua work "retry-owner"
+    And I enter "willow" in input "1" of SmoothLingua node "retry-value"
+    And I interrupt the next SmoothLingua submission "<failure>"
+    When I activate "Done" in SmoothLingua work "retry-owner"
+    Then SmoothLingua work "retry-owner" should hold a single busy submission
+    And SmoothLingua has "<before>" submitted attempts for "robin" in activity "SLI1"
+    When I release the interrupted SmoothLingua submission
+    Then SmoothLingua work "retry-owner" should offer a submission retry
+    And SmoothLingua input "1" of "retry-value" should be editable with value "willow"
+    And SmoothLingua work "retry-owner" should be completed
+    When I retry the SmoothLingua submission in "retry-owner"
+    Then SmoothLingua work "retry-owner" should show the score "0 of 1 correct (0.00%)"
+    And the SmoothLingua submission should have retried exactly the original request body
+    When I reload the page
+    And I open SmoothLingua work "retry-owner"
+    Then SmoothLingua work "retry-owner" should show the score "0 of 1 correct (0.00%)"
+    And SmoothLingua input "1" of "retry-value" should be read-only with value "willow"
+    And SmoothLingua has "2" submitted attempts for "robin" in activity "SLI1"
+
+    Examples:
+      | failure         | before |
+      | before delivery | 1      |
+      | after commit    | 2      |
+
+  @b32
+  Scenario Outline: Viewing theory follows the Moodle completion setting without making a learning attempt
+    Given the SmoothLingua submission fixture "theory" is published as "Theory" in course "SUB"
+    And the following "activities" exist:
+      | activity | name            | course | completion |
+      | page     | Reading marker  | SUB    | 1          |
+    And SmoothLingua activity "SLV1" uses automatic completion for "<rule>"
+    When I am on the "Submission course" course page logged in as "robin"
+    And I follow "Theory"
+    Then I should see "A cedar is a tree."
+    And SmoothLingua has "0" submitted attempts for "robin" in activity "SLV1"
+    When I log out
+    And I am on the "Submission course" course page logged in as "teacher"
+    And I go to the current course activity completion report
+    Then the stock Moodle completion report should show "Theory" for "Robin Reed" as "<status>"
+
+    Examples:
+      | rule | status    |
+      | none | untracked |
+      | view | completed |
+
+  @b29
+  Scenario: An older form cannot replace a submission from a separate session for the same learner
+    Given the SmoothLingua submission fixture "retry" is published as "Retry practice" in course "SUB"
+    And I am on the "SLI1" "activity" page logged in as "robin"
+    And I open SmoothLingua work "retry-owner"
+    And I enter "cedar" in input "1" of SmoothLingua node "retry-value"
+    And I open the same SmoothLingua activity in a separate Moodle session for "robin"
+    And I open SmoothLingua work "retry-owner"
+    And I enter "willow" in input "1" of SmoothLingua node "retry-value"
+    When I return to the "first" SmoothLingua learner session
+    And I activate "Done" in SmoothLingua work "retry-owner"
+    Then SmoothLingua work "retry-owner" should show the score "1 of 1 correct (100.00%)"
+    When I return to the "second" SmoothLingua learner session
+    And I activate "Done" in SmoothLingua work "retry-owner"
+    Then SmoothLingua work "retry-owner" should offer the current lesson
+    And SmoothLingua has "1" submitted attempts for "robin" in activity "SLI1"
+    When I follow the current SmoothLingua lesson from work "retry-owner"
+    And I open SmoothLingua work "retry-owner"
+    Then SmoothLingua input "1" of "retry-value" should be read-only with value "cedar"
+    When I return to the "first" SmoothLingua learner session
+    And I reload the page
+    And I open SmoothLingua work "retry-owner"
+    Then SmoothLingua work "retry-owner" should show the score "1 of 1 correct (100.00%)"
+    And SmoothLingua input "1" of "retry-value" should be read-only with value "cedar"
+
+  @b38
+  Scenario: A saved 5001 out of 10000 score is formatted as 50.01 percent
+    Given the SmoothLingua submission fixture "retry" is published as "Retry practice" in course "SUB"
+    And SmoothLingua activity "SLI1" has a historical score "5001" of "10000" for "robin"
+    When I am on the "SLI1" "activity" page logged in as "robin"
+    And I open SmoothLingua work "retry-owner"
+    Then SmoothLingua work "retry-owner" should show the score "5001 of 10000 correct (50.01%)"
+    And SmoothLingua work "retry-owner" should be completed
+    And "Redo" should be available in SmoothLingua work "retry-owner"

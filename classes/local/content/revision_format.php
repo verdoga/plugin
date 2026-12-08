@@ -26,6 +26,20 @@ namespace mod_smoothlingua\local\content;
  * @license http://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
  */
 enum revision_format: string {
-    case LEGACY = 'legacy';
     case MULTIFILL = 'multifill';
+
+    /**
+     * Разрешает единственный исполняемый формат после проверки владельца публикации.
+     *
+     * @param string $stored Маркер сохранённой ревизии.
+     * @return self Формат, поддерживаемый чтением урока.
+     * @throws \moodle_exception Если нужен переимпорт или маркер повреждён.
+     */
+    public static function require_supported(string $stored): self {
+        return match ($stored) {
+            self::MULTIFILL->value => self::MULTIFILL,
+            'legacy' => throw new \moodle_exception('lessonreimportrequired', 'mod_smoothlingua'),
+            default => throw new \moodle_exception('invalidcontentlink', 'mod_smoothlingua'),
+        };
+    }
 }

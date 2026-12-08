@@ -49,21 +49,30 @@ if ($cmid <= 0 || (string) $cmid !== $rawcmid) {
 require_login($course, false, $cm);
 $context = context_module::instance($cmid);
 require_capability('mod/smoothlingua:view', $context);
+if (isguestuser()) {
+    throw new moodle_exception('lessoncardnotfound', 'mod_smoothlingua');
+}
 
 $viewurl = new moodle_url('/mod/smoothlingua/view.php', ['id' => $cmid]);
 $haslocator = array_key_exists('node', $_GET);
 $hassourceid = array_key_exists('nodeid', $_GET);
 $locator = $_GET['node'] ?? null;
 $sourceid = $_GET['nodeid'] ?? null;
+$viewnonce = $_GET['viewnonce'] ?? null;
 if ($haslocator === $hassourceid
         || ($haslocator && (!is_string($locator) || preg_match('/\A[0-9a-f]{64}\z/', $locator) !== 1))
         || ($hassourceid && (!is_string($sourceid) || $sourceid === '' || !mb_check_encoding($sourceid, 'UTF-8')))) {
     smoothlingua_card_report_failure($context, 'denied', 'invalidcontent');
     throw new moodle_exception('invalidrequest', 'error', $viewurl->out(false));
 }
+if (array_key_exists('viewnonce', $_GET) && (!is_string($viewnonce)
+        || preg_match('/\A[0-9a-f]{32}\z/', $viewnonce) !== 1)) {
+    smoothlingua_card_report_failure($context, 'denied', 'notavailable');
+    throw new moodle_exception('lessoncardnotfound', 'mod_smoothlingua', $viewurl->out(false));
+}
 
 try {
-    [$card, $failures] = smoothlingua_card_read($cm, $context, (int) $USER->id, $sourceid, $locator);
+    [$card, $failures] = smoothlingua_card_read($cm, $context, (int) $USER->id, $sourceid, $locator, $viewnonce);
 } catch (moodle_exception $exception) {
     if ($exception->module !== 'mod_smoothlingua') {
         throw $exception;
@@ -72,13 +81,15 @@ try {
         'lessonchanged' => ['operationfailure', 'changed'],
         'lessonunpublished' => ['denied', 'unpublished'],
         'lessoncardnotfound' => ['denied', 'notavailable'],
-        'invalidcontentlink' => ['contentreadfailure', 'invalidcontent'],
+        'viewexpired' => ['denied', 'notavailable'],
+        'invalidcontentlink', 'lessonreimportrequired' => ['contentreadfailure', 'invalidcontent'],
         default => throw $exception,
     };
     smoothlingua_card_report_failure($context, $category, $reason);
-    $fallback = in_array($exception->errorcode, ['lessonunpublished', 'invalidcontentlink'], true)
+    $fallback = in_array($exception->errorcode, ['lessonunpublished', 'invalidcontentlink', 'lessonreimportrequired'], true)
         ? new moodle_url('/course/view.php', ['id' => $course->id]) : $viewurl;
-    throw new moodle_exception($exception->errorcode, 'mod_smoothlingua', $fallback->out(false));
+    $errorcode = $exception->errorcode === 'viewexpired' ? 'lessoncardnotfound' : $exception->errorcode;
+    throw new moodle_exception($errorcode, 'mod_smoothlingua', $fallback->out(false));
 }
 
 foreach ($failures as $failure) {
@@ -90,7 +101,11 @@ if ($card === null) {
 
 $node = $card['node'];
 $domid = "smoothlingua-card-$cmid-{$node['nodeid']}";
-$PAGE->set_url(new moodle_url('/mod/smoothlingua/card.php', ['id' => $cmid, 'node' => $node['locator']]));
+$cardurl = new moodle_url('/mod/smoothlingua/card.php', ['id' => $cmid, 'node' => $node['locator']]);
+if ($viewnonce !== null) {
+    $cardurl->param('viewnonce', $viewnonce);
+}
+$PAGE->set_url($cardurl);
 $PAGE->set_pagelayout('popup');
 $PAGE->set_cacheable(false);
 $PAGE->activityheader->disable();
@@ -119,16 +134,27 @@ echo $OUTPUT->footer();
  * @param int $userid Текущий пользователь Moodle.
  * @param string|null $sourceid Точный исходный ID карточки.
  * @param string|null $locator Канонический локатор карточки.
+ * @param string|null $viewnonce Предъявленный локатор временного просмотра.
  * @return array{0:array{node:array,siblings:list<array>}|null,1:list<array>} Карточка и диагностика принятой попытки.
  */
-function smoothlingua_card_read(cm_info $cm, context_module $context, int $userid, ?string $sourceid, ?string $locator): array {
+function smoothlingua_card_read(
+    cm_info $cm,
+    context_module $context,
+    int $userid,
+    ?string $sourceid,
+    ?string $locator,
+    ?string $viewnonce = null,
+): array {
     for ($attempt = 0; ; $attempt++) {
         try {
-            $snapshot = snapshot::read($cm, $context, $userid);
+            $snapshot = snapshot::read($cm, $context, $userid, true);
+            if ($viewnonce !== null) {
+                $snapshot->use_view($viewnonce);
+            }
             try {
                 $card = $snapshot->card($sourceid, $locator);
             } catch (moodle_exception $exception) {
-                $terminal = ['invalidcontentlink', 'lessoncardnotfound', 'lessonunpublished'];
+                $terminal = ['invalidcontentlink', 'lessonreimportrequired', 'lessoncardnotfound', 'lessonunpublished'];
                 if ($exception->module === 'mod_smoothlingua' && in_array($exception->errorcode, $terminal, true)) {
                     // Смена публикации может выглядеть как окончательный отказ при чтении закреплённых данных.
                     $snapshot->assert_current();

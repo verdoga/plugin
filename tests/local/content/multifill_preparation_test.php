@@ -18,10 +18,13 @@ declare(strict_types=1);
 
 namespace mod_smoothlingua\local\content;
 
+use mod_smoothlingua\fixture_data;
 use core\exception\moodle_exception;
 use mod_smoothlingua\local\import\deadline;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
+
+require_once(__DIR__ . '/../../fixture_data.php');
 
 /**
  * Проверки семантической подготовки между выдачей записей урока и подтверждением готовности.
@@ -257,18 +260,21 @@ final class multifill_preparation_test extends \advanced_testcase {
         global $DB;
         $this->tree();
         $node = $this->node('M', 0, flag: $checked ? null : true);
-        $prefix = " Ж\0 \\_____ ";
-        $first = $this->data($node, 0, $prefix . '_____{A}', ['A', '', 'A'], "first\0hint");
-        $media = $this->data($node, 1, null, ['old media'], 'media hint', type: 'media');
-        $collection = $this->data($node, 2, null, ['old collection'], 'collection hint', type: 'collection');
+        $source = fixture_data::cases('phpunit/content/multifill-neighbours.json', [
+            'first', 'media', 'collection', 'inside', 'hint', 'empty', 'later',
+        ]);
+        [$prefix, $suffix, $answers, $hint] = $source['first'];
+        $first = $this->data($node, 0, $prefix . $suffix, $answers, $hint);
+        $media = $this->data($node, 1, ...$source['media'], type: 'media');
+        $collection = $this->data($node, 2, ...$source['collection'], type: 'collection');
         if ($withchild) {
-            $this->data($node, 3, '_____{INNER}', ['inner one', 'inner two'], 'inner hint', parent: $collection);
+            $this->data($node, 3, ...$source['inside'], parent: $collection);
         }
-        $this->data($node, 4, '_____{non-body', ['old hint'], role: 'hint');
-        $empty = $this->data($node, 5, '', ['empty part']);
-        $next = $this->data($node, 6, "β\r\n_____{ X }{two}_____{X}{X}{a\\}b}" . ($checked ? '' : ' _____'),
-            ['~smoothlingua:b64~orig', "x\0y"], 'late hint');
-        $assetbytes = "Media sample\n";
+        $this->data($node, 4, ...$source['hint'], role: 'hint');
+        $empty = $this->data($node, 5, ...$source['empty']);
+        [$text, $answers, $hint] = $source['later'];
+        $next = $this->data($node, 6, $text . ($checked ? '' : ' _____'), $answers, $hint);
+        $assetbytes = fixture_data::bytes('assets/prepare-media.txt');
         $assetid = $DB->insert_record('smoothlingua_asset', [
             'dataid' => $media, 'sourcefilename' => 'sample.txt', 'filename' => 'asset.txt', 'mimetype' => 'text/plain',
             'filesize' => strlen($assetbytes), 'contenthash' => sha1($assetbytes),

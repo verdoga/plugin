@@ -115,7 +115,12 @@ final class multifill_preparation {
         $initial = $this->checkpoint;
         $this->validate_shape();
         $merge = in_array($initial['cursorstate'], self::MERGES, true);
-        $admission = $merge ? $this->profile['maxfreshworkns'] : $this->minimum;
+        $admission = $this->minimum;
+        if ($merge) {
+            // Длина включает разделители частей. Допуск растёт до максимума свежей порции за вычетом времени входа.
+            $maxadditional = max(0, $this->profile['maxfreshworkns'] - 2 * $this->minimum);
+            $admission += intdiv($initial['outputoffset'] * $maxadditional, $this->profile['maxslicerecordbytes']);
+        }
         if (!$this->has_time($admission)) {
             return ['status' => 'deferred'] + $initial;
         }
@@ -227,20 +232,20 @@ final class multifill_preparation {
     private function building_lesson(): int {
         global $DB;
 
-        $sql = "SELECT c.lessonid
+        $sql = "SELECT c.lessonid, c.renderformat
                   FROM {smoothlingua_content} c
                   JOIN {smoothlingua_imp_lesson} p ON p.id = c.importlessonid AND p.lessonid = c.lessonid
                   JOIN {smoothlingua_lesson} l ON l.id = c.lessonid AND l.sourcekey = p.sourcekey
                  WHERE c.id = :contentid AND p.id = :planid AND c.status = :status";
-        $id = $DB->get_field_sql($sql, [
+        $content = $DB->get_record_sql($sql, [
             'contentid' => $this->contentid,
             'planid' => $this->importlessonid,
             'status' => 'building',
         ]);
-        if ($id === false) {
+        if ($content === false || $content->renderformat !== revision_format::MULTIFILL->value) {
             self::invalid_link();
         }
-        return (int) $id;
+        return (int) $content->lessonid;
     }
 
     /** Восстанавливает метаданные подтверждённой позиции в пределах этого урока. */

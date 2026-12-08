@@ -18,6 +18,7 @@ declare(strict_types=1);
 
 namespace mod_smoothlingua\output;
 
+use mod_smoothlingua\fixture_data;
 use Dom\Element;
 use Dom\HTMLDocument;
 use mod_smoothlingua\local\content\identity;
@@ -26,6 +27,8 @@ use mod_smoothlingua\local\content\revision_format;
 use mod_smoothlingua\local\player\work;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
+
+require_once(__DIR__ . '/../fixture_data.php');
 
 /**
  * Проверки серверного контекста и первого HTML упражнения до привязки JavaScript.
@@ -107,9 +110,12 @@ final class exercise_fields_test extends \advanced_testcase {
         ];
     }
 
-    /** Берёт безопасные позиции той же штатной проекцией, что и reader для старого импорта. */
-    private function multifill(array $parts, bool $inline): array {
-        $projected = multifill_markup::project_display(revision_format::LEGACY, $inline, $parts);
+    /** Проецирует подготовленные части с явно заданными байтовыми координатами импорта. */
+    private function multifill(array $parts, bool $inline, array $offsets = []): array {
+        foreach ($offsets as $offset) {
+            $parts[] = self::part(multifill_markup::GAP_SORT_BASE + $offset, 'gap', '_____');
+        }
+        $projected = multifill_markup::project_display(revision_format::MULTIFILL, $inline, $parts);
         return array_replace($this->node('multifill', [], $inline), $projected);
     }
 
@@ -178,13 +184,19 @@ final class exercise_fields_test extends \advanced_testcase {
 
     /** Проверяет точный порядок сегментов, исходную пунктуацию, невидимые подписи и отдельную часть M между полями. */
     public function test_inline_parts_preserve_literal_boundaries_and_interleaved_material(): void {
-        $prefix = "Œ &amp; <x>  \n ";
-        $node = $this->multifill([
-            self::part(2, 'body', $prefix . '_____{private-key-one}!'),
+        $source = fixture_data::cases('phpunit/output/exercise-texts.json', ['interleaved-prefix', 'interleaved-middle']);
+        $prefix = $source['interleaved-prefix'];
+        $node = $this->node('multifill', [
+            self::part(2, 'body', $prefix . '_____!'),
             ['sortindex' => 9, 'datatype' => 'collection', 'datarole' => 'body', 'hint' => 'Group hint.',
-                'value' => [self::part(4, 'body', 'Middle &amp; <b>literal</b>.')]],
-            self::part(30, 'body', '(_____{private-key-two}),_____{private-key-three}.'),
+                'value' => [self::part(4, 'body', $source['interleaved-middle'])]],
+            self::part(30, 'body', '(_____),_____.'),
         ], true);
+        $node['gaps'] = [
+            ['sortindex' => 2, 'inputindex' => 1, 'byteoffset' => strlen($prefix)],
+            ['sortindex' => 30, 'inputindex' => 2, 'byteoffset' => 1],
+            ['sortindex' => 30, 'inputindex' => 3, 'byteoffset' => 8],
+        ];
         $fields = $this->fields($node);
         $this->assertSame(['inline', 'material', 'inline'], array_map(array_key_first(...), $fields['parts']));
         $this->assertNotEmpty($fields['parts'][1]['material']['collection']['parts']);
@@ -212,7 +224,7 @@ final class exercise_fields_test extends \advanced_testcase {
         $file = get_file_storage()->create_file_from_string([
             'contextid' => $this->context->id, 'component' => 'mod_smoothlingua', 'filearea' => 'lessonasset',
             'itemid' => $assetid, 'filepath' => '/', 'filename' => $name, 'mimetype' => 'application/octet-stream',
-        ], 'material bytes');
+        ], fixture_data::bytes('assets/output-exercise.bin'));
         $download = \moodle_url::make_pluginfile_url(
             $this->context->id, 'mod_smoothlingua', 'lessonasset', $assetid, '/', $name, true,
         );
@@ -220,11 +232,15 @@ final class exercise_fields_test extends \advanced_testcase {
             'assetid' => $assetid, 'sourcefilename' => $name, 'mimetype' => 'application/octet-stream',
             'filesize' => $file->get_filesize(), 'file' => $file, 'url' => null, 'downloadurl' => $download,
         ];
-        $node = $this->multifill([
-            self::part(0, 'body', 'First: _____{first-private-key}'),
+        $node = $this->node('multifill', [
+            self::part(0, 'body', 'First: _____'),
             ['sortindex' => 7, 'datatype' => 'media', 'datarole' => 'body', 'hint' => 'Read the attachment.', 'value' => $asset],
-            self::part(13, 'body', 'Last: _____{last-private-key}'),
+            self::part(13, 'body', 'Last: _____'),
         ], true);
+        $node['gaps'] = [
+            ['sortindex' => 0, 'inputindex' => 1, 'byteoffset' => 7],
+            ['sortindex' => 13, 'inputindex' => 2, 'byteoffset' => 6],
+        ];
         $fields = $this->fields($node);
         $this->assertSame(['inline', 'material', 'inline'], array_map(array_key_first(...), $fields['parts']));
         $dom = $this->render($fields);
@@ -239,10 +255,11 @@ final class exercise_fields_test extends \advanced_testcase {
 
     /** Сравнивает HTML-значение многострочного поля до работы и после действительно сохранённой пустой строки. */
     public function test_textarea_preserves_leading_lf_empty_parts_and_stored_empty_response(): void {
+        $source = fixture_data::cases('phpunit/output/exercise-texts.json', ['textarea-first', 'textarea-last']);
         $node = $this->multifill([
-            self::part(0, 'body', "\n  One \\__ &amp;"),
+            self::part(0, 'body', $source['textarea-first']),
             self::part(4, 'body', ''),
-            self::part(7, 'body', '<em>three</em>.'),
+            self::part(7, 'body', $source['textarea-last']),
         ], false);
         $dom = $this->render($this->fields($node));
         $textarea = $this->one($dom, 'textarea');
@@ -260,10 +277,11 @@ final class exercise_fields_test extends \advanced_testcase {
     /** Отступы вложенных шаблонов страницы не входят в начальное значение редактируемого поля. */
     public function test_lesson_renders_exact_initial_textarea_value(): void {
         global $PAGE;
+        $source = fixture_data::cases('phpunit/output/exercise-texts.json', ['nested-textarea-first', 'nested-textarea-last']);
         $node = $this->multifill([
-            self::part(0, 'body', "\nFirst \\_____"),
+            self::part(0, 'body', $source['nested-textarea-first']),
             self::part(4, 'body', ''),
-            self::part(7, 'body', 'Last line'),
+            self::part(7, 'body', $source['nested-textarea-last']),
         ], false);
         $page = [
             'sourceid' => 'practice', 'locator' => hash('sha256', 'practice'), 'title' => 'Practice',
@@ -493,8 +511,8 @@ final class exercise_fields_test extends \advanced_testcase {
     /** При неизвестном старом формате одна строка №1 не доказывает текущую форму ни в одном направлении. */
     public function test_ambiguous_prior_multifill_is_visible_only_in_history_in_both_current_modes(): void {
         foreach ([false, true] as $inline) {
-            $body = $inline ? '_____{hidden-first} / _____{hidden-next}' : 'Current body';
-            $node = $this->multifill([self::part(0, 'body', $body)], $inline);
+            $body = $inline ? '_____ / _____' : 'Current body';
+            $node = $this->multifill([self::part(0, 'body', $body)], $inline, $inline ? [0, 8] : []);
             $node['work'] = self::submitted('multifill', [self::saved(0, 1, ['textvalue' => 'hello', 'iscorrect' => true])]);
             $fields = $this->fields($node);
             $this->assertCount(1, $fields['historyrows']);
@@ -521,7 +539,7 @@ final class exercise_fields_test extends \advanced_testcase {
     /** Старый тип поля или исчезнувший номер не позволяют применять значение и отметку к текущей форме. */
     public function test_incompatible_saved_type_and_removed_field_stay_in_history_with_their_indices(): void {
         $question = $this->node('question', [self::part(0, 'body', 'New question')]);
-        $inline = $this->multifill([self::part(0, 'body', '_____{private}')], true);
+        $inline = $this->multifill([self::part(0, 'body', '_____')], true, [0]);
         foreach ([[$question, 1], [$inline, 4]] as [$node, $index]) {
             $node['work'] = self::submitted('multifill', [
                 self::saved(0, $index, ['textvalue' => 'An older response', 'iscorrect' => false]),
@@ -539,7 +557,7 @@ final class exercise_fields_test extends \advanced_testcase {
 
     /** Проверяет явный пропуск в разреженном вводе независимо от строки, результата и новой карты ключей. */
     public function test_sparse_multifill_keeps_original_indices_and_only_explicit_missing(): void {
-        $node = $this->multifill([self::part(0, 'body', '_____{one},_____{two},_____{three}')], true);
+        $node = $this->multifill([self::part(0, 'body', '_____,_____,_____')], true, [0, 6, 12]);
         $node['work'] = self::submitted('multifill', [
             self::saved(1, 1, ['textvalue' => '0', 'iscorrect' => null]),
             self::saved(9, 3, ['textvalue' => '  Last &amp; <one>  ', 'iscorrect' => false]),
@@ -704,14 +722,17 @@ final class exercise_fields_test extends \advanced_testcase {
         $courseid = (int) $PAGE->course->id;
         $generator->enrol_user($student->id, $courseid, 'student');
         $generator->enrol_user($other->id, $courseid, 'student');
-        $this->seed_attempt((int) $student->id, 1, 21, [1 => 'obsolete attempt', 2 => 'obsolete second']);
-        $this->seed_attempt((int) $student->id, 2, 22, [2 => 'current second']);
-        $this->seed_attempt((int) $student->id, 3, null, [1 => 'unsubmitted attempt']);
-        $this->seed_attempt((int) $other->id, 1, 23, [1 => 'other student']);
+        $responses = fixture_data::cases('phpunit/output/exercise-texts.json', [
+            'obsolete-first', 'obsolete-second', 'current-second', 'unsubmitted', 'different-user',
+        ]);
+        $this->seed_attempt((int) $student->id, 1, 21, [1 => $responses['obsolete-first'], 2 => $responses['obsolete-second']]);
+        $this->seed_attempt((int) $student->id, 2, 22, [2 => $responses['current-second']]);
+        $this->seed_attempt((int) $student->id, 3, null, [1 => $responses['unsubmitted']]);
+        $this->seed_attempt((int) $other->id, 1, 23, [1 => $responses['different-user']]);
         $this->setUser($student);
         $cm = get_fast_modinfo($courseid)->get_cm($this->context->instanceid);
         $before = $this->learning_rows();
-        $node = $this->multifill([self::part(0, 'body', '_____{private-a} / _____{private-b}')], true);
+        $node = $this->multifill([self::part(0, 'body', '_____ / _____')], true, [0, 8]);
         $scope = ['ownerid' => $this->nodeid, 'stepid' => null, 'nodetype' => 'multifill', 'checkable' => true];
         $display = work::read($cm, $this->lessonid, (int) $student->id, [$this->nodeid], [$this->nodeid => $scope], []);
         $node['work'] = $display['work'][$this->nodeid];

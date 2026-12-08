@@ -22,6 +22,7 @@ use cm_info;
 use coding_exception;
 use context_module;
 use core\exception\moodle_exception;
+use mod_smoothlingua\output\lesson;
 use moodle_url;
 use stored_file;
 
@@ -103,22 +104,138 @@ final class page_view {
      * @param context_module $context Контекст этого элемента.
      * @param int $userid Пользователь сеанса Moodle.
      * @param array{sourceid:?string,locator:?string,choices:array<int,int>} $route Результат разбора запроса.
-     * @param array{block:int,branch:int,keepkey:string,navkey:string}|null $pick Цель и сравнения Fragment API.
+     * @param array{block:int,branch:int,keepkey:string,navkey:string,viewnonce?:string}|null $pick Цель Fragment API.
+     * @param bool $openview Открыть новый интерактивный просмотр для GET.
      * @return array{metadata:array,pages:list<array>,page:?array,managed:?array,failures:list<array>} Принятый ответ.
      */
-    public static function prepare(cm_info $cm, context_module $context, int $userid, array $route, ?array $pick = null): array {
+    public static function prepare(
+        cm_info $cm,
+        context_module $context,
+        int $userid,
+        array $route,
+        ?array $pick = null,
+        bool $openview = false,
+    ): array {
         if ($pick !== null) {
             self::require_pick($route, $pick);
         }
 
         try {
-            return self::prepare_attempt($cm, $context, $userid, $route, $pick);
+            return self::prepare_attempt($cm, $context, $userid, $route, $pick, $openview);
         } catch (moodle_exception $exception) {
             if (!self::is_failure($exception, 'lessonchanged')) {
                 throw $exception;
             }
         }
-        return self::prepare_attempt($cm, $context, $userid, $route, $pick);
+        return self::prepare_attempt($cm, $context, $userid, $route, $pick, $openview);
+    }
+
+    /**
+     * Добавляет свежую разрешённую карточку к уже подтверждённому действию.
+     *
+     * @param snapshot $snapshot Свежий снимок после применения команды.
+     * @param array $request Проверенные координаты команды.
+     * @param array $response Уже подтверждённый итог, включая применимый attemptid.
+     * @return array Итог со свежими слотами или безопасным адресом чтения.
+     */
+    public static function action_response(snapshot $snapshot, array $request, array $response): array {
+        global $PAGE;
+
+        if ($response['workversion'] === null) {
+            return $response;
+        }
+        $binding = $snapshot->submission_owner($request['ownerid'], $request['viewnonce']);
+        $cmid = $binding['cmid'];
+        $viewer = array_intersect_key($binding, array_flip(['cmid', 'courseid', 'contextid', 'userid']));
+        $pages = [];
+        try {
+            $page = $snapshot->action_page($request);
+            $pages = $snapshot->pages();
+            if ($page !== null) {
+                $page = self::keyed_page($page, $pages, $viewer, $snapshot->lesson());
+                $snapshot->assert_current();
+                $basekey = $snapshot->view_navigation_key($request['requestid']);
+                $export = lesson::export_action($PAGE->get_renderer('core'), $cmid, $page, $pages, $request['ownerid'], $basekey);
+                if ($export !== null) {
+                    $snapshot->save_navigation_key($page['navkey'], $page['selectedchoices'], $request['requestid']);
+                    return array_replace($response, $export);
+                }
+            }
+        } catch (moodle_exception $exception) {
+            if (!self::is_failure(
+                $exception,
+                'viewexpired',
+                'lessonchanged',
+                'lessonpagenotfound',
+                'lessonvariantunavailable',
+                'invalidcontentlink',
+                'lessonreimportrequired',
+                'workchanged',
+                'accessdenied',
+            )) {
+                throw $exception;
+            }
+        }
+
+        $route = ['locator' => $request['page'], 'sourceid' => null];
+        return array_replace($response, [
+            'workversion' => null,
+            'stepid' => null,
+            'actions' => [],
+            'outcome' => null,
+            'cardhtml' => null,
+            'navigation' => null,
+            'refreshurl' => self::view_url($cmid, self::confirmed_locator($pages, $route))->out(false),
+        ]);
+    }
+
+    /**
+     * Перечитывает одного владельца по выбранной свободной ветви того же просмотра.
+     *
+     * @param cm_info $cm Допущенный элемент курса.
+     * @param context_module $context Контекст элемента курса.
+     * @param int $userid Пользователь сеанса Moodle.
+     * @param array $request Проверенные транспортом координаты чтения.
+     * @return string Карточка работы или безопасная ссылка на актуальное чтение.
+     */
+    public static function prepare_work_variant(cm_info $cm, context_module $context, int $userid, array $request): string {
+        global $PAGE;
+
+        $viewer = ['cmid' => (int) $cm->id, 'courseid' => (int) $cm->course, 'contextid' => (int) $context->id, 'userid' => $userid];
+        $output = $PAGE->get_renderer('core');
+        $safe = self::view_url($viewer['cmid'], null);
+        $reason = 'playervariantreadfailed';
+        try {
+            $snapshot = snapshot::read($cm, $context, $userid);
+            $page = $snapshot->work_variant_page($request);
+            $page = self::keyed_page($page, [], $viewer, $snapshot->lesson());
+            $snapshot->assert_current();
+            $export = lesson::export_action($output, $viewer['cmid'], $page, [], $request['ownerid'], null);
+            if ($export !== null) {
+                return $export['cardhtml'];
+            }
+            $safe = self::view_url($viewer['cmid'], $page['locator'], $page['selectedchoices']);
+        } catch (moodle_exception $exception) {
+            if (!self::is_failure(
+                $exception,
+                'accessdenied',
+                'viewexpired',
+                'lessonchanged',
+                'lessonunpublished',
+                'lessonpagenotfound',
+                'lessonvariantunavailable',
+                'lessonreimportrequired',
+                'invalidcontentlink',
+            )) {
+                throw $exception;
+            }
+            $reason = $exception->errorcode;
+        }
+        return $output->render_from_template('mod_smoothlingua/lesson_managed_fragment', [
+            'workresponse' => true,
+            'refreshurl' => $safe->out(false),
+            'reason' => get_string($reason, 'mod_smoothlingua'),
+        ]);
     }
 
     /**
@@ -146,6 +263,7 @@ final class page_view {
      * @param int $userid Пользователь сеанса.
      * @param array $route Точный маршрут.
      * @param array|null $pick Целевая пара Fragment API.
+     * @param bool $openview Открыть интерактивный просмотр.
      * @return array Проверенная проекция.
      */
     private static function prepare_attempt(
@@ -154,6 +272,7 @@ final class page_view {
         int $userid,
         array $route,
         ?array $pick,
+        bool $openview,
     ): array {
         $snapshot = snapshot::read($cm, $context, $userid);
         $failure = null;
@@ -164,7 +283,7 @@ final class page_view {
                 'contextid' => (int) $context->id,
                 'userid' => $userid,
             ];
-            $prepared = self::prepare_snapshot($snapshot, $context, $viewer, $route, $pick);
+            $prepared = self::prepare_snapshot($snapshot, $context, $viewer, $route, $pick, $openview);
         } catch (moodle_exception $exception) {
             if (!self::is_failure(
                 $exception,
@@ -184,6 +303,10 @@ final class page_view {
         if ($failure !== null) {
             throw $failure;
         }
+        if ($snapshot->view_nonce() !== null && isset($prepared['page']['navkey'])) {
+            $snapshot->save_navigation_key($prepared['page']['navkey'], $prepared['page']['selectedchoices']);
+        }
+        $prepared['viewnonce'] = $snapshot->view_nonce();
         return $prepared;
     }
 
@@ -195,6 +318,7 @@ final class page_view {
      * @param array{cmid:int,courseid:int,contextid:int,userid:int} $viewer Привязка для сравнения проекции.
      * @param array $route Точный маршрут.
      * @param array|null $pick Цель управляемого выбора.
+     * @param bool $openview Открыть интерактивный просмотр.
      * @return array Подготовленный полный ответ или конверт фрагмента.
      */
     private static function prepare_snapshot(
@@ -203,9 +327,10 @@ final class page_view {
         array $viewer,
         array $route,
         ?array $pick,
+        bool $openview,
     ): array {
         $metadata = $snapshot->lesson();
-        [$page, $reason] = self::read_page($snapshot, $route, $pick);
+        [$page, $reason] = self::read_view_page($snapshot, $route, $pick, $openview);
         $pages = $snapshot->pages();
         if ($pick === null && $reason !== null) {
             $safe = self::view_url($viewer['cmid'], self::confirmed_locator($pages, $route));
@@ -214,8 +339,7 @@ final class page_view {
 
         if ($pick === null) {
             if ($page !== null) {
-                $index = self::index_nodes($page['nodes'], $page['viewkeys']);
-                $page = self::add_keys($page, $index, $pages, self::page_identity($viewer, $metadata, $page));
+                $page = self::keyed_page($page, $pages, $viewer, $metadata);
             }
             return self::prepared($metadata, $pages, $page, null, $snapshot->failures());
         }
@@ -231,6 +355,48 @@ final class page_view {
             ];
         }
         return self::prepared($metadata, $page === null ? [] : $pages, $page, $managed, $failures);
+    }
+
+    /**
+     * Продолжает предъявленный просмотр либо выпускает новый после выбора листа.
+     *
+     * @param snapshot $snapshot Закреплённая попытка чтения.
+     * @param array $route Проверенный маршрут.
+     * @param array|null $pick Цель управляемого фрагмента.
+     * @param bool $openview Открыть новый интерактивный просмотр.
+     * @return array{?array,?string} Лист и ключ безопасной причины отказа.
+     */
+    private static function read_view_page(snapshot $snapshot, array $route, ?array $pick, bool $openview): array {
+        $nonce = $pick['viewnonce'] ?? '';
+        try {
+            if ($nonce !== '') {
+                $snapshot->use_view($nonce, $route['locator']);
+            }
+            [$page, $reason] = self::read_page($snapshot, $route, $pick);
+        } catch (moodle_exception $exception) {
+            if ($nonce === '' || !self::is_failure($exception, 'viewexpired', 'lessonchanged')) {
+                throw $exception;
+            }
+            return [null, $exception->errorcode];
+        }
+        if ($openview && $page !== null && $snapshot->open_view($page['locator']) !== null) {
+            return self::read_page($snapshot, $route, $pick);
+        }
+        return [$page, $reason];
+    }
+
+    /**
+     * Вычисляет ключи принятого листа перед проекцией HTML.
+     *
+     * @param array $page Подтверждённый лист.
+     * @param list<array> $pages Допущенное оглавление.
+     * @param array $viewer Привязка зрителя.
+     * @param array $metadata Метаданные урока.
+     * @return array Лист с ключами сравнения.
+     */
+    private static function keyed_page(array $page, array $pages, array $viewer, array $metadata): array {
+        $index = self::index_nodes($page['nodes'], $page['viewkeys']);
+        return self::add_keys($page, $index, $pages, self::page_identity($viewer, $metadata, $page));
     }
 
     /**
@@ -574,9 +740,9 @@ final class page_view {
      * Оставляет в доказательстве только скаляры, разрешённые URI и метаданные File API.
      *
      * @param mixed $value Часть нормализованных данных R.
-     * @return array|string|int|bool|null Каноническое значение без Moodle-объектов.
+     * @return array|string|int|float|bool|null Каноническое значение без Moodle-объектов.
      */
-    private static function canonical(mixed $value): array|string|int|bool|null {
+    private static function canonical(mixed $value): array|string|int|float|bool|null {
         if (is_array($value)) {
             if (!array_is_list($value)) {
                 ksort($value, is_int(array_key_first($value)) ? SORT_NUMERIC : SORT_STRING);
@@ -592,7 +758,7 @@ final class page_view {
                 (int) $value->get_filesize(), $value->get_mimetype(),
             ];
         }
-        if ($value === null || is_string($value) || is_int($value) || is_bool($value)) {
+        if ($value === null || is_string($value) || is_int($value) || is_bool($value) || is_float($value)) {
             return $value;
         }
         throw new coding_exception('Unexpected value in the verified lesson projection.');

@@ -18,6 +18,7 @@ declare(strict_types=1);
 
 namespace mod_smoothlingua\backup;
 
+use mod_smoothlingua\fixture_data;
 use backup;
 use backup_controller;
 use core\context\module;
@@ -40,6 +41,8 @@ require_once($CFG->dirroot . '/backup/util/includes/backup_includes.php');
 require_once($CFG->dirroot . '/backup/util/includes/restore_includes.php');
 require_once($CFG->dirroot . '/course/modlib.php');
 
+require_once(__DIR__ . '/../fixture_data.php');
+
 /**
  * Проверяет чтение нативного архива активности и курса на новых идентификаторах Moodle.
  *
@@ -55,8 +58,6 @@ final class restore_structure_test extends \advanced_testcase {
     private const string SOURCE = 'Straße-Übung';
     /** Точный текст проходит JSON, XMLDB и XML, включая зарезервированный префикс хранения. */
     private const string TEXT = "~smoothlingua:b64~\r\nПример\0\x01\tEnd\r";
-    /** Однопиксельный PNG, сгенерированный для тестового архива. */
-    private const string PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNQSFgAAAHEASFiX4r9AAAAAElFTkSuQmCC';
 
     /** Готовит независимый тестовый сеанс с нативными транзакциями активности. */
     protected function setUp(): void {
@@ -76,39 +77,16 @@ final class restore_structure_test extends \advanced_testcase {
 
     /** Строит пару документов действующего формата. Вторая редакция удаляет историческое упражнение. */
     private function documents(string $course, int $version): array {
-        $date = '2026-01-02T03:04:05Z';
-        $meta = [
-            'id' => self::SOURCE, 'title' => 'Restore graph', 'subtitle' => self::TEXT,
-            'createdAt' => $date, 'version' => $version, 'lineCount' => 8,
-        ];
-        $entry = ['fileName' => 'l001.json', 'order' => '1'] + $meta;
-        $unit = ['title' => 'Restore unit', 'lessons' => [], 'sections' => [['title' => 'Practice', 'lessons' => [$entry]]]];
-        $manifest = ['formatVersion' => '1.0', 'createdAt' => $date, 'course' => ['title' => $course, 'unit' => $unit]];
-
-        $body = ['type' => 'text', 'role' => 'body', 'value' => 'Sky _____{blue}{azure}.', 'answers' => [], 'hint' => ''];
-        $fill = [
-            'id' => 'Fill', 'type' => 'multifill', 'flags' => (object) ['checkable' => true], 'data' => [$body], 'nodes' => [],
-        ];
-        $picture = ['fileName' => 'pixel.png', 'mimeType' => 'image/png', 'content' => self::PNG];
-        $media = ['type' => 'media', 'role' => 'body', 'value' => $picture, 'answers' => [], 'hint' => ''];
-        $image = ['id' => 'fill', 'type' => 'media', 'flags' => (object) [], 'data' => [$media], 'nodes' => []];
-        $children = [$fill, $image];
-        if ($version === 1) {
-            $historical = $fill;
-            $historical['id'] = 'removed';
-            $children[] = $historical;
+        $manifest = fixture_data::json('phpunit/backup/manifest.json', false);
+        $lesson = fixture_data::json('phpunit/backup/lesson.json', false);
+        $manifest->course->title = $course;
+        $manifest->course->unit->sections[0]->lessons[0]->version = $version;
+        $lesson->document->version = $version;
+        $task = $lesson->document->pages[0]->nodes[0];
+        $task->nodes[1]->data[0]->value->content = base64_encode(fixture_data::bytes('assets/restore.png'));
+        if ($version !== 1) {
+            array_pop($task->nodes);
         }
-        $title = ['type' => 'text', 'role' => 'title', 'value' => self::TEXT, 'answers' => [], 'hint' => '$@NULL@$'];
-        $nested = [
-            'type' => 'collection', 'role' => 'body', 'answers' => [], 'hint' => '',
-            'value' => [['type' => 'text', 'value' => 'Nested', 'answers' => [], 'hint' => '']],
-        ];
-        $task = [
-            'id' => 'task', 'type' => 'task', 'flags' => (object) ['speaking' => true], 'data' => [$title, $nested],
-            'nodes' => $children,
-        ];
-        $page = ['id' => 'Page', 'title' => '$@NULL@$', 'nodes' => [$task]];
-        $lesson = ['formatVersion' => '1.0', 'document' => $meta + ['pages' => [$page]]];
         return [
             'manifest.json' => [json_encode($manifest, JSON_THROW_ON_ERROR)],
             'l001.json' => [json_encode($lesson, JSON_THROW_ON_ERROR)],
@@ -224,7 +202,7 @@ final class restore_structure_test extends \advanced_testcase {
         $storage->create_file_from_string([
             'contextid' => $contextid, 'component' => 'user', 'filearea' => 'draft', 'itemid' => $draft,
             'filepath' => '/links/', 'filename' => 'picture.png',
-        ], base64_decode(self::PNG, true));
+        ], fixture_data::bytes('assets/restore.png'));
         $storage->create_directory($contextid, 'user', 'draft', $draft, '/empty/');
         $data->introeditor['text'] = '<p><a href="@@PLUGINFILE@@/links/picture.png">Image</a></p>';
         $data->introeditor['format'] = FORMAT_HTML;
@@ -274,7 +252,7 @@ final class restore_structure_test extends \advanced_testcase {
             $PAGE = $previouspage;
         }
         $oldcontext = (int) module::instance($old->id)->id;
-        $bytes = base64_decode(self::PNG, true);
+        $bytes = fixture_data::bytes('assets/restore.png');
         self::assertSame($bytes, $this->file($oldcontext, 'lessonasset', $oldasset, '/', 'asset.png')->get_content());
         self::assertSame($bytes, $this->file($oldcontext, 'intro', 0, '/links/', 'picture.png')->get_content());
         self::assertTrue($this->file($oldcontext, 'intro', 0, '/empty/', '.')->is_directory());
@@ -490,7 +468,7 @@ final class restore_structure_test extends \advanced_testcase {
         $directory = $this->extract($archive);
         $root = make_backup_temp_directory($directory);
         $xml = $root . "/activities/smoothlingua_{$old->id}/smoothlingua.xml";
-        $bytes = base64_decode(self::PNG, true);
+        $bytes = fixture_data::bytes('assets/restore.png');
         $control = get_file_storage()->create_file_from_string([
             'contextid' => user::instance(get_admin()->id)->id, 'component' => 'user', 'filearea' => 'draft',
             'itemid' => file_get_unused_draft_itemid(), 'filepath' => '/', 'filename' => 'control.png',

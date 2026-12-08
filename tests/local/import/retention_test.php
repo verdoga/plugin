@@ -18,6 +18,7 @@ declare(strict_types=1);
 
 namespace mod_smoothlingua\local\import;
 
+use mod_smoothlingua\fixture_data;
 use core\context\module;
 use core\context\system;
 use core\task\manager;
@@ -29,6 +30,8 @@ use mod_smoothlingua\task\recover_imports;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
 use stdClass;
+
+require_once(__DIR__ . '/../../fixture_data.php');
 
 /**
  * Проверки ежедневной очистки журналов импорта через штатную задачу.
@@ -446,9 +449,7 @@ final class retention_test extends \advanced_testcase {
         $dataid = $DB->insert_record('smoothlingua_data', [
             'nodecontentid' => $placement, 'sortindex' => 0, 'datarole' => 'body', 'datatype' => 'media', 'hint' => '',
         ]);
-        $png = base64_decode(
-            'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l9sAAAAASUVORK5CYII='
-        );
+        $png = fixture_data::bytes('assets/retention.png');
         $assetid = $DB->insert_record('smoothlingua_asset', [
             'dataid' => $dataid, 'filename' => 'asset.png', 'sourcefilename' => 'image.png',
             'mimetype' => 'image/png', 'contenthash' => sha1($png), 'filesize' => strlen($png),
@@ -500,7 +501,7 @@ final class retention_test extends \advanced_testcase {
             'lessonid' => $lessonid, 'sourceid' => 'removed', 'sourcekey' => hash('sha256', 'removed'),
         ]);
         $students = [];
-        foreach (['first', 'second'] as $answer) {
+        foreach (fixture_data::cases('phpunit/import/retained-answers.json', ['first', 'second']) as $answer) {
             $userid = (int) $generator->create_user()->id;
             $students[] = $userid;
             $generator->enrol_user($userid, $courseid, 'student');
