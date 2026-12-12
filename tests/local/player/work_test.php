@@ -565,8 +565,8 @@ final class work_test extends \advanced_testcase {
         $this->attempt($ordinary, 40, 1, ['iscomplete' => 1]);
         $key = [
             'courseid' => (int) $this->cm->course, 'cmid' => (int) $this->cm->id, 'lessonid' => $this->lessonid,
-            'nodeid' => $speaking, 'sourceid' => 'individual-speaking', 'userid' => $this->userid, 'scopeid' => $speaking,
-            'branchid' => null, 'ownerpath' => [], 'assignmentid' => null,
+            'nodeid' => $speaking, 'userid' => $this->userid, 'targetnodeid' => $speaking,
+            'branchnodeid' => null, 'ownerpath' => [], 'assignmentid' => null, 'passno' => null,
         ];
         foreach ([true, false] as $personal) {
             if (!$personal) {

@@ -50,8 +50,9 @@ final class assignment_table {
         ];
         foreach ($rows as $row) {
             $nodeid = $row['nodeid'];
+            $selectable = self::selectable($row);
             $state = self::status('state', $row['state'], $row['reason']);
-            if (isset($results[$nodeid])) {
+            if ($selectable && isset($results[$nodeid])) {
                 $result = $results[$nodeid];
                 $state .= html_writer::div(self::status('status', $result['status'], $result['reason'] ?? null), 'mt-2');
             }
@@ -62,10 +63,14 @@ final class assignment_table {
                 $state,
                 self::bindings($row['bindings']),
             ]);
-            $entry->attributes['data-nodeid'] = $nodeid;
-            $entry->attributes['data-allowed-modes'] = implode(' ', $row['allowedmodes']);
-            $entry->attributes['data-eligible-groups'] = implode(' ', array_column($row['eligiblegroups'], 'id'));
-            $entry->attributes['data-bound-groups'] = implode(' ', array_column($row['bindings'], 'groupid'));
+            if ($selectable) {
+                $entry->attributes['data-nodeid'] = $nodeid;
+                $entry->attributes['data-allowed-modes'] = implode(' ', $row['allowedmodes']);
+                $entry->attributes['data-eligible-groups'] = implode(' ', array_column($row['eligiblegroups'], 'id'));
+                $entry->attributes['data-bound-groups'] = implode(' ', array_column($row['bindings'], 'groupid'));
+            } else {
+                $entry->attributes['data-historical-nodeid'] = $nodeid;
+            }
             $table->data[] = $entry;
         }
         return html_writer::table($table);
@@ -96,11 +101,13 @@ final class assignment_table {
         }
         $visiblegroups = [];
         foreach ($targets as $target) {
-            $visiblegroups += self::group_names($target);
+            if (self::selectable($target)) {
+                $visiblegroups += self::group_names($target);
+            }
         }
         foreach ($rows as $row) {
             $target = $targets[$row['nodeid']] ?? null;
-            $names = $target === null ? [] : self::group_names($target) + $visiblegroups;
+            $names = $target !== null && self::selectable($target) ? self::group_names($target) + $visiblegroups : [];
             $mode = get_string('assignmentmode_' . $row['mode'], 'mod_smoothlingua');
             if ($row['swaproles']) {
                 $mode .= ' · ' . get_string('assignmentswaproles', 'mod_smoothlingua');

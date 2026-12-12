@@ -76,7 +76,9 @@ $listed = config::list_targets(
     $page * SMOOTHLINGUA_ASSIGNMENT_PERPAGE,
     SMOOTHLINGUA_ASSIGNMENT_PERPAGE,
 );
-$targets = array_column($listed['rows'], null, 'nodeid');
+$rows = $listed['rows'];
+$active = array_filter($rows, [assignment_table::class, 'selectable']);
+$targets = array_column($active, null, 'nodeid') + array_column($rows, null, 'nodeid');
 $options = config::filter_options($courseid, $userid);
 $previewtoken = optional_param('preview', '', PARAM_ALPHANUM);
 $resulttoken = optional_param('result', '', PARAM_ALPHANUM);
@@ -122,12 +124,12 @@ if ($results) {
 
 echo smoothlingua_assignment_filter_form($idurl, $filters, $options);
 echo $OUTPUT->paging_bar($listed['total'], $page, SMOOTHLINGUA_ASSIGNMENT_PERPAGE, $baseurl);
-if ($targets) {
-    if (array_filter($targets, [assignment_table::class, 'selectable'])) {
+if ($rows) {
+    if ($active) {
         smoothlingua_assignment_enable_selection_count();
-        echo smoothlingua_assignment_selection_form($url, $targets, $results);
+        echo smoothlingua_assignment_selection_form($url, $rows, $results);
     } else {
-        echo assignment_table::targets($targets, $results);
+        echo assignment_table::targets($rows, $results);
     }
 } else {
     echo $OUTPUT->notification(get_string('assignmentnoresults', 'mod_smoothlingua'), 'info', false);
@@ -411,7 +413,7 @@ function smoothlingua_assignment_filter_form(moodle_url $url, array $filters, ar
  * Показывает выбор целей и применимые к странице варианты изменения.
  *
  * @param moodle_url $url Адрес обработки действия.
- * @param array<int,array> $rows Допущенные цели текущей страницы.
+ * @param list<array> $rows Допущенные цели и диагностика текущей страницы.
  * @param array<int,array> $results Результаты по ID цели.
  * @return string POST-форма предпросмотра.
  */

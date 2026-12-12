@@ -39,7 +39,7 @@ final class recover_imports_test extends \advanced_testcase {
         $this->resetAfterTest();
     }
 
-    /** Проверяет регистрацию и прежнее ежеминутное расписание через Task API. */
+    /** Проверяет регистрацию и ежеминутное расписание через Task API. */
     public function test_schedule_is_every_minute(): void {
         $task = manager::get_default_scheduled_task(recover_imports::class, false);
         $this->assertInstanceOf(recover_imports::class, $task);
@@ -111,8 +111,8 @@ final class recover_imports_test extends \advanced_testcase {
         $this->assertCount(128, $fs->get_area_files(system::instance()->id, 'mod_smoothlingua', 'restorehold', 401));
     }
 
-    /** Возобновление 0.1.1 сохраняет курсор и остаток попыток после уборки в том же запуске. */
-    public function test_reclaim_still_requeues_due_legacy_piece_once(): void {
+    /** Задача после уборки один раз ставит порцию копирования в очередь, сохраняя позицию и остаток попыток. */
+    public function test_recovery_requeues_due_copy_piece_once_after_reclaim(): void {
         global $DB;
         $this->setAdminUser();
         $old = time() - 3 * DAYSECS;

@@ -733,6 +733,7 @@ final class provider implements metadata_provider, request_provider, core_userli
             compact('lessonid', 'userid'),
         );
         foreach ($roles as $role) {
+            $role->branchname = text_storage::decode($role->branchname);
             $role->passes = array_values($DB->get_records('smoothlingua_grppass', [
                 'assignmentid' => $role->assignmentid, 'userid' => $userid,
             ], 'passno', 'id,passno,timecomplete,timeswap'));

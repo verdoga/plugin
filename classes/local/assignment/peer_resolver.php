@@ -130,24 +130,27 @@ final class peer_resolver {
         if ($work['assignmentid'] === null) {
             return $level === 'task';
         }
-        $kind = $DB->get_field_sql(
-            "SELECT cfg.targetkind
+        $roles = $DB->get_records_sql(
+            "SELECT r.userid, r.branchnodeid
                FROM {smoothlingua_grpassign} a
                JOIN {smoothlingua_groupcfg} cfg ON cfg.id = a.cfgid
                JOIN {smoothlingua_node} n ON n.id = cfg.nodeid
+               JOIN {smoothlingua_grprole} r ON r.assignmentid = a.id
               WHERE a.id = :assignmentid AND n.id = :nodeid AND n.lessonid = :lessonid",
             ['assignmentid' => $work['assignmentid'], 'nodeid' => $work['nodeid'], 'lessonid' => $work['lessonid']],
         );
-        if ($kind !== ($level === 'variants' ? 'variants' : 'speaking')) {
+        $hasbranches = $level === 'variants';
+        if (!$hasbranches && !self::is_standalone_speaking($publication, $work['nodeid'])) {
             return false;
         }
-        if ($kind === 'speaking' && !self::is_standalone_speaking($publication, $work['nodeid'])) {
-            return false;
+        // Тип исходной работы определяет снимок ролей. Настройка цели может поменяться после импорта.
+        $saved = [];
+        foreach ($roles as $role) {
+            if ($hasbranches ? (int) $role->branchnodeid <= 0 : $role->branchnodeid !== null) {
+                return false;
+            }
+            $saved[] = (int) $role->userid;
         }
-        $saved = $DB->get_fieldset_select('smoothlingua_grprole', 'userid', 'assignmentid = :assignmentid', [
-            'assignmentid' => $work['assignmentid'],
-        ]);
-        $saved = array_map('intval', $saved);
         $authors = $work['authorids'];
         sort($saved, SORT_NUMERIC);
         sort($authors, SORT_NUMERIC);

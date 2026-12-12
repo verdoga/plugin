@@ -58,11 +58,12 @@ final class observer {
         $name = $event->get_data()['eventname'];
         $level = (int) $event->contextlevel;
         $courseid = $level >= CONTEXT_COURSE ? self::positive_id($event->courseid) : 0;
+        $cmid = $level === CONTEXT_MODULE ? self::positive_id($event->contextinstanceid) : 0;
         if ($level === CONTEXT_MODULE) {
             $sql = "SELECT 1 FROM {course_modules} cm
                       JOIN {modules} m ON m.id = cm.module
                      WHERE cm.id = :cmid AND cm.course = :courseid AND m.name = 'smoothlingua'";
-            if (!$DB->record_exists_sql($sql, ['cmid' => $event->contextinstanceid, 'courseid' => $courseid])) {
+            if (!$DB->record_exists_sql($sql, ['cmid' => $cmid, 'courseid' => $courseid])) {
                 return;
             }
         }
@@ -79,7 +80,12 @@ final class observer {
             default => 0,
         };
         $categoryid = $level === CONTEXT_COURSECAT ? self::positive_id($event->contextinstanceid) : 0;
-        reconcile_assignments::queue($courseid, $groupid, $userid, $categoryid, self::positive_id($event->userid));
+        $actorid = self::positive_id($event->userid);
+        reconcile_assignments::queue($courseid, $groupid, $userid, $categoryid, $actorid, cmid: $cmid);
+        if ($courseid > 0 && in_array($shortname, ['course_updated', 'course_module_updated'], true)) {
+            // Смена группового режима затрагивает и цели без действующего состава.
+            reconcile_assignments::queue($courseid, 0, 0, 0, $actorid, cmid: $cmid, refresh: true);
+        }
     }
 
     /**
@@ -291,8 +297,12 @@ final class observer {
             if (!$DB->record_exists('course', ['id' => $courseid])) {
                 peer_rules::delete_course($courseid);
                 $DB->delete_records('smoothlingua_coursecfg', ['courseid' => $courseid]);
-            } else if ($sectionid !== null && !$DB->record_exists('course_sections', ['id' => $sectionid])) {
-                peer_rules::delete_section($courseid, $sectionid);
+                $peerfinished = true;
+            } else {
+                if ($sectionid !== null && !$DB->record_exists('course_sections', ['id' => $sectionid])) {
+                    peer_rules::delete_section($courseid, $sectionid);
+                }
+                $peerfinished = self::remove_dangling_peer_sections($courseid, $rowlimit);
             }
             $scopesfinished = self::remove_dangling_scopes($courseid, $rowlimit);
             $plansfinished = self::detach_dangling_plan_scopes($courseid, $rowlimit);
@@ -300,7 +310,28 @@ final class observer {
             $transaction->rollback($exception);
         }
         $transaction->allow_commit();
-        return $scopesfinished && $plansfinished;
+        return $peerfinished && $scopesfinished && $plansfinished;
+    }
+
+    /**
+     * Снимает правила разделов, которых больше нет в Moodle, после пропущенного события удаления.
+     *
+     * @param int $courseid Курс под блокировкой.
+     * @param int $rowlimit Максимум разделов за порцию.
+     * @return bool Все исчезнувшие разделы обработаны.
+     */
+    private static function remove_dangling_peer_sections(int $courseid, int $rowlimit): bool {
+        global $DB;
+        $sql = "SELECT DISTINCT p.scopeid
+                  FROM {smoothlingua_peerrule} p
+                 WHERE p.courseid = :courseid AND p.scopekind = :sectionkind
+                   AND NOT EXISTS (SELECT 1 FROM {course_sections} cs WHERE cs.id = p.scopeid)";
+        $params = ['courseid' => $courseid, 'sectionkind' => 'section'];
+        $sections = $DB->get_records_sql("$sql ORDER BY p.scopeid", $params, 0, $rowlimit);
+        foreach (array_keys($sections) as $sectionid) {
+            peer_rules::delete_section($courseid, (int) $sectionid);
+        }
+        return count($sections) < $rowlimit || !$DB->record_exists_sql($sql, $params);
     }
 
     /**

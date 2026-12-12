@@ -20,6 +20,7 @@ namespace mod_smoothlingua\task;
 
 use core\task\adhoc_task;
 use core\task\manager;
+use mod_smoothlingua\local\assignment\cycle;
 use mod_smoothlingua\local\assignment\reconcile;
 use moodle_exception;
 
@@ -47,11 +48,22 @@ final class reconcile_assignments extends adhoc_task {
      * @param int $userid Субъект или ноль.
      * @param int $categoryid Область категории или ноль.
      * @param int $actorid Инициатор подтверждённого события или ноль.
-     * @param int $afterid Курсор связи либо курса.
+     * @param int $afterid Курсор связи, курса или элемента.
+     * @param int $cmid Один элемент при событии его контекста либо ноль для курса.
+     * @param bool $refresh Обновление выполнения уроков после изменения настроек Moodle.
      */
-    public static function queue(int $courseid, int $groupid, int $userid, int $categoryid, int $actorid, int $afterid = 0): void {
+    public static function queue(
+        int $courseid,
+        int $groupid,
+        int $userid,
+        int $categoryid,
+        int $actorid,
+        int $afterid = 0,
+        int $cmid = 0,
+        bool $refresh = false,
+    ): void {
         $task = new self();
-        $task->set_custom_data(compact('courseid', 'groupid', 'userid', 'categoryid', 'actorid', 'afterid'));
+        $task->set_custom_data(compact('courseid', 'groupid', 'userid', 'categoryid', 'actorid', 'afterid', 'cmid', 'refresh'));
         if (manager::queue_adhoc_task($task, false) === false) {
             throw new moodle_exception('assignmenttechnicalfailure', 'mod_smoothlingua');
         }
@@ -60,17 +72,30 @@ final class reconcile_assignments extends adhoc_task {
     /** Обрабатывает курс или следующую порцию системной области. */
     public function execute(): void {
         global $DB;
-        $data = (array) $this->get_custom_data();
-        foreach (['courseid', 'groupid', 'userid', 'categoryid', 'actorid', 'afterid'] as $field) {
+        $data = (array) $this->get_custom_data() + ['cmid' => 0, 'refresh' => false];
+        foreach (['courseid', 'groupid', 'userid', 'categoryid', 'actorid', 'afterid', 'cmid'] as $field) {
             if (!isset($data[$field]) || !is_int($data[$field]) || $data[$field] < 0) {
                 return;
             }
         }
-        if ($data['courseid'] === 0) {
-            $this->queue_courses($data);
+        if (!is_bool($data['refresh'])) {
             return;
         }
-        if (!$DB->record_exists('course', ['id' => $data['courseid'], 'deletioninprogress' => 0])) {
+        if ($data['courseid'] === 0) {
+            if (!$data['refresh']) {
+                $this->queue_courses($data);
+            }
+            return;
+        }
+        if (!$DB->record_exists_select(
+            'course',
+            'id = :courseid AND (deletioninprogress = 0 OR deletioninprogress IS NULL)',
+            ['courseid' => $data['courseid']],
+        )) {
+            return;
+        }
+        if ($data['refresh']) {
+            $this->queue_completion_refreshes($data);
             return;
         }
         $result = reconcile::affected_course(
@@ -80,9 +105,56 @@ final class reconcile_assignments extends adhoc_task {
             $data['afterid'],
             self::BINDINGS_PER_TASK,
             $data['actorid'] ?: null,
+            $data['cmid'] ?: null,
         );
         if ($result['nextafterid'] !== null) {
-            self::queue($data['courseid'], $data['groupid'], $data['userid'], 0, $data['actorid'], $result['nextafterid']);
+            self::queue($data['courseid'], $data['groupid'], $data['userid'], 0, $data['actorid'], $result['nextafterid'], $data['cmid']);
+        }
+    }
+
+    /**
+     * Ставит пересчёт выполнения для действующих элементов с сохранённым совместным режимом.
+     *
+     * Связи с группами могут ожидать состава или уже быть закрыты. Их отсутствие не определяет выполнение.
+     *
+     * @param array $data Подтверждённый курс, элемент при его наличии и курсор.
+     */
+    private function queue_completion_refreshes(array $data): void {
+        global $DB;
+        $params = [
+            'courseid' => $data['courseid'], 'afterid' => $data['afterid'],
+            'missing' => 'target_missing', 'changed' => 'target_kind_changed',
+            'variantpair' => 'pair', 'variantgroup' => 'group', 'speechpair' => 'pair', 'speechgroup' => 'group',
+        ];
+        $filter = '';
+        if ($data['cmid'] !== 0) {
+            $filter = ' AND cm.id = :cmid';
+            $params['cmid'] = $data['cmid'];
+        }
+        $sql = "SELECT cm.id
+                  FROM {course_modules} cm
+                  JOIN {modules} m ON m.id = cm.module AND m.name = 'smoothlingua'
+                  JOIN {smoothlingua} s ON s.id = cm.instance AND s.course = cm.course
+                  JOIN {smoothlingua_lesson} l ON l.id = s.lessonid AND l.courseid = cm.course
+                 WHERE cm.course = :courseid AND cm.id > :afterid AND cm.deletioninprogress = 0 $filter
+                   AND EXISTS (
+                        SELECT 1 FROM {smoothlingua_groupcfg} cfg
+                          JOIN {smoothlingua_node} n ON n.id = cfg.nodeid AND n.lessonid = l.id
+                          JOIN {smoothlingua_nodecontent} nc ON nc.nodeid = n.id AND nc.contentid = l.currentcontentid
+                     LEFT JOIN {smoothlingua_speaking} sp ON sp.nodeid = n.id
+                         WHERE (cfg.reason IS NULL OR cfg.reason NOT IN (:missing, :changed))
+                           AND ((cfg.targetkind = 'variants' AND nc.nodetype = 'variants'
+                                 AND cfg.variantmode IN (:variantpair, :variantgroup))
+                               OR (cfg.targetkind = 'speaking' AND nc.nodetype = 'task' AND nc.speaking = 1
+                                   AND sp.mode IN (:speechpair, :speechgroup)))
+                   )
+              ORDER BY cm.id";
+        $modules = $DB->get_records_sql($sql, $params, 0, self::BINDINGS_PER_TASK);
+        foreach (array_keys($modules) as $cmid) {
+            cycle::queue_refresh((int) $cmid, null);
+        }
+        if (count($modules) === self::BINDINGS_PER_TASK) {
+            self::queue($data['courseid'], 0, 0, 0, $data['actorid'], (int) array_key_last($modules), $data['cmid'], true);
         }
     }
 
@@ -105,7 +177,7 @@ final class reconcile_assignments extends adhoc_task {
         }
         $sql = "SELECT c.id FROM {course} c
                   JOIN {context} cx ON cx.contextlevel = :level AND cx.instanceid = c.id
-                 WHERE c.id > :afterid AND c.deletioninprogress = 0 $filter AND EXISTS (
+                 WHERE c.id > :afterid AND (c.deletioninprogress = 0 OR c.deletioninprogress IS NULL) $filter AND EXISTS (
                        SELECT 1 FROM {smoothlingua_lesson} l
                          JOIN {smoothlingua_node} n ON n.lessonid = l.id
                          JOIN {smoothlingua_groupcfg} cfg ON cfg.nodeid = n.id

@@ -692,20 +692,20 @@ final class submission_test extends advanced_testcase {
         self::assertSame([$correct, 1], [(int) $response->correctunits, (int) $response->totalunits]);
     }
 
-    /** Прежняя свободная сдача допускает NULL, свежая сохраняет явные нулевые счётчики. */
-    public function test_legacy_nullable_metadata_and_new_unchecked_submission(): void {
+    /** Сдача без оценки читается с пустыми метаданными, новая сдача сохраняет явные нулевые счётчики. */
+    public function test_unscored_attempt_with_null_metadata_and_new_unchecked_submission(): void {
         global $DB;
         $widget = $this->question('free-history', null);
-        [$historical, $response] = $this->legacy_free_submission($widget);
+        [$historical, $response] = $this->create_unscored_attempt($widget);
         foreach (['submissionkey', 'submissionhash', 'contentversion', 'steps'] as $name) {
             self::assertNull($historical->{$name}, $name);
         }
         foreach (['correctunits', 'totalunits', 'timechecked', 'feedback'] as $name) {
             self::assertNull($response->{$name}, $name);
         }
-        $legacy = $this->read()->page(self::PAGE)['nodes'][0]['work'];
-        self::assertNull($legacy['result']);
-        self::assertSame('prior', $legacy['values'][0]['textvalue']);
+        $unscored = $this->read()->page(self::PAGE)['nodes'][0]['work'];
+        self::assertNull($unscored['result']);
+        self::assertSame('prior', $unscored['values'][0]['textvalue']);
 
         $redo = $this->request($widget, []);
         $redo['operation'] = 'redo';
@@ -728,11 +728,11 @@ final class submission_test extends advanced_testcase {
     }
 
     /**
-     * Строит прежнюю схему данных, включая черновик с большим номером.
+     * Создаёт сдачу без оценки и черновик с более высоким номером попытки.
      *
      * @return array{stdClass,stdClass} Строки сдачи и ответа со значениями по умолчанию XMLDB.
      */
-    private function legacy_free_submission(array $widget): array {
+    private function create_unscored_attempt(array $widget): array {
         global $DB;
         $owner = ['nodeid' => $widget['nodeid'], 'userid' => $this->learner->id, 'timecreated' => 1, 'timemodified' => 1];
         $id = $DB->insert_record('smoothlingua_attempt', $owner + [

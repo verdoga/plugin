@@ -89,7 +89,7 @@ Feature: Read and navigate a published SmoothLingua lesson
       | 0           |
 
   @javascript
-  Scenario Outline: A direct source ID and a bookmark from version 0.1.2 open the same native player
+  Scenario Outline: A direct page ID and a page locator open the same native player
     Given the SmoothLingua navigation lesson with title "Lesson Pine" is published as "Activity Maple" in course "CEDAR"
     And I log in as "robin"
     When I open "Activity Maple" with the SmoothLingua page query "<query>"

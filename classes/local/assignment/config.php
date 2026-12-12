@@ -82,6 +82,12 @@ final class config {
             $targets = targets::from_publication($publication);
             foreach ($targets + array_fill_keys(array_keys($settings), null) as $nodeid => $target) {
                 $cfg = $settings[$nodeid] ?? false;
+                if (self::kind_changed($target, $cfg)) {
+                    $previous = self::row($cm, $publication, $userid, (int) $nodeid, null, $cfg, $path, previouskind: true);
+                    if (self::row_matches($previous, $filters)) {
+                        $rows[] = $previous;
+                    }
+                }
                 $row = self::row($cm, $publication, $userid, (int) $nodeid, $target, $cfg, $path, (int) ($filters['groupingid'] ?? 0));
                 if (self::row_matches($row, $filters)) {
                     $rows[] = $row;
@@ -227,7 +233,21 @@ final class config {
             return null;
         }
         $row = self::row($cm, $publication, $userid, $nodeid, $target, $cfg);
-        return ['cm' => $cm, 'publication' => $publication, 'target' => $target, 'cfg' => $cfg, 'row' => $row];
+        return [
+            'cm' => $cm, 'publication' => $publication, 'target' => $target, 'cfg' => $cfg, 'row' => $row,
+            'kindchanged' => self::kind_changed($target, $cfg),
+        ];
+    }
+
+    /**
+     * Проверяет, относится ли сохранённая настройка к прежнему типу той же ноды.
+     *
+     * @param array|null $target Цель в текущей публикации.
+     * @param stdClass|false $cfg Сохранённая настройка.
+     * @return bool У текущей цели появился другой тип.
+     */
+    private static function kind_changed(?array $target, stdClass|false $cfg): bool {
+        return $target !== null && $cfg !== false && $target['kind'] !== $cfg->targetkind;
     }
 
     /**
@@ -241,6 +261,7 @@ final class config {
      * @param stdClass|false $cfg Настройка.
      * @param array $path Путь Moodle.
      * @param int $groupingid Необязательный фильтр предложений.
+     * @param bool $previouskind Строка прежней настройки при смене типа на той же ноде.
      * @return array Строка каталога.
      */
     private static function row(
@@ -252,34 +273,39 @@ final class config {
         stdClass|false $cfg,
         array $path = [],
         int $groupingid = 0,
+        bool $previouskind = false,
     ): array {
         global $DB;
-        $kind = $cfg->targetkind ?? $target['kind'];
-        $selectable = $target !== null && $target['kind'] === $kind;
-        $mode = $cfg->variantmode ?? $target['mode'] ?? $cfg->speakingmode ?? 'individual';
+        $kind = $target['kind'] ?? $cfg->targetkind;
+        $selectable = $target !== null;
+        $kindchanged = self::kind_changed($target, $cfg);
+        // При смене типа учебные настройки прежней цели показываются отдельно.
+        $mode = $kindchanged ? 'individual' : ($cfg->variantmode ?? $target['mode'] ?? $cfg->speakingmode ?? 'individual');
         if (!$selectable && $kind === 'speaking') {
             $mode = $DB->get_field('smoothlingua_speaking', 'mode', ['nodeid' => $nodeid]) ?: 'individual';
         }
-        $speakingmanual = $kind === 'speaking' && $DB->record_exists_select(
+        $explicit = !$kindchanged && ($cfg !== false || ($kind === 'speaking' && $DB->record_exists_select(
             'smoothlingua_speaking', 'nodeid = :nodeid AND timeassigned IS NOT NULL', ['nodeid' => $nodeid],
-        );
-        $explicit = $cfg !== false || $speakingmanual;
-        $swaproles = (bool) ($cfg->swaproles ?? false);
+        )));
+        $swaproles = !$kindchanged && (bool) ($cfg->swaproles ?? false);
         $groupmode = (int) groups_get_activity_groupmode($cm);
-        $effectivemode = $groupmode === NOGROUPS ? 'individual' : $mode;
+        $effectivemode = !$selectable || $groupmode === NOGROUPS ? 'individual' : $mode;
         $visible = [];
-        $reason = !$selectable ? ($target === null ? ($cfg->reason ?? 'target_missing') : 'target_kind_changed') : ($cfg->reason ?? null);
-        if ($mode !== 'individual' && $groupmode === NOGROUPS) {
-            $reason = 'moodle_no_groups';
-        }
+        $reason = match (true) {
+            $previouskind => 'target_kind_changed',
+            !$selectable => $cfg->reason ?? 'target_missing',
+            $kindchanged => null,
+            $mode !== 'individual' && $groupmode === NOGROUPS => 'moodle_no_groups',
+            default => $cfg->reason ?? null,
+        };
         $binds = self::bindings($cfg);
         $assigned = false;
-        foreach ($binds as $groupid => $bind) {
+        foreach ($kindchanged ? [] : $binds as $groupid => $bind) {
             $name = self::visible_binding_name($cm, $userid, $bind);
             if ($name === null) {
                 continue;
             }
-            $currentreason = self::binding_reason($cm, $target, $bind);
+            $currentreason = $previouskind ? 'target_kind_changed' : self::binding_reason($cm, $target, $bind);
             $reason ??= $currentreason;
             $assigned = $assigned || ($bind->assignmentid !== null && $currentreason === null);
             $visible[] = [
@@ -289,7 +315,7 @@ final class config {
         }
 
         $branches = $target['branches'] ?? [];
-        $allowed = self::allowed_modes($selectable ? $target : null, $groupmode);
+        $allowed = self::allowed_modes($target, $groupmode);
         $state = match (true) {
             $reason !== null => 'needs_reassignment',
             $mode === 'individual' => $explicit ? 'explicit_individual' : 'default_individual',
@@ -302,7 +328,7 @@ final class config {
         }
         $expected = self::fingerprint([
             $nodeid, $publication['contentid'], $kind, array_column($branches, 'nodeid'), $groupmode, (int) $cm->groupingid,
-            $mode, $swaproles, $explicit, $cfg->reason ?? null, $binds,
+            $mode, $swaproles, $explicit, $cfg->targetkind ?? null, $cfg->reason ?? null, $binds,
         ]);
         return [
             'nodeid' => $nodeid, 'cmid' => (int) $cm->id, 'lessonid' => $publication['lessonid'],
@@ -392,6 +418,15 @@ final class config {
         }
 
         $bindings = self::bindings($source['cfg']);
+        if ($source['kindchanged']) {
+            foreach ($bindings as $binding) {
+                if (self::visible_binding_name($source['cm'], $userid, $binding) === null) {
+                    return ['preview' => array_replace($preview, ['status' => 'denied', 'reason' => 'hidden_bindings'])];
+                }
+            }
+            // Закрытые связи прежней цели не входят в предложенный состав новой.
+            $bindings = array_filter($bindings, static fn(stdClass $binding): bool => $binding->assignmentid !== null);
+        }
         $visible = array_column($row['bindings'], null, 'groupid');
         $selected = array_values(array_unique(array_filter(array_map(self::positive_id(...), $change['groupids']))));
         $remove = $mode === 'individual' || $operation === 'replace' ? array_diff(array_keys($bindings), $selected) : [];

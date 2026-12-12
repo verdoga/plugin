@@ -855,14 +855,14 @@ final class exercise_fields {
             $choice = $scope === 'field' ? null : $row['choiceindex'];
             $place = $scope === 'placement' ? $row['placeindex'] : null;
             $mark = $this->row_mark($scope, $row);
-            $details = $this->history_details($scope, $input, $choice, $row);
+            $details = self::history_details($this->inputkind, $scope, $input, $choice, $row);
             $history[] = self::history_row($scope, $input, $choice, $place, $details, $mark);
         }
         foreach ($this->marks as $entry) {
             $scope = $entry['scope'];
             $input = $entry['inputindex'] ?? null;
             $choice = $entry['choiceindex'] ?? null;
-            $details = $this->history_details($scope, $input, $choice, []);
+            $details = self::history_details($this->inputkind, $scope, $input, $choice, []);
             $history[] = self::history_row($scope, $input, $choice, null, $details, self::string('response' . $entry['mark']));
         }
         if ($this->historical && ($this->work['incomplete'] ?? false) === true) {
@@ -872,23 +872,36 @@ final class exercise_fields {
     }
 
     /**
+     * Возвращает необработанный текст одной сохранённой строки для страницы принятой работы.
+     *
+     * @param string $inputkind Тип ввода на момент записи.
+     * @param array $row Сохранённые координаты, подписи и значение.
+     * @return list<string|null> Адрес и доступные сохранённые детали для экранирования при выводе.
+     */
+    public static function saved_value_details(string $inputkind, array $row): array {
+        $scope = self::saved_scope($inputkind);
+        return self::history_details($inputkind, $scope, $row['inputindex'], $row['choiceindex'], $row);
+    }
+
+    /**
      * Возвращает безопасные исторические подробности в исходных номерах и подписях.
      *
+     * @param string|null $inputkind Тип ввода на момент записи.
      * @param string $scope Область сохранённой строки или отметки.
      * @param int|null $input Исходный номер поля, группы или элемента.
      * @param int|null $choice Исходный номер варианта или места.
      * @param array $row Сохранённые подписи и значение при наличии строки.
      * @return list<string|null> Адрес и доступные сохранённые детали.
      */
-    private function history_details(string $scope, ?int $input, ?int $choice, array $row): array {
+    private static function history_details(?string $inputkind, string $scope, ?int $input, ?int $choice, array $row): array {
         $item = $row['itemlabel'] ?? null;
         $label = $row['choicelabel'] ?? null;
         return match ($scope) {
             'field' => [self::history_number('field', $input), $row['textvalue'] ?? null],
-            'group' => [self::history_number($this->inputkind === 'matching' ? 'item' : 'option', $input), $item],
+            'group' => [self::history_number($inputkind === 'matching' ? 'item' : 'option', $input), $item],
             'choice' => [
-                self::history_number($this->inputkind === 'matching' ? 'item' : 'field', $input),
-                $this->inputkind === 'matching' ? $item : null,
+                self::history_number($inputkind === 'matching' ? 'item' : 'field', $input),
+                $inputkind === 'matching' ? $item : null,
                 self::history_number('option', $choice),
                 $label,
             ],

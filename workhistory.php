@@ -26,6 +26,7 @@ declare(strict_types=1);
 
 use core\exception\moodle_exception;
 use mod_smoothlingua\local\player\work;
+use mod_smoothlingua\output\exercise_fields;
 
 require_once(__DIR__ . '/../../config.php');
 
@@ -71,8 +72,13 @@ foreach ($history['answers'] as $answer) {
     if ($answer['values'] !== []) {
         $items = [];
         foreach ($answer['values'] as $value) {
-            $text = $value['textvalue'] ?? $value['choicelabel'] ?? $value['itemlabel'] ?? '';
-            $items[] = nl2br(s($text));
+            $details = [];
+            foreach (exercise_fields::saved_value_details($answer['inputkind'], $value) as $detail) {
+                if ($detail !== null) {
+                    $details[] = nl2br(s($detail));
+                }
+            }
+            $items[] = implode(' · ', $details);
         }
         echo html_writer::alist($items);
     }

@@ -203,7 +203,6 @@ Feature: Practise with local SmoothLingua fields and read my recorded work
     And the SmoothLingua learning state in "Field notebook" should match the recorded state
 
   Scenario: Read my last confirmed sparse work and distinguish zero checked units from unknown results
-    # Prepare genuine 0.1.2 attempt, response and responsevalue rows before recording the state.
     # Robin also has an older accepted answer, a newer draft, and Wren has a different accepted answer.
     Given the SmoothLingua widget lesson "Field notebook" has these recorded responses using "recorded-responses"
     And I record the SmoothLingua learning state in "Field notebook"

@@ -24,6 +24,7 @@ use core\context\user;
 use core\exception\moodle_exception;
 use core_courseformat\formatactions;
 use mod_smoothlingua\local\assignment\assignment_fixture;
+use mod_smoothlingua\local\content\text_storage;
 use PHPUnit\Framework\Attributes\CoversClass;
 use restore_controller;
 use restore_controller_dbops;
@@ -49,6 +50,9 @@ require_once(__DIR__ . '/../local/assignment/assignment_fixture.php');
 final class group_assignment_restore_test extends \advanced_testcase {
     use assignment_fixture;
 
+    /** @var string Авторская подпись начинается со служебного префикса хранилища. */
+    private const string BRANCH_TITLE_PREFIX = '~smoothlingua:b64~';
+
     /** Переносит архив с userinfo при наличии и при отсутствии сопоставления автора Moodle. */
     public function test_joint_attempt_restores_only_with_mapped_author_and_requires_reassignment(): void {
         global $USER;
@@ -70,6 +74,7 @@ final class group_assignment_restore_test extends \advanced_testcase {
         $full = $this->restored_assignment($withmapping);
         self::assertNotSame($originalassignment, $full['assignmentid']);
         $this->assert_joint_attempt($full, $author, $originalworknode);
+        $this->assert_restored_branch_titles($full['assignmentid']);
         $this->delete_restored_lesson($withmapping);
 
         $withoutmapping = $this->restore_course($archive, $author, false);
@@ -92,8 +97,10 @@ final class group_assignment_restore_test extends \advanced_testcase {
 
         $nodes = $this->publish_assignment_revision([
             ['block', 'variants', null],
-            ['north', 'variant', 'block'], ['north-work', 'question', 'north', null, 'Northern question'],
-            ['south', 'variant', 'block'], ['south-work', 'question', 'south', null, 'Southern question'],
+            ['north', 'variant', 'block', null, self::BRANCH_TITLE_PREFIX . 'North'],
+            ['north-work', 'question', 'north', null, 'Northern question'],
+            ['south', 'variant', 'block', null, self::BRANCH_TITLE_PREFIX . 'South'],
+            ['south-work', 'question', 'south', null, 'Southern question'],
         ]);
         [$author, $partner] = $this->assignment_users(2);
         $groupid = $this->assignment_group([$author, $partner], ['name' => 'Source speakers']);
@@ -267,6 +274,28 @@ final class group_assignment_restore_test extends \advanced_testcase {
         self::assertSame($restored['assignmentid'], (int) $joint->assignmentid);
         self::assertSame(1, (int) $joint->passno);
         self::assertTrue($DB->record_exists('smoothlingua_response', ['attemptid' => $attempt->id, 'nodeid' => $attempt->nodeid]));
+    }
+
+    /** Снимок закрытой роли сохраняет исходную подпись точно, включая зарезервированное начало строки. */
+    private function assert_restored_branch_titles(int $assignmentid): void {
+        global $DB;
+
+        $roles = $DB->get_records_sql(
+            'SELECT r.id, n.sourceid, r.branchname
+               FROM {smoothlingua_grprole} r
+               JOIN {smoothlingua_node} n ON n.id = r.branchnodeid
+              WHERE r.assignmentid = :assignmentid
+           ORDER BY r.roleindex',
+            ['assignmentid' => $assignmentid],
+        );
+        $labels = [];
+        foreach ($roles as $role) {
+            $labels[$role->sourceid] = text_storage::decode($role->branchname);
+        }
+        self::assertSame([
+            'north' => self::BRANCH_TITLE_PREFIX . 'North',
+            'south' => self::BRANCH_TITLE_PREFIX . 'South',
+        ], $labels);
     }
 
     /** Проверяет отсутствие ложной личной попытки и зависимых записей при отсутствии автора. */

@@ -28,6 +28,7 @@ use mod_smoothlingua\event\role_pass_advanced;
 use mod_smoothlingua\event\role_swap_confirmed;
 use mod_smoothlingua\local\content\deletion_fence;
 use mod_smoothlingua\local\content\reader;
+use mod_smoothlingua\local\content\text_storage;
 use mod_smoothlingua\local\player\work;
 use mod_smoothlingua\task\refresh_assignment_completion;
 use moodle_exception;
@@ -105,7 +106,8 @@ final class cycle {
         foreach ($users as $index => $userid) {
             $DB->insert_record('smoothlingua_grprole', (object) [
                 'assignmentid' => $id, 'roleindex' => $index + 1, 'userid' => $userid,
-                'branchnodeid' => $branches[$index]['nodeid'] ?? null, 'branchname' => $branches[$index]['title'] ?? null,
+                'branchnodeid' => $branches[$index]['nodeid'] ?? null,
+                'branchname' => text_storage::encode($branches[$index]['title'] ?? null),
             ], false);
         }
         self::insert_pass($id, 1, $users);

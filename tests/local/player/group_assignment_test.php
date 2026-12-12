@@ -25,6 +25,7 @@ use mod_smoothlingua\local\assignment\context;
 use mod_smoothlingua\local\assignment\cycle;
 use mod_smoothlingua\local\content\reader;
 use mod_smoothlingua\local\content\text_storage;
+use mod_smoothlingua\output\exercise_fields;
 use mod_smoothlingua\task\refresh_assignment_completion;
 use PHPUnit\Framework\Attributes\CoversClass;
 
@@ -41,6 +42,7 @@ require_once(__DIR__ . '/../assignment/assignment_fixture.php');
 #[CoversClass(snapshot::class)]
 #[CoversClass(submission::class)]
 #[CoversClass(work::class)]
+#[CoversClass(exercise_fields::class)]
 final class group_assignment_test extends advanced_testcase {
     use assignment_fixture;
 
@@ -131,6 +133,141 @@ final class group_assignment_test extends advanced_testcase {
         self::assertCount(2, work::list_history($this->assignment_cm($author), $author, null, 10));
         self::assertNotNull(work::read_history_attempt($this->assignment_cm($author), $author, $firstattempt));
         self::assertNotNull(work::read_history_attempt($this->assignment_cm($author), $author, $secondattempt));
+    }
+
+    /** Архив закрытого состава сохраняет пары и координаты размещений одной принятой работы. */
+    public function test_closed_assignment_history_preserves_matching_and_ordering(): void {
+        [$first, $second] = $this->assignment_users(2);
+        $nodes = $this->publish_arrangement_work();
+        $group = $this->assignment_group([$first, $second]);
+        [$assignment] = $this->bind_groups($nodes['choice'], [$group]);
+
+        $this->setUser($first);
+        $firstrole = $this->roles($first, $nodes['choice'])[$assignment];
+        $author = $firstrole['branchnodeid'] === $nodes['left'] ? $first : $second;
+        $this->setUser($author);
+        $role = $this->roles($author, $nodes['choice'])[$assignment];
+        self::assertSame($nodes['left'], $role['branchnodeid']);
+        $attemptid = $this->submit_arrangement_work($author, $nodes, $role);
+
+        $this->setUser($this->teacherid);
+        $change = $this->assignment_command($nodes['choice'], 'pair', [$group], operation: 'remove', waitconfirmed: true);
+        self::assertSame('saved', $this->apply_assignment($change)['status']);
+        $this->setUser($author);
+        $history = work::read_history_attempt($this->assignment_cm($author), $author, $attemptid);
+        self::assertNotNull($history);
+        self::assertSame($assignment, $history['context']['assignmentid']);
+        self::assertSame(1, $history['context']['passno']);
+        self::assertNotNull($history['context']['timeclosed']);
+        $this->assert_arrangement_history(array_column($history['answers'], null, 'label'));
+    }
+
+    /** Публикует парную работу с сопоставлением и двумя способами размещения. */
+    private function publish_arrangement_work(): array {
+        $nodes = $this->publish_assignment_revision([
+            ['choice', 'variants', null],
+            ['left', 'variant', 'choice', null, 'Work branch'],
+            ['left-answer', 'task', 'left'],
+            ['matching', 'matching', 'left-answer'],
+            ['numbered', 'ordering', 'left-answer'],
+            ['named', 'ordering', 'left-answer'],
+            ['right', 'variant', 'choice', null, 'Material branch'],
+            ['right-text', 'text', 'right'],
+        ]);
+        $this->author_collection($nodes['matching'], 0, 'items', 'item', ['Prompt <one>', 'Prompt two']);
+        $this->author_collection($nodes['matching'], 10, 'options', 'option', ['Choice A', 'Choice B']);
+        $this->author_collection($nodes['numbered'], 0, 'items', 'item', ['Late item', 'Early item']);
+        $this->author_collection($nodes['named'], 0, 'items', 'item', ['Second step', 'First step']);
+        $this->author_collection($nodes['named'], 10, 'positions', 'position', ['Unused group', 'Chosen group']);
+        return $nodes;
+    }
+
+    /** Сохраняет коллекцию в авторском порядке с независимыми координатами размещений. */
+    private function author_collection(int $nodeid, int $order, string $role, string $member, array $labels): void {
+        global $DB;
+        $placementid = $DB->get_field('smoothlingua_nodecontent', 'id', [
+            'nodeid' => $nodeid, 'contentid' => $this->contentid,
+        ], MUST_EXIST);
+        $data = ['nodecontentid' => $placementid, 'hint' => ''];
+        $parent = $DB->insert_record('smoothlingua_data', $data + [
+            'sortindex' => $order, 'datatype' => 'collection', 'datarole' => $role,
+        ]);
+        foreach ($labels as $index => $label) {
+            $DB->insert_record('smoothlingua_data', $data + [
+                'parentid' => $parent, 'sortindex' => $order + $index + 1, 'datatype' => 'text',
+                'datarole' => $member, 'textvalue' => text_storage::encode($label),
+            ]);
+        }
+    }
+
+    /** Сдаёт оба вида ввода в одной штатной команде совместного задания. */
+    private function submit_arrangement_work(int $userid, array $nodes, array $role): int {
+        $request = $this->submit_request($userid, $nodes, $role);
+        $reversed = [['inputindex' => 1, 'choiceindex' => 2], ['inputindex' => 2, 'choiceindex' => 1]];
+        $request['input'] = [
+            ['nodeid' => 'matching', 'values' => $reversed],
+            ['nodeid' => 'numbered', 'values' => $reversed],
+            ['nodeid' => 'named', 'values' => [
+                ['inputindex' => 1, 'choiceindex' => 2, 'placeindex' => 2],
+                ['inputindex' => 2, 'choiceindex' => 2, 'placeindex' => 1],
+            ]],
+        ];
+        $receipt = $this->execute($userid, $request);
+        self::assertSame('accepted', $receipt['state'], var_export($receipt, true));
+        self::assertIsString($receipt['attemptid']);
+        return (int) $receipt['attemptid'];
+    }
+
+    /** Сопоставляет исходную сторону, адрес выбора, место и сохранённые подписи. */
+    private function assert_arrangement_history(array $answers): void {
+        self::assertCount(3, $answers);
+        self::assertSame('matching', $answers['matching']['inputkind']);
+        self::assertSame('ordering', $answers['numbered']['inputkind']);
+        self::assertSame('ordering', $answers['named']['inputkind']);
+        self::assertSame([
+            [1, 2, null, 'Prompt <one>', 'Choice B'],
+            [2, 1, null, 'Prompt two', 'Choice A'],
+        ], $this->arrangement_values($answers['matching']));
+        self::assertSame([
+            [1, 2, null, 'Late item', null],
+            [2, 1, null, 'Early item', null],
+        ], $this->arrangement_values($answers['numbered']));
+        self::assertSame([
+            [1, 2, 2, 'Second step', 'Chosen group'],
+            [2, 2, 1, 'First step', 'Chosen group'],
+        ], $this->arrangement_values($answers['named']));
+        $this->assert_arrangement_details($answers);
+    }
+
+    /** @return list<array{int,?int,?int,?string,?string}> Координаты и исходные подписи сохранённых значений. */
+    private function arrangement_values(array $answer): array {
+        return array_map(static fn(array $value): array => [
+            $value['inputindex'], $value['choiceindex'], $value['placeindex'], $value['itemlabel'], $value['choicelabel'],
+        ], $answer['values']);
+    }
+
+    /** Проверяет подробности строки, которые выводит страница принятой работы. */
+    private function assert_arrangement_details(array $answers): void {
+        $item = get_string('responseitem', 'mod_smoothlingua', 1);
+        $option = get_string('responseoption', 'mod_smoothlingua', 2);
+        $position = get_string('responseposition', 'mod_smoothlingua', 2);
+        $order = get_string('order');
+        self::assertSame(
+            [$item, 'Prompt <one>', $option, 'Choice B'],
+            exercise_fields::saved_value_details($answers['matching']['inputkind'], $answers['matching']['values'][0]),
+        );
+        self::assertSame(
+            [$item, 'Late item', $position, null, null],
+            exercise_fields::saved_value_details($answers['numbered']['inputkind'], $answers['numbered']['values'][0]),
+        );
+        self::assertSame(
+            [$item, 'Second step', $position, 'Chosen group', $order . ' 2'],
+            exercise_fields::saved_value_details($answers['named']['inputkind'], $answers['named']['values'][0]),
+        );
+        self::assertSame(
+            [get_string('responseitem', 'mod_smoothlingua', 2), 'First step', $position, 'Chosen group', $order . ' 1'],
+            exercise_fields::saved_value_details($answers['named']['inputkind'], $answers['named']['values'][1]),
+        );
     }
 
     /** @return array<string,int> ID блока, ветвей, видимых карточек и проверяемых полей. */

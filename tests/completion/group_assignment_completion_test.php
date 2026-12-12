@@ -20,12 +20,14 @@ namespace mod_smoothlingua\completion;
 
 use advanced_testcase;
 use completion_info;
+use core\task\manager;
 use mod_smoothlingua\local\assignment\assignment_fixture;
 use mod_smoothlingua\local\assignment\context;
 use mod_smoothlingua\local\assignment\cycle;
 use mod_smoothlingua\local\content\reader;
 use mod_smoothlingua\local\player\page_view;
 use mod_smoothlingua\local\player\work;
+use mod_smoothlingua\task\refresh_assignment_completion;
 use PHPUnit\Framework\Attributes\CoversClass;
 use Throwable;
 
@@ -39,6 +41,7 @@ require_once(__DIR__ . '/../local/assignment/assignment_fixture.php');
  * @license    https://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
  */
 #[CoversClass(custom_completion::class)]
+#[CoversClass(refresh_assignment_completion::class)]
 #[CoversClass(work::class)]
 final class group_assignment_completion_test extends advanced_testcase {
     use assignment_fixture;
@@ -48,6 +51,7 @@ final class group_assignment_completion_test extends advanced_testcase {
         parent::setUp();
         $this->resetAfterTest();
         $this->preventResetByRollback();
+        set_config('sendcoursewelcomemessage', ENROL_DO_NOT_SEND_EMAIL, 'enrol_manual');
         set_config('enablecompletion', 1);
         $this->create_assignment_activity(completion: true);
     }
@@ -84,6 +88,61 @@ final class group_assignment_completion_test extends advanced_testcase {
         $result = $this->apply_assignment($this->assignment_command($nodes['choice'], 'pair', [], waitconfirmed: true));
         self::assertSame('saved', $result['status']);
         $this->assert_recorded_completion($student, COMPLETION_INCOMPLETE);
+    }
+
+    /** Граница порции учитывает активное зачисление и сохраняет точный курсор продолжения. */
+    public function test_completion_task_continues_after_last_eligible_user(): void {
+        $early = $this->assignment_users(49);
+        $generator = $this->getDataGenerator();
+        $inactive = $generator->create_user();
+        self::assertTrue($generator->enrol_user($inactive->id, $this->courseid, 'student', status: ENROL_USER_SUSPENDED));
+        $late = $this->assignment_users(3);
+        $firstbatch = [...$early, $late[0]];
+        $remaining = array_slice($late, 1);
+        $this->publish_assignment_revision([['material', 'text', null]]);
+
+        $task = new refresh_assignment_completion();
+        $task->set_custom_data(['cmid' => $this->cmid, 'afteruserid' => 0]);
+        $task->execute();
+        self::assertSame($firstbatch, $this->completed_userids());
+        $continuations = manager::get_adhoc_tasks(refresh_assignment_completion::class);
+        self::assertCount(1, $continuations);
+        $next = reset($continuations);
+        self::assertSame(['cmid' => $this->cmid, 'afteruserid' => $late[0]], (array) $next->get_custom_data());
+
+        // Повторный обход первой порции теперь сбросит уже сохранённое выполнение её участников.
+        $this->publish_work_for($remaining);
+        $next->execute();
+        manager::delete_adhoc_task((int) $next->get_id());
+        self::assertSame([...$firstbatch, ...$remaining], $this->completed_userids());
+        self::assertSame([], manager::get_adhoc_tasks(refresh_assignment_completion::class));
+    }
+
+    /** @return list<int> Пользователи со штатной записью о выполнении урока. */
+    private function completed_userids(): array {
+        global $DB;
+        $users = $DB->get_fieldset_select(
+            'course_modules_completion',
+            'userid',
+            'coursemoduleid = :cmid AND completionstate = :state',
+            ['cmid' => $this->cmid, 'state' => COMPLETION_COMPLETE],
+        );
+        $users = array_map('intval', $users);
+        sort($users, SORT_NUMERIC);
+        return $users;
+    }
+
+    /** Публикует обязательное задание с принятыми работами только у оставшихся учащихся. */
+    private function publish_work_for(array $userids): void {
+        global $DB;
+        $nodes = $this->publish_assignment_revision([['practice', 'task', null]], 2);
+        $now = time();
+        foreach ($userids as $userid) {
+            $DB->insert_record('smoothlingua_attempt', [
+                'nodeid' => $nodes['practice'], 'userid' => $userid, 'attemptno' => 1, 'iscomplete' => 1,
+                'timecreated' => $now, 'timemodified' => $now, 'timesubmitted' => $now,
+            ]);
+        }
     }
 
     /** @return array<string,int> Постоянные ID блока и двух ветвей из материалов. */

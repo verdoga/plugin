@@ -388,6 +388,7 @@ final class work {
         foreach ($responses as $response) {
             $answers[] = [
                 'label' => self::decode($response->sourceid),
+                'inputkind' => $response->inputkind,
                 'values' => $values[(int) $response->id] ?? [],
                 'result' => self::result($response),
                 'feedback' => self::decode_feedback($response->feedback),

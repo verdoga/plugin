@@ -72,13 +72,13 @@ final class refresh_assignment_completion extends adhoc_task {
             return;
         }
         [$sql, $params] = get_enrolled_sql($context, 'mod/smoothlingua:submit', onlyactive: true);
-        $users = $DB->get_fieldset_sql(
+        $users = $DB->get_records_sql(
             "SELECT e.id FROM ($sql) e WHERE e.id > :afteruserid ORDER BY e.id",
             $params + ['afteruserid' => $afteruserid],
             0,
             self::BATCH_SIZE + 1,
         );
-        foreach (array_slice($users, 0, self::BATCH_SIZE) as $userid) {
+        foreach (array_slice(array_keys($users), 0, self::BATCH_SIZE) as $userid) {
             $afteruserid = (int) $userid;
             custom_completion::refresh($cmid, $afteruserid);
         }

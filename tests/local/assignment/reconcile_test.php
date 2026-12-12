@@ -20,12 +20,17 @@ namespace mod_smoothlingua\local\assignment;
 
 use core\exception\moodle_exception;
 use core\lock\lock_config;
+use core\task\manager;
 use mod_smoothlingua\local\content\multifill_preparation;
 use mod_smoothlingua\local\content\reader;
 use mod_smoothlingua\local\import\queue;
 use mod_smoothlingua\local\import\worker;
+use mod_smoothlingua\task\reconcile_assignments;
+use mod_smoothlingua\task\refresh_assignment_completion;
+use mod_smoothlingua\task\sweep_assignments;
 use moodle_database;
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
 use stdClass;
 
 require_once(__DIR__ . '/assignment_fixture.php');
@@ -38,6 +43,8 @@ require_once(__DIR__ . '/assignment_fixture.php');
  * @license    https://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
  */
 #[CoversClass(reconcile::class)]
+#[CoversClass(reconcile_assignments::class)]
+#[CoversClass(sweep_assignments::class)]
 final class reconcile_test extends \advanced_testcase {
     use assignment_fixture;
 
@@ -115,6 +122,70 @@ final class reconcile_test extends \advanced_testcase {
         ));
     }
 
+    /** @return array<string,array{bool}> Сверка от события и обход по расписанию. */
+    public static function reconciliation_tasks(): array {
+        return ['событие Moodle' => [false], 'плановый обход' => [true]];
+    }
+
+    /** Обе задачи сверяют обычный курс Moodle с пустым маркером удаления. */
+    #[DataProvider('reconciliation_tasks')]
+    public function test_tasks_close_stale_binding_in_course_with_null_deletion_marker(bool $scheduled): void {
+        global $DB;
+
+        $this->create_assignment_activity();
+        self::assertNull($DB->get_field('course', 'deletioninprogress', ['id' => $this->courseid], MUST_EXIST));
+        $nodeid = $this->publish_assignment_revision([['speak', 'task', null, true]])['speak'];
+        [$learner, $partner] = $this->assignment_users(2);
+        $groupid = $this->assignment_group([$learner, $partner]);
+        $assignmentid = $this->save_pair($nodeid, $groupid);
+        $before = manager::get_adhoc_tasks(reconcile_assignments::class);
+        self::assertTrue(groups_remove_member($groupid, $partner));
+        $this->setAdminUser();
+
+        if ($scheduled) {
+            $before = manager::get_adhoc_tasks(reconcile_assignments::class);
+            (new sweep_assignments())->execute();
+            $scans = $this->new_course_reconciliations($before, 0);
+            self::assertCount(1, $scans);
+            $before = manager::get_adhoc_tasks(reconcile_assignments::class);
+            $scans[0]->execute();
+        }
+        $tasks = $this->new_course_reconciliations($before, $this->courseid);
+        self::assertCount(1, $tasks);
+        $tasks[0]->execute();
+        $where = ['groupid' => $groupid];
+        self::assertNull($DB->get_field('smoothlingua_groupbind', 'assignmentid', $where, MUST_EXIST));
+        self::assertSame('membership_changed', $DB->get_field('smoothlingua_groupbind', 'reason', $where, MUST_EXIST));
+
+        self::assertTrue(groups_add_member($groupid, $partner));
+        $this->setUser($this->teacherid);
+        self::assertSame('needs_reassignment', $this->assignment_row($nodeid)['state']);
+        $this->assert_stale_action($learner, $nodeid, $assignmentid);
+    }
+
+    /** Возвращение группового режима обновляет Moodle-выполнение, даже если все связи закрыты. */
+    public function test_course_mode_return_refreshes_completion_for_closed_binding(): void {
+        $this->create_assignment_activity(completion: true);
+        $nodeid = $this->publish_assignment_revision($this->variant_tree('second'))['block'];
+        [$learner, $partner] = $this->assignment_users(2);
+        $groupid = $this->assignment_group([$learner, $partner]);
+        $this->save_pair($nodeid, $groupid);
+
+        $this->change_course_groupmode_and_refresh(NOGROUPS);
+        self::assertSame(COMPLETION_COMPLETE, $this->stored_completion($learner));
+        $this->setUser($this->teacherid);
+        $row = $this->assignment_row($nodeid);
+        self::assertSame('moodle_no_groups', $row['reason']);
+        self::assertNull($row['bindings'][0]['assignmentid']);
+
+        $this->change_course_groupmode_and_refresh(VISIBLEGROUPS);
+        self::assertSame(COMPLETION_INCOMPLETE, $this->stored_completion($learner));
+        $this->setUser($this->teacherid);
+        $row = $this->assignment_row($nodeid);
+        self::assertSame('needs_reassignment', $row['state']);
+        self::assertNull($row['bindings'][0]['assignmentid']);
+    }
+
     /** Публикация сохраняет распределение при переименовании и перестановке постоянных ветвей. */
     public function test_worker_keeps_roles_for_stable_branch_ids_then_closes_changed_scope(): void {
         $this->create_assignment_activity();
@@ -150,6 +221,71 @@ final class reconcile_test extends \advanced_testcase {
         $this->assert_closed_by_publication($nodeid, $assignmentid, 'target_missing');
         self::assertSame($this->cmid, $this->assignment_row($nodeid)['cmid']);
         self::assertSame('default_individual', $this->assignment_row($newnodes['new-speaking'])['state']);
+    }
+
+    /** @return array<string,array{string,string}> Оба направления смены применимого вида цели. */
+    public static function changed_target_kinds(): array {
+        return [
+            'речь стала блоком ветвей' => ['speaking', 'variants'],
+            'блок ветвей стал речью' => ['variants', 'speaking'],
+        ];
+    }
+
+    /** Смена вида при том же постоянном ID отделяет прежнее назначение от новой настройки. */
+    #[DataProvider('changed_target_kinds')]
+    public function test_worker_exposes_current_and_historical_target_when_kind_changes(string $before, string $after): void {
+        $this->create_assignment_activity();
+        $trees = ['speaking' => [['block', 'task', null, true]], 'variants' => $this->variant_tree('second')];
+        $nodeid = $this->publish_assignment_revision($trees[$before])['block'];
+        [$learner, $partner] = $this->assignment_users(2);
+        $groupid = $this->assignment_group([$learner, $partner]);
+        $oldid = $this->save_pair($nodeid, $groupid);
+        $roles = $this->saved_roles($oldid);
+        $oldcommand = $this->assignment_command($nodeid, 'pair', [$groupid]);
+        [$preview] = config::preview($this->courseid, $this->teacherid, [$oldcommand]);
+        $oldconfirmation = ['nodeid' => $nodeid, 'confirmtoken' => $preview['confirmtoken']];
+
+        $nodes = $this->run_replacement($trees[$after], 2);
+        self::assertSame($nodeid, $nodes['block']);
+        $live = $this->assert_changed_target_rows($nodeid, $groupid, $before, $after);
+        [$stale] = config::apply($this->courseid, $this->teacherid, [$oldconfirmation]);
+        self::assertSame('stale', $stale['status']);
+        self::assertSame('stale_settings', $stale['reason']);
+
+        $saved = $this->apply_assignment(array_replace($oldcommand, ['expected' => $live['expected'], 'swaproles' => true]));
+        self::assertSame('saved', $saved['status']);
+        $newid = array_column($saved['bindings'], 'assignmentid', 'groupid')[$groupid];
+        self::assertNotSame($oldid, $newid);
+        $this->assert_role_history_after_kind_change($learner, $nodeid, $oldid, $roles, $newid, $after);
+    }
+
+    /** Замена цели нового вида не позволяет преподавателю снять закрытую скрытую связь прежнего вида. */
+    public function test_kind_change_preserves_hidden_binding_when_replacement_is_denied(): void {
+        global $DB;
+
+        $this->create_assignment_activity(SEPARATEGROUPS);
+        $nodeid = $this->publish_assignment_revision([['block', 'task', null, true]])['block'];
+        [$learner, $partner, $other] = $this->assignment_users(3);
+        $hidden = $this->assignment_group([$learner, $partner]);
+        $visible = $this->assignment_group([$learner, $other, $this->teacherid]);
+        $assignmentid = $this->save_pair($nodeid, $hidden);
+        $roles = $this->saved_roles($assignmentid);
+        $replacement = $this->run_replacement($this->variant_tree('second'), 2);
+        self::assertSame($nodeid, $replacement['block']);
+        $where = ['groupid' => $hidden];
+        $binding = $DB->get_record('smoothlingua_groupbind', $where, '*', MUST_EXIST);
+        self::assertNull($binding->assignmentid);
+        self::assertSame('target_kind_changed', $binding->reason);
+
+        $this->assert_hidden_replacement_denied($nodeid, $hidden, $visible);
+        self::assertSame((array) $binding, (array) $DB->get_record('smoothlingua_groupbind', $where, '*', MUST_EXIST));
+        self::assertFalse($DB->record_exists('smoothlingua_groupbind', ['groupid' => $visible]));
+        self::assertSame($roles, $this->saved_roles($assignmentid));
+        $this->setUser($learner);
+        $history = context::history($this->cmid, $nodeid, $learner, $assignmentid, 1);
+        self::assertNotNull($history);
+        self::assertSame($hidden, $history['groupid']);
+        self::assertNotNull($history['timeclosed']);
     }
 
     /** Новое обязательное упражнение пересчитывает открытый проход и отменяет принятый обмен. */
@@ -199,6 +335,122 @@ final class reconcile_test extends \advanced_testcase {
         self::assertSame($contentid, $this->published_id());
         $this->setUser($this->teacherid);
         $this->assert_closed_by_publication($nodeid, $assignmentid, 'branches_changed');
+    }
+
+    /** @return list<reconcile_assignments> Новые задачи нужного курса от проверяемого Moodle-действия. */
+    private function new_course_reconciliations(array $before, int $courseid): array {
+        $new = array_diff_key(manager::get_adhoc_tasks(reconcile_assignments::class), $before);
+        return array_values(array_filter(
+            $new,
+            static fn(reconcile_assignments $task): bool => $task->get_custom_data()->courseid === $courseid,
+        ));
+    }
+
+    /** Меняет принудительный режим курса и выполняет новые задачи, поставленные по реальному событию. */
+    private function change_course_groupmode_and_refresh(int $mode): void {
+        global $DB;
+
+        $this->setAdminUser();
+        $reconciliations = manager::get_adhoc_tasks(reconcile_assignments::class);
+        $refreshes = manager::get_adhoc_tasks(refresh_assignment_completion::class);
+        $course = $DB->get_record('course', ['id' => $this->courseid], '*', MUST_EXIST);
+        $course->groupmode = $mode;
+        $course->groupmodeforce = 1;
+        update_course($course);
+        $tasks = $this->new_course_reconciliations($reconciliations, $this->courseid);
+        self::assertNotEmpty($tasks);
+        foreach ($tasks as $task) {
+            $task->execute();
+        }
+        $new = array_diff_key(manager::get_adhoc_tasks(refresh_assignment_completion::class), $refreshes);
+        $own = array_filter(
+            $new,
+            fn(refresh_assignment_completion $task): bool => $task->get_custom_data()->cmid === $this->cmid,
+        );
+        self::assertNotEmpty($own);
+        foreach ($own as $task) {
+            $task->execute();
+        }
+    }
+
+    /** Читает сохранённое Moodle-выполнение без нового пересчёта. */
+    private function stored_completion(int $userid): int {
+        $completion = new \completion_info(get_course($this->courseid));
+        return (int) $completion->get_data($this->assignment_cm($userid), false, $userid)->completionstate;
+    }
+
+    /** Две строки с одним постоянным ID имеют разное назначение и область допустимого действия. */
+    private function assert_changed_target_rows(int $nodeid, int $groupid, string $before, string $after): array {
+        $targets = config::list_targets($this->courseid, $this->teacherid, [], 0, 100);
+        self::assertSame(2, $targets['total']);
+        $rows = array_column($targets['rows'], null, 'kind');
+        self::assertSame($nodeid, $rows[$before]['nodeid']);
+        self::assertSame($nodeid, $rows[$after]['nodeid']);
+        self::assertSame($this->cmid, $rows[$before]['cmid']);
+        self::assertFalse($rows[$before]['selectable']);
+        self::assertSame('needs_reassignment', $rows[$before]['state']);
+        self::assertSame('target_kind_changed', $rows[$before]['reason']);
+        $old = array_column($rows[$before]['bindings'], null, 'groupid')[$groupid];
+        self::assertNull($old['assignmentid']);
+        self::assertSame('target_kind_changed', $old['reason']);
+        self::assertTrue($rows[$after]['selectable']);
+        self::assertSame('default_individual', $rows[$after]['state']);
+        self::assertSame('individual', $rows[$after]['mode']);
+        self::assertFalse($rows[$after]['explicit']);
+        self::assertSame([], $rows[$after]['bindings']);
+        return $rows[$after];
+    }
+
+    /** Повторяет замену через предварительный просмотр актуальной строки при ограниченном доступе к составам. */
+    private function assert_hidden_replacement_denied(int $nodeid, int $hidden, int $visible): void {
+        global $DB;
+
+        $roleid = (int) $DB->get_field('role', 'id', ['shortname' => 'editingteacher'], MUST_EXIST);
+        assign_capability('moodle/site:accessallgroups', CAP_PROHIBIT, $roleid, $this->assignment_cm()->context->id, true);
+        $this->setUser($this->teacherid);
+        self::assertSame([$visible], array_column(groups::visible_groups($this->assignment_cm(), $this->teacherid), 'id'));
+        $catalog = config::list_targets($this->courseid, $this->teacherid, [], 0, 100);
+        $rows = array_column($catalog['rows'], null, 'kind');
+        self::assertSame([], $rows['speaking']['bindings']);
+        self::assertTrue($rows['variants']['selectable']);
+
+        $result = $this->apply_assignment([
+            'nodeid' => $nodeid, 'operation' => 'replace', 'mode' => 'pair', 'groupids' => [$visible],
+            'swaproles' => true, 'waitconfirmed' => false, 'expected' => $rows['variants']['expected'],
+        ]);
+        self::assertSame('denied', $result['status']);
+        self::assertSame('hidden_bindings', $result['reason']);
+        self::assertNotContains($hidden, array_column($result['bindings'], 'groupid'));
+    }
+
+    /** Старая роль доступна в истории, а учебный допуск использует только вновь выданное назначение. */
+    private function assert_role_history_after_kind_change(
+        int $learner,
+        int $nodeid,
+        int $oldid,
+        array $roles,
+        int $newid,
+        string $kind,
+    ): void {
+        self::assertSame($roles, $this->saved_roles($oldid));
+        $role = array_column($roles, null, 'userid')[$learner];
+        $oldbranch = $role['branchnodeid'] === null ? null : (int) $role['branchnodeid'];
+        $this->setUser($learner);
+        $history = context::history($this->cmid, $nodeid, $learner, $oldid, 1);
+        self::assertNotNull($history);
+        self::assertNotNull($history['timeclosed']);
+        self::assertSame((int) $role['roleindex'], $history['roleindex']);
+        self::assertSame($oldbranch, $history['branchnodeid']);
+
+        $cm = $this->assignment_cm($learner);
+        $publication = reader::read_display_publication($cm, true);
+        self::assertNotNull($publication);
+        $scope = context::resolve($cm, $publication, $learner, [$nodeid])[$nodeid];
+        self::assertSame('assigned', $scope['state']);
+        self::assertSame([$newid], array_column($scope['assignments'], 'assignmentid'));
+        $newbranch = $scope['assignments'][0]['branchnodeid'];
+        self::assertSame($kind === 'speaking', $newbranch === null);
+        self::assertNotSame($oldbranch, $newbranch);
     }
 
     /** Возвращает значения снимка ролей в исходном порядке для сравнения после публикации. */

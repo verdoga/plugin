@@ -21,8 +21,13 @@ namespace mod_smoothlingua\local\assignment;
 use advanced_testcase;
 use context_course;
 use core\exception\required_capability_exception;
+use core\lock\lock;
+use core\lock\lock_config;
 use core_courseformat\formatactions;
 use mod_smoothlingua\event\peer_rule_changed;
+use mod_smoothlingua\observer;
+use mod_smoothlingua\task\recover_imports;
+use moodle_database;
 use PHPUnit\Framework\Attributes\CoversClass;
 
 require_once(__DIR__ . '/assignment_fixture.php');
@@ -97,6 +102,55 @@ final class peer_rules_test extends advanced_testcase {
         self::assertSame('section', $after[$inherited]['source']['level']);
         self::assertSame($this->lessonid, $after[$local]['source']['scopeid']);
         self::assertSame('lesson', $after[$local]['source']['level']);
+    }
+
+    /** Восстановление порциями убирает правила удалённых разделов после освобождения курса. */
+    public function test_recovery_removes_section_rule_deferred_by_course_lock(): void {
+        global $DB;
+        $this->resetAfterTest();
+        $this->preventResetByRollback();
+        $this->create_assignment_activity();
+        $this->publish_assignment_revision([['exercise', 'task', null]]);
+        $groupid = $this->assignment_group($this->assignment_users(2));
+        $generator = $this->getDataGenerator();
+        $removed = [
+            $generator->create_course_section(['course' => $this->courseid, 'section' => 1]),
+            $generator->create_course_section(['course' => $this->courseid, 'section' => 2]),
+        ];
+        $live = $generator->create_course_section(['course' => $this->courseid, 'section' => 3]);
+        foreach ($removed as $section) {
+            $this->change_rule('section', (int) $section->id, $groupid, 'add');
+        }
+        $this->change_rule('section', (int) $live->id, $groupid, 'add');
+        $foreignrule = $this->create_foreign_section_rule();
+        $localscope = ['courseid' => $this->courseid, 'scopekind' => 'section'];
+        $liverule = $localscope + ['scopeid' => $live->id];
+        [$insql, $params] = $DB->get_in_or_equal(array_column($removed, 'id'), SQL_PARAMS_NAMED, 'section');
+        $dangling = "courseid = :courseid AND scopekind = :scopekind AND scopeid $insql";
+        $params += $localscope;
+
+        $connection = $this->connect_for_course_lock();
+        try {
+            $lock = $this->hold_course_lock($connection);
+            try {
+                foreach ($removed as $section) {
+                    self::assertTrue(course_delete_section($this->courseid, $section, false));
+                    self::assertFalse($DB->record_exists('course_sections', ['id' => $section->id]));
+                }
+                self::assertSame(2, $DB->count_records_select('smoothlingua_peerrule', $dangling, $params));
+            } finally {
+                $lock->release();
+            }
+        } finally {
+            $connection->dispose();
+        }
+
+        self::assertFalse(observer::repair_course_links($this->courseid, 1));
+        self::assertSame(1, $DB->count_records_select('smoothlingua_peerrule', $dangling, $params));
+        $this->execute_recovery();
+        self::assertSame(0, $DB->count_records_select('smoothlingua_peerrule', $dangling, $params));
+        self::assertTrue($DB->record_exists('smoothlingua_peerrule', $liverule));
+        self::assertTrue($DB->record_exists('smoothlingua_peerrule', $foreignrule));
     }
 
     /** Допуск третьего участника после предпросмотра делает команду устаревшей. */
@@ -185,5 +239,75 @@ final class peer_rules_test extends advanced_testcase {
         self::assertArrayHasKey($groupid, $rows);
         $result = peer_rules::change($context, $kind, $id, $groupid, $action, $rows[$groupid]['expected']);
         self::assertSame('saved', $result['status']);
+    }
+
+    /** Создаёт допустимое правило живого раздела в соседнем курсе. */
+    private function create_foreign_section_rule(): array {
+        $this->setAdminUser();
+        $generator = $this->getDataGenerator();
+        $courseid = (int) $generator->create_course()->id;
+        $sectionid = (int) $generator->create_course_section(['course' => $courseid, 'section' => 1])->id;
+        $groupid = (int) $generator->create_group(['courseid' => $courseid])->id;
+        for ($index = 0; $index < 2; $index++) {
+            $userid = (int) $generator->create_user()->id;
+            self::assertTrue($generator->enrol_user($userid, $courseid, 'student'));
+            self::assertTrue(groups_add_member($groupid, $userid));
+        }
+        $context = context_course::instance($courseid);
+        $candidate = peer_rules::candidate_groups($context, 'section', $sectionid, 0, 20)['rows'][0];
+        self::assertSame($groupid, $candidate['groupid']);
+        $result = peer_rules::change($context, 'section', $sectionid, $groupid, 'add', $candidate['expected']);
+        self::assertSame('saved', $result['status']);
+        return ['courseid' => $courseid, 'scopekind' => 'section', 'scopeid' => $sectionid, 'groupid' => $groupid];
+    }
+
+    /** Открывает независимое соединение с той же тестовой БД. */
+    private function connect_for_course_lock(): moodle_database {
+        global $DB;
+
+        $config = $DB->export_dbconfig();
+        $connection = moodle_database::get_driver_instance($config->dbtype, $config->dblibrary);
+        self::assertNotNull($connection);
+        $connection->connect(
+            $config->dbhost,
+            $config->dbuser,
+            $config->dbpass,
+            $config->dbname,
+            $config->prefix,
+            $config->dboptions ?? null,
+        );
+        return $connection;
+    }
+
+    /** Имитирует другой процесс импорта, удерживающий ресурс курса. */
+    private function hold_course_lock(moodle_database $connection): lock {
+        global $DB;
+
+        $original = $DB;
+        try {
+            $DB = $connection;
+            $factory = lock_config::get_lock_factory('mod_smoothlingua_import');
+        } finally {
+            $DB = $original;
+        }
+        $lock = $factory->get_lock('course:' . $this->courseid, 0, 30);
+        self::assertNotFalse($lock);
+        return $lock;
+    }
+
+    /** Выполняет штатную задачу с новым временным окном CLI. */
+    private function execute_recovery(): void {
+        $present = array_key_exists('REQUEST_TIME_FLOAT', $_SERVER);
+        $previous = $_SERVER['REQUEST_TIME_FLOAT'] ?? null;
+        $_SERVER['REQUEST_TIME_FLOAT'] = microtime(true);
+        try {
+            (new recover_imports())->execute();
+        } finally {
+            if ($present) {
+                $_SERVER['REQUEST_TIME_FLOAT'] = $previous;
+            } else {
+                unset($_SERVER['REQUEST_TIME_FLOAT']);
+            }
+        }
     }
 }

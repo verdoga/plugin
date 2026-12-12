@@ -141,6 +141,29 @@ final class peer_resolver_test extends advanced_testcase {
         self::assertTrue($DB->record_exists('smoothlingua_peerrule', ['groupid' => $group]));
     }
 
+    /** Повторная настройка постоянной ноды не меняет тип уже принятой совместной работы. */
+    public function test_variants_proof_is_not_reinterpreted_as_speaking_after_reconfiguration(): void {
+        global $DB;
+        $this->resetAfterTest();
+        $this->create_assignment_activity();
+        $nodes = $this->publish_variant_work();
+        $authors = $this->assignment_users(2);
+        $peer = $this->assignment_group($authors);
+        $this->seed_rule('course', $this->courseid, $peer);
+        $DB->insert_record('smoothlingua_coursecfg', ['courseid' => $this->courseid, 'peerreviewenabled' => 1]);
+        $work = $this->accepted_variants_work($nodes, $authors);
+        $this->setAdminUser();
+        self::assertSame('resolved', peer_resolver::for_work($this->assignment_cm(), $work)['status']);
+
+        $revised = $this->publish_assignment_revision([['alternatives', 'task', null, true]], 2);
+        self::assertSame($nodes['alternatives'], $revised['alternatives']);
+        $this->replace_variants_configuration($work);
+
+        $result = peer_resolver::for_work($this->assignment_cm(), $work);
+        self::assertSame('stale_target', $result['status']);
+        self::assertEmpty($result['byauthor']);
+    }
+
     /** Закрытый для учащихся элемент прекращает новую выдачу. */
     public function test_hidden_activity_rejects_new_candidates_for_accepted_work(): void {
         global $DB;
@@ -205,6 +228,21 @@ final class peer_resolver_test extends advanced_testcase {
             'lessonid' => $this->lessonid, 'nodeid' => $nodes['alternatives'], 'workid' => 'accepted-joint-work',
             'assignmentid' => $assignmentid, 'authorids' => $authorids,
         ];
+    }
+
+    /** Закрывает прежний цикл и меняет настройку для нового типа цели. */
+    private function replace_variants_configuration(array $work): void {
+        global $DB;
+
+        $assignment = $DB->get_record('smoothlingua_grpassign', ['id' => $work['assignmentid']], '*', MUST_EXIST);
+        $DB->set_field('smoothlingua_grpassign', 'timeclosed', 5, ['id' => $assignment->id]);
+        $bindingid = $DB->get_field('smoothlingua_groupbind', 'id', ['assignmentid' => $assignment->id], MUST_EXIST);
+        $DB->update_record('smoothlingua_groupbind', [
+            'id' => $bindingid, 'assignmentid' => null, 'reason' => 'target_kind_changed',
+        ]);
+        $DB->update_record('smoothlingua_groupcfg', [
+            'id' => $assignment->cfgid, 'targetkind' => 'speaking', 'variantmode' => null, 'swaproles' => 0,
+        ]);
     }
 
     /**

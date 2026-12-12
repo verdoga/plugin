@@ -134,17 +134,17 @@ final class submissions_multifill_test extends \advanced_testcase {
         $this->assert_queued_piece((int) $piece->id, (int) $piece->taskid);
     }
 
-    /** @return array<string,array{?string,int}> Раньше первый блок мог уже пройти через copyzip. */
-    public static function legacy_positions(): array {
+    /** @return array<string,array{int}> Байтовая позиция до начала копирования или после сохранения порции. */
+    public static function copy_checkpoint_offsets(): array {
         return [
-            'queued' => [null, 0],
-            'checkpoint' => ['copy', 32],
+            'initial copy' => [0],
+            'partial copy' => [32],
         ];
     }
 
-    /** Старая строка не меняет поколение при повторе формы после обновления кода. */
-    #[DataProvider('legacy_positions')]
-    public function test_existing_draft_keeps_legacy_cursor(?string $cursor, int $offset): void {
+    /** Повтор формы сохраняет позицию копирования ZIP и задачу активной порции. */
+    #[DataProvider('copy_checkpoint_offsets')]
+    public function test_duplicate_accept_preserves_copy_checkpoint(int $offset): void {
         global $DB, $USER;
         $userid = (int) $USER->id;
         $draft = $this->draft($userid);
@@ -156,7 +156,7 @@ final class submissions_multifill_test extends \advanced_testcase {
         ]);
         $pieceid = (int) $DB->insert_record('smoothlingua_imp_piece', [
             'importid' => $importid, 'sortindex' => 1, 'phase' => 'copyzip', 'status' => 'queued',
-            'inputoffset' => $offset, 'outputoffset' => $offset, 'cursorstate' => $cursor, 'timemodified' => 1,
+            'inputoffset' => $offset, 'outputoffset' => $offset, 'cursorstate' => 'multifill-v1', 'timemodified' => 1,
         ]);
         $taskid = queue::enqueue($pieceid);
         $DB->set_field('smoothlingua_imp_piece', 'taskid', $taskid, ['id' => $pieceid]);

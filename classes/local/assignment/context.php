@@ -20,6 +20,7 @@ namespace mod_smoothlingua\local\assignment;
 
 use cm_info;
 use mod_smoothlingua\local\content\reader;
+use mod_smoothlingua\local\content\text_storage;
 use moodle_exception;
 use stdClass;
 
@@ -165,7 +166,7 @@ final class context {
             'targetnodeid' => (int) $assignment->targetnodeid, 'userid' => $userid,
             'assignmentid' => $assignmentid, 'passno' => $passno, 'roleindex' => $index,
             'branchnodeid' => empty($role->branchnodeid) ? null : (int) $role->branchnodeid,
-            'branchname' => $role->branchname ?? null, 'groupid' => (int) $assignment->groupid,
+            'branchname' => text_storage::decode($role->branchname ?? null), 'groupid' => (int) $assignment->groupid,
             'groupname' => $assignment->groupname, 'mode' => $assignment->mode, 'swaproles' => (bool) $assignment->swaproles,
             'timeclosed' => $assignment->timeclosed === null ? null : (int) $assignment->timeclosed,
         ];

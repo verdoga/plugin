@@ -278,6 +278,7 @@ final class reconcile {
      * @param int $afterid Курсор связи.
      * @param int $limit Размер порции.
      * @param int|null $actorid Актор подтверждённого Moodle-события.
+     * @param int|null $cmid Элемент при событии в контексте модуля.
      * @return array Закрытые связи, затронутые пользователи, следующий курсор.
      */
     public static function affected_course(
@@ -287,10 +288,15 @@ final class reconcile {
         int $afterid,
         int $limit,
         ?int $actorid = null,
+        ?int $cmid = null,
     ): array {
         global $DB;
         $params = compact('courseid', 'afterid');
         $filters = '';
+        if ($cmid !== null) {
+            $filters .= ' AND cm.id = :cmid';
+            $params['cmid'] = $cmid;
+        }
         if ($groupid !== null) {
             $filters .= ' AND b.groupid = :groupid';
             $params['groupid'] = $groupid;
