@@ -264,7 +264,46 @@ final class behat_mod_smoothlingua_assignment_player extends behat_base {
      * @param string $number Номер видимой работы в ветви.
      */
     public function work_action(string $action, string $number): void {
-        $this->execute('behat_mod_smoothlingua_submission::activate', [$action, $this->open_branch_work($number)]);
+        $source = $this->open_branch_work($number);
+        if ($action === 'Done') {
+            $this->execute('behat_mod_smoothlingua_submission::activate', [$action, $source]);
+            return;
+        }
+        $before = $this->branch_editor_state($source);
+        self::check(isset($before['version']) && ctype_digit($before['version']), "Missing work version for $source before $action.");
+        $nextversion = (string) ((int) $before['version'] + 1);
+        $this->execute('behat_mod_smoothlingua_submission::activate', [$action, $source]);
+        $this->spin(
+            function () use ($source, $before, $nextversion): bool {
+                $current = $this->branch_editor_state($source);
+                return $current['context'] === $before['context'] && $current['version'] === $nextversion && $current['editable'];
+            },
+            exception: new RuntimeException("$action did not install an editable revision of work $source in the current composition."),
+        );
+    }
+
+    /**
+     * Считывает версию и состояние редактора без сохранения ссылок на заменяемые элементы.
+     *
+     * @param string $source Исходный ID работы.
+     * @return array{context:list<string>,version:string,editable:bool} Наблюдаемое состояние карточки.
+     */
+    private function branch_editor_state(string $source): array {
+        $selector = json_encode(self::PANEL . ' [data-sl-work-owner][data-sl-node-source="' . $source . '"]', JSON_THROW_ON_ERROR);
+        return $this->evaluate_script(<<<JS
+            (() => {
+                const visible = node => Boolean(node.getClientRects().length && getComputedStyle(node).visibility === 'visible');
+                const owner = [...document.querySelectorAll($selector)].find(visible);
+                if (!owner) {
+                    return {context: [], version: '', editable: false};
+                }
+                const {slAssignmentId = '', slPassNo = '', slWorkVersion = ''} = owner.dataset;
+                const fields = owner.querySelectorAll('input[type=text][data-sl-input-index], textarea[data-sl-input-index]');
+                const editable = owner.getAttribute('aria-busy') !== 'true' && [...fields].some(field =>
+                    field.closest('[data-sl-work-owner]') === owner && !field.disabled && !field.readOnly && visible(field));
+                return {context: [owner.id, slAssignmentId, slPassNo], version: slWorkVersion, editable};
+            })()
+            JS);
     }
 
     /**

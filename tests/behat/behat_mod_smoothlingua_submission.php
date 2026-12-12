@@ -87,7 +87,8 @@ final class behat_mod_smoothlingua_submission extends behat_base {
         if ($open) {
             $toggle = $this->element($source, 'button[data-sl-disclosure][aria-expanded="false"]');
             $this->ensure_node_is_visible($toggle);
-            $toggle->click();
+            $toggle->focus();
+            $this->execute('behat_general::i_press_named_key', ['', 'enter']);
         }
     }
 
