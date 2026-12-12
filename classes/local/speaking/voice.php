@@ -592,24 +592,13 @@ final class voice {
      * @param string $range Заголовок Range, если он применим к запросу.
      */
     public static function serve(array $scope, int $messageid, string $requestmethod, string $range): never {
-        global $DB;
-
-        $voice = self::voice_metadata($scope, $messageid);
-        $size = (int) $voice->sizebytes;
-        $bounds = $requestmethod === 'GET' ? self::bounds($range, $size) : null;
-        $payload = null;
-        if ($requestmethod === 'GET' && $bounds !== []) {
-            $payload = $DB->get_field('smoothlingua_spvoice', 'payload', ['id' => $voice->id]);
-            if (!is_string($payload) || strlen($payload) !== $size || !hash_equals($voice->contenthash, hash('sha256', $payload))) {
-                throw new moodle_exception('speakinginvalidvoice', 'mod_smoothlingua');
-            }
-        }
+        [$mimetype, $size, $bounds, $payload] = self::read_recording($scope, $messageid, $requestmethod, $range);
         manager::write_close();
         ini_set('zlib.output_compression', 'Off');
         header('Cache-Control: private, no-store, no-transform');
         header('X-Content-Type-Options: nosniff');
         header('Accept-Ranges: bytes');
-        header('Content-Type: ' . $voice->mimetype);
+        header('Content-Type: ' . $mimetype);
         if ($bounds === []) {
             http_response_code(416);
             header("Content-Range: bytes */$size");
@@ -627,6 +616,37 @@ final class voice {
             echo $bounds === null ? $payload : substr($payload, $start, $length);
         }
         exit;
+    }
+
+    /**
+     * Читает разрешённую запись с основной БД, чтобы реплика не вернула уже удалённые данные.
+     *
+     * @param array $scope Проверенный AccessScope с границей истории.
+     * @param int $messageid Запрошенное сообщение.
+     * @param string $requestmethod Проверенный GET или HEAD.
+     * @param string $range Заголовок Range, если он применим к запросу.
+     * @return array{string,int,array{int,int}|array{}|null,?string} MIME, размер, границы и байты ответа.
+     */
+    private static function read_recording(array $scope, int $messageid, string $requestmethod, string $range): array {
+        global $DB;
+
+        $transaction = $DB->want_read_replica() && !$DB->is_transaction_started() ? $DB->start_delegated_transaction() : null;
+        try {
+            $voice = self::voice_metadata($scope, $messageid);
+            $size = (int) $voice->sizebytes;
+            $bounds = $requestmethod === 'GET' ? self::bounds($range, $size) : null;
+            $hasbody = $requestmethod === 'GET' && $bounds !== [];
+            $payload = $hasbody ? $DB->get_field('smoothlingua_spvoice', 'payload', ['id' => $voice->id]) : null;
+        } catch (Throwable $failure) {
+            $transaction?->rollback($failure);
+            throw $failure;
+        }
+        $transaction?->allow_commit();
+        if ($hasbody && (!is_string($payload) || strlen($payload) !== $size
+                || !hash_equals($voice->contenthash, hash('sha256', $payload)))) {
+            throw new moodle_exception('speakinginvalidvoice', 'mod_smoothlingua');
+        }
+        return [$voice->mimetype, $size, $bounds, $payload];
     }
 
     /**
