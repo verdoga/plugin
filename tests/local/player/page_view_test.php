@@ -23,7 +23,7 @@ use core\context\module;
 use core\exception\moodle_exception;
 use core\exception\require_login_exception;
 use core\exception\required_capability_exception;
-use mod_smoothlingua\integration\speaking_provider;
+use mod_smoothlingua\integration\meeting_provider;
 use mod_smoothlingua\local\assignment\assignment_fixture;
 use mod_smoothlingua\local\content\identity;
 use mod_smoothlingua\local\content\staging;
@@ -322,34 +322,38 @@ final class page_view_test extends \advanced_testcase {
                 'nodetype' => 'task', 'speaking' => 1, 'sortindex' => 100,
             ]);
         }
+        $this->setUser($this->teacherid);
+        $command = $this->assignment_command($nodeid, 'pair', [$this->groups['beta']]);
+        self::assertSame('saved', $this->apply_assignment($command)['status']);
+        $this->setUser($this->student);
     }
 
-    /** Использует поддерживаемый речевой стык для контролируемого изменения между чтением и сверкой. */
+    /** Использует стык планирования встречи между чтением и сверкой указателя. */
     private function use_pointer_probe(): void {
-        $provider = new class implements speaking_provider {
-            /** Действие текущего сценария при чтении речи. */
+        $provider = new class implements meeting_provider {
+            /** Действие текущего сценария при чтении совместной строки. */
             public static ?\Closure $probe = null;
 
-            /** Возвращает отсутствие подтверждённой сдачи после действия сценария. */
-            public function status(array $context, array $tasks, string $purpose): array {
-                if ($purpose === 'page') {
+            /** Меняет указатель только при чтении строки сценария, не создавая встречу. */
+            public function targets(array $context, array $tasks): array {
+                if (in_array('pointer-probe', array_column($tasks, 'sourceid'), true) && self::$probe !== null) {
                     (self::$probe)();
                 }
                 return [];
             }
         };
-        $classname = 'mod_lesson\\smoothlingua\\speaking_provider';
+        $classname = 'mod_lesson\\smoothlingua\\meeting_provider';
         if (!class_exists($classname, false)) {
             class_alias($provider::class, $classname);
         }
         $provider::$probe = $this->switch_pointer_during_read(...);
-        set_config('speakingprovider', 'mod_lesson', 'mod_smoothlingua');
+        set_config('meetingprovider', 'mod_lesson', 'mod_smoothlingua');
     }
 
     /** Освобождает callback, привязанный к тестовому экземпляру. */
     protected function tearDown(): void {
-        if (class_exists('mod_lesson\\smoothlingua\\speaking_provider', false)) {
-            \mod_lesson\smoothlingua\speaking_provider::$probe = null;
+        if (class_exists('mod_lesson\\smoothlingua\\meeting_provider', false)) {
+            \mod_lesson\smoothlingua\meeting_provider::$probe = null;
         }
         parent::tearDown();
     }

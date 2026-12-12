@@ -1,0 +1,54 @@
+{{!
+    This file is part of Moodle - http://moodle.org/
+
+    Moodle is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+
+    Moodle is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with Moodle.  If not, see <http://www.gnu.org/licenses/>.
+}}
+{{!
+    @template mod_smoothlingua/speaking_list
+
+    Курсовой список речевых работ и настройка общих результатов.
+}}
+<div data-speaking-list>
+    {{#settings}}
+        <form action="{{url}}" method="post" class="mb-3">
+            <input type="hidden" name="id" value="{{courseid}}">
+            <input type="hidden" name="sesskey" value="{{sesskey}}">
+            <button type="submit" name="commonresultsenabled" value="{{nextvalue}}" class="btn btn-secondary">
+                {{label}}
+            </button>
+        </form>
+    {{/settings}}
+    <nav aria-label="{{#str}} speakingchats, mod_smoothlingua {{/str}}">
+        <ul class="nav nav-tabs mb-3">
+            {{#links}}
+                <li class="nav-item">
+                    <a href="{{url}}" class="nav-link {{#current}}active{{/current}}"
+                        {{#current}}aria-current="page"{{/current}}>{{label}}</a>
+                </li>
+            {{/links}}
+        </ul>
+    </nav>
+    {{#empty}}<p>{{#str}} speakingemptylist, mod_smoothlingua {{/str}}</p>{{/empty}}
+    <ul class="list-group mb-3">
+        {{#rows}}
+            <li class="list-group-item" data-speaking-list-row>
+                <h2 class="h5 mb-1"><a href="{{url}}">{{title}}</a></h2>
+                <p class="mb-1">{{lesson}} · {{context}}</p>
+                {{#members}}<p class="text-break mb-1">{{.}}</p>{{/members}}
+                <p class="mb-0">{{submission}}{{#progress}} · {{.}}{{/progress}}{{#swapstatus}} · {{.}}{{/swapstatus}}</p>
+            </li>
+        {{/rows}}
+    </ul>
+    {{#nexturl}}<a class="btn btn-secondary" href="{{.}}">{{#str}} next {{/str}}</a>{{/nexturl}}
+</div>

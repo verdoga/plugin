@@ -15,12 +15,15 @@
 // along with Moodle.  If not, see <http://www.gnu.org/licenses/>.
 
 /**
- * Регистрация страницы импортов SmoothLingua в дереве администрирования.
+ * Регистрирует импорт и настройку проверки голосовых записей SmoothLingua.
  *
  * @package    mod_smoothlingua
  * @copyright  2026 SmoothLingua
  * @license    http://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
  */
+
+use core_admin\setting\setting\configexecutable;
+use mod_smoothlingua\local\speaking\voice;
 
 defined('MOODLE_INTERNAL') || die();
 
@@ -32,4 +35,13 @@ $ADMIN->add('modsmoothlingua', new admin_externalpage(
     'mod/smoothlingua:import',
 ));
 
+if ($ADMIN->fulltree) {
+    $settings->add(new configexecutable(
+        'mod_smoothlingua/ffprobepath',
+        get_string('speakingffprobepath', 'mod_smoothlingua'),
+        get_string('speakingffprobepathdesc', 'mod_smoothlingua'),
+        voice::DEFAULT_PROBE_PATH,
+    ));
+}
+$ADMIN->add('modsmoothlingua', $settings);
 $settings = null;

@@ -36,6 +36,7 @@ use core_privacy\local\request\userlist;
 use core_privacy\local\request\writer;
 use mod_smoothlingua\local\assignment\cycle;
 use mod_smoothlingua\local\assignment\reconcile;
+use mod_smoothlingua\local\content\cleanup;
 use mod_smoothlingua\local\content\deletion_fence;
 use mod_smoothlingua\local\content\text_storage;
 use mod_smoothlingua\local\import\workflow;
@@ -83,6 +84,21 @@ final class provider implements metadata_provider, request_provider, core_userli
         'smoothlingua_responsevalue' => [
             'responseid', 'sortindex', 'inputindex', 'choiceindex', 'placeindex',
             'textvalue', 'itemlabel', 'choicelabel', 'iscorrect',
+        ],
+        'smoothlingua_spwork' => [
+            'attemptid', 'chatid', 'aftermessageid', 'proofmessageid', 'throughmessageid',
+        ],
+        'smoothlingua_spvoice' => [
+            'messageid', 'payload', 'mimetype', 'codec', 'sizebytes', 'durationms', 'contenthash',
+        ],
+        'smoothlingua_spmsg' => [
+            'chatid', 'userid', 'authornick', 'kind', 'body', 'passno', 'systemkind', 'operationkey', 'timecreated',
+        ],
+        'smoothlingua_spchat' => [
+            'nodeid', 'ownertype', 'ownerid', 'timecreated', 'publishedthroughid',
+        ],
+        'smoothlingua_spnotify' => [
+            'messageid', 'recipientid', 'cmid', 'status', 'notificationid', 'timecreated', 'timemodified',
         ],
         'smoothlingua_speaking' => ['nodeid', 'mode', 'assignedby', 'timeassigned'],
         'smoothlingua_import' => [
@@ -175,6 +191,18 @@ final class provider implements metadata_provider, request_provider, core_userli
                                   FROM {smoothlingua_node} n
                                   JOIN {smoothlingua_attempt} a ON a.nodeid = n.id
                                  WHERE n.lessonid = l.id AND a.userid = :attemptuser)
+                        OR EXISTS (SELECT 1 FROM {smoothlingua_spmsg} sm
+                                     JOIN {smoothlingua_spchat} c ON c.id = sm.chatid
+                                     JOIN {smoothlingua_node} n ON n.id = c.nodeid
+                                    WHERE n.lessonid = l.id AND sm.userid = :messageuser)
+                        OR EXISTS (SELECT 1 FROM {smoothlingua_spchat} c
+                                     JOIN {smoothlingua_node} n ON n.id = c.nodeid
+                                    WHERE n.lessonid = l.id AND c.ownertype = :individual AND c.ownerid = :chatowner)
+                        OR EXISTS (SELECT 1 FROM {smoothlingua_spnotify} d
+                                     JOIN {smoothlingua_spmsg} sm ON sm.id = d.messageid
+                                     JOIN {smoothlingua_spchat} c ON c.id = sm.chatid
+                                     JOIN {smoothlingua_node} n ON n.id = c.nodeid
+                                    WHERE n.lessonid = l.id AND d.cmid = cm.id AND d.recipientid = :recipient)
                         OR EXISTS (SELECT 1
                                      FROM {smoothlingua_node} n
                                      JOIN {smoothlingua_speaking} sp ON sp.nodeid = n.id
@@ -191,6 +219,10 @@ final class provider implements metadata_provider, request_provider, core_userli
             'contextlevel' => CONTEXT_MODULE,
             'modname' => 'smoothlingua',
             'attemptuser' => $userid,
+            'messageuser' => $userid,
+            'individual' => 'individual',
+            'chatowner' => $userid,
+            'recipient' => $userid,
             'speakinguser' => $userid,
             'assignmentauthor' => $userid,
             'rosteruser' => $userid,
@@ -241,6 +273,21 @@ final class provider implements metadata_provider, request_provider, core_userli
                   JOIN {smoothlingua_node} n ON n.id = a.nodeid
                  WHERE n.lessonid = :attemptlesson AND a.userid <> :attemptguest
                  UNION
+                SELECT sm.userid FROM {smoothlingua_spmsg} sm
+                  JOIN {smoothlingua_spchat} c ON c.id = sm.chatid
+                  JOIN {smoothlingua_node} n ON n.id = c.nodeid
+                 WHERE n.lessonid = :chatlesson AND sm.userid <> :chatguest
+                 UNION
+                SELECT c.ownerid AS userid FROM {smoothlingua_spchat} c
+                  JOIN {smoothlingua_node} n ON n.id = c.nodeid
+                 WHERE n.lessonid = :ownerlesson AND c.ownertype = :individual AND c.ownerid <> :ownerguest
+                 UNION
+                SELECT d.recipientid AS userid FROM {smoothlingua_spnotify} d
+                  JOIN {smoothlingua_spmsg} sm ON sm.id = d.messageid
+                  JOIN {smoothlingua_spchat} c ON c.id = sm.chatid
+                  JOIN {smoothlingua_node} n ON n.id = c.nodeid
+                 WHERE n.lessonid = :receiptlesson AND d.cmid = :receiptcm AND d.recipientid <> :receiptguest
+                 UNION
                 SELECT sp.assignedby AS userid
                   FROM {smoothlingua_speaking} sp
                   JOIN {smoothlingua_node} n ON n.id = sp.nodeid
@@ -259,6 +306,14 @@ final class provider implements metadata_provider, request_provider, core_userli
         $userlist->add_from_sql('userid', $sql, [
             'attemptlesson' => $lesson->id,
             'attemptguest' => $guest,
+            'chatlesson' => $lesson->id,
+            'chatguest' => $guest,
+            'ownerlesson' => $lesson->id,
+            'individual' => 'individual',
+            'ownerguest' => $guest,
+            'receiptlesson' => $lesson->id,
+            'receiptcm' => $context->instanceid,
+            'receiptguest' => $guest,
             'speakinglesson' => $lesson->id,
             'speakingguest' => $guest,
             'settingslesson' => $lesson->id, 'settingsguest' => $guest,
@@ -289,6 +344,7 @@ final class provider implements metadata_provider, request_provider, core_userli
             if ($lesson !== false) {
                 self::export_attempts($context, $lesson, $userid);
                 self::export_speaking($context, $lesson, $userid);
+                speaking::export($context, (int) $lesson->id, $userid);
                 self::export_assignments($context, (int) $lesson->id, $userid);
             }
         }
@@ -381,10 +437,14 @@ final class provider implements metadata_provider, request_provider, core_userli
     private static function export_attempts(context $context, stdClass $lesson, int $userid): void {
         global $DB;
 
-        $sql = 'SELECT a.*, n.sourceid AS nodesourceid, w.assignmentid, w.passno
+        $sql = 'SELECT a.*, n.sourceid AS nodesourceid, w.assignmentid, w.passno,
+                       sw.chatid, sw.aftermessageid, sw.proofmessageid, sw.throughmessageid
                   FROM {smoothlingua_attempt} a
                   JOIN {smoothlingua_node} n ON n.id = a.nodeid
              LEFT JOIN {smoothlingua_grpwork} w ON w.attemptid = a.id
+             LEFT JOIN {smoothlingua_spwork} sw ON sw.attemptid = a.id AND EXISTS (
+                           SELECT 1 FROM {smoothlingua_spchat} c WHERE c.id = sw.chatid AND c.nodeid = n.id
+                       )
                  WHERE n.lessonid = :lessonid AND a.userid = :userid
               ORDER BY a.nodeid, a.attemptno';
         $attempts = $DB->get_recordset_sql($sql, ['lessonid' => $lesson->id, 'userid' => $userid]);
@@ -393,6 +453,11 @@ final class provider implements metadata_provider, request_provider, core_userli
             foreach ($attempts as $attempt) {
                 $data = self::format_attempt($attempt, $lesson);
                 $data->responses = self::export_responses((int) $attempt->id, (int) $lesson->id);
+                if ($attempt->chatid !== null) {
+                    foreach (['chatid', 'aftermessageid', 'proofmessageid', 'throughmessageid'] as $field) {
+                        $data->$field = $attempt->$field === null ? null : (int) $attempt->$field;
+                    }
+                }
                 $path = self::node_export_path($heading, $data);
                 $path[] = (string) $attempt->id;
                 writer::with_context($context)->export_data($path, $data);
@@ -691,10 +756,16 @@ final class provider implements metadata_provider, request_provider, core_userli
         $responseids = "SELECT id FROM {smoothlingua_response} WHERE attemptid IN ($attemptids)";
         $transaction = $DB->start_delegated_transaction();
         try {
+            cleanup::require_speaking_scope($lessonid);
+            cleanup::discard_speaking_chats($lessonid, $userids);
+            $DB->delete_records_subquery('smoothlingua_spwork', 'attemptid', 'id', $attemptids, $params);
+            if ($userids !== null) {
+                speaking::erase_joint($lessonid, $userids);
+            }
             self::erase_assignment_users($context, $lesson, $userids);
-            $DB->delete_records_select('smoothlingua_grpwork', "attemptid IN ($attemptids)", $params);
-            $DB->delete_records_select('smoothlingua_responsevalue', "responseid IN ($responseids)", $params);
-            $DB->delete_records_select('smoothlingua_response', "attemptid IN ($attemptids)", $params);
+            $DB->delete_records_subquery('smoothlingua_grpwork', 'attemptid', 'id', $attemptids, $params);
+            $DB->delete_records_subquery('smoothlingua_responsevalue', 'responseid', 'id', $responseids, $params);
+            $DB->delete_records_subquery('smoothlingua_response', 'attemptid', 'id', $attemptids, $params);
             $DB->delete_records_select('smoothlingua_attempt', $attempts, $params);
             $DB->set_field_select('smoothlingua_speaking', 'assignedby', null, $speaking, $params);
         } catch (Throwable $exception) {

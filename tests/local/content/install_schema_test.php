@@ -54,6 +54,7 @@ final class install_schema_test extends advanced_testcase {
             'courseid' => ['I', 10, true, null],
             'peerreviewenabled' => ['I', 1, true, '0'],
             'teacherreviewenabled' => ['I', 1, true, '0'],
+            'commonresultsenabled' => ['I', 1, true, '0'],
         ],
         'smoothlingua_scope' => [
             'courseid' => ['I', 10, true, null],
@@ -307,6 +308,49 @@ final class install_schema_test extends advanced_testcase {
             'assignmentid' => ['I', 10, true, null],
             'passno' => ['I', 10, true, null],
         ],
+        'smoothlingua_spchat' => [
+            'nodeid' => ['I', 10, true, null],
+            'ownertype' => ['C', 12, true, null],
+            'ownerid' => ['I', 10, true, null],
+            'timecreated' => ['I', 10, true, null],
+            'publishedthroughid' => ['I', 10, false, null],
+        ],
+        'smoothlingua_spmsg' => [
+            'chatid' => ['I', 10, true, null],
+            'userid' => ['I', 10, false, null],
+            'authornick' => ['C', 255, true, null],
+            'kind' => ['C', 12, true, null],
+            'body' => ['X', null, false, null],
+            'passno' => ['I', 10, false, null],
+            'systemkind' => ['C', 16, false, null],
+            'operationkey' => ['C', 96, true, null],
+            'timecreated' => ['I', 10, true, null],
+        ],
+        'smoothlingua_spvoice' => [
+            'messageid' => ['I', 10, true, null],
+            'payload' => ['B', null, true, null],
+            'mimetype' => ['C', 32, true, null],
+            'codec' => ['C', 12, true, null],
+            'sizebytes' => ['I', 10, true, null],
+            'durationms' => ['I', 10, false, null],
+            'contenthash' => ['C', 64, true, null],
+        ],
+        'smoothlingua_spwork' => [
+            'attemptid' => ['I', 10, true, null],
+            'chatid' => ['I', 10, true, null],
+            'aftermessageid' => ['I', 10, false, null],
+            'proofmessageid' => ['I', 10, false, null],
+            'throughmessageid' => ['I', 10, false, null],
+        ],
+        'smoothlingua_spnotify' => [
+            'messageid' => ['I', 10, true, null],
+            'recipientid' => ['I', 10, true, null],
+            'cmid' => ['I', 10, true, null],
+            'status' => ['C', 12, true, null],
+            'notificationid' => ['I', 10, false, null],
+            'timecreated' => ['I', 10, true, null],
+            'timemodified' => ['I', 10, true, null],
+        ],
         'smoothlingua_peerrule' => [
             'courseid' => ['I', 10, true, null],
             'scopekind' => ['C', 12, true, null],
@@ -345,6 +389,11 @@ final class install_schema_test extends advanced_testcase {
         'smoothlingua_grprole' => ['assignmentid,roleindex', 'assignmentid,userid'],
         'smoothlingua_grppass' => ['assignmentid,passno,userid'],
         'smoothlingua_grpwork' => ['attemptid'],
+        'smoothlingua_spchat' => ['nodeid,ownertype,ownerid'],
+        'smoothlingua_spmsg' => ['chatid,operationkey'],
+        'smoothlingua_spvoice' => ['messageid'],
+        'smoothlingua_spwork' => ['attemptid'],
+        'smoothlingua_spnotify' => ['messageid,recipientid'],
         'smoothlingua_peerrule' => ['courseid,scopekind,scopeid,groupid'],
     ];
 
@@ -381,6 +430,9 @@ final class install_schema_test extends advanced_testcase {
         ],
         'smoothlingua_groupbind' => ['groupid' => 'groupid'],
         'smoothlingua_grpwork' => ['assignment-pass' => 'assignmentid,passno'],
+        'smoothlingua_spchat' => ['ownertype,ownerid'],
+        'smoothlingua_spmsg' => ['chatid,id', 'chatid,userid,passno,id'],
+        'smoothlingua_spwork' => ['chatid,attemptid'],
         'smoothlingua_peerrule' => ['groupid' => 'groupid'],
     ];
 
@@ -491,6 +543,21 @@ final class install_schema_test extends advanced_testcase {
             'attemptid' => 'smoothlingua_attempt',
             'assignmentid' => 'smoothlingua_grpassign',
         ],
+        'smoothlingua_spchat' => ['nodeid' => 'smoothlingua_node'],
+        'smoothlingua_spmsg' => ['chatid' => 'smoothlingua_spchat', 'userid' => 'user'],
+        'smoothlingua_spvoice' => ['messageid' => 'smoothlingua_spmsg'],
+        'smoothlingua_spwork' => [
+            'attemptid' => 'smoothlingua_attempt',
+            'chatid' => 'smoothlingua_spchat',
+            'aftermessageid' => 'smoothlingua_spmsg',
+            'proofmessageid' => 'smoothlingua_spmsg',
+            'throughmessageid' => 'smoothlingua_spmsg',
+        ],
+        'smoothlingua_spnotify' => [
+            'messageid' => 'smoothlingua_spmsg',
+            'recipientid' => 'user',
+            'cmid' => 'course_modules',
+        ],
         'smoothlingua_peerrule' => [
             'courseid' => 'course',
             'usermodified' => 'user',
@@ -513,9 +580,9 @@ final class install_schema_test extends advanced_testcase {
     public function test_installed_release(): void {
         $plugin = \core\plugin_manager::instance()->get_present_plugins('mod')['smoothlingua'];
         self::assertSame('mod_smoothlingua', $plugin->component);
-        self::assertSame('0.2.2', $plugin->release);
+        self::assertSame('0.3', $plugin->release);
         self::assertSame(2026100500, $plugin->requires);
-        self::assertSame(2026121200, $plugin->version);
+        self::assertSame(2026121201, $plugin->version);
         self::assertSame((string) $plugin->version, get_config('mod_smoothlingua', 'version'));
     }
 
@@ -590,6 +657,9 @@ final class install_schema_test extends advanced_testcase {
         ]);
         self::assertSame('multifill', $DB->get_field('smoothlingua_content', 'renderformat', ['id' => $contentid], MUST_EXIST));
         self::assertSame(0, (int) $DB->get_field('smoothlingua', 'completionalltasks', ['id' => $instanceid], MUST_EXIST));
+        $coursecfgid = $DB->insert_record('smoothlingua_coursecfg', ['courseid' => $course->id]);
+        $coursecfg = $DB->get_record('smoothlingua_coursecfg', ['id' => $coursecfgid], '*', MUST_EXIST);
+        self::assertEquals(0, $coursecfg->commonresultsenabled);
     }
 
     /** Свежая схема хранит необязательные метаданные незавершённой и сданной попыток. */
@@ -740,10 +810,20 @@ final class install_schema_test extends advanced_testcase {
         self::assertTrue($file->loadXMLStructure(), $path);
         $schema = $file->getStructure();
         self::assertSame('20261212', $schema->getVersion());
+        $this->assert_speaking_table_order($schema->getTables());
         $provenance = $schema->getTable('smoothlingua_content')->getKey('importlessonid');
         self::assertInstanceOf(\xmldb_key::class, $provenance);
         self::assertSame(XMLDB_KEY_FOREIGN_UNIQUE, $provenance->getType());
-        $types = ['R' => XMLDB_TYPE_INTEGER, 'I' => XMLDB_TYPE_INTEGER, 'C' => XMLDB_TYPE_CHAR, 'X' => XMLDB_TYPE_TEXT];
+        $types = [
+            'R' => XMLDB_TYPE_INTEGER, 'I' => XMLDB_TYPE_INTEGER, 'C' => XMLDB_TYPE_CHAR,
+            'X' => XMLDB_TYPE_TEXT, 'B' => XMLDB_TYPE_BINARY,
+        ];
+        foreach (['smoothlingua_spvoice' => 'messageid', 'smoothlingua_spwork' => 'attemptid'] as $name => $field) {
+            $keys = $schema->getTable($name)->getKeys();
+            $key = array_values(array_filter($keys, static fn(\xmldb_key $key): bool => $key->getFields() === [$field]));
+            self::assertCount(1, $key, "$name.$field");
+            self::assertSame(XMLDB_KEY_FOREIGN_UNIQUE, $key[0]->getType(), "$name.$field");
+        }
         foreach (self::FIELDS as $name => $fields) {
             $table = $schema->getTable($name);
             self::assertInstanceOf(\xmldb_table::class, $table, $name);
@@ -776,7 +856,34 @@ final class install_schema_test extends advanced_testcase {
                     $indexes[$index->getName()] = implode(',', $index->getFields());
                 }
             }
-            self::assertEquals(self::SEARCH_INDEXES[$name] ?? [], $indexes, "$name — индексы поиска XMLDB");
+            $expectedindexes = self::SEARCH_INDEXES[$name] ?? [];
+            if (str_starts_with($name, 'smoothlingua_sp') && $name !== 'smoothlingua_speaking') {
+                self::assertEqualsCanonicalizing(array_values($expectedindexes), array_values($indexes), $name);
+            } else {
+                self::assertEquals($expectedindexes, $indexes, "$name — индексы поиска XMLDB");
+            }
+        }
+    }
+
+    /**
+     * Проверяет, что владельцы и сообщения создаются раньше связанных таблиц.
+     *
+     * @param array<string,\xmldb_table> $tables Таблицы в порядке XMLDB.
+     */
+    private function assert_speaking_table_order(array $tables): void {
+        $names = array_map(static fn(\xmldb_table $table): string => $table->getName(), array_values($tables));
+        foreach (['spchat', 'spmsg', 'spvoice', 'spwork', 'spnotify'] as $suffix) {
+            $name = 'smoothlingua_' . $suffix;
+            $position = array_search($name, $names, true);
+            self::assertNotFalse($position, $name);
+            foreach (array_unique(self::FOREIGN_KEYS[$name]) as $referenced) {
+                if (!isset(self::FIELDS[$referenced])) {
+                    continue;
+                }
+                $ownerposition = array_search($referenced, $names, true);
+                self::assertNotFalse($ownerposition, $referenced);
+                self::assertLessThan($position, $ownerposition, "$referenced → $name");
+            }
         }
     }
 }

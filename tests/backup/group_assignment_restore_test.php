@@ -22,10 +22,15 @@ use backup;
 use backup_controller;
 use core\context\user;
 use core\exception\moodle_exception;
+use core\task\manager;
 use core_courseformat\formatactions;
 use mod_smoothlingua\local\assignment\assignment_fixture;
+use mod_smoothlingua\local\assignment\cycle;
 use mod_smoothlingua\local\content\text_storage;
+use mod_smoothlingua\local\speaking\roles;
+use mod_smoothlingua\task\speaking_notification;
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
 use restore_controller;
 use restore_controller_dbops;
 use restore_dbops;
@@ -39,7 +44,7 @@ require_once($CFG->dirroot . '/backup/util/includes/restore_includes.php');
 require_once(__DIR__ . '/../local/assignment/assignment_fixture.php');
 
 /**
- * Проверяет восстановление совместной истории и обязательное переназначение группы в архиве v2.
+ * Проверяет восстановление совместной истории и обязательное переназначение группы в архиве v3.
  *
  * @package    mod_smoothlingua
  * @copyright  2026 SmoothLingua
@@ -91,6 +96,303 @@ final class group_assignment_restore_test extends \advanced_testcase {
         }
     }
 
+    /** @return array<string,array{bool,bool,bool,bool}> Эффективные условия передачи истории. */
+    public static function speaking_history_options(): array {
+        return [
+            'полная история' => [true, true, true, false],
+            'нет одного сопоставления Moodle' => [true, true, true, true],
+            'без users при копировании курса' => [false, false, true, false],
+            'без userinfo активности в Backup' => [true, false, true, false],
+            'без userinfo активности в Restore' => [true, true, false, false],
+        ];
+    }
+
+    /** Штатный перенос v3 использует новые ID и действующие настройки включения истории. */
+    #[DataProvider('speaking_history_options')]
+    public function test_native_v3_speaking_text_history(
+        bool $users,
+        bool $backupuserinfo,
+        bool $restoreuserinfo,
+        bool $omitpartner,
+    ): void {
+        global $DB;
+        $source = $this->speaking_source();
+        $archive = $this->backup_course_with_history($users, $backupuserinfo);
+        $targetid = (int) $this->getDataGenerator()->create_course(['format' => 'topics'])->id;
+        $directory = $this->extract_course_archive($archive, $targetid);
+        $xml = $this->speaking_archive_xml($directory);
+        $historyincluded = $users && $backupuserinfo;
+        self::assertSame('3', (string) $xml->smoothlingua->archiveversion);
+        self::assertSame((string) (int) $historyincluded, (string) $xml->smoothlingua->historyincluded);
+        self::assertSame([], $xml->xpath('//spnotify | //spnotifications'));
+        if (!$historyincluded) {
+            self::assertSame([], $xml->xpath('//spchat | //spmsg | //spmessage | //spwork | //spvoice'));
+        }
+
+        self::assertSame([], manager::get_adhoc_tasks(speaking_notification::class));
+        formatactions::cm($this->courseid)->delete($this->cmid);
+        $this->restore_course_directory($directory, $targetid, $omitpartner ? $source['partner'] : null, $restoreuserinfo);
+        self::assertSame([], manager::get_adhoc_tasks(speaking_notification::class));
+        self::assertFalse($DB->record_exists('smoothlingua_spnotify', []));
+        self::assertFalse($DB->record_exists('notifications', ['component' => 'mod_smoothlingua']));
+        if (!$historyincluded || !$restoreuserinfo) {
+            self::assertFalse($DB->record_exists('smoothlingua_node', ['sourcekey' => hash('sha256', 'old-personal')]));
+            foreach (['smoothlingua_spchat', 'smoothlingua_spmsg', 'smoothlingua_spwork', 'smoothlingua_attempt'] as $table) {
+                self::assertFalse($DB->record_exists($table, []), $table);
+            }
+            return;
+        }
+        $this->assert_restored_speaking($targetid, $source, $omitpartner);
+    }
+
+    /** @return array<string,array{string}> Порча ссылки или заголовка истории архива v3. */
+    public static function malformed_speaking_history(): array {
+        return [
+            'доказательство из другого чата' => ['foreignproof'],
+            'доказательство другого автора в том же чате' => ['peerproof'],
+            'заголовок исключает имеющуюся историю' => ['falsehistory'],
+        ];
+    }
+
+    /** Повреждённые ссылки не создают активность и не мешают повторному восстановлению целого архива. */
+    #[DataProvider('malformed_speaking_history')]
+    public function test_invalid_speaking_history_rolls_back_and_allows_retry(string $damage): void {
+        global $DB;
+        $source = $this->speaking_source();
+        $archive = $this->backup_course_with_history();
+        $targetid = (int) $this->getDataGenerator()->create_course(['format' => 'topics'])->id;
+        $directory = $this->extract_course_archive($archive, $targetid);
+        $this->damage_speaking_archive($directory, $damage, $source);
+        formatactions::cm($this->courseid)->delete($this->cmid);
+
+        try {
+            $this->restore_course_directory($directory, $targetid, userinfo: $damage !== 'falsehistory');
+            self::fail('Restore принял повреждённую речевую историю.');
+        } catch (moodle_exception $exception) {
+            self::assertSame('mod_smoothlingua', $exception->module);
+            self::assertSame('restoreinvalidarchive', $exception->errorcode);
+        }
+        $module = $DB->get_field('modules', 'id', ['name' => 'smoothlingua'], MUST_EXIST);
+        self::assertFalse($DB->record_exists('course_modules', ['course' => $targetid, 'module' => $module]));
+        self::assertFalse($DB->record_exists('smoothlingua_lesson', ['courseid' => $targetid]));
+        foreach (['smoothlingua_spchat', 'smoothlingua_spmsg', 'smoothlingua_spwork', 'smoothlingua_attempt'] as $table) {
+            self::assertFalse($DB->record_exists($table, []), $table);
+        }
+
+        $clean = $this->extract_course_archive($archive, $targetid);
+        $this->restore_course_directory($clean, $targetid);
+        $this->assert_restored_speaking($targetid, $source, false);
+    }
+
+    /** @return array<string,int> Точные идентификаторы источника текстовой истории. */
+    private function speaking_source(): array {
+        global $DB, $USER;
+
+        $this->resetAfterTest();
+        $this->preventResetByRollback();
+        set_config('coursebinenable', 0, 'tool_recyclebin');
+        $this->create_assignment_activity();
+        $nodes = $this->publish_assignment_revision([
+            ['paired', 'task', null, true],
+            ['old-personal', 'task', null, true],
+        ]);
+        [$author, $partner] = $this->assignment_users(2);
+        $groupid = $this->assignment_group([$author, $partner]);
+        $saved = $this->apply_assignment($this->assignment_command($nodes['paired'], 'pair', [$groupid]));
+        self::assertSame('saved', $saved['status']);
+        $assignmentid = (int) $saved['bindings'][0]['assignmentid'];
+        $chatid = $this->source_chat($nodes['paired'], 'joint', $assignmentid);
+        $this->source_opening($chatid, $assignmentid);
+        $proof = $this->source_text($chatid, $author, '$@NULL@$', 'a', 1);
+        $peerproof = $this->source_text($chatid, $partner, 'Граница первого сохранения', 'b', 1);
+        $this->source_text($chatid, $author, 'Продолжение после границы', 'c', 1);
+        $oldchatid = $this->source_chat($nodes['old-personal'], 'individual', $author);
+        $foreignproof = $this->source_text($oldchatid, $author, 'Диалог прежней редакции', 'd', null);
+        $firstattempt = $this->source_work($nodes['paired'], $author, $chatid, $assignmentid, 1, null, $proof, $peerproof);
+        $this->source_work($nodes['paired'], $partner, $chatid, $assignmentid, 1, null, $peerproof, $peerproof);
+        $this->source_work($nodes['paired'], $author, $chatid, $assignmentid, 2, $peerproof, null, null);
+        $DB->set_field('smoothlingua_grppass', 'timecomplete', time(), ['assignmentid' => $assignmentid, 'passno' => 1]);
+        $DB->set_field('smoothlingua_spchat', 'publishedthroughid', $peerproof, ['id' => $chatid]);
+        $DB->insert_record('smoothlingua_spnotify', [
+            'messageid' => $proof, 'recipientid' => $partner, 'cmid' => $this->cmid, 'status' => 'present',
+            'timecreated' => time(), 'timemodified' => time(),
+        ]);
+        $this->publish_assignment_revision([['paired', 'task', null, true]], 2);
+        $DB->set_field('smoothlingua_grpassign', 'timeclosed', time(), ['id' => $assignmentid]);
+        $DB->delete_records('smoothlingua_groupbind', ['assignmentid' => $assignmentid]);
+        $this->setAdminUser();
+        if (empty($USER->email)) {
+            \core\user::update_user((object) ['id' => $USER->id, 'email' => 'restore-test@example.invalid'], false);
+            $this->setAdminUser();
+        }
+
+        return compact('author', 'partner', 'assignmentid', 'chatid', 'proof', 'peerproof', 'foreignproof', 'firstattempt')
+            + ['nodeid' => $nodes['paired'], 'oldnodeid' => $nodes['old-personal']];
+    }
+
+    /** Записывает чат для стабильной ноды в нужном контексте. */
+    private function source_chat(int $nodeid, string $type, int $ownerid): int {
+        global $DB;
+
+        return (int) $DB->insert_record('smoothlingua_spchat', [
+            'nodeid' => $nodeid, 'ownertype' => $type, 'ownerid' => $ownerid, 'timecreated' => time(),
+        ]);
+    }
+
+    /** Записывает первый снимок ролей того же сохранённого состава. */
+    private function source_opening(int $chatid, int $assignmentid): void {
+        global $DB;
+
+        $DB->insert_record('smoothlingua_spmsg', [
+            'chatid' => $chatid, 'userid' => null, 'authornick' => '', 'kind' => 'system', 'passno' => 1,
+            'systemkind' => 'initial', 'operationkey' => 'roles:1', 'timecreated' => time(),
+            'body' => roles::encode(cycle::speaking_role_snapshot($assignmentid, 1)),
+        ]);
+    }
+
+    /** Записывает точное содержимое сообщений так, как оно хранится после отправки. */
+    private function source_text(int $chatid, int $userid, string $text, string $tokenpart, ?int $passno): int {
+        global $DB;
+
+        $token = str_repeat($tokenpart, 32);
+        return (int) $DB->insert_record('smoothlingua_spmsg', [
+            'chatid' => $chatid, 'userid' => $userid, 'authornick' => fullname(\core_user::get_user($userid)),
+            'kind' => 'text', 'body' => $text, 'passno' => $passno, 'operationkey' => "user:$userid:$token",
+            'timecreated' => time(),
+        ]);
+    }
+
+    /** Записывает принятую попытку или открытый повтор с точными границами чата. */
+    private function source_work(
+        int $nodeid,
+        int $userid,
+        int $chatid,
+        int $assignmentid,
+        int $attemptno,
+        ?int $after,
+        ?int $proof,
+        ?int $through,
+    ): int {
+        global $DB;
+
+        $now = time();
+        $attemptid = (int) $DB->insert_record('smoothlingua_attempt', [
+            'nodeid' => $nodeid, 'userid' => $userid, 'attemptno' => $attemptno, 'iscomplete' => (int) ($proof !== null),
+            'timesubmitted' => $proof === null ? null : $now, 'timecreated' => $now, 'timemodified' => $now,
+            'contentversion' => 1,
+        ]);
+        $DB->insert_record('smoothlingua_grpwork', ['attemptid' => $attemptid, 'assignmentid' => $assignmentid, 'passno' => 1]);
+        $DB->insert_record('smoothlingua_spwork', [
+            'attemptid' => $attemptid, 'chatid' => $chatid, 'aftermessageid' => $after,
+            'proofmessageid' => $proof, 'throughmessageid' => $through,
+        ]);
+        return $attemptid;
+    }
+
+    /** Читает XML только из рабочего каталога штатного Backup. */
+    private function speaking_archive_xml(string $directory): \SimpleXMLElement {
+        $file = make_backup_temp_directory($directory) . "/activities/smoothlingua_{$this->cmid}/smoothlingua.xml";
+        $xml = simplexml_load_file($file, options: LIBXML_NONET);
+        self::assertInstanceOf(\SimpleXMLElement::class, $xml);
+        return $xml;
+    }
+
+    /** Заменяет ровно одну ссылку на неверное доказательство или искажает признак истории. */
+    private function damage_speaking_archive(string $directory, string $damage, array $source): void {
+        $file = make_backup_temp_directory($directory) . "/activities/smoothlingua_{$this->cmid}/smoothlingua.xml";
+        $xml = new \DOMDocument();
+        self::assertTrue($xml->load($file, LIBXML_NONET));
+        $xpath = new \DOMXPath($xml);
+        if ($damage === 'falsehistory') {
+            $nodes = $xpath->query('/activity/smoothlingua/historyincluded');
+            $value = '0';
+        } else {
+            $nodes = $xpath->query('//proofmessageid[text()="' . $source['proof'] . '"]');
+            $value = (string) $source[$damage];
+        }
+        self::assertCount(1, $nodes);
+        $nodes->item(0)->textContent = $value;
+        self::assertNotFalse($xml->save($file));
+    }
+
+    /** Проверяет перенесённый граф и уменьшение срезов при известном пропуске пользователя. */
+    private function assert_restored_speaking(int $courseid, array $source, bool $omitted): void {
+        global $DB;
+        $lessonid = $DB->get_field('smoothlingua_lesson', 'id', ['courseid' => $courseid], MUST_EXIST);
+        $nodeid = (int) $DB->get_field('smoothlingua_node', 'id', [
+            'lessonid' => $lessonid, 'sourcekey' => hash('sha256', 'paired'),
+        ], MUST_EXIST);
+        $chat = $DB->get_record('smoothlingua_spchat', ['nodeid' => $nodeid, 'ownertype' => 'joint'], '*', MUST_EXIST);
+        self::assertNotEquals($source['nodeid'], $nodeid);
+        self::assertNotEquals($source['chatid'], $chat->id);
+        self::assertNotEquals($source['assignmentid'], $chat->ownerid);
+        $assignment = $DB->get_record('smoothlingua_grpassign', ['id' => $chat->ownerid], '*', MUST_EXIST);
+        self::assertNotNull($assignment->timeclosed);
+        self::assertFalse($DB->record_exists('smoothlingua_groupbind', ['assignmentid' => $assignment->id]));
+        $messages = array_values($DB->get_records('smoothlingua_spmsg', ['chatid' => $chat->id], 'id'));
+        self::assertCount($omitted ? 3 : 4, $messages);
+        self::assertSame('initial', $messages[0]->systemkind);
+        $proof = $messages[1];
+        self::assertSame('$@NULL@$', $proof->body);
+        self::assertSame('user:' . $source['author'] . ':' . str_repeat('a', 32), $proof->operationkey);
+        self::assertNotEquals($source['proof'], $proof->id);
+        $last = $messages[count($messages) - 1];
+        self::assertSame('Продолжение после границы', $last->body);
+        $through = $omitted ? $proof->id : $messages[2]->id;
+        if ($omitted) {
+            self::assertNull($chat->publishedthroughid);
+        } else {
+            self::assertSame('Граница первого сохранения', $messages[2]->body);
+            self::assertEquals($through, $chat->publishedthroughid);
+        }
+        $this->assert_speaking_works($nodeid, (int) $chat->id, $source, (int) $proof->id, (int) $through, $omitted);
+        $this->assert_historical_personal_chat((int) $lessonid, $source);
+    }
+
+    /** Сохранённая сдача и черновик остаются связаны с собственными сообщениями, попытками и составом. */
+    private function assert_speaking_works(
+        int $nodeid,
+        int $chatid,
+        array $source,
+        int $proof,
+        int $through,
+        bool $omitted,
+    ): void {
+        global $DB;
+        $key = ['nodeid' => $nodeid, 'userid' => $source['author']];
+        $first = $DB->get_record('smoothlingua_attempt', $key + ['attemptno' => 1], '*', MUST_EXIST);
+        $draft = $DB->get_record('smoothlingua_attempt', $key + ['attemptno' => 2], '*', MUST_EXIST);
+        self::assertNotEquals($source['firstattempt'], $first->id);
+        $saved = $DB->get_record('smoothlingua_spwork', ['attemptid' => $first->id, 'chatid' => $chatid], '*', MUST_EXIST);
+        $opened = $DB->get_record('smoothlingua_spwork', ['attemptid' => $draft->id, 'chatid' => $chatid], '*', MUST_EXIST);
+        self::assertNull($saved->aftermessageid);
+        self::assertEquals($proof, $saved->proofmessageid);
+        self::assertEquals($through, $saved->throughmessageid);
+        self::assertEquals($through, $opened->aftermessageid);
+        self::assertNull($opened->proofmessageid);
+        self::assertNull($opened->throughmessageid);
+        self::assertSame(!$omitted, $DB->record_exists('smoothlingua_attempt', [
+            'nodeid' => $nodeid, 'userid' => $source['partner'],
+        ]));
+    }
+
+    /** Прежняя нода без размещения сохраняет индивидуальный чат автора. */
+    private function assert_historical_personal_chat(int $lessonid, array $source): void {
+        global $DB;
+        $past = (int) $DB->get_field('smoothlingua_node', 'id', [
+            'lessonid' => $lessonid, 'sourcekey' => hash('sha256', 'old-personal'),
+        ], MUST_EXIST);
+        self::assertNotEquals($source['oldnodeid'], $past);
+        self::assertFalse($DB->record_exists('smoothlingua_nodecontent', ['nodeid' => $past]));
+        $chat = $DB->get_record('smoothlingua_spchat', [
+            'nodeid' => $past, 'ownertype' => 'individual', 'ownerid' => $source['author'],
+        ], '*', MUST_EXIST);
+        $message = $DB->get_record('smoothlingua_spmsg', ['chatid' => $chat->id], '*', MUST_EXIST);
+        self::assertNotEquals($source['foreignproof'], $message->id);
+        self::assertSame('Диалог прежней редакции', $message->body);
+        self::assertNull($message->passno);
+    }
+
     /** @return array{int,int,int} Автор принятой попытки, назначение и владелец учебной работы. */
     private function source_assignment(): array {
         global $DB;
@@ -135,7 +437,7 @@ final class group_assignment_restore_test extends \advanced_testcase {
     }
 
     /** Упаковывает настоящий MBZ курса вместе с данными пользователей и группами Moodle. */
-    private function backup_course_with_history(): stored_file {
+    private function backup_course_with_history(bool $users = true, bool $userinfo = true): stored_file {
         global $USER;
 
         $controller = new backup_controller(
@@ -148,9 +450,13 @@ final class group_assignment_restore_test extends \advanced_testcase {
         );
         try {
             $plan = $controller->get_plan();
-            $plan->get_setting('users')->set_value(true);
+            $plan->get_setting('users')->set_value($users);
             $plan->get_setting('groups')->set_value(true);
-            $plan->get_setting('smoothlingua_' . $this->cmid . '_userinfo')->set_value(true);
+            $local = $plan->get_setting('smoothlingua_' . $this->cmid . '_userinfo');
+            if ($users) {
+                $local->set_value($userinfo);
+            }
+            self::assertSame($users && $userinfo, (bool) $local->get_value());
             $controller->execute_plan();
             $archive = $controller->get_results()['backup_destination'];
             self::assertInstanceOf(stored_file::class, $archive);
@@ -165,15 +471,34 @@ final class group_assignment_restore_test extends \advanced_testcase {
 
     /** Восстанавливает тот же полный архив независимым планом Moodle. */
     private function restore_course(stored_file $archive, int $author, bool $withmapping, bool $invalidpass = false): int {
-        global $DB, $USER;
-
         $targetid = (int) $this->getDataGenerator()->create_course(['format' => 'topics'])->id;
+        $tempdir = $this->extract_course_archive($archive, $targetid);
+        if ($invalidpass) {
+            $this->damage_joint_pass(make_backup_temp_directory($tempdir));
+        }
+        $this->restore_course_directory($tempdir, $targetid, $withmapping ? null : $author);
+        return $targetid;
+    }
+
+    /** Распаковывает архив в отдельную рабочую область плана восстановления. */
+    private function extract_course_archive(stored_file $archive, int $targetid): string {
+        global $USER;
+
         $tempdir = restore_controller::get_tempdir_name($targetid, $USER->id);
         $path = make_backup_temp_directory($tempdir);
         self::assertNotFalse($archive->extract_to_pathname(get_file_packer('application/vnd.moodle.backup'), $path));
-        if ($invalidpass) {
-            $this->damage_joint_pass($path);
-        }
+        return $tempdir;
+    }
+
+    /** Запускает план с необязательным пропуском mapping или истории конкретной активности. */
+    private function restore_course_directory(
+        string $tempdir,
+        int $targetid,
+        ?int $omitauthor = null,
+        bool $userinfo = true,
+    ): void {
+        global $DB, $USER;
+
         $controller = new restore_controller(
             $tempdir,
             $targetid,
@@ -183,13 +508,16 @@ final class group_assignment_restore_test extends \advanced_testcase {
             backup::TARGET_EXISTING_ADDING,
         );
         try {
+            if (!$userinfo) {
+                $controller->get_plan()->get_setting('smoothlingua_' . $this->cmid . '_userinfo')->set_value(false);
+            }
             $controller->execute_precheck();
             self::assertArrayNotHasKey('errors', $controller->get_precheck_results());
-            $restoreid = $controller->get_restoreid();
-            $mapping = restore_dbops::get_backup_ids_record($restoreid, 'user', $author);
-            self::assertSame($author, (int) ($mapping->newitemid ?? 0));
-            if (!$withmapping) {
-                $this->omit_author_mapping($restoreid, $author);
+            if ($omitauthor !== null) {
+                $restoreid = $controller->get_restoreid();
+                $mapping = restore_dbops::get_backup_ids_record($restoreid, 'user', $omitauthor);
+                self::assertSame($omitauthor, (int) ($mapping->newitemid ?? 0));
+                $this->omit_author_mapping($restoreid, $omitauthor);
             }
             $controller->execute_plan();
         } finally {
@@ -198,7 +526,6 @@ final class group_assignment_restore_test extends \advanced_testcase {
             }
             $controller->destroy();
         }
-        return $targetid;
     }
 
     /** Закрытый проход не может ссылаться на номер, которого нет в архивном составе. */
@@ -223,7 +550,7 @@ final class group_assignment_restore_test extends \advanced_testcase {
         formatactions::cm($courseid)->delete((int) $cm->id);
     }
 
-    /** Убирает только Moodle mapping автора после precheck, сохраняя исходный XML v2 целым. */
+    /** Убирает только Moodle mapping автора после precheck, сохраняя исходный XML v3 целым. */
     private function omit_author_mapping(string $restoreid, int $author): void {
         global $DB;
 

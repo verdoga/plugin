@@ -19,6 +19,7 @@ declare(strict_types=1);
 namespace mod_smoothlingua\local\assignment;
 
 use cm_info;
+use context_module;
 use core\lock\lock;
 use core\lock\lock_config;
 use core\lock\lock_factory;
@@ -30,6 +31,8 @@ use mod_smoothlingua\local\content\deletion_fence;
 use mod_smoothlingua\local\content\reader;
 use mod_smoothlingua\local\content\text_storage;
 use mod_smoothlingua\local\player\work;
+use mod_smoothlingua\local\speaking\publication as speaking_publication;
+use mod_smoothlingua\local\speaking\roles as speaking_roles;
 use mod_smoothlingua\task\refresh_assignment_completion;
 use moodle_exception;
 use stdClass;
@@ -160,11 +163,9 @@ final class cycle {
         $complete = ($pass[$userid]->timecomplete ?? null) !== null;
         $allcomplete = self::all_complete($pass, count($evidence['roles']));
         $lastpass = (int) $assignment->currentpass === (int) $assignment->passcount;
-        $namefields = \core_user\fields::get_name_fields();
-        $users = $DB->get_records_list('user', 'id', array_keys($evidence['roles']), '', 'id,' . implode(',', $namefields));
         $members = [];
-        foreach ($users as $user) {
-            $members[] = ['userid' => (int) $user->id, 'nickname' => fullname($user)];
+        foreach (self::participant_names(array_keys($evidence['roles'])) as $memberid => $nickname) {
+            $members[] = ['userid' => $memberid, 'nickname' => $nickname];
         }
 
         return [
@@ -179,6 +180,58 @@ final class cycle {
     }
 
     /**
+     * Формирует снимок ролей для служебного сообщения под блокировкой назначения.
+     *
+     * @param int $assignmentid Назначение.
+     * @param int $passno Номер сохранённого прохода.
+     * @return array{mode:'distribution'|'agreement',roles:list<array>} Распределение в порядке текущих позиций.
+     */
+    public static function speaking_role_snapshot(int $assignmentid, int $passno): array {
+        global $DB;
+        $assignment = $DB->get_record('smoothlingua_grpassign', ['id' => $assignmentid], '*', MUST_EXIST);
+        if ($passno <= 0 || $passno > (int) $assignment->currentpass) {
+            throw new moodle_exception('assignmentstale', 'mod_smoothlingua');
+        }
+        $kind = $DB->get_field('smoothlingua_groupcfg', 'targetkind', ['id' => $assignment->cfgid], MUST_EXIST);
+        if ($kind === 'speaking' && !(bool) $assignment->swaproles) {
+            return ['mode' => 'agreement', 'roles' => []];
+        }
+
+        $positions = $DB->get_records('smoothlingua_grprole', ['assignmentid' => $assignmentid], 'roleindex');
+        $byindex = array_column($positions, null, 'roleindex');
+        $names = self::participant_names(array_map('intval', array_column($positions, 'userid')));
+        $roles = [];
+        foreach ($positions as $initial) {
+            $userid = (int) $initial->userid;
+            $index = self::role_index((int) $initial->roleindex, $passno, count($positions));
+            $branch = $byindex[$index];
+            $roles[$index] = [
+                'userid' => $userid, 'nickname' => $names[$userid], 'roleindex' => $index,
+                'branchnodeid' => $branch->branchnodeid === null ? null : (int) $branch->branchnodeid,
+                'branchname' => text_storage::decode($branch->branchname),
+            ];
+        }
+        ksort($roles, SORT_NUMERIC);
+        return ['mode' => 'distribution', 'roles' => array_values($roles)];
+    }
+
+    /**
+     * Читает отображаемые Moodle имена участников по явным ID.
+     *
+     * @param list<int> $userids Участники.
+     * @return array<int,string> Имена по ID пользователя.
+     */
+    private static function participant_names(array $userids): array {
+        global $DB;
+        $fields = 'id,' . implode(',', \core_user\fields::get_name_fields());
+        $names = [];
+        foreach ($DB->get_records_list('user', 'id', $userids, '', $fields) as $user) {
+            $names[(int) $user->id] = fullname($user);
+        }
+        return $names;
+    }
+
+    /**
      * Записывает предоставленное владельцем доказательство в транзакции принятия работы.
      *
      * @param array $context Результат require_current.
@@ -187,35 +240,117 @@ final class cycle {
      * @return array Изменение и текущий контекст.
      */
     public static function record_completion(array $context, bool $complete, int $now): array {
+        $assignment = self::assignment_for_completion($context);
+        if (!$complete || (int) $assignment->currentpass < (int) $assignment->passcount) {
+            $result = self::reconcile_open_pass($context['assignmentid'], [$context['userid'] => $complete], $now);
+            return self::completion_result($context, $result);
+        }
+
+        $cm = get_fast_modinfo($context['courseid'], $context['userid'])->get_cm($context['cmid']);
+        $publication = reader::read_display_publication($cm, true);
+        if ($publication === null || $publication['contentid'] !== $context['contentid']) {
+            throw new moodle_exception('assignmentstale', 'mod_smoothlingua');
+        }
+        $pass = self::evidence_context($assignment, $context['targetnodeid']);
+        $pass['roles'][$context['userid']]['materialviewed'] = true;
+        $proof = work::assignment_completion($cm, $publication, $pass, speakingnodesbyuser: $speakingnodes);
+        $result = self::reconcile_proved_pass($cm, $pass, $proof, $speakingnodes, $now, $context['userid']);
+        return self::completion_result($context, $result);
+    }
+
+    /**
+     * Применяет доказательства участников после новой принятой речевой сдачи.
+     *
+     * @param cm_info $cm Проверенный элемент курса.
+     * @param array $publication Зафиксированная публикация команды.
+     * @param array $context Полная текущая роль и контекст команды.
+     * @param int $now Время принятия.
+     * @param bool $acceptedrepeat Принят существовавший черновик повторной сдачи.
+     * @return array Изменение и текущий контекст.
+     */
+    public static function record_speaking_completion(
+        cm_info $cm,
+        array $publication,
+        array $context,
+        int $now,
+        bool $acceptedrepeat,
+    ): array {
+        $assignment = self::assignment_for_completion($context);
+        $pass = self::evidence_context($assignment, $context['targetnodeid']);
+        $proof = work::assignment_completion($cm, $publication, $pass, speakingnodesbyuser: $speakingnodes);
+        $result = self::reconcile_proved_pass($cm, $pass, $proof, $speakingnodes, $now, $context['userid'], $acceptedrepeat);
+        foreach ($result['changed'] ? array_keys($pass['roles']) : [$context['userid']] as $userid) {
+            self::queue_refresh((int) $cm->id, $userid);
+        }
+        return self::completion_result($context, $result);
+    }
+
+    /**
+     * Проверяет актуальность назначения, заблокированного владельцем записи.
+     *
+     * @param array $context Текущая роль команды.
+     * @return stdClass Действующее назначение.
+     */
+    private static function assignment_for_completion(array $context): stdClass {
         global $DB;
-        $id = $context['assignmentid'];
-        $assignment = $DB->get_record('smoothlingua_grpassign', ['id' => $id], '*', MUST_EXIST);
+        $assignment = $DB->get_record('smoothlingua_grpassign', ['id' => $context['assignmentid']], '*', MUST_EXIST);
         if ($assignment->timeclosed !== null || (int) $assignment->currentpass !== $context['passno']) {
             throw new moodle_exception('assignmentstale', 'mod_smoothlingua');
         }
+        return $assignment;
+    }
 
-        $result = self::reconcile_open_pass($id, [$context['userid'] => $complete], $now);
-        if ($complete && (int) $assignment->currentpass === (int) $assignment->passcount) {
-            $cm = get_fast_modinfo($context['courseid'], $context['userid'])->get_cm($context['cmid']);
-            $publication = reader::read_display_publication($cm, true);
-            if ($publication === null || $publication['contentid'] !== $context['contentid']) {
-                throw new moodle_exception('assignmentstale', 'mod_smoothlingua');
-            }
-            $proof = work::assignment_completion($cm, $publication, self::evidence_context($assignment, $context['targetnodeid']));
-            $proved = self::reconcile_open_pass($id, $proof, $now);
-            $result['changed'] = $result['changed'] || $proved['changed'];
-            $result['cyclecompleted'] = ($result['cyclecompleted'] || $proved['cyclecompleted'])
-                && $proved['cyclecomplete'] && !in_array(null, $proof, true);
-        }
-        if ($result['cyclecompleted']) {
-            role_cycle_completed::create(self::event_data($context, 'completed'))->trigger();
-        }
-
-        $assignment = $DB->get_record('smoothlingua_grpassign', ['id' => $id], '*', MUST_EXIST);
+    /**
+     * Возвращает роль после применения доказательств и изменения версии подтверждений.
+     *
+     * @param array $context Текущая роль команды.
+     * @param array $result Результат сверки.
+     * @return array Изменение и обновлённая роль.
+     */
+    private static function completion_result(array $context, array $result): array {
+        $assignment = self::assignment_for_completion($context);
         return [
             'changed' => $result['changed'], 'cyclecompleted' => $result['cyclecompleted'],
             'context' => self::present($assignment, $context['targetnodeid'], $context['userid'], $context['groupname']),
         ];
+    }
+
+    /**
+     * Сверяет весь проход и фиксирует общие результаты при доказанном финальном завершении.
+     *
+     * @param cm_info $cm Элемент курса.
+     * @param array $pass Роли текущего прохода под блокировкой назначения.
+     * @param array<int,?bool> $proof Доказательства той же публикации по участникам.
+     * @param array<int,list<int>> $speakingnodes Речевые обязательства из того же расчёта.
+     * @param int $now Время сверки.
+     * @param int|null $userid Инициатор учебного действия, если применимо.
+     * @param bool $acceptedrepeat Принят новый повтор, позволяющий обновить границу уже завершённого цикла.
+     * @return array Результат сверки прохода.
+     */
+    public static function reconcile_proved_pass(
+        cm_info $cm,
+        array $pass,
+        array $proof,
+        array $speakingnodes,
+        int $now,
+        ?int $userid = null,
+        bool $acceptedrepeat = false,
+    ): array {
+        $proven = array_filter($proof, static fn(?bool $ready): bool => $ready === true);
+        $fullproof = array_diff_key($pass['roles'], $proven) === [];
+        $result = self::reconcile_open_pass($pass['assignmentid'], $proof, $now);
+        if (!$result['cyclecomplete'] || !$fullproof) {
+            $result['cyclecompleted'] = false;
+            return $result;
+        }
+        if ($result['cyclecompleted'] || $acceptedrepeat) {
+            speaking_publication::freeze($pass['assignmentid'], $pass['passno'], $speakingnodes);
+        }
+        if ($result['cyclecompleted']) {
+            role_cycle_completed::create(self::event_data($pass + ['cmid' => (int) $cm->id, 'userid' => $userid], 'completed'))
+                ->trigger();
+        }
+        return $result;
     }
 
     /**
@@ -271,9 +406,18 @@ final class cycle {
      * @param int $assignmentid Назначение.
      * @param int $passno Наблюдавшийся проход.
      * @param int $confirmversion Версия готовности.
+     * @param int|null $speakingnodeid Постоянный ID исходного чата, если запрос пришёл из чата.
      * @return array Результат подтверждения.
      */
-    public static function confirm(int $cmid, int $nodeid, int $userid, int $assignmentid, int $passno, int $confirmversion): array {
+    public static function confirm(
+        int $cmid,
+        int $nodeid,
+        int $userid,
+        int $assignmentid,
+        int $passno,
+        int $confirmversion,
+        ?int $speakingnodeid = null,
+    ): array {
         global $DB, $USER;
         $courseid = $DB->get_field('course_modules', 'course', ['id' => $cmid, 'deletioninprogress' => 0]);
         if ($courseid === false || $userid !== (int) $USER->id) {
@@ -300,7 +444,15 @@ final class cycle {
             if ($lessonlock === false || ($assignmentlock = self::lock_assignment($assignmentid)) === false) {
                 return self::confirmation('technical_failure', 'technical_failure');
             }
-            return self::confirm_transaction($cm, $publication, $nodeid, $userid, $assignmentid, $passno, $confirmversion);
+            $cm = context::visible_cm($cmid, (int) $courseid, $userid);
+            if ($cm === null) {
+                return self::confirmation('denied', 'assignmentaccessdenied');
+            }
+            $fresh = reader::read_display_publication($cm, true);
+            if ($fresh === null || $fresh['contentid'] !== $publication['contentid'] || $fresh['sourcekey'] !== $publication['sourcekey']) {
+                return self::confirmation('stale', 'stale_settings');
+            }
+            return self::confirm_transaction($cm, $fresh, $nodeid, $userid, $assignmentid, $passno, $confirmversion, $speakingnodeid);
         } catch (moodle_exception $exception) {
             return match ($exception->errorcode) {
                 'assignmentaccessdenied' => self::confirmation('denied', 'assignmentaccessdenied'),
@@ -328,6 +480,7 @@ final class cycle {
      * @param int $assignmentid Назначение.
      * @param int $passno Запрошенный проход.
      * @param int $version Запрошенная версия.
+     * @param int|null $speakingnodeid Источник подтверждения из чата.
      * @return array Исход операции.
      */
     private static function confirm_transaction(
@@ -338,11 +491,12 @@ final class cycle {
         int $assignmentid,
         int $passno,
         int $version,
+        ?int $speakingnodeid,
     ): array {
         global $DB;
         $transaction = $DB->start_delegated_transaction();
         try {
-            $result = self::confirm_locked($cm, $publication, $nodeid, $userid, $assignmentid, $passno, $version);
+            $result = self::confirm_locked($cm, $publication, $nodeid, $userid, $assignmentid, $passno, $version, $speakingnodeid);
             $transaction->allow_commit();
             return $result;
         } catch (Throwable $exception) {
@@ -361,6 +515,7 @@ final class cycle {
      * @param int $assignmentid Назначение.
      * @param int $passno Запрошенный проход.
      * @param int $version Запрошенная версия.
+     * @param int|null $speakingnodeid Источник подтверждения из чата.
      * @return array Исход операции.
      */
     private static function confirm_locked(
@@ -371,13 +526,22 @@ final class cycle {
         int $assignmentid,
         int $passno,
         int $version,
+        ?int $speakingnodeid,
     ): array {
         global $DB;
         $assignment = $DB->get_record('smoothlingua_grpassign', ['id' => $assignmentid, 'timeclosed' => null]);
         $currentpass = $assignment === false ? $passno : (int) $assignment->currentpass;
         $context = context::require_current($cm, $publication, $nodeid, $userid, $assignmentid, $currentpass);
+        if ($speakingnodeid !== null) {
+            $source = array_column($publication['placements'], null, 'nodeid')[$speakingnodeid] ?? [];
+            $area = targets::areas($publication)[$speakingnodeid] ?? [];
+            if (($source['nodetype'] ?? null) !== 'task' || ($source['speaking'] ?? null) !== true
+                    || ($area['targetnodeid'] ?? null) !== $context['targetnodeid']) {
+                return self::confirmation('denied', 'assignmentaccessdenied');
+            }
+        }
         $evidence = self::evidence_context($assignment, $context['targetnodeid']);
-        $proof = work::assignment_completion($cm, $publication, $evidence);
+        $proof = work::assignment_completion($cm, $publication, $evidence, speakingnodesbyuser: $speakingnodes);
         if ($passno < $currentpass && $DB->record_exists_select(
             'smoothlingua_grppass',
             'assignmentid = :id AND passno = :passno AND userid = :userid AND timeswap IS NOT NULL',
@@ -390,14 +554,11 @@ final class cycle {
         }
 
         $now = time();
-        $updated = self::reconcile_open_pass($assignmentid, $proof, $now);
+        $updated = self::reconcile_proved_pass($cm, $evidence, $proof, $speakingnodes, $now, $userid);
         if ($updated['changed']) {
             foreach (array_keys($evidence['roles']) as $memberid) {
                 self::queue_refresh((int) $cm->id, $memberid);
             }
-        }
-        if ($updated['cyclecompleted'] && !in_array(null, $proof, true)) {
-            role_cycle_completed::create(self::event_data($context, 'completed'))->trigger();
         }
         if (count($proof) !== count($evidence['roles']) || in_array(null, $proof, true) || in_array(false, $proof, true)
                 || $currentpass >= (int) $assignment->passcount || $updated['invalidated']) {
@@ -446,6 +607,14 @@ final class cycle {
         ]);
         self::insert_pass((int) $assignment->id, (int) $assignment->currentpass, array_keys($evidence['roles']));
         $advanced = self::present($assignment, $context['targetnodeid'], $context['userid'], $context['groupname']);
+        $assignmentid = (int) $assignment->id;
+        $passno = (int) $assignment->currentpass;
+        speaking_roles::advanced(
+            context_module::instance($context['cmid']),
+            $assignmentid,
+            $passno,
+            self::speaking_role_snapshot($assignmentid, $passno),
+        );
         role_pass_advanced::create(self::event_data($advanced + $context, 'advanced'))->trigger();
         foreach (array_keys($evidence['roles']) as $userid) {
             self::queue_refresh($context['cmid'], $userid);
@@ -545,10 +714,9 @@ final class cycle {
      */
     private static function event_data(array $context, string $result): array {
         return [
-            'context' => \context_module::instance($context['cmid']), 'objectid' => $context['assignmentid'],
-            'relateduserid' => $context['userid'],
+            'context' => context_module::instance($context['cmid']), 'objectid' => $context['assignmentid'],
             'other' => ['nodeid' => $context['targetnodeid'], 'passno' => $context['passno'], 'result' => $result],
-        ];
+        ] + (isset($context['userid']) ? ['relateduserid' => $context['userid']] : []);
     }
 
     /**

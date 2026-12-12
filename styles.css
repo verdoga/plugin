@@ -8,3 +8,7 @@
     width: 12ch;
     max-width: 100%;
 }
+
+.smoothlingua-speaking-chat-page #page-header .page-context-header {
+    display: none;
+}

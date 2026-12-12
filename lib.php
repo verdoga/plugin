@@ -55,7 +55,7 @@ function smoothlingua_supports($feature) {
 }
 
 /**
- * Добавляет настройки назначений в навигацию обычного курса.
+ * Добавляет назначение и речевую практику в навигацию обычного курса.
  *
  * @param navigation_node $navigation Узел настроек курса.
  * @param stdClass $course Запись курса Moodle.
@@ -64,6 +64,15 @@ function smoothlingua_supports($feature) {
 function mod_smoothlingua_extend_navigation_course($navigation, $course, $context): void {
     if ((int) $course->id === (int) SITEID || !isloggedin() || isguestuser()) {
         return;
+    }
+    if (is_enrolled($context, null, '', true) || has_capability('mod/smoothlingua:manageassignments', $context)) {
+        $navigation->add(
+            get_string('speakingchats', 'mod_smoothlingua'),
+            new url('/mod/smoothlingua/speakinglist.php', ['id' => $course->id]),
+            navigation_node::TYPE_SETTING,
+            null,
+            'smoothlingua_speaking',
+        );
     }
     if (has_capability('mod/smoothlingua:manageassignments', $context)) {
         $path = '/mod/smoothlingua/assignments.php';

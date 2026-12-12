@@ -34,6 +34,9 @@ require_once(__DIR__ . '/restore_smoothlingua_stepslib.php');
  * @license http://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
  */
 class restore_smoothlingua_activity_task extends restore_activity_task {
+    /** @var int Позиция штатного шага графа в плане Moodle. */
+    private int $structureindex;
+
     /** @var array Подтверждённая опись для основного шага текущей активности. */
     private array $manifest = [];
     /** @var \core\progress\none|null Прогресс отдельного предварительного шага. */
@@ -49,6 +52,7 @@ class restore_smoothlingua_activity_task extends restore_activity_task {
      * Добавляет восстановление графа после штатного шага module_info.
      */
     protected function define_my_steps() {
+        $this->structureindex = count($this->steps);
         $this->add_step(new restore_smoothlingua_activity_structure_step('smoothlingua_structure', 'smoothlingua.xml'));
     }
 
@@ -74,7 +78,16 @@ class restore_smoothlingua_activity_task extends restore_activity_task {
         $courseid = (int) $this->get_courseid();
         $courselock = null;
         $lessonlock = null;
+        $copy = null;
+        $structure = $this->steps[$this->structureindex];
         try {
+            $copy = $this->copy_archive();
+            $userinfo = (bool) ($this->get_setting_value('users') && $this->get_setting_value('userinfo'));
+            $voices = (new restore_smoothlingua_archive_guard($userinfo))->inspect($copy);
+            $filename = basename($copy);
+            $checkedstructure = new restore_smoothlingua_activity_structure_step($structure->get_name(), $filename);
+            $checkedstructure->set_task($this);
+            $this->steps[$this->structureindex] = $checkedstructure;
             $courselock = deletion_fence::lock_course($courseid, 30, DAYSECS);
             if ($courselock === false) {
                 throw new moodle_exception('importdefer_lock', 'mod_smoothlingua');
@@ -83,7 +96,7 @@ class restore_smoothlingua_activity_task extends restore_activity_task {
             if ($course === false || !empty($course->deletioninprogress)) {
                 throw new restore_controller_exception('restore_not_executable_course_to_be_deleted');
             }
-            $manifest = $this->prepare_archive();
+            $manifest = $this->prepare_archive($filename, $voices);
             $lessonlock = $this->lock_lesson($manifest['sourcekey']);
             if ($DB->record_exists('smoothlingua_lesson', ['sourcekey' => $manifest['sourcekey']])) {
                 throw new moodle_exception('restoreidentityconflict', 'mod_smoothlingua');
@@ -98,6 +111,10 @@ class restore_smoothlingua_activity_task extends restore_activity_task {
             }
             if ($courselock instanceof lock) {
                 $this->release_lock($courselock);
+            }
+            $this->steps[$this->structureindex] = $structure;
+            if ($copy !== null && !@unlink($copy)) {
+                error_log('mod_smoothlingua: unable to remove the checked restore XML.');
             }
         }
     }
@@ -190,13 +207,52 @@ class restore_smoothlingua_activity_task extends restore_activity_task {
     }
 
     /**
+     * Создаёт эксклюзивную рабочую копию внутри проверенного каталога активности.
+     *
+     * @return string Путь неизменяемого входа для обоих штатных шагов.
+     */
+    private function copy_archive(): string {
+        $directory = restore_smoothlingua_prepare_structure_step::archive_directory($this);
+        $source = restore_smoothlingua_prepare_structure_step::xml_file($directory, 'smoothlingua.xml');
+        $path = $directory . '/.smoothlingua-checked-' . bin2hex(random_bytes(16)) . '.xml';
+        $input = @fopen($source, 'rb');
+        if ($input === false) {
+            throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
+        }
+        try {
+            $copy = @fopen($path, 'x+b');
+            if ($copy === false) {
+                throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
+            }
+            try {
+                try {
+                    if (!@chmod($path, 0600) || stream_copy_to_stream($input, $copy) === false || !fflush($copy)) {
+                        throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
+                    }
+                } finally {
+                    fclose($copy);
+                }
+            } catch (Throwable $failure) {
+                @unlink($path);
+                throw $failure;
+            }
+        } finally {
+            fclose($input);
+        }
+        return $path;
+    }
+
+    /**
      * Явно выполняет отдельный шаг без добавления его в список штатных шагов.
      *
+     * @param string $filename Имя приватной копии XML.
+     * @param array<int,array> $voices Проверенная голосовая опись.
      * @return array Проверенная структура исходной активности.
      */
-    private function prepare_archive(): array {
-        $step = new restore_smoothlingua_prepare_structure_step('smoothlingua_prepare', 'smoothlingua.xml');
+    private function prepare_archive(string $filename, array $voices): array {
+        $step = new restore_smoothlingua_prepare_structure_step('smoothlingua_prepare', $filename);
         $step->set_task($this);
+        $step->set_voices($voices);
         $this->prepareprogress = new \core\progress\none();
         try {
             $step->execute();

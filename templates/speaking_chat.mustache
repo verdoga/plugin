@@ -1,0 +1,123 @@
+{{!
+    This file is part of Moodle - http://moodle.org/
+
+    Moodle is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+
+    Moodle is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with Moodle.  If not, see <http://www.gnu.org/licenses/>.
+}}
+{{!
+    @template mod_smoothlingua/speaking_chat
+
+    Переписка и управления; первоначальная история и обновления имеют общий шаблон записи.
+}}
+<div data-speaking-chat data-speaking-url="{{chaturl}}">
+    <h1>{{title}}</h1>
+    <div data-speaking-context-area>
+        <p class="mb-1">{{lesson}}</p>
+        <p class="mb-1">
+            <span data-speaking-state="context">{{state.context}}</span>
+            <span data-speaking-state="group" class="ms-2">{{state.group}}</span>
+        </p>
+        <p class="mb-1" data-speaking-state="members" {{^state.members}}hidden{{/state.members}}>{{state.members}}</p>
+        <p class="mb-1" data-speaking-state="role" {{^state.role}}hidden{{/state.role}}>{{state.role}}</p>
+        <p class="mb-1" data-speaking-state="pass" {{^state.pass}}hidden{{/state.pass}}>{{state.pass}}</p>
+        <p class="mb-1" data-speaking-state="swapstatus" {{^state.swapstatus}}hidden{{/state.swapstatus}}>{{state.swapstatus}}</p>
+        <p class="mb-1" data-speaking-state="submission" {{^state.submission}}hidden{{/state.submission}}>{{state.submission}}</p>
+    </div>
+    <p class="mt-2"><a data-speaking-work href="{{workurl}}">{{#str}} speakingcurrentwork, mod_smoothlingua {{/str}}</a></p>
+    <p role="status" data-speaking-status tabindex="-1"></p>
+    <p class="text-danger" role="alert" data-speaking-errors tabindex="-1"></p>
+    <div class="d-flex flex-wrap gap-2 mb-3">
+        <button type="button" data-speaking-sound class="btn btn-secondary" aria-pressed="false" hidden>
+            {{#str}} speakingnotificationsound, mod_smoothlingua {{/str}}
+        </button>
+        <button type="button" data-speaking-retry class="btn btn-secondary" hidden>
+            {{#str}} speakingretry, mod_smoothlingua {{/str}}
+        </button>
+        <button type="button" data-speaking-jump class="btn btn-secondary" hidden>
+            {{#str}} speakingjump, mod_smoothlingua {{/str}}
+        </button>
+        <a data-speaking-earlier class="btn btn-secondary" href="{{earlierurl}}" {{^earlierurl}}hidden{{/earlierurl}}>
+            {{#str}} speakingearlier, mod_smoothlingua {{/str}}
+        </a>
+        {{#latesturl}}
+            <a data-speaking-current-page href="{{.}}" class="btn btn-secondary">
+                {{#str}} speakingjump, mod_smoothlingua {{/str}}
+            </a>
+        {{/latesturl}}
+    </div>
+    <section data-speaking-history aria-label="{{#str}} speakinghistory, mod_smoothlingua {{/str}}">
+        <p data-speaking-empty {{^empty}}hidden{{/empty}}>{{#str}} speakingemptychat, mod_smoothlingua {{/str}}</p>
+        {{#days}}
+            <div class="mb-3" data-speaking-day="{{day}}">
+                <h2 class="h5">{{label}}</h2>
+                {{#messages}}
+                    {{! HTML уже экранирован в speaking_message. }}
+                    {{{html}}}
+                {{/messages}}
+            </div>
+        {{/days}}
+    </section>
+    <form action="{{chaturl}}" method="post" data-speaking-form="send" class="mb-3" {{^state.send}}hidden{{/state.send}}>
+        <input type="hidden" name="sesskey" value="{{sesskey}}">
+        <input type="hidden" name="speakingaction" value="send">
+        <input type="hidden" name="passno" value="{{state.passno}}">
+        <input type="hidden" name="operation" value="{{sendoperation}}">
+        <label for="speaking-message">{{#str}} speakingmessage, mod_smoothlingua {{/str}}</label>
+        <textarea id="speaking-message" name="message" class="form-control mb-2" rows="3"></textarea>
+        <div class="d-flex flex-wrap gap-2">
+            <button type="submit" data-speaking-send class="btn btn-primary">{{#str}} speakingsend, mod_smoothlingua {{/str}}</button>
+            <button type="button" data-speaking-record class="btn btn-secondary" hidden>
+                {{#str}} speakingrecord, mod_smoothlingua {{/str}}
+            </button>
+            <button type="button" data-speaking-stop class="btn btn-secondary" hidden>
+                {{#str}} speakingstop, mod_smoothlingua {{/str}}
+            </button>
+            <button type="button" data-speaking-discard class="btn btn-secondary" hidden>
+                {{#str}} speakingdiscard, mod_smoothlingua {{/str}}
+            </button>
+        </div>
+        <audio controls preload="none" class="mt-2" data-speaking-preview hidden
+            aria-label="{{#str}} speakingpreview, mod_smoothlingua {{/str}}"></audio>
+    </form>
+    <div data-speaking-copy-area hidden>
+        <label for="speaking-draft">{{#str}} speakingdraft, mod_smoothlingua {{/str}}</label>
+        <textarea id="speaking-draft" class="form-control mb-2" rows="3" readonly></textarea>
+        <audio controls preload="none" class="mt-2" data-speaking-copy-audio hidden
+            aria-label="{{#str}} speakingpreview, mod_smoothlingua {{/str}}"></audio>
+    </div>
+    <div class="d-flex flex-wrap gap-2">
+        <form action="{{chaturl}}" method="post" data-speaking-form="done" {{^state.done}}hidden{{/state.done}}>
+            <input type="hidden" name="sesskey" value="{{sesskey}}">
+            <input type="hidden" name="speakingaction" value="done">
+            <input type="hidden" name="passno" value="{{state.passno}}">
+            <input type="hidden" name="operation" value="{{doneoperation}}">
+            <input type="hidden" name="workid" value="{{state.workid}}">
+            <button class="btn btn-primary" type="submit">{{#str}} speakingdone, mod_smoothlingua {{/str}}</button>
+        </form>
+        <form action="{{chaturl}}" method="post" data-speaking-form="redo" {{^state.redo}}hidden{{/state.redo}}>
+            <input type="hidden" name="sesskey" value="{{sesskey}}">
+            <input type="hidden" name="speakingaction" value="redo">
+            <input type="hidden" name="passno" value="{{state.passno}}">
+            <input type="hidden" name="operation" value="{{redooperation}}">
+            <input type="hidden" name="acceptedid" value="{{state.acceptedid}}">
+            <button class="btn btn-primary" type="submit">{{#str}} speakingredo, mod_smoothlingua {{/str}}</button>
+        </form>
+        <form action="{{chaturl}}" method="post" data-speaking-form="swap" {{^state.swap}}hidden{{/state.swap}}>
+            <input type="hidden" name="sesskey" value="{{sesskey}}">
+            <input type="hidden" name="speakingaction" value="swap">
+            <input type="hidden" name="passno" value="{{state.passno}}">
+            <input type="hidden" name="confirmversion" value="{{state.confirmversion}}">
+            <button class="btn btn-secondary" type="submit">{{#str}} speakingswap, mod_smoothlingua {{/str}}</button>
+        </form>
+    </div>
+</div>

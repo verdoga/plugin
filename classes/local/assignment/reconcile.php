@@ -21,7 +21,6 @@ namespace mod_smoothlingua\local\assignment;
 use cm_info;
 use core\lock\lock_config;
 use mod_smoothlingua\event\group_assignment_closed;
-use mod_smoothlingua\event\role_cycle_completed;
 use mod_smoothlingua\local\content\deletion_fence;
 use mod_smoothlingua\local\content\reader;
 use mod_smoothlingua\local\import\deadline;
@@ -257,15 +256,9 @@ final class reconcile {
             }
         }
         unset($role);
-        $proof = work::assignment_completion($cm, $publication, $pass, $deadlinens);
+        $proof = work::assignment_completion($cm, $publication, $pass, $deadlinens, $speakingnodes);
         self::check_budget($deadlinens);
-        $outcome = cycle::reconcile_open_pass($id, $proof, time());
-        if ($outcome['cyclecompleted'] && !in_array(null, $proof, true)) {
-            role_cycle_completed::create([
-                'context' => $cm->context, 'objectid' => $id,
-                'other' => ['nodeid' => (int) $cfg->nodeid, 'passno' => $pass['passno'], 'result' => 'completed'],
-            ])->trigger();
-        }
+        cycle::reconcile_proved_pass($cm, $pass, $proof, $speakingnodes, time());
         return array_keys($pass['roles']);
     }
 

@@ -257,6 +257,7 @@ final class restore_structure_test extends \advanced_testcase {
         self::assertSame($bytes, $this->file($oldcontext, 'intro', 0, '/links/', 'picture.png')->get_content());
         self::assertTrue($this->file($oldcontext, 'intro', 0, '/empty/', '.')->is_directory());
         $DB->set_field('smoothlingua_coursecfg', 'peerreviewenabled', 1, ['courseid' => $course->id]);
+        $DB->set_field('smoothlingua_coursecfg', 'commonresultsenabled', 1, ['courseid' => $course->id]);
         $archive = $this->backup_module($old, wholecourse: true);
         $name = $this->extract($archive);
         $targetid = (int) \restore_dbops::create_new_course('Restore target', 'rst-target', $course->category);
@@ -294,6 +295,9 @@ final class restore_structure_test extends \advanced_testcase {
         self::assertSame(text_storage::encode(self::TEXT), $content->subtitle);
         self::assertSame($jobs, $DB->count_records('smoothlingua_import'));
         self::assertEquals(1, $DB->get_field('smoothlingua_coursecfg', 'peerreviewenabled', ['courseid' => $targetid], MUST_EXIST));
+        self::assertEquals(1, $DB->get_field(
+            'smoothlingua_coursecfg', 'commonresultsenabled', ['courseid' => $targetid], MUST_EXIST,
+        ));
         $this->assert_course_scopes($targetid, (int) $cm->section, (int) $lesson->scopeid);
     }
 
@@ -363,7 +367,9 @@ final class restore_structure_test extends \advanced_testcase {
         $targetposition = $generator->create_course_section(['course' => $target->id, 'section' => 1]);
         self::assertTrue(formatactions::cm($source)->move_end_section((int) $old->id, (int) $sourceposition->id));
         $DB->set_field('smoothlingua_coursecfg', 'peerreviewenabled', 1, ['courseid' => $source->id]);
-        $cfgid = $DB->insert_record('smoothlingua_coursecfg', ['courseid' => $target->id, 'teacherreviewenabled' => 1]);
+        $cfgid = $DB->insert_record('smoothlingua_coursecfg', [
+            'courseid' => $target->id, 'teacherreviewenabled' => 1, 'commonresultsenabled' => 1,
+        ]);
         $settings = $DB->get_record('smoothlingua_coursecfg', ['id' => $cfgid], '*', MUST_EXIST);
         $directory = $this->extract($this->backup_module($old, userinfo: $backupusers));
         formatactions::cm($source->id)->delete((int) $old->id);
@@ -437,7 +443,7 @@ final class restore_structure_test extends \advanced_testcase {
         self::assertFalse($DB->record_exists('course_modules', ['course' => $targetid, 'module' => $moduleid]));
     }
 
-    /** @return array<string,array{string,?string}> Нарушения обязательной маркировки личной попытки v2. */
+    /** @return array<string,array{string,?string}> Нарушения обязательной маркировки личной попытки v3. */
     public static function archive_attempt_errors(): array {
         return [
             'нет типа работы' => ['workkind', null],

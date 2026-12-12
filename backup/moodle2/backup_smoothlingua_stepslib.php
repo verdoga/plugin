@@ -18,6 +18,8 @@ declare(strict_types=1);
 
 use core\exception\moodle_exception;
 use core\param;
+use mod_smoothlingua\local\backup\speaking_history;
+use mod_smoothlingua\local\backup\voice_record;
 use mod_smoothlingua\local\content\deletion_fence;
 use mod_smoothlingua\local\content\identity;
 use mod_smoothlingua\local\content\revision_format;
@@ -69,6 +71,38 @@ final class backup_smoothlingua_text_element extends backup_nested_element {
 }
 
 /**
+ * Загружает отдельные голосовые байты только при записи данной строки XML.
+ *
+ * @package mod_smoothlingua
+ * @copyright 2026 SmoothLingua
+ * @license https://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
+ */
+final class backup_smoothlingua_voice_element extends backup_nested_element {
+    /** Объявляет метаданные и поле b64, заполняемое из одного BLOB. */
+    public function __construct() {
+        parent::__construct('spvoice', ['id'], [...voice_record::METADATA, 'payload']);
+    }
+
+    /**
+     * Проверяет размер и хеш по подтверждённому источнику этого XML-элемента.
+     *
+     * @param array|stdClass $values Метаданные SQL-источника без BLOB.
+     */
+    public function fill_values($values): void {
+        global $DB;
+
+        $values = (array) $values;
+        $metadata = voice_record::metadata($values, 'backupinvalidsnapshot');
+        $payload = $DB->get_field('smoothlingua_spvoice', 'payload', [
+            'id' => $values['id'], 'messageid' => $metadata['messageid'],
+        ]);
+        voice_record::require_bytes($payload, $metadata, 'backupinvalidsnapshot');
+        $values['payload'] = 'b64:' . base64_encode($payload);
+        parent::fill_values($values);
+    }
+}
+
+/**
  * Экспортирует один подтверждённый снимок деятельности в штатный архив Moodle.
  *
  * @package mod_smoothlingua
@@ -82,6 +116,35 @@ final class backup_smoothlingua_activity_structure_step extends backup_activity_
         'userid', 'contenthash', 'filesize', 'mimetype', 'source', 'author', 'license', 'sortorder', 'status',
         'timecreated', 'timemodified', 'repositorytype', 'repositoryid', 'reference',
     ];
+
+    /** @var string Проверенные владельцы попыток и единый набор полей контекста. */
+    private const string ATTEMPT_OWNER = 'JOIN {smoothlingua_node} n ON n.id = a.nodeid
+                                        LEFT JOIN {smoothlingua_grpwork} w ON w.attemptid = a.id';
+    /** @var string Принадлежность чата постоянной ноде урока. */
+    private const string CHAT_OWNER = 'JOIN {smoothlingua_node} n ON n.id = c.nodeid';
+    /** @var string Принадлежность сообщения чату урока. */
+    private const string MESSAGE_OWNER = 'JOIN {smoothlingua_spchat} c ON c.id = m.chatid ' . self::CHAT_OWNER;
+    /** @var string Состав и настройка одного урока. */
+    private const string ASSIGNMENT_OWNER = 'JOIN {smoothlingua_groupcfg} cfg ON cfg.id = a.cfgid
+                                             JOIN {smoothlingua_node} n ON n.id = cfg.nodeid';
+    /** @var string Поток чатов с отдельным полем аннотации пользователя. */
+    private const string CHATS_SQL = "SELECT c.id,c.nodeid,c.ownertype,c.ownerid,c.timecreated,c.publishedthroughid,
+                                             CASE WHEN c.ownertype = 'individual' THEN c.ownerid ELSE NULL END AS individualuser
+                                        FROM {smoothlingua_spchat} c " . self::CHAT_OWNER . '
+                                       WHERE n.lessonid = ? ORDER BY c.id';
+    /** @var string Поток сообщений с точным порядком ID. */
+    private const string MESSAGES_SQL = 'SELECT m.id,m.chatid,m.userid,m.authornick,m.kind,m.body,m.passno,
+                                                m.systemkind,m.operationkey,m.timecreated
+                                           FROM {smoothlingua_spmsg} m ' . self::MESSAGE_OWNER . '
+                                          WHERE n.lessonid = ? ORDER BY m.id';
+    /** @var string Метаданные голоса без столбца BLOB. */
+    private const string VOICES_SQL = 'SELECT v.id,v.messageid,v.mimetype,v.codec,v.sizebytes,v.durationms,v.contenthash
+                                         FROM {smoothlingua_spvoice} v JOIN {smoothlingua_spmsg} m ON m.id = v.messageid '
+                                            . self::MESSAGE_OWNER . ' WHERE n.lessonid = ? ORDER BY v.id';
+    /** @var string Попытки и их границы подтверждаются в области того же чата. */
+    private const string WORKS_SQL = 'SELECT w.id,w.attemptid,w.chatid,w.aftermessageid,w.proofmessageid,w.throughmessageid
+                                        FROM {smoothlingua_spwork} w JOIN {smoothlingua_spchat} c ON c.id = w.chatid '
+                                            . self::CHAT_OWNER . ' WHERE n.lessonid = ? ORDER BY w.id';
 
     /** @var WeakMap<self,array>|null Снимки текущего процесса, вне сериализуемого плана Moodle. */
     private static ?WeakMap $archivedsources = null;
@@ -103,7 +166,7 @@ final class backup_smoothlingua_activity_structure_step extends backup_activity_
         $snapshot = $this->task->get_snapshot();
         $root = [
             'id' => $snapshot->instanceid,
-            'archiveversion' => 2,
+            'archiveversion' => 3,
             'state' => $snapshot->state,
             'historyincluded' => 0,
         ];
@@ -228,7 +291,11 @@ final class backup_smoothlingua_activity_structure_step extends backup_activity_
         $lessonxml->add_child($contentxml);
         $contentxml->set_source_array([$content]);
         [$placements, $assets] = $this->add_content_tree($contentxml, (int) $content->id);
-        $nodes = $this->read_nodes((int) $lesson->id, (int) $content->id, $placements, $userinfo);
+        $lessonid = (int) $lesson->id;
+        $nodes = $this->read_nodes($lessonid, (int) $content->id, $placements, $userinfo);
+        if ($userinfo) {
+            $this->validate_speaking_source($lessonid, $nodes, $placements);
+        }
         $nodexml->set_source_array($nodes);
         $this->add_speaking($lessonxml, $nodes, $userinfo);
         $this->add_assignment_settings($lessonxml, $userinfo);
@@ -236,7 +303,8 @@ final class backup_smoothlingua_activity_structure_step extends backup_activity_
             $this->add_assignment_history($lessonxml);
         }
         if ($userinfo) {
-            $this->add_history($lessonxml, (int) $lesson->id);
+            $this->add_history($lessonxml, $lessonid);
+            $this->add_conversations($lessonxml);
         }
         return $assets;
     }
@@ -351,6 +419,7 @@ final class backup_smoothlingua_activity_structure_step extends backup_activity_
 
         $withhistory = $userinfo ? "OR EXISTS (SELECT 1 FROM {smoothlingua_attempt} a WHERE a.nodeid = n.id)
                                     OR EXISTS (SELECT 1 FROM {smoothlingua_response} r WHERE r.nodeid = n.id)
+                                    OR EXISTS (SELECT 1 FROM {smoothlingua_spchat} c WHERE c.nodeid = n.id)
                                     OR EXISTS (SELECT 1 FROM {smoothlingua_grprole} r
                                                  JOIN {smoothlingua_grpassign} a ON a.id = r.assignmentid
                                                  JOIN {smoothlingua_groupcfg} cfg ON cfg.id = a.cfgid
@@ -452,8 +521,7 @@ final class backup_smoothlingua_activity_structure_step extends backup_activity_
      * @param backup_nested_element $lesson Элемент урока.
      */
     private function add_assignment_history(backup_nested_element $lesson): void {
-        $owner = 'JOIN {smoothlingua_groupcfg} cfg ON cfg.id = a.cfgid
-                  JOIN {smoothlingua_node} n ON n.id = cfg.nodeid WHERE n.lessonid = ?';
+        $owner = self::ASSIGNMENT_OWNER . ' WHERE n.lessonid = ?';
         $assignment = $this->add_collection($lesson, 'groupassignments', 'groupassignment', [
             'cfgid', 'groupid', 'groupname', 'mode', 'swaproles', 'passcount', 'currentpass', 'confirmversion',
             'timecreated', 'timeclosed',
@@ -488,13 +556,13 @@ final class backup_smoothlingua_activity_structure_step extends backup_activity_
             'nodeid', 'userid', 'attemptno', 'iscomplete', 'ispeerreviewed', 'isteacherreviewed',
             'timecreated', 'timemodified', 'timesubmitted', 'contentversion', 'steps', 'workkind', 'assignmentid', 'passno',
         ], ['steps']);
+        $owner = self::ATTEMPT_OWNER;
         $attempt->set_source_sql("SELECT a.id,a.nodeid,a.userid,a.attemptno,a.iscomplete,a.ispeerreviewed,
                                          a.isteacherreviewed,a.timecreated,a.timemodified,a.timesubmitted,a.contentversion,a.steps,
                                          CASE WHEN w.id IS NULL THEN 'personal' ELSE 'joint' END AS workkind,
                                          w.assignmentid,w.passno
                                     FROM {smoothlingua_attempt} a
-                                    JOIN {smoothlingua_node} n ON n.id = a.nodeid
-                               LEFT JOIN {smoothlingua_grpwork} w ON w.attemptid = a.id
+                                    $owner
                                    WHERE n.lessonid = ?
                                 ORDER BY a.id", [backup::VAR_PARENTID]);
         $attempt->annotate_ids('user', 'userid');
@@ -518,6 +586,145 @@ final class backup_smoothlingua_activity_structure_step extends backup_activity_
                JOIN {smoothlingua_node} n ON n.id = a.nodeid
               WHERE n.lessonid = ?
            ORDER BY v.responseid,v.sortindex,v.id", [backup::VAR_PARENTID]);
+    }
+
+    /** Передаёт штатному writer отдельные потоки чатов, сообщений, медиа и работ. */
+    private function add_conversations(backup_nested_element $lesson): void {
+        $chat = $this->add_collection($lesson, 'spchats', 'spchat', [
+            'nodeid', 'ownertype', 'ownerid', 'individualuser', 'timecreated', 'publishedthroughid',
+        ]);
+        $chat->set_source_sql(self::CHATS_SQL, [backup::VAR_PARENTID]);
+        $chat->annotate_ids('user', 'individualuser');
+        $messages = $this->add_collection($lesson, 'spmessages', 'spmessage', [
+            'chatid', 'userid', 'authornick', 'kind', 'body', 'passno', 'systemkind', 'operationkey', 'timecreated',
+        ], ['authornick', 'body']);
+        $messages->set_source_sql(self::MESSAGES_SQL, [backup::VAR_PARENTID]);
+        $messages->annotate_ids('user', 'userid');
+        $voices = new backup_nested_element('spvoices');
+        $voice = new backup_smoothlingua_voice_element();
+        $lesson->add_child($voices);
+        $voices->add_child($voice);
+        $voice->set_source_sql(self::VOICES_SQL, [backup::VAR_PARENTID]);
+        $this->add_collection($lesson, 'spworks', 'spwork', [
+            'attemptid', 'chatid', 'aftermessageid', 'proofmessageid', 'throughmessageid',
+        ])->set_source_sql(self::WORKS_SQL, [backup::VAR_PARENTID]);
+    }
+
+    /** Проверяет исходный граф урока без загрузки голосовых байтов. */
+    private function validate_speaking_source(int $lessonid, array &$nodes, array $placements): void {
+        global $DB;
+
+        $graph = ['chats' => $this->source_rows(self::CHATS_SQL, $lessonid)];
+        $this->require_speaking_work_owners($lessonid);
+        if ($graph['chats'] === []) {
+            return;
+        }
+        $graph['messages'] = $this->source_messages($lessonid);
+        $this->include_snapshot_branches($lessonid, $nodes, $graph['messages']);
+        $graph['voices'] = [];
+        foreach ($this->source_rows(self::VOICES_SQL, $lessonid) as $id => $voice) {
+            $graph['voices'][$id] = voice_record::metadata($voice, 'backupinvalidsnapshot');
+        }
+        $graph['works'] = $this->source_rows(self::WORKS_SQL, $lessonid);
+        $owner = self::ATTEMPT_OWNER;
+        $graph['attempts'] = $this->source_rows(
+            "SELECT a.id,a.nodeid,a.userid,a.iscomplete,a.timesubmitted,w.assignmentid,w.passno
+               FROM {smoothlingua_attempt} a $owner
+              WHERE n.lessonid = ? AND EXISTS (SELECT 1 FROM {smoothlingua_spwork} s WHERE s.attemptid = a.id)",
+            $lessonid,
+        );
+        $graph['settings'] = $this->source_rows(
+            'SELECT cfg.id,cfg.nodeid,cfg.targetkind FROM {smoothlingua_groupcfg} cfg
+               JOIN {smoothlingua_node} n ON n.id = cfg.nodeid WHERE n.lessonid = ?', $lessonid,
+        );
+        speaking_history::validate($graph + $this->source_assignments($lessonid) + [
+            'nodes' => $nodes, 'placements' => array_map(static fn(stdClass $row): array => (array) $row, $placements),
+        ], 'backupinvalidsnapshot');
+    }
+
+    /** Читает метаданные назначений, аннотируемых в архиве. */
+    private function source_assignments(int $lessonid): array {
+        $owner = self::ASSIGNMENT_OWNER . ' WHERE n.lessonid = ?';
+        return [
+            'assignments' => $this->source_rows(
+                "SELECT a.id,a.cfgid,a.mode,a.swaproles,a.passcount,a.currentpass FROM {smoothlingua_grpassign} a $owner",
+                $lessonid,
+            ),
+            'roles' => $this->source_rows(
+                "SELECT r.id,r.assignmentid,r.userid,r.roleindex,r.branchnodeid,r.branchname
+                   FROM {smoothlingua_grprole} r JOIN {smoothlingua_grpassign} a ON a.id = r.assignmentid $owner",
+                $lessonid,
+            ),
+            'passes' => $this->source_rows(
+                "SELECT p.id,p.assignmentid,p.userid,p.passno
+                   FROM {smoothlingua_grppass} p JOIN {smoothlingua_grpassign} a ON a.id = p.assignmentid $owner",
+                $lessonid,
+            ),
+        ];
+    }
+
+    /** Читает набор метаданных по подтверждённому владельцу без двоичных полей. */
+    private function source_rows(string $sql, int $lessonid): array {
+        global $DB;
+
+        return array_map(static fn(stdClass $row): array => (array) $row, $DB->get_records_sql($sql, [$lessonid]));
+    }
+
+    /** Сохраняет для проверки связи и снимок каждой строки, не собирая пользовательские тексты. */
+    private function source_messages(int $lessonid): array {
+        global $DB;
+
+        $messages = [];
+        $rows = $DB->get_recordset_sql(self::MESSAGES_SQL, [$lessonid]);
+        try {
+            foreach ($rows as $row) {
+                $messages[(int) $row->id] = speaking_history::message((array) $row, 'backupinvalidsnapshot');
+            }
+        } finally {
+            $rows->close();
+        }
+        return $messages;
+    }
+
+    /** Добавляет прежние ветви, которые сохранились в снимке после удаления роли. */
+    private function include_snapshot_branches(int $lessonid, array &$nodes, array $messages): void {
+        global $DB;
+
+        $missing = [];
+        foreach ($messages as $message) {
+            foreach ($message['snapshot']['roles'] ?? [] as $role) {
+                $branch = $role['branchnodeid'];
+                if ($branch !== null && !isset($nodes[$branch])) {
+                    $missing[$branch] = $branch;
+                }
+            }
+        }
+        foreach (array_chunk($missing, 300) as $ids) {
+            foreach ($DB->get_records_list('smoothlingua_node', 'id', $ids, '', 'id,lessonid,sourceid,sourcekey') as $node) {
+                if ((int) $node->lessonid !== $lessonid) {
+                    throw new moodle_exception('backupinvalidsnapshot', 'mod_smoothlingua');
+                }
+                $this->require_source_key($node);
+                $nodes[$node->id] = $node;
+            }
+        }
+        ksort($nodes, SORT_NUMERIC);
+    }
+
+    /** Проверяет также обратные ссылки от попыток к чужому или отсутствующему чату. */
+    private function require_speaking_work_owners(int $lessonid): void {
+        global $DB;
+
+        $sql = "SELECT w.id
+                  FROM {smoothlingua_spwork} w
+                  JOIN {smoothlingua_attempt} a ON a.id = w.attemptid
+                  JOIN {smoothlingua_node} an ON an.id = a.nodeid
+             LEFT JOIN {smoothlingua_spchat} c ON c.id = w.chatid
+             LEFT JOIN {smoothlingua_node} cn ON cn.id = c.nodeid
+                 WHERE an.lessonid = ? AND (cn.id IS NULL OR cn.lessonid <> an.lessonid)";
+        if ($DB->record_exists_sql($sql, [$lessonid])) {
+            throw new moodle_exception('backupinvalidsnapshot', 'mod_smoothlingua');
+        }
     }
 
     /**
@@ -558,14 +765,15 @@ final class backup_smoothlingua_activity_structure_step extends backup_activity_
         global $DB;
 
         $courseid = (int) $snapshot->courseid;
-        $config = $DB->get_record('smoothlingua_coursecfg', ['courseid' => $courseid], 'id,peerreviewenabled,teacherreviewenabled');
-        $element = new backup_nested_element('courseconfig', [], ['courseid', 'configured', 'peerreviewenabled', 'teacherreviewenabled']);
+        $config = $DB->get_record('smoothlingua_coursecfg', ['courseid' => $courseid], 'id,peerreviewenabled,teacherreviewenabled,commonresultsenabled');
+        $element = new backup_nested_element('courseconfig', [], ['courseid', 'configured', 'peerreviewenabled', 'teacherreviewenabled', 'commonresultsenabled']);
         $activity->add_child($element);
         $element->set_source_array([[
             'courseid' => $courseid,
             'configured' => (int) ($config !== false),
             'peerreviewenabled' => (int) ($config->peerreviewenabled ?? 0),
             'teacherreviewenabled' => (int) ($config->teacherreviewenabled ?? 0),
+            'commonresultsenabled' => (int) ($config->commonresultsenabled ?? 0),
         ]]);
         $scopes = $this->scope_chain($snapshot, $lesson);
         $this->add_collection($activity, 'scopes', 'scope', ['parentid', 'kind', 'sourcetitle', 'sectionid'], ['sourcetitle'])

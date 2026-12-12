@@ -189,15 +189,24 @@ final class work {
      * @param array $publication Текущая публикация.
      * @param array $assignment ID назначения, цели, прохода и роли по участникам.
      * @param int|null $deadlinens Абсолютный дедлайн импорта.
+     * @param array<int,list<int>>|null $speakingnodesbyuser Речевые обязательства из того же расчёта.
      * @return array<int,?bool> Результат по каждому участнику.
      */
-    public static function assignment_completion(cm_info $cm, array $publication, array $assignment, ?int $deadlinens = null): array {
+    public static function assignment_completion(
+        cm_info $cm,
+        array $publication,
+        array $assignment,
+        ?int $deadlinens = null,
+        ?array &$speakingnodesbyuser = null,
+    ): array {
         $completion = [];
+        $speakingnodesbyuser = [];
         foreach ($assignment['roles'] as $userid => $role) {
             if ($deadlinens !== null && hrtime(true) >= $deadlinens) {
                 throw new moodle_exception('importprofilelimit', 'mod_smoothlingua');
             }
-            $completion[$userid] = snapshot::pass_progress($cm, $publication, $userid, $assignment, $role);
+            $completion[$userid] = snapshot::pass_progress($cm, $publication, $userid, $assignment, $role, $speakingnodes);
+            $speakingnodesbyuser[$userid] = $speakingnodes;
         }
         if ($deadlinens !== null && hrtime(true) >= $deadlinens) {
             throw new moodle_exception('importprofilelimit', 'mod_smoothlingua');

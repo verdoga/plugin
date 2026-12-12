@@ -24,6 +24,9 @@ use mod_smoothlingua\local\assignment\assignment_fixture;
 use mod_smoothlingua\local\assignment\context as assignment_context;
 use mod_smoothlingua\local\content\identity;
 use mod_smoothlingua\local\content\reader;
+use mod_smoothlingua\local\speaking\conversation;
+use mod_smoothlingua\local\speaking\submission as speaking_submission;
+use moodle_url;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\PreserveGlobalState;
@@ -183,42 +186,16 @@ final class assignments_test extends \advanced_testcase {
         return assignments::resolve($cm, \context_module::instance($this->cmid), $this->publication(), (int) $USER->id);
     }
 
-    /** Возвращает поддерживаемый стык Player для проверки ответа по совместному речевому ключу. */
-    private function pair(int $assignmentid = 101, int $passno = 1, int $roleindex = 1, ?array $partner = null): array {
-        return [
-            'assignmentid' => $assignmentid, 'passno' => $passno, 'targetnodeid' => $this->nodes['choice'],
-            'branchnodeid' => $this->nodes['left'], 'mode' => 'pair', 'roleindex' => $roleindex,
-            'members' => [
-                ['userid' => $this->actor, 'nickname' => 'A'],
-                $partner ?? ['userid' => $this->partner, 'nickname' => 'B'],
-            ],
-        ];
-    }
-
-    /** Настраивает независимых владельцев чата и встречи. */
-    private function bind_speaking(): void {
-        $speaking = new class implements speaking_provider {
-            public function status(array $context, array $tasks, string $purpose): array {
-                return assignments_test_feed::read('speaking', $context, $tasks, $purpose);
-            }
-        };
-        $meeting = new class implements meeting_provider {
-            public function targets(array $context, array $tasks): array {
-                return assignments_test_feed::read('meeting', $context, $tasks);
-            }
-        };
-        $this->bind('mod_page', 'speaking_provider', 'speakingprovider', $speaking);
-        $this->bind('mod_book', 'meeting_provider', 'meetingprovider', $meeting);
-    }
-
-    /** Разрешение поставщика проходит через штатный менеджер установленных компонентов. */
-    private function bind(string $component, string $port, string $setting, object $stub): void {
-        $class = $component . '\\smoothlingua\\' . $port;
-        if (!class_exists($class)) {
-            class_alias($stub::class, $class);
+    /** Настраивает независимого поставщика встреч Moodle. */
+    private function bind_meeting(): void {
+        assignments_test_meeting::$replies = [];
+        assignments_test_meeting::$calls = [];
+        $class = 'mod_book\\smoothlingua\\meeting_provider';
+        if (!class_exists($class, false)) {
+            class_alias(assignments_test_meeting::class, $class);
         }
-        $this->assertInstanceOf($stub::class, new $class());
-        set_config($setting, $component, 'mod_smoothlingua');
+        $this->assertInstanceOf(meeting_provider::class, new $class());
+        set_config('meetingprovider', 'mod_book', 'mod_smoothlingua');
     }
 
     /** Независимая проверка тестового контекста на базовой Moodle без F08–F12. */
@@ -461,68 +438,83 @@ final class assignments_test extends \advanced_testcase {
         $this->assertSame($preview, $this->resolve());
     }
 
-    /** Маршрут принятого внутреннего стыка содержит авторскую ветвь и полный путь вложенной речи. */
-    private function route(array $assignments): array {
-        $right = $assignments[0]['branchnodeid'] === $this->nodes['right'];
-        $source = $right ? 'right-speaking' : 'left-speaking';
-        $scope = $this->nodes['choice'];
-        $branch = $this->nodes[$right ? 'right' : 'left'];
+    /** Строит маршрут самостоятельной ноды по действующим назначениям Moodle. */
+    private function standalone_route(string $source): array {
+        $nodeid = $this->nodes[$source];
+        $scope = $this->resolve()['scopes'][$nodeid];
+        $roles = $scope['state'] === 'free' ? [null] : $scope['assignments'];
         return [
-            'nodeid' => $this->nodes[$source], 'sourceid' => $source, 'scopeid' => $scope, 'branchid' => $branch,
-            'ownerpath' => $right ? [$scope, $branch] : [$scope, $branch, $this->nodes['left-step']],
-            'mode' => 'pair', 'assignments' => $assignments,
+            'nodeid' => $nodeid, 'sourceid' => $source, 'scopeid' => $nodeid, 'branchid' => null,
+            'ownerpath' => [], 'mode' => $roles[0]['mode'] ?? 'individual', 'assignments' => $roles,
         ];
     }
 
-    /** Эталон полного ключа соответствует исходной ветви и номеру прохода. */
-    private function key(int $assignmentid = 101, int $passno = 1, string $branch = 'left'): array {
-        $scope = $this->nodes['choice'];
-        $branchid = $this->nodes[$branch];
+    /** Вычисляет независимый ожидаемый ключ из координат известной ноды и её роли. */
+    private function key(array $route, ?array $role): array {
         return [
             'courseid' => $this->courseid, 'cmid' => $this->cmid, 'lessonid' => $this->lessonid,
-            'nodeid' => $this->nodes[$branch . '-speaking'], 'userid' => $this->actor,
-            'targetnodeid' => $scope, 'branchnodeid' => $branchid,
-            'ownerpath' => $branch === 'left' ? [$scope, $branchid, $this->nodes['left-step']] : [$scope, $branchid],
-            'assignmentid' => $assignmentid, 'passno' => $passno,
+            'nodeid' => $route['nodeid'], 'userid' => $this->actor, 'targetnodeid' => $route['scopeid'],
+            'branchnodeid' => $route['branchid'], 'ownerpath' => $route['ownerpath'],
+            'assignmentid' => $role['assignmentid'] ?? null, 'passno' => $role['passno'] ?? null,
         ];
     }
 
-    /** Одна выдача страницы или закрытого материала для действующего ученика. */
-    private function speaking(array $tasks, string $purpose): array {
-        $cm = get_fast_modinfo($this->courseid)->get_cm($this->cmid);
-        return assignments::speaking($cm, $this->publication(), $this->actor, $tasks, $purpose);
+    /** Читает обычную проекцию речевого задания по его публичному контракту. */
+    private function speaking(array $route, string $purpose): array {
+        return assignments::speaking($this->assignment_cm(), $this->publication(), $this->actor, [$route], $purpose)[$route['nodeid']];
     }
 
-    /** Точный набор собственных сдач является единственным основанием для Answers. */
+    /** Сохраняет собственную реплику и сдаёт её через обычные операции чата. */
+    private function submit_text(array $key): int {
+        $sent = conversation::act($this->assignment_cm(), $key['nodeid'], $key['userid'], $key['assignmentid'], null, [
+            'action' => 'send', 'operation' => str_repeat('1', 32), 'passno' => $key['passno'],
+            'text' => 'A personal text proof.', 'voice' => null,
+        ]);
+        $this->assertSame('applied', $sent['status']);
+        $chatid = (int) $sent['scope']['chat']->id;
+        $done = conversation::act($this->assignment_cm(), $key['nodeid'], $key['userid'], $key['assignmentid'], $chatid, [
+            'action' => 'done', 'operation' => str_repeat('2', 32), 'passno' => $key['passno'], 'workid' => 0,
+        ]);
+        $this->assertSame('applied', $done['status']);
+        return $chatid;
+    }
+
+    /** Собирает точный ожидаемый адрес текущей строки, включая устойчивый ID после отправки. */
+    private function chat_url(array $key, ?int $chatid = null): moodle_url {
+        $params = ['cmid' => $key['cmid'], 'nodeid' => $key['nodeid']];
+        if ($key['assignmentid'] !== null) {
+            $params['assignmentid'] = $key['assignmentid'];
+        }
+        if ($chatid !== null) {
+            $params['chatid'] = $chatid;
+        }
+        return new moodle_url('/mod/smoothlingua/speaking.php', $params);
+    }
+
+    /** Ответы открываются после всех текущих личных сдач и не запрашивают встречи. */
     public function test_answers_requires_every_current_personal_key_without_links_or_meeting_reads(): void {
         $this->create_activity();
-        $this->bind_speaking();
-        $second = $this->pair(102, partner: ['userid' => $this->third, 'nickname' => 'C']);
-        $tasks = [$this->route([$this->pair(), $second])];
-        $keya = $this->key();
-        $keyb = $this->key(102);
-        $present = $keya + ['submitted' => true, 'url' => null];
-        $pending = $keyb + ['submitted' => false, 'url' => null];
-        $foreign = array_replace($keyb, ['userid' => $this->third]) + ['submitted' => true, 'url' => null];
-        assignments_test_feed::$replies['speaking'] = [$present, $pending, $foreign];
-        $partial = $this->speaking($tasks, 'answers')[$tasks[0]['nodeid']];
+        $second = $this->grouped([$this->actor, $this->third]);
+        $this->configure('group-speaking', 'pair', [$this->groupid, $second]);
+        $this->bind_meeting();
+        $route = $this->standalone_route('group-speaking');
+        [$keya, $keyb] = array_map(fn(array $role): array => $this->key($route, $role), $route['assignments']);
+        $this->submit_text($keya);
+
+        $partial = $this->speaking($route, 'answers');
         $this->assertFalse($partial['completed']);
         $this->assertSame([], $partial['rows']);
         $this->assert_dto([$keya], $partial['accepted']);
-        assignments_test_feed::$replies['speaking'][1]['submitted'] = true;
-        $complete = $this->speaking($tasks, 'answers')[$tasks[0]['nodeid']];
+
+        $this->submit_text($keyb);
+        $complete = $this->speaking($route, 'answers');
         $this->assertTrue($complete['completed']);
         $this->assert_dto([$keya, $keyb], $complete['accepted']);
         $this->assertSame([], $complete['rows']);
-        $this->assertArrayNotHasKey('meeting', assignments_test_feed::$calls);
-        foreach (assignments_test_feed::$calls['speaking'] as [$context, $received, $purpose]) {
-            $this->assertSame('answers', $purpose);
-            $this->assert_dto($this->context($this->actor), $context);
-            $this->assert_dto($tasks, $received);
-        }
+        $this->assertSame([], assignments_test_meeting::$calls);
     }
 
-    /** Изменение ровно одной координаты исключает факт и обе цели из текущей строки. */
+    /** @return array<string,array{string}> Координаты действующей строки назначения. */
     public static function foreign_speaking_keys(): array {
         $cases = [];
         foreach (['courseid', 'cmid', 'lessonid', 'nodeid', 'userid', 'targetnodeid',
@@ -532,266 +524,173 @@ final class assignments_test extends \advanced_testcase {
         return $cases;
     }
 
-    /** Ни одна часть ключа, включая полный упорядоченный путь, не является факультативной. */
+    /** Чужой ключ не переносит подтверждение сдачи или ссылку встречи. */
     #[DataProvider('foreign_speaking_keys')]
     public function test_foreign_speaking_key_grants_no_proof_or_target(string $field): void {
         $this->create_activity();
-        $this->bind_speaking();
-        $foreign = $this->key();
-        $foreign[$field] = match ($field) {
-            'ownerpath' => array_reverse($foreign['ownerpath']),
+        $this->configure('group-speaking', 'pair', [$this->groupid]);
+        $this->bind_meeting();
+        $route = $this->standalone_route('group-speaking');
+        $key = $this->key($route, $route['assignments'][0]);
+        $chat = $this->chat_url($key, $this->submit_text($key));
+        $foreign = array_replace($key, [$field => match ($field) {
+            'ownerpath' => [$this->nodes['choice'], $this->nodes['left']],
+            'branchnodeid' => $this->nodes['left'],
             'userid' => $this->partner,
-            default => $foreign[$field] + 1,
-        };
-        assignments_test_feed::$replies['speaking'] = [$foreign + [
-            'submitted' => true, 'url' => new \moodle_url('/mod/page/view.php', ['id' => 9]),
-        ]];
-        assignments_test_feed::$replies['meeting'] = [$foreign + ['url' => new \moodle_url('/mod/book/view.php', ['id' => 8])]];
-        $tasks = [$this->route([$this->pair()])];
-        $result = $this->speaking($tasks, 'page')[$tasks[0]['nodeid']];
-        $this->assertFalse($result['completed']);
-        $this->assertSame([], $result['accepted']);
-        $this->assertCount(1, $result['rows']);
-        $this->assertNull($result['rows'][0]['submitted']);
-        $this->assertSame([], $result['rows'][0]['links']);
+            default => $key[$field] + 1,
+        }]);
+        $this->assert_dto([$key + ['submitted' => true]], speaking_submission::read_accepted([$key]));
+        // Связь с деревом сверяет плеер, а хранилище проверяет форму доверенного пути.
+        $invalidproof = $field === 'ownerpath' ? array_replace($key, ['ownerpath' => ['nodeid' => $this->nodes['choice']]]) : $foreign;
+        $this->assertNotContains(true, array_column(speaking_submission::read_accepted([$invalidproof]), 'submitted'));
+
+        assignments_test_meeting::$replies = [$foreign + ['url' => new moodle_url('/mod/book/view.php', ['id' => 8])]];
+        $page = $this->speaking($route, 'page');
+        $this->assertTrue($page['completed']);
+        $this->assert_dto([$key], $page['accepted']);
+        $this->assert_links(['chat' => $chat], $page['rows'][0]);
     }
 
-    /** Отсутствие результата, снятая выдача и неподтверждённое значение не открывают ключ. */
-    public function test_reassignment_and_non_boolean_facts_do_not_inherit_submission(): void {
-        $this->create_activity();
-        $this->bind_speaking();
-        $tasks = [$this->route([$this->pair(103, passno: 2)])];
-        $oldassignment = $this->key() + ['submitted' => true, 'url' => null];
-        $oldpass = $this->key(103) + ['submitted' => true, 'url' => null];
-        $current = $this->key(103, passno: 2);
-        foreach ([null, false, 1, '1'] as $value) {
-            assignments_test_feed::$replies['speaking'] = [
-                $oldassignment, $oldpass, $current + ['submitted' => $value, 'url' => null],
-            ];
-            $answers = $this->speaking($tasks, 'answers')[$tasks[0]['nodeid']];
-            $this->assertFalse($answers['completed']);
-            $this->assertSame([], $answers['accepted']);
-            $this->assertSame([], $answers['rows']);
-        }
-        unset_config('speakingprovider', 'mod_smoothlingua');
-        $unknown = $this->speaking($tasks, 'answers')[$tasks[0]['nodeid']];
-        $this->assertFalse($unknown['completed']);
-        $this->assertSame([], $unknown['accepted']);
-        $this->assertSame([], $unknown['rows']);
-        $this->assertArrayNotHasKey('meeting', assignments_test_feed::$calls);
-    }
-
-    /** Допускаются только предоставленные одним текущим владельцем типизированные цели. */
+    /** Чат, подтверждение сдачи и планирование встречи остаются независимыми. */
     public function test_page_keeps_chat_meeting_and_personal_proof_independent(): void {
         $this->create_activity();
-        $this->bind_speaking();
-        $tasks = [$this->route([$this->pair()])];
-        $chat = new \moodle_url('/mod/page/view.php', ['id' => 9]);
-        $meeting = new \moodle_url('/mod/book/view.php', ['id' => 8]);
-        $spoken = $this->key() + ['submitted' => true, 'url' => $chat];
-        $scheduled = $this->key() + ['url' => $meeting];
-        assignments_test_feed::$replies = ['speaking' => [$spoken], 'meeting' => [$scheduled]];
-        $page = $this->speaking($tasks, 'page')[$tasks[0]['nodeid']];
+        $this->configure('group-speaking', 'pair', [$this->groupid]);
+        $this->bind_meeting();
+        $route = $this->standalone_route('group-speaking');
+        $role = $route['assignments'][0];
+        $key = $this->key($route, $role);
+        $meeting = new moodle_url('/mod/book/view.php', ['id' => 8]);
+        assignments_test_meeting::$replies = [$key + ['url' => $meeting]];
+
+        $empty = $this->speaking($route, 'page');
+        $this->assertFalse($empty['completed']);
+        $this->assertFalse($empty['rows'][0]['submitted']);
+        $this->assert_links(['chat' => $this->chat_url($key), 'meeting' => $meeting], $empty['rows'][0]);
+        $this->assert_dto([[$this->context($this->actor), [$route]]], assignments_test_meeting::$calls);
+
+        $chat = $this->chat_url($key, $this->submit_text($key));
+        assignments_test_meeting::$replies = new \RuntimeException();
+        $page = $this->speaking($route, 'page');
         $this->assertTrue($page['completed']);
-        $this->assert_dto([$this->key()], $page['accepted']);
+        $this->assert_dto([$key], $page['accepted']);
         $this->assertCount(1, $page['rows']);
         $row = $page['rows'][0];
-        $fields = array_keys($row);
-        sort($fields);
-        $this->assertSame(['label', 'links', 'role', 'submitted'], $fields);
-        $this->assertSame('ready', $page['state']);
-        $this->assertSame('1', $row['role']);
-        $this->assertStringContainsString('B', $row['label']);
+        $this->assertSame((string) $role['roleindex'], $row['role']);
         $this->assertTrue($row['submitted']);
-        $this->assert_links(['chat' => $chat, 'meeting' => $meeting], $row);
-        foreach (['speaking', 'meeting'] as $kind) {
-            $this->assertCount(1, assignments_test_feed::$calls[$kind]);
-            [$context, $received, $purpose] = assignments_test_feed::$calls[$kind][0];
-            $this->assert_dto($this->context($this->actor), $context);
-            $this->assert_dto($tasks, $received);
-            $this->assertSame($kind === 'speaking' ? 'page' : null, $purpose);
-        }
-
-        assignments_test_feed::$replies['meeting'] = new \RuntimeException();
-        $withoutmeeting = $this->speaking($tasks, 'page')[$tasks[0]['nodeid']];
-        $this->assertTrue($withoutmeeting['completed']);
-        $this->assertTrue($withoutmeeting['rows'][0]['submitted']);
-        $this->assert_links(['chat' => $chat], $withoutmeeting['rows'][0]);
-        assignments_test_feed::$replies = ['speaking' => new \RuntimeException(), 'meeting' => [$scheduled]];
-        $withoutspeaking = $this->speaking($tasks, 'page')[$tasks[0]['nodeid']];
-        $this->assertFalse($withoutspeaking['completed']);
-        $this->assertSame([], $withoutspeaking['accepted']);
-        $this->assertNull($withoutspeaking['rows'][0]['submitted']);
-        $this->assert_links(['meeting' => $meeting], $withoutspeaking['rows'][0]);
+        $this->assert_links(['chat' => $chat], $row);
     }
 
-    /** Сравнивает действительно предоставленные URL и исключает повтор одного вида ссылки. */
+    /** Сравнивает URL и исключает повтор одного вида ссылки. */
     private function assert_links(array $expected, array $row): void {
         $this->assertCount(count($expected), $row['links']);
         foreach ($row['links'] as $link) {
             $this->assertArrayHasKey($link['kind'], $expected);
-            $this->assertInstanceOf(\moodle_url::class, $link['url']);
-            $this->assertSame($expected[$link['kind']]->out(false), $link['url']->out(false));
+            $this->assertInstanceOf(moodle_url::class, $link['url']);
+            $this->assertTrue($expected[$link['kind']]->compare($link['url'], URL_MATCH_EXACT), $link['url']->out(false));
             unset($expected[$link['kind']]);
         }
         $this->assertSame([], $expected);
     }
 
-    /** Независимые строки сохраняют свои роли, цели и различие между ожиданием и неизвестностью. */
-    public function test_two_pairs_match_rows_by_key_when_responses_arrive_out_of_order(): void {
+    /** Нативная страница показывает обе самостоятельные пары и сохраняет связь с выбранной перепиской. */
+    public function test_two_pairs_match_rows_by_real_assignment(): void {
         $this->create_activity();
-        $this->bind_speaking();
-        $second = $this->pair(102, roleindex: 2, partner: ['userid' => $this->third, 'nickname' => 'C']);
-        $tasks = [$this->route([$this->pair(), $second])];
-        $chat = new \moodle_url('/mod/page/view.php', ['id' => 12]);
-        $meeting = new \moodle_url('/mod/book/view.php', ['id' => 18]);
-        assignments_test_feed::$replies['speaking'] = [
-            $this->key(102) + ['submitted' => null, 'url' => $chat],
-            $this->key() + ['submitted' => false, 'url' => null],
-        ];
-        assignments_test_feed::$replies['meeting'] = [$this->key() + ['url' => $meeting]];
-        $page = $this->speaking($tasks, 'page')[$tasks[0]['nodeid']];
-        $this->assertFalse($page['completed']);
-        $this->assertSame([], $page['accepted']);
-        $this->assertCount(2, $page['rows']);
-        [$firstrow, $secondrow] = $page['rows'];
-        $this->assertSame('1', $firstrow['role']);
-        $this->assertStringContainsString('B', $firstrow['label']);
-        $this->assertFalse($firstrow['submitted']);
-        $this->assert_links(['meeting' => $meeting], $firstrow);
-        $this->assertSame('2', $secondrow['role']);
-        $this->assertStringContainsString('C', $secondrow['label']);
-        $this->assertNull($secondrow['submitted']);
-        $this->assert_links(['chat' => $chat], $secondrow);
+        $second = $this->grouped([$this->actor, $this->third]);
+        $bindings = $this->configure('group-speaking', 'pair', [$this->groupid, $second]);
+        $this->bind_meeting();
+        $route = $this->standalone_route('group-speaking');
+        [$keya, $keyb] = array_map(fn(array $role): array => $this->key($route, $role), $route['assignments']);
+        $this->assertEqualsCanonicalizing(array_values($bindings), [$keya['assignmentid'], $keyb['assignmentid']]);
+        $chatb = $this->chat_url($keyb, $this->submit_text($keyb));
+        $meetinga = new moodle_url('/mod/book/view.php', ['id' => 18]);
+        $meetingb = new moodle_url('/mod/book/view.php', ['id' => 19]);
+        assignments_test_meeting::$replies = [$keyb + ['url' => $meetingb], $keya + ['url' => $meetinga]];
+
+        $cm = $this->assignment_cm();
+        $snapshot = snapshot::read($cm, $cm->context, $this->actor);
+        $page = $snapshot->page('Page');
+        $speaking = array_column($page['nodes'], null, 'nodeid')[$route['nodeid']];
+        $this->assertCount(2, $speaking['speakingrows']);
+        [$first, $second] = $speaking['speakingrows'];
+        $this->assertFalse($first['submitted']);
+        $this->assertTrue($second['submitted']);
+        $this->assert_links(['chat' => $this->chat_url($keya), 'meeting' => $meetinga], $first);
+        $this->assert_links(['chat' => $chatb, 'meeting' => $meetingb], $second);
     }
 
-    /** Параметр с личным ответом исключает только передавшую его ссылку. */
-    #[TestWith(['chat'])]
-    #[TestWith(['meeting'])]
-    public function test_private_query_omits_only_its_provider_link(string $privatekind): void {
+    /** Секретный параметр, недопустимый маршрут и неоднозначные встречи не влияют на чат. */
+    public function test_invalid_and_ambiguous_meeting_links_are_omitted(): void {
         $this->create_activity();
-        $this->setAdminUser();
-        $generator = $this->getDataGenerator();
-        $page = $generator->create_module('page', ['course' => $this->courseid]);
-        $book = $generator->create_module('book', ['course' => $this->courseid]);
-        $this->setUser($this->actor);
-        $bindings = $this->configure('choice', 'pair', [$this->groupid]);
-        $this->bind_speaking();
-        $scope = $this->resolve()['scopes'][$this->nodes['choice']];
-        $this->assertSame('assigned', $scope['state']);
-        $tasks = [$this->route($scope['assignments'])];
-        $links = [
-            'chat' => new \moodle_url('/mod/page/view.php', ['id' => $page->cmid]),
-            'meeting' => new \moodle_url('/mod/book/view.php', ['id' => $book->cmid]),
-        ];
-        $links[$privatekind]->param('answer', 'sampleWord');
-        $branch = $tasks[0]['branchid'] === $this->nodes['left'] ? 'left' : 'right';
-        $key = $this->key($bindings[$this->groupid], branch: $branch);
-        assignments_test_feed::$replies['speaking'] = [$key + ['submitted' => true, 'url' => $links['chat']]];
-        assignments_test_feed::$replies['meeting'] = [$key + ['url' => $links['meeting']]];
+        $this->configure('group-speaking', 'pair', [$this->groupid]);
+        $this->bind_meeting();
+        $route = $this->standalone_route('group-speaking');
+        $key = $this->key($route, $route['assignments'][0]);
+        $chat = $this->chat_url($key, $this->submit_text($key));
+        $meeting = new moodle_url('/mod/book/view.php', ['id' => 8]);
+        $target = $key + ['url' => $meeting];
+        $private = new moodle_url($meeting, ['answer' => 'sampleWord']);
+        $outside = new moodle_url('https://outside.invalid/view.php');
+        $invalid = [$private, $chat, $outside, $meeting->out(false), null];
 
-        $result = $this->speaking($tasks, 'page')[$tasks[0]['nodeid']];
-        $this->assertTrue($result['completed']);
-        $this->assert_dto([$key], $result['accepted']);
-        $this->assertCount(1, $result['rows']);
-        $this->assertTrue($result['rows'][0]['submitted']);
-        unset($links[$privatekind]);
-        $this->assert_links($links, $result['rows'][0]);
-    }
-
-    /** Неверная цель не отменяет достоверную сдачу и не заменяется придуманной ссылкой. */
-    public function test_invalid_and_ambiguous_targets_are_omitted(): void {
-        $this->create_activity();
-        $this->bind_speaking();
-        $tasks = [$this->route([$this->pair()])];
-        $chat = new \moodle_url('/mod/page/view.php', ['id' => 9]);
-        $meeting = new \moodle_url('/mod/book/view.php', ['id' => 8]);
-        $proof = $this->key() + ['submitted' => true, 'url' => $chat];
-        $target = $this->key() + ['url' => $meeting];
-        $other = new \moodle_url('/course/view.php', ['id' => $this->courseid]);
-        foreach ([$meeting, $other, new \moodle_url('https://outside.invalid/view.php'), $chat->out(false), null] as $bad) {
-            assignments_test_feed::$replies = ['speaking' => [array_replace($proof, ['url' => $bad])], 'meeting' => [$target]];
-            $page = $this->speaking($tasks, 'page')[$tasks[0]['nodeid']];
-            $this->assertTrue($page['completed']);
-            $this->assertTrue($page['rows'][0]['submitted']);
-            $this->assert_links(['meeting' => $meeting], $page['rows'][0]);
+        foreach ($invalid as $url) {
+            $this->assert_meeting_omitted($route, $chat, [$key + ['url' => $url]]);
         }
-        foreach ([[], [array_replace($target, ['url' => $chat])], [$target, $target]] as $badtargets) {
-            assignments_test_feed::$replies = ['speaking' => [$proof], 'meeting' => $badtargets];
-            $page = $this->speaking($tasks, 'page')[$tasks[0]['nodeid']];
-            $this->assertTrue($page['completed']);
-            $this->assert_links(['chat' => $chat], $page['rows'][0]);
-        }
-        assignments_test_feed::$replies = ['speaking' => [$proof, $proof], 'meeting' => [$target]];
-        $ambiguous = $this->speaking($tasks, 'page')[$tasks[0]['nodeid']];
-        $this->assertFalse($ambiguous['completed']);
-        $this->assertSame([], $ambiguous['accepted']);
-        $this->assertNull($ambiguous['rows'][0]['submitted']);
-        $this->assert_links(['meeting' => $meeting], $ambiguous['rows'][0]);
+        $this->assert_meeting_omitted($route, $chat, [$target, $target]);
+        $this->assert_meeting_omitted($route, $chat, []);
     }
 
-    /** У отдельной индивидуальной задачи нет группы и направления на встречу. */
+    /** Проверяет независимость подтверждения и чата от потенциальной встречи. */
+    private function assert_meeting_omitted(array $route, moodle_url $chat, array $replies): void {
+        assignments_test_meeting::$replies = $replies;
+        $page = $this->speaking($route, 'page');
+        $this->assertTrue($page['completed']);
+        $this->assertTrue($page['rows'][0]['submitted']);
+        $this->assert_links(['chat' => $chat], $page['rows'][0]);
+    }
+
+    /** Индивидуальный ключ требует явных пустых назначения и прохода, а сам чат не запрашивает встречу. */
     public function test_free_individual_has_own_key_without_a_meeting(): void {
         $this->create_activity();
-        $this->bind_speaking();
-        $nodeid = $this->nodes['personal-speaking'];
-        $route = [
-            'nodeid' => $nodeid, 'sourceid' => 'personal-speaking', 'scopeid' => $nodeid, 'branchid' => null,
-            'ownerpath' => [], 'mode' => 'individual', 'assignments' => [null],
-        ];
-        $key = [
-            'courseid' => $this->courseid, 'cmid' => $this->cmid, 'lessonid' => $this->lessonid,
-            'nodeid' => $nodeid, 'userid' => $this->actor, 'targetnodeid' => $nodeid,
-            'branchnodeid' => null, 'ownerpath' => [], 'assignmentid' => null, 'passno' => null,
-        ];
-        $chat = new \moodle_url('/mod/page/view.php', ['id' => 9]);
-        $reply = $key + ['submitted' => true, 'url' => $chat];
-        $foreign = array_replace($reply, ['targetnodeid' => $this->nodes['choice']]);
-        $withoutpass = array_diff_key($reply, ['passno' => true]);
-        foreach ([$foreign, $withoutpass] as $invalid) {
-            assignments_test_feed::$replies['speaking'] = [$invalid];
-            $result = $this->speaking([$route], 'page')[$nodeid];
-            $this->assertFalse($result['completed']);
-            $this->assertSame([], $result['accepted']);
-            $this->assertNull($result['rows'][0]['submitted']);
-            $this->assertSame([], $result['rows'][0]['links']);
-        }
-
-        assignments_test_feed::$replies['speaking'] = [$reply];
-        $page = $this->speaking([$route], 'page')[$nodeid];
+        $this->bind_meeting();
+        $route = $this->standalone_route('personal-speaking');
+        $key = $this->key($route, null);
+        $chat = $this->chat_url($key, $this->submit_text($key));
+        $invalid = array_diff_key($key, ['passno' => true]);
+        $this->assertNotContains(true, array_column(speaking_submission::read_accepted([$invalid]), 'submitted'));
+        $page = $this->speaking($route, 'page');
         $this->assertTrue($page['completed']);
         $this->assert_dto([$key], $page['accepted']);
-        $this->assertCount(1, $page['rows']);
         $this->assertNull($page['rows'][0]['role']);
         $this->assert_links(['chat' => $chat], $page['rows'][0]);
-        $answers = $this->speaking([$route], 'answers')[$nodeid];
+
+        $answers = $this->speaking($route, 'answers');
         $this->assertTrue($answers['completed']);
         $this->assert_dto([$key], $answers['accepted']);
         $this->assertSame([], $answers['rows']);
-        $this->assertArrayNotHasKey('meeting', assignments_test_feed::$calls);
+        $this->assertSame([], assignments_test_meeting::$calls);
     }
 }
 
 /**
- * Управляемые ответы поставщиков речевого статуса и встреч на синхронные запросы.
+ * Управляемый поставщик встреч для проверки независимой интеграции Moodle.
  *
  * @package    mod_smoothlingua
  * @copyright  2026 SmoothLingua
  * @license    http://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
  */
-final class assignments_test_feed {
-    /** @var array<string,array|\RuntimeException> Ответы сценария по порту. */
-    public static array $replies = [];
-    /** @var array<string,list<array>> Фактически полученные параметры по порту. */
+final class assignments_test_meeting implements meeting_provider {
+    /** @var array|\RuntimeException Набор ответов или отказ поставщика. */
+    public static array|\RuntimeException $replies = [];
+
+    /** @var list<array> Параметры вызовов поставщика. */
     public static array $calls = [];
 
-    /** Регистрирует действительный вызов до возврата данных или отказа поставщика. */
-    public static function read(string $kind, array $context, array $batch, ?string $purpose = null): array {
-        self::$calls[$kind][] = [$context, $batch, $purpose];
-        $reply = self::$replies[$kind] ?? [];
-        if ($reply instanceof \RuntimeException) {
-            throw $reply;
+    /** Запоминает фактический вызов до возврата ответа. */
+    public function targets(array $context, array $tasks): array {
+        self::$calls[] = [$context, $tasks];
+        if (self::$replies instanceof \RuntimeException) {
+            throw self::$replies;
         }
-        return $reply;
+        return self::$replies;
     }
 }

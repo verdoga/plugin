@@ -107,7 +107,7 @@ final class backup_structure_test extends \advanced_testcase {
         ]);
         $DB->set_field('smoothlingua_lesson', 'scopeid', $this->scopeid, ['id' => $this->lessonid]);
         $DB->insert_record('smoothlingua_coursecfg', [
-            'courseid' => $this->courseid, 'peerreviewenabled' => 1, 'teacherreviewenabled' => 0,
+            'courseid' => $this->courseid, 'peerreviewenabled' => 1, 'teacherreviewenabled' => 0, 'commonresultsenabled' => 1,
         ]);
         $this->contentid = $this->revision(2, 'published', true);
         $DB->set_field('smoothlingua_lesson', 'currentcontentid', $this->contentid, ['id' => $this->lessonid]);
@@ -383,7 +383,7 @@ final class backup_structure_test extends \advanced_testcase {
         $this->assertSame('smoothlingua', (string) $activity['modulename']);
         $module = $activity->smoothlingua;
         $this->assertCount(1, $module);
-        $this->assert_fields($module, ['archiveversion' => 2, 'state' => 'published', 'historyincluded' => (int) $history]);
+        $this->assert_fields($module, ['archiveversion' => 3, 'state' => 'published', 'historyincluded' => (int) $history]);
         foreach ($this->rows as $path => $expectedrows) {
             $rows = $module->xpath($path);
             $this->assertCount(count($expectedrows), $rows, $path);
@@ -419,6 +419,7 @@ final class backup_structure_test extends \advanced_testcase {
         $this->assertCount(1, $module->xpath('courseconfig'));
         $this->assert_fields($module->courseconfig, [
             'courseid' => $this->courseid, 'configured' => 1, 'peerreviewenabled' => 1, 'teacherreviewenabled' => 0,
+            'commonresultsenabled' => 1,
         ]);
         if ($moved) {
             $this->assertNotSame($this->sectionid, (int) $sectionid);

@@ -234,6 +234,46 @@ final class snapshot {
     }
 
     /**
+     * Проверяет собственный путь к speaking без проекции страницы или ссылок.
+     *
+     * @param cm_info $cm Элемент курса, разрешённый для проверяемого учащегося.
+     * @param array $publication Зафиксированная публикация.
+     * @param int $userid Субъект доступа.
+     * @param int $nodeid Постоянный ID задачи.
+     * @param int|null $assignmentid Точное совместное назначение либо личная работа.
+     * @return bool Доступ к собственной работе в текущем авторском пути.
+     */
+    public static function can_access_speaking(
+        cm_info $cm,
+        array $publication,
+        int $userid,
+        int $nodeid,
+        ?int $assignmentid,
+    ): bool {
+        if ($userid <= 0 || !is_enrolled($cm->context, $userid, 'mod/smoothlingua:submit', true)) {
+            return false;
+        }
+        $overlay = assignments::resolve_progress($cm, $publication, $userid);
+        $snapshot = new self($cm, $cm->context, $userid, false, false, $publication, $overlay['visible'], $overlay['scopes']);
+        $id = $snapshot->nodeplacements[$nodeid] ?? null;
+        if ($id === null || !isset($snapshot->visible[$id]) || isset($snapshot->answerancestors[$id])
+                || $snapshot->placements[$id]['nodetype'] !== 'task' || $snapshot->placements[$id]['speaking'] !== true) {
+            return false;
+        }
+        [$route] = $snapshot->speaking_route($id);
+        $target = $route['scopeid'];
+        if ($assignmentid === null) {
+            return $route['assignments'] === [null] && $snapshot->can_read_placement($id);
+        }
+        $assignment = $snapshot->named_assignment($target, $assignmentid, $route['branchid']);
+        if ($assignment === null || $assignment['branchnodeid'] !== $route['branchid']) {
+            return false;
+        }
+        $snapshot->select_assignments([$target => $assignmentid]);
+        return $snapshot->can_read_placement($id);
+    }
+
+    /**
      * Отличает отсутствие выполнения от недоступного речевого доказательства.
      *
      * @param cm_info $cm Элемент Moodle для субъекта проверки.
@@ -283,9 +323,18 @@ final class snapshot {
      * @param int $userid Участник прохода.
      * @param array $assignment ID назначения, цели и прохода.
      * @param array $role Действующая позиция участника и подтверждение показа материала.
+     * @param list<int>|null $speakingnodes Обязательные speaking-ноды этой роли для общих результатов.
      * @return bool|null Подтверждённая готовность либо неизвестность.
      */
-    public static function pass_progress(cm_info $cm, array $publication, int $userid, array $assignment, array $role): ?bool {
+    public static function pass_progress(
+        cm_info $cm,
+        array $publication,
+        int $userid,
+        array $assignment,
+        array $role,
+        ?array &$speakingnodes = null,
+    ): ?bool {
+        $speakingnodes = [];
         $nodes = array_column($publication['placements'], null, 'nodeid');
         $target = $nodes[$assignment['targetnodeid']] ?? null;
         $branchid = $role['branchnodeid'];
@@ -312,7 +361,7 @@ final class snapshot {
         if (!isset($snapshot->authoredwork[$branch['placementid']])) {
             return $branchid !== null && $role['materialviewed'];
         }
-        $snapshot->read_completion_facts($assignment + ['branchnodeid' => $branchid]);
+        $speakingnodes = $snapshot->read_completion_facts($assignment + ['branchnodeid' => $branchid]);
         return $snapshot->node_progress($branch['placementid'])['ready'];
     }
 
@@ -320,8 +369,9 @@ final class snapshot {
      * Читает только локальные факты, пригодные для вычисления выполнения.
      *
      * @param array|null $role Доверенный контекст готовности открытого прохода.
+     * @return list<int> Обязательные speaking-ноды по тому же пути.
      */
-    private function read_completion_facts(?array $role = null): void {
+    private function read_completion_facts(?array $role = null): array {
         $ordinary = [];
         $contexts = [];
         $speech = [];
@@ -348,6 +398,7 @@ final class snapshot {
         }
         $this->completionfacts = work::completion($this->cm, $this->publication['lessonid'], $this->userid, $ordinary, $contexts);
         $this->completionfacts += self::read_accepted_speech($speech);
+        return array_keys($speech);
     }
 
     /**
@@ -362,7 +413,7 @@ final class snapshot {
             'nodeid' => $route['nodeid'],
             'userid' => $this->userid,
             'targetnodeid' => $role['targetnodeid'] ?? $route['scopeid'],
-            'branchnodeid' => $role['branchnodeid'] ?? $route['branchid'],
+            'branchnodeid' => $role === null ? $route['branchid'] : $role['branchnodeid'],
             'ownerpath' => $route['ownerpath'],
             'assignmentid' => $role['assignmentid'] ?? null,
             'passno' => $role['passno'] ?? null,
@@ -377,7 +428,7 @@ final class snapshot {
      */
     private static function read_accepted_speech(array $keys): array {
         $facts = array_fill_keys(array_keys($keys), null);
-        if ($keys === [] || !is_callable([speaking_submission::class, 'read_accepted'])) {
+        if ($keys === []) {
             return $facts;
         }
         $seen = [];
@@ -2358,12 +2409,11 @@ final class snapshot {
 
         $scopeid ??= $id;
         $scope = $this->scope($scopeid);
-        $assignment = $this->selected_assignment($this->placements[$scopeid]['nodeid'], $branch);
-        $mode = $assignment['mode'] ?? 'individual';
-        $assigned = $assignment === null ? [] : [$assignment];
-        if ($scope['state'] === 'free') {
-            $assigned = [null];
-        }
+        $assigned = match (true) {
+            $scope['state'] === 'free' => [null],
+            $scopeid === $id => $scope['assignments'],
+            default => $this->speaking_branch_assignments($this->placements[$scopeid]['nodeid'], $branch),
+        };
         $state = match ($scope['state']) {
             'preview', 'error', 'unavailable' => $scope['state'],
             default => 'waiting',
@@ -2374,9 +2424,24 @@ final class snapshot {
             'scopeid' => $this->placements[$scopeid]['nodeid'],
             'branchid' => $branch,
             'ownerpath' => array_reverse($path),
-            'mode' => $mode,
+            'mode' => $assigned[0]['mode'] ?? 'individual',
             'assignments' => $assigned,
         ], $state];
+    }
+
+    /**
+     * Возвращает одну выбранную роль для speaking в управляемой ветви.
+     *
+     * @param int $targetid Постоянный ID блока вариантов.
+     * @param int|null $branch Постоянный ID ветви задачи.
+     * @return list<array> Точная роль, если её ветвь совпадает.
+     */
+    private function speaking_branch_assignments(int $targetid, ?int $branch): array {
+        if ($branch === null) {
+            return [];
+        }
+        $assignment = $this->selected_assignment($targetid, $branch);
+        return $assignment === null ? [] : [$assignment];
     }
 
     /**

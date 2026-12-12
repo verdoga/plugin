@@ -16,12 +16,258 @@
 
 declare(strict_types=1);
 
+use mod_smoothlingua\local\backup\speaking_history;
+use mod_smoothlingua\local\backup\voice_record;
 use mod_smoothlingua\local\content\identity;
 use mod_smoothlingua\local\content\revision_format;
 use mod_smoothlingua\local\content\staging;
 use mod_smoothlingua\local\content\text_storage;
 use mod_smoothlingua\local\import\placement;
 use mod_smoothlingua\local\player\work;
+use mod_smoothlingua\local\speaking\roles;
+use mod_smoothlingua\local\speaking\voice;
+
+/**
+ * Проверяет заголовок и голосовые поля до передачи XML штатным шагам Restore.
+ *
+ * @package mod_smoothlingua
+ * @copyright 2026 SmoothLingua
+ * @license http://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
+ */
+final class restore_smoothlingua_archive_guard extends progressive_parser {
+    /** @var string Корень формата модуля. */
+    private const string ROOT = '/activity/smoothlingua';
+    /** @var string Корень графа урока. */
+    private const string LESSON = self::ROOT . '/lesson';
+    /** @var string Единственный путь строки с BLOB. */
+    private const string VOICE = self::LESSON . '/spvoices/spvoice';
+    /** @var array<string,list<string>> Допустимые поля строк истории в штатном XML. */
+    private const array ROWS = [
+        'spchats/spchat' => ['nodeid', 'ownertype', 'ownerid', 'individualuser', 'timecreated', 'publishedthroughid'],
+        'spmessages/spmessage' => ['chatid', 'userid', 'authornick', 'kind', 'body', 'passno', 'systemkind', 'operationkey', 'timecreated'],
+        'spvoices/spvoice' => ['payload', ...voice_record::METADATA],
+        'spworks/spwork' => ['attemptid', 'chatid', 'aftermessageid', 'proofmessageid', 'throughmessageid'],
+    ];
+    /** @var list<string> Штатные поля заголовка экземпляра. */
+    private const array HEADER = [
+        'archiveversion', 'state', 'historyincluded', 'name', 'intro', 'introformat', 'completionalltasks',
+        'timecreated', 'timemodified',
+    ];
+
+    /** @var array<string,string> Поля формата и признака истории. */
+    private array $header = [];
+    /** @var bool Корень экземпляра встречен один раз. */
+    private bool $instance = false;
+    /** @var array<string,true> Встреченные контейнеры строк. */
+    private array $collections = [];
+    /** @var array<string,int> Последний исходный ID каждого семейства строк. */
+    private array $lastids = [];
+    /** @var array<string,true> Встреченные поля текущей строки. */
+    private array $fields = [];
+    /** @var array<string,string|null> Поля текущей голосовой строки. */
+    private array $voicerow = [];
+    /** @var array<int,array> Опись проверенных BLOB без байтов. */
+    private array $voices = [];
+    /** @var string|null Путь поля, которое накапливается в памяти. */
+    private ?string $capture = null;
+    /** @var int Предельное значение поля перед дописыванием фрагмента. */
+    private int $limit;
+    /** @var bool Проверяется ли медиа для целевой истории. */
+    private readonly bool $userinfo;
+
+    /**
+     * Настраивает предварительный проход без записей и блокировок.
+     *
+     * @param bool $userinfo Действующие параметры восстановления пользователей и истории.
+     */
+    public function __construct(bool $userinfo) {
+        parent::__construct();
+        $this->userinfo = $userinfo;
+        xml_set_external_entity_ref_handler($this->xml_parser, static function (): never {
+            throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
+        });
+    }
+
+    /**
+     * Читает одну проверяемую приватную копию XML и закрывает её при любой ошибке.
+     *
+     * @param string $path Путь приватной копии.
+     * @return array<int,array> Опись голосовых строк.
+     */
+    public function inspect(string $path): array {
+        $stream = @fopen($path, 'rb');
+        if ($stream === false) {
+            throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
+        }
+        try {
+            $tail = '';
+            while (!feof($stream)) {
+                $chunk = fread($stream, 8192);
+                if ($chunk === false || str_contains($chunk, "\0") || str_contains($tail . $chunk, '<!DOCTYPE')) {
+                    throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
+                }
+                $tail = substr($tail . $chunk, -8);
+                $this->parse($chunk, false);
+            }
+            $this->parse('', true);
+            $this->check_header();
+        } catch (progressive_parser_exception) {
+            throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
+        } finally {
+            fclose($stream);
+        }
+        return $this->voices;
+    }
+
+    /** Проверяет точный путь, атрибуты и единственность полей перед получением текста. */
+    protected function start_tag($parser, $tag, $attributes): void {
+        $parent = $this->path;
+        $this->path .= '/' . $tag;
+        $path = $this->path;
+        if ($this->capture !== null || substr_count($path, '/') > 16
+                || ($tag === 'spvoice' && $path !== self::VOICE)
+                || ($tag === 'payload' && $path !== self::VOICE . '/payload')) {
+            throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
+        }
+        if ($path === self::ROOT) {
+            if ($this->instance || array_keys($attributes) !== ['id']) {
+                throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
+            }
+            $this->instance = true;
+            return;
+        }
+        if ($parent === self::ROOT && in_array($tag, self::HEADER, true)) {
+            $this->require_unique($this->header, $tag, $attributes);
+            if (in_array($tag, ['archiveversion', 'state', 'historyincluded'], true)) {
+                $this->start_capture(32);
+            }
+            return;
+        }
+        $this->start_history_tag($path, $tag, $attributes);
+    }
+
+    /** Проверяет канонические пути контейнеров, записей и полей истории. */
+    private function start_history_tag(string $path, string $tag, array $attributes): void {
+        foreach (self::ROWS as $relative => $fields) {
+            [$collection] = explode('/', $relative);
+            $container = self::LESSON . '/' . $collection;
+            $row = self::LESSON . '/' . $relative;
+            if ($path === $container) {
+                $this->check_header();
+                if ($this->header['historyincluded'] !== '1' || $this->header['state'] !== 'published') {
+                    throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
+                }
+                $this->require_unique($this->collections, $collection, $attributes);
+                return;
+            }
+            if ($path === $row) {
+                $this->start_history_row($relative, $attributes);
+                return;
+            }
+            if (str_starts_with($path, $container . '/')) {
+                if ($path !== $row . '/' . $tag || !in_array($tag, $fields, true)) {
+                    throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
+                }
+                $this->require_unique($this->fields, $tag, $attributes);
+                if ($relative === 'spvoices/spvoice') {
+                    $this->start_capture($tag === 'payload' ? voice_record::encoded_limit() : 64);
+                }
+                return;
+            }
+        }
+    }
+
+    /** Подтверждает исходный ID и порядок, на который опираются границы сообщений. */
+    private function start_history_row(string $kind, array $attributes): void {
+        $raw = $attributes['id'] ?? '';
+        $id = preg_match('/\A[1-9][0-9]*\z/', $raw) === 1 ? filter_var($raw, FILTER_VALIDATE_INT) : false;
+        if (array_keys($attributes) !== ['id'] || $id === false || $id <= ($this->lastids[$kind] ?? 0)) {
+            throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
+        }
+        $this->lastids[$kind] = $id;
+        $this->fields = [];
+    }
+
+    /** Отмечает поле до входа, поскольку Moodle объединяет одинаковые имена. */
+    private function require_unique(array &$seen, string $tag, array $attributes): void {
+        if (array_key_exists($tag, $seen) || $attributes !== []) {
+            throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
+        }
+        $seen[$tag] = true;
+    }
+
+    /** Начинает накопление только значения, необходимого для предварительной проверки. */
+    private function start_capture(int $limit): void {
+        $this->capture = $this->path;
+        $this->limit = $limit;
+        $this->accum = '';
+    }
+
+    /** Проверяет предел перед копированием фрагмента в буфер поля. */
+    protected function char_data($parser, $data): void {
+        if ($this->capture === null) {
+            return;
+        }
+        if (strlen($data) > $this->limit - strlen($this->accum)) {
+            throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
+        }
+        parent::char_data($parser, $data);
+    }
+
+    /** Применяет проверку к одной завершённой строке, не сохраняя её байты. */
+    protected function end_tag($parser, $tag): void {
+        $parent = self::dirname($this->path);
+        if ($this->capture === $this->path) {
+            if ($parent === self::ROOT) {
+                $this->header[$tag] = $this->accum;
+            } else {
+                $this->voicerow[$tag] = $this->accum === '$@NULL@$' ? null : $this->accum;
+            }
+            $this->capture = null;
+            $this->accum = '';
+        }
+        $relative = substr($this->path, strlen(self::LESSON) + 1);
+        if (isset(self::ROWS[$relative]) && $this->path === self::LESSON . '/' . $relative) {
+            if (array_diff_key(array_fill_keys(self::ROWS[$relative], true), $this->fields) !== []) {
+                throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
+            }
+            if ($relative === 'spvoices/spvoice') {
+                $this->check_voice();
+                $this->voicerow = [];
+            }
+        }
+        $this->path = $parent;
+    }
+
+    /** Проверяет v3 до любых связанных записей. */
+    private function check_header(): void {
+        if (!$this->instance || ($this->header['archiveversion'] ?? null) !== '3'
+                || !in_array($this->header['state'] ?? null, ['published', 'pending_add', 'delete_retry'], true)
+                || !in_array($this->header['historyincluded'] ?? null, ['0', '1'], true)) {
+            throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
+        }
+    }
+
+    /** Проверяет целостность и при необходимости профиль одной записи. */
+    private function check_voice(): void {
+        $metadata = voice_record::metadata($this->voicerow, 'restoreinvalidarchive');
+        $bytes = voice_record::decode($this->voicerow['payload'], $metadata);
+        if ($this->userinfo) {
+            try {
+                $recording = voice::validate_bytes($bytes);
+            } catch (moodle_exception $exception) {
+                if ($exception->errorcode === 'speakingvoiceunavailable') {
+                    throw $exception;
+                }
+                throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
+            }
+            if ($recording['mimetype'] !== $metadata['mimetype'] || $recording['codec'] !== $metadata['codec']) {
+                throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
+            }
+        }
+        $this->voices[$this->lastids['spvoices/spvoice']] = $metadata;
+    }
+}
 
 /**
  * Подтверждает принадлежность XML и описи до создания нативного элемента курса.
@@ -81,13 +327,32 @@ final class restore_smoothlingua_prepare_structure_step extends restore_structur
     /** @var array<int,array> Подтверждаемые ссылки совместных попыток. */
     private array $jointattempts = [];
 
+    /** @var array<int,array> Исходные поля попыток, значимые для проверки речевой работы. */
+    private array $attempts = [];
+    /** @var array<string,array<int,array>> Исходные речевые связи без записей BLOB. */
+    private array $speaking = ['chats' => [], 'messages' => [], 'works' => []];
+    /** @var array<int,array> Опись медиа, проверенная до ограждения курса. */
+    private array $voices = [];
+    /** @var bool Присутствуют строки ответа или его значений. */
+    private bool $hasresponses = false;
+
+    /**
+     * Передаёт опись от проверки байтов той же приватной копии XML.
+     *
+     * @param array<int,array> $voices Опись без payload.
+     */
+    public function set_voices(array $voices): void {
+        $this->voices = $voices;
+    }
+
     /** @var array Проверенный результат прохода. */
     private array $manifest = [];
 
     /** @return array Штатные пути собственной структуры и фиксированных нативных документов. */
     protected function define_structure() {
-        $this->check_directories();
-        $this->xml_file($this->directory, 'smoothlingua.xml');
+        $this->directory = self::archive_directory($this->task);
+        $this->root = dirname($this->directory, 2);
+        self::xml_file($this->directory, $this->filename);
 
         $paths = [
             'activity' => '/activity',
@@ -121,6 +386,9 @@ final class restore_smoothlingua_prepare_structure_step extends restore_structur
             'attempt' => self::LESSON . '/attempts/attempt',
             'response' => self::LESSON . '/responses/response',
             'responsevalue' => self::LESSON . '/responsevalues/responsevalue',
+            'spchat' => self::LESSON . '/spchats/spchat',
+            'spmessage' => self::LESSON . '/spmessages/spmessage',
+            'spwork' => self::LESSON . '/spworks/spwork',
         ];
         foreach ($descendants as $name => $path) {
             $elements[] = new restore_path_element($name, $path, true);
@@ -141,7 +409,7 @@ final class restore_smoothlingua_prepare_structure_step extends restore_structur
     /** @param array $data Поля архивного экземпляра. */
     protected function process_smoothlingua(array $data): void {
         $this->instance = $this->single($this->instance, $data);
-        if ($this->number($this->instance['archiveversion'] ?? null, 1) !== 2) {
+        if ($this->number($this->instance['archiveversion'] ?? null, 1) !== 3) {
             throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
         }
     }
@@ -271,8 +539,9 @@ final class restore_smoothlingua_prepare_structure_step extends restore_structur
         if (!in_array($kind, ['personal', 'joint'], true) || ($kind === 'personal' && ($assignmentid !== null || $passno !== null))) {
             throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
         }
+        $fields = array_flip(['id', 'nodeid', 'userid', 'assignmentid', 'passno', 'iscomplete', 'timesubmitted']);
+        $this->add_row($this->attempts, array_intersect_key($data, $fields));
         if ($kind === 'joint') {
-            $this->number($data['timesubmitted'] ?? null, 0);
             $this->add_row($this->jointattempts, $data);
         }
     }
@@ -280,11 +549,54 @@ final class restore_smoothlingua_prepare_structure_step extends restore_structur
     /** @param array $data Наличие потомка в собственной структуре. */
     protected function process_response(array $data): void {
         $this->haschildren = true;
+        $this->hasresponses = true;
     }
 
     /** @param array $data Наличие потомка в собственной структуре. */
     protected function process_responsevalue(array $data): void {
         $this->haschildren = true;
+        $this->hasresponses = true;
+    }
+
+    /** @param array $data Исходная принадлежность чата и общего среза. */
+    protected function process_spchat(array $data): void {
+        $this->haschildren = true;
+        $this->add_row($this->speaking['chats'], $data);
+    }
+
+    /** @param array $data Исходное сообщение в точном представлении v3. */
+    protected function process_spmessage(array $data): void {
+        $this->haschildren = true;
+        $id = $this->number($data['id'] ?? null, 1);
+        $data['body'] = self::decode_text($data['body'] ?? null);
+        $data['authornick'] = self::decode_text($data['authornick'] ?? null);
+        $fields = speaking_history::message($data, 'restoreinvalidarchive');
+        $this->add_row($this->speaking['messages'], ['id' => $id] + $fields);
+    }
+
+    /** @param array $data Исходные границы попытки. */
+    protected function process_spwork(array $data): void {
+        $this->haschildren = true;
+        $this->add_row($this->speaking['works'], $data);
+    }
+
+    /**
+     * Декодирует точное XML-представление сообщения или сохранённого ника.
+     *
+     * @param mixed $field Поле XML.
+     * @return string|null Начальные байты.
+     */
+    private static function decode_text(mixed $field): ?string {
+        if ($field === null) {
+            return null;
+        }
+        if (is_string($field) && str_starts_with($field, 'b64:')) {
+            $bytes = base64_decode(substr($field, 4), true);
+            if ($bytes !== false && 'b64:' . base64_encode($bytes) === $field) {
+                return $bytes;
+            }
+        }
+        throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
     }
 
     /** Завершает логическую проверку перед разрешением на доступ к байтам. */
@@ -298,6 +610,7 @@ final class restore_smoothlingua_prepare_structure_step extends restore_structur
         $files = $this->validate_files($owner, $media, $catalogues);
         $this->validate_published($files, $history);
         $settingnodes = $this->validate_assignment_graph($history);
+        $this->validate_speaking_history($history);
         [$sourceid, $sourcekey] = $this->lesson_identity();
         $this->manifest = $owner + [
             'sourceid' => $sourceid,
@@ -306,6 +619,7 @@ final class restore_smoothlingua_prepare_structure_step extends restore_structur
             'settingnodes' => $settingnodes,
             'assignments' => $this->assignments,
             'jointattempts' => $this->jointattempts,
+            'speaking' => $this->speaking + ['voices' => $this->voices],
             'lessonid' => $this->number($this->lesson['id'] ?? null, 1),
             'contentid' => $this->number($this->content['id'] ?? null, 1),
             'files' => $files,
@@ -330,25 +644,30 @@ final class restore_smoothlingua_prepare_structure_step extends restore_structur
         return $this->manifest;
     }
 
-    /** Подтверждает границы каталога самого плана и зафиксированного каталога активности. */
-    private function check_directories(): void {
+    /**
+     * Разрешает только каталог модуля текущего плана Moodle.
+     *
+     * @param restore_smoothlingua_activity_task $task Текущая задача.
+     * @return string Проверенный каталог модуля.
+     */
+    public static function archive_directory(restore_smoothlingua_activity_task $task): string {
         global $CFG;
 
         $temp = realpath($CFG->backuptempdir);
-        $base = rtrim($this->get_basepath(), '/');
-        $dirname = $this->task->get_tempdir();
-        $oldcmid = $this->number($this->task->get_old_moduleid(), 1);
+        $base = rtrim($task->get_basepath(), '/');
+        $dirname = $task->get_tempdir();
+        $oldcmid = (int) $task->get_old_moduleid();
         $relative = 'activities/smoothlingua_' . $oldcmid;
-        $this->directory = $base . '/' . $relative;
+        $directory = $base . '/' . $relative;
+        $canonical = realpath($directory);
         if ($temp === false || !is_string($dirname) || $dirname === '' || $dirname === '.' || $dirname === '..'
                 || preg_match('/\A[a-zA-Z0-9._-]+\z/', $dirname) !== 1 || realpath($base) !== $temp . '/' . $dirname
-                || $this->task->get_taskbasepath() !== $this->directory || $this->filename !== 'smoothlingua.xml'
-                || is_link($base) || is_link($base . '/activities') || is_link($this->directory)
-                || realpath($this->directory) !== $temp . '/' . $dirname . '/' . $relative) {
+                || $oldcmid < 1 || $task->get_taskbasepath() !== $directory
+                || is_link($base) || is_link($base . '/activities') || is_link($directory)
+                || $canonical !== $temp . '/' . $dirname . '/' . $relative) {
             throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
         }
-        $this->root = $temp . '/' . $dirname;
-        $this->directory = $this->root . '/' . $relative;
+        return $canonical;
     }
 
     /**
@@ -358,7 +677,7 @@ final class restore_smoothlingua_prepare_structure_step extends restore_structur
      * @param string $name Фиксированное имя документа.
      * @return string Путь для нативного парсера.
      */
-    private function xml_file(string $directory, string $name): string {
+    public static function xml_file(string $directory, string $name): string {
         $path = $directory . '/' . $name;
         clearstatcache(true, $path);
         if (is_link($path) || !is_file($path) || realpath($path) !== $path || !is_readable($path)) {
@@ -376,7 +695,7 @@ final class restore_smoothlingua_prepare_structure_step extends restore_structur
      */
     private function parse_native(string $directory, string $file, string $path): void {
         $parser = new progressive_parser();
-        $parser->set_file($this->xml_file($directory, $file));
+        $parser->set_file(self::xml_file($directory, $file));
         $processor = new restore_structure_parser_processor($this->get_courseid(), $this);
         $processor->add_path($path);
         $parser->set_processor($processor);
@@ -392,7 +711,7 @@ final class restore_smoothlingua_prepare_structure_step extends restore_structur
             return $cached;
         }
         $parser = new progressive_parser();
-        $parser->set_file($this->xml_file($this->root, 'moodle_backup.xml'));
+        $parser->set_file(self::xml_file($this->root, 'moodle_backup.xml'));
         $processor = new restore_moodlexml_parser_processor();
         $parser->set_processor($processor);
         $parser->process();
@@ -608,6 +927,29 @@ final class restore_smoothlingua_prepare_structure_step extends restore_structur
                 throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
             }
         }
+    }
+
+    /** Подтверждает целостность архива даже при выключенной целевой истории. */
+    private function validate_speaking_history(bool $history): void {
+        if (!$history) {
+            if ($this->attempts !== [] || $this->hasresponses || $this->voices !== []
+                    || $this->speaking['chats'] !== [] || $this->speaking['messages'] !== [] || $this->speaking['works'] !== []) {
+                throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
+            }
+            return;
+        }
+        $roles = $this->assignments['grouprole'] ?? [];
+        foreach ($roles as &$role) {
+            $role['branchname'] = self::decode_text($role['branchname'] ?? null);
+        }
+        unset($role);
+        speaking_history::validate($this->speaking + [
+            'nodes' => $this->nodes, 'placements' => $this->placements, 'roles' => $roles,
+            'settings' => $this->assignments['groupconfig'] ?? [],
+            'assignments' => $this->assignments['groupassignment'] ?? [],
+            'passes' => $this->assignments['grouppass'] ?? [],
+            'attempts' => $this->attempts, 'voices' => $this->voices,
+        ], 'restoreinvalidarchive');
     }
 
     /** @return array{string,string} Точное доменное имя и вычисленный ключ урока. */
@@ -1007,6 +1349,10 @@ final class restore_smoothlingua_activity_structure_step extends restore_activit
             'attempt' => self::LESSON . '/attempts/attempt',
             'response' => self::LESSON . '/responses/response',
             'responsevalue' => self::LESSON . '/responsevalues/responsevalue',
+            'spchat' => self::LESSON . '/spchats/spchat',
+            'spmessage' => self::LESSON . '/spmessages/spmessage',
+            'spvoice' => self::LESSON . '/spvoices/spvoice',
+            'spwork' => self::LESSON . '/spworks/spwork',
         ];
         $elements = [];
         foreach ($paths as $name => $path) {
@@ -1065,9 +1411,11 @@ final class restore_smoothlingua_activity_structure_step extends restore_activit
             'configured' => $this->flag($data['configured'] ?? null),
             'peerreviewenabled' => $this->flag($data['peerreviewenabled'] ?? null),
             'teacherreviewenabled' => $this->flag($data['teacherreviewenabled'] ?? null),
+            'commonresultsenabled' => $this->flag($data['commonresultsenabled'] ?? null),
         ];
         if (!$this->courseconfig['configured']
-                && ($this->courseconfig['peerreviewenabled'] || $this->courseconfig['teacherreviewenabled'])) {
+                && ($this->courseconfig['peerreviewenabled'] || $this->courseconfig['teacherreviewenabled']
+                    || $this->courseconfig['commonresultsenabled'])) {
             throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
         }
     }
@@ -1370,6 +1718,7 @@ final class restore_smoothlingua_activity_structure_step extends restore_activit
         }
         $userid = $this->mapped_user($this->number($data['userid'] ?? null, 1));
         if ($userid === null) {
+            $this->incompleteassignments[$this->number($data['assignmentid'] ?? null, 1)] = true;
             $this->mark_skipped('smoothlingua_grprole', $oldid, $assignmentid);
             return;
         }
@@ -1573,6 +1922,7 @@ final class restore_smoothlingua_activity_structure_step extends restore_activit
         global $DB;
 
         $this->check_complete_graph();
+        $this->restore_speaking_publication();
         $this->restore_files();
         $this->restore_course_metadata();
         $DB->set_field('smoothlingua_lesson', 'currentcontentid', $this->contentid, ['id' => $this->lessonid]);
@@ -1602,6 +1952,11 @@ final class restore_smoothlingua_activity_structure_step extends restore_activit
                 throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
             }
         }
+        foreach ($this->manifest['speaking'] as $kind => $expected) {
+            if (array_diff_key($expected, $this->seenspeaking[$kind] ?? []) !== []) {
+                throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
+            }
+        }
         if (array_diff_key($this->manifest['jointattempts'], $this->seenjointattempts) !== []
                 || ($this->history && array_diff_key($nodes, $this->currentnodes, $this->historynodes) !== [])) {
             throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
@@ -1626,6 +1981,233 @@ final class restore_smoothlingua_activity_structure_step extends restore_activit
         $this->localids[$name][$oldid] = $newid;
         $this->set_mapping($name, $oldid, $newid, $files, null, $files ? null : $parentid);
         return $newid;
+    }
+
+    /** @var array<string,array<int,true>> Строки речи, повторно прочитанные при применении описи. */
+    private array $seenspeaking = [];
+    /** @var array<int,list<array{int,int}>> Сохранившиеся сообщения по исходным чатам и порядку. */
+    private array $mappedmessages = [];
+    /** @var array<int,true> Исходные назначения с неполным отображением участников. */
+    private array $incompleteassignments = [];
+
+    /** @param array $data Исходный чат после сопоставления нод и назначений. */
+    protected function process_spchat(array $data): void {
+        $oldid = $this->check_speaking_row('chats', $data['id'] ?? null, $data);
+        if (!$this->history) {
+            return;
+        }
+        $oldnode = $this->number($data['nodeid'] ?? null, 1);
+        $nodeid = $this->require_mapping('smoothlingua_node', $oldnode);
+        $this->historynodes[$oldnode] = true;
+        $owner = $this->number($data['ownerid'] ?? null, 1);
+        $type = $data['ownertype'];
+        $ownerid = $type === 'individual' ? $this->mapped_user($owner) : $this->require_mapping('smoothlingua_grpassign', $owner);
+        if ($ownerid === null) {
+            $this->mark_skipped('smoothlingua_spchat', $oldid, $nodeid);
+            return;
+        }
+        $this->unique('speaking-chat-owner', $nodeid . ':' . $type . ':' . $ownerid);
+        $this->insert_mapped('smoothlingua_spchat', $oldid, [
+            'nodeid' => $nodeid, 'ownertype' => $type, 'ownerid' => $ownerid,
+            'timecreated' => $this->number($data['timecreated'] ?? null),
+        ], $nodeid);
+    }
+
+    /** @param array $data Сообщение из проверенного XML. */
+    protected function process_spmessage(array $data): void {
+        $body = $this->decode_text($data['body'] ?? null);
+        $nick = $this->decode_text($data['authornick'] ?? null);
+        $message = speaking_history::message(array_replace($data, ['body' => $body, 'authornick' => $nick]), 'restoreinvalidarchive');
+        $oldid = $this->number($data['id'] ?? null, 1);
+        $this->check_speaking_row('messages', $oldid, ['id' => $oldid] + $message);
+        if (!$this->history) {
+            return;
+        }
+        $oldchat = $message['chatid'];
+        $chatid = $this->local_mapping('smoothlingua_spchat', $oldchat);
+        $author = $this->mapped_user($message['userid']);
+        if ($chatid === 0 || ($message['userid'] !== null && $author === null)) {
+            $this->mark_skipped('smoothlingua_spmsg', $oldid, $chatid ?: null);
+            return;
+        }
+        $operation = $author === null
+            ? 'roles:' . $message['passno']
+            : 'user:' . $author . ':' . substr($message['operationkey'], -32);
+        if ($message['snapshot'] !== null) {
+            $body = $this->map_role_snapshot($message['snapshot'], $oldchat, $message['passno']);
+        } else {
+            $this->check_speaking_author($oldchat, $author, $message['passno']);
+        }
+        $this->unique('speaking-message-operation', $chatid . ':' . $operation);
+        $id = $this->insert_mapped('smoothlingua_spmsg', $oldid, [
+            'chatid' => $chatid, 'userid' => $author, 'kind' => $message['kind'], 'body' => $body,
+            'authornick' => $nick, 'passno' => $message['passno'], 'systemkind' => $message['systemkind'],
+            'operationkey' => $operation, 'timecreated' => $message['timecreated'],
+        ], $chatid);
+        $this->mappedmessages[$oldchat][] = [$oldid, $id];
+    }
+
+    /** Подтверждает нового автора того же личного чата либо прохода назначения. */
+    private function check_speaking_author(int $oldchat, int $user, ?int $pass): void {
+        global $DB;
+
+        $chat = $this->manifest['speaking']['chats'][$oldchat];
+        $owner = $this->number($chat['ownerid'] ?? null, 1);
+        if ($chat['ownertype'] === 'individual') {
+            if ($this->mapped_user($owner) !== $user || $pass !== null) {
+                throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
+            }
+            return;
+        }
+        $assignment = $this->require_mapping('smoothlingua_grpassign', $owner);
+        if ($pass === null || !$DB->record_exists('smoothlingua_grppass', [
+                'assignmentid' => $assignment, 'passno' => $pass, 'userid' => $user,
+            ])) {
+            throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
+        }
+    }
+
+    /** Сопоставляет снимок, сохраняя позицию и исходную подпись ветви. */
+    private function map_role_snapshot(array $snapshot, int $oldchat, int $pass): string {
+        $mapped = [];
+        foreach ($snapshot['roles'] as $role) {
+            $branch = $role['branchnodeid'];
+            if ($branch !== null) {
+                $this->historynodes[$branch] = true;
+                $role['branchnodeid'] = isset($this->localids['smoothlingua_node'][$branch])
+                    ? $this->require_mapping('smoothlingua_node', $branch) : null;
+            }
+            $user = $this->mapped_user($role['userid']);
+            if ($user !== null) {
+                $this->check_speaking_author($oldchat, $user, $pass);
+                $role['userid'] = $user;
+                $mapped[] = $role;
+            }
+        }
+        try {
+            return roles::encode(['mode' => $snapshot['mode'], 'roles' => $mapped]);
+        } catch (UnexpectedValueException) {
+            throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
+        }
+    }
+
+    /** @param array $data Голосовая строка; проверка контейнера закончилась до блокировок. */
+    protected function process_spvoice(array $data): void {
+        global $DB;
+
+        $metadata = voice_record::metadata($data, 'restoreinvalidarchive');
+        $oldid = $this->check_speaking_row('voices', $data['id'] ?? null, $metadata);
+        if (!$this->history) {
+            return;
+        }
+        $messageid = $this->local_mapping('smoothlingua_spmsg', $metadata['messageid']);
+        if ($messageid === 0) {
+            $this->mark_skipped('smoothlingua_spvoice', $oldid, null);
+            return;
+        }
+        if (!$DB->record_exists('smoothlingua_spmsg', ['id' => $messageid, 'kind' => 'voice'])) {
+            throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
+        }
+        $payload = voice_record::decode($data['payload'] ?? null, $metadata);
+        $metadata['messageid'] = $messageid;
+        $this->insert_mapped('smoothlingua_spvoice', $oldid, $metadata + ['payload' => $payload], $messageid);
+    }
+
+    /** @param array $data Исходные границы принятой попытки или черновика. */
+    protected function process_spwork(array $data): void {
+        $oldid = $this->check_speaking_row('works', $data['id'] ?? null, $data);
+        if (!$this->history) {
+            return;
+        }
+        $oldchat = $this->number($data['chatid'] ?? null, 1);
+        $attempt = $this->local_mapping('smoothlingua_attempt', $this->number($data['attemptid'] ?? null, 1));
+        if ($attempt === 0) {
+            $this->mark_skipped('smoothlingua_spwork', $oldid, null);
+            return;
+        }
+        $chat = $this->require_mapping('smoothlingua_spchat', $oldchat);
+        $fields = $this->mapped_work($data, $oldchat, $attempt, $chat);
+        $this->insert_mapped('smoothlingua_spwork', $oldid, $fields, $chat);
+    }
+
+    /** Переносит срезы в том же чате, сохраняя точное собственное доказательство. */
+    private function mapped_work(array $data, int $oldchat, int $attempt, int $chat): array {
+        global $DB;
+
+        $work = $DB->get_record('smoothlingua_attempt', ['id' => $attempt], 'id,nodeid,userid,iscomplete', MUST_EXIST);
+        $conversation = $DB->get_record('smoothlingua_spchat', ['id' => $chat], 'id,nodeid,ownerid,ownertype', MUST_EXIST);
+        $joint = $DB->get_record('smoothlingua_grpwork', ['attemptid' => $attempt], 'id,assignmentid,passno');
+        if ((int) $conversation->nodeid !== (int) $work->nodeid
+                || ($conversation->ownertype === 'joint' && ($joint === false || (int) $joint->assignmentid !== (int) $conversation->ownerid))
+                || ($conversation->ownertype === 'individual' && ($joint !== false || (int) $conversation->ownerid !== (int) $work->userid))) {
+            throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
+        }
+        $after = $this->mapped_boundary($oldchat, $this->optional_number($data['aftermessageid'] ?? null, 1));
+        $through = $this->mapped_boundary($oldchat, $this->optional_number($data['throughmessageid'] ?? null, 1));
+        $oldproof = $this->optional_number($data['proofmessageid'] ?? null, 1);
+        $proof = $oldproof === null ? null : $this->require_mapping('smoothlingua_spmsg', $oldproof);
+        if ($proof !== null && ($through === null || $proof > $through || ($after !== null && $after >= $proof)
+                || !$DB->record_exists('smoothlingua_spmsg', [
+                    'id' => $proof, 'chatid' => $chat, 'userid' => $work->userid, 'passno' => $joint->passno ?? null,
+                ]))) {
+            throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
+        }
+        return [
+            'attemptid' => $attempt, 'chatid' => $chat, 'aftermessageid' => $after,
+            'throughmessageid' => $through, 'proofmessageid' => $proof,
+        ];
+    }
+
+    /** Находит последний доступный ID, не выходя за доказанный исходный срез. */
+    private function mapped_boundary(int $oldchat, ?int $boundary): ?int {
+        if ($boundary === null) {
+            return null;
+        }
+        if (($this->manifest['speaking']['messages'][$boundary]['chatid'] ?? null) !== $oldchat) {
+            throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
+        }
+        $messages = $this->mappedmessages[$oldchat] ?? [];
+        $low = 0;
+        $high = count($messages);
+        while ($low < $high) {
+            $middle = intdiv($low + $high, 2);
+            if ($messages[$middle][0] <= $boundary) {
+                $low = $middle + 1;
+            } else {
+                $high = $middle;
+            }
+        }
+        return $low === 0 ? null : $messages[$low - 1][1];
+    }
+
+    /** Сверяет очередную строку с описью и исключает повтор при применении архива. */
+    private function check_speaking_row(string $kind, mixed $id, array $data): int {
+        $id = $this->number($id, 1);
+        if (isset($this->seenspeaking[$kind][$id]) || ($this->manifest['speaking'][$kind][$id] ?? null) !== $data) {
+            throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
+        }
+        $this->seenspeaking[$kind][$id] = true;
+        return $id;
+    }
+
+    /** Применяет сохранённый общий предел только к подтверждённому полному составу. */
+    private function restore_speaking_publication(): void {
+        global $DB;
+
+        if (!$this->history) {
+            return;
+        }
+        foreach ($this->manifest['speaking']['chats'] as $oldchat => $row) {
+            $boundary = $this->optional_number($row['publishedthroughid'] ?? null, 1);
+            if ($boundary === null || isset($this->incompleteassignments[$row['ownerid']])) {
+                continue;
+            }
+            $chatid = $this->require_mapping('smoothlingua_spchat', $oldchat);
+            $mapped = $this->mapped_boundary($oldchat, $boundary);
+            if ($mapped !== null) {
+                $DB->set_field('smoothlingua_spchat', 'publishedthroughid', $mapped, ['id' => $chatid]);
+            }
+        }
     }
 
     /**
@@ -2245,6 +2827,7 @@ final class restore_smoothlingua_activity_structure_step extends restore_activit
             $fields = [
                 'peerreviewenabled' => $this->courseconfig['peerreviewenabled'],
                 'teacherreviewenabled' => $this->courseconfig['teacherreviewenabled'],
+                'commonresultsenabled' => $this->courseconfig['commonresultsenabled'],
             ];
             if ($record !== false) {
                 $DB->update_record('smoothlingua_coursecfg', $fields + ['id' => $record->id]);

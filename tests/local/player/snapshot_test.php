@@ -25,6 +25,7 @@ use core\exception\moodle_exception;
 use mod_smoothlingua\local\assignment\assignment_fixture;
 use mod_smoothlingua\local\content\identity;
 use mod_smoothlingua\local\content\text_storage;
+use mod_smoothlingua\local\speaking\conversation;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
 use stdClass;
@@ -553,6 +554,34 @@ final class snapshot_test extends \advanced_testcase {
         $this->assertFalse($page['completed']);
         $this->assertFalse($page['nodes'][0]['completed']);
         $this->assertSame([false], array_column($read->pages(), 'completed'));
+    }
+
+    /** Текстовая сдача открывает карточку и файл Answers только своему автору. */
+    public function test_personal_speaking_proof_opens_answers_and_file_for_its_author(): void {
+        global $DB;
+        $peer = $this->enrolled('student');
+        $pageid = $this->page('work', 0);
+        $task = $this->node($pageid, 'speech', 'task', 0, flags: ['speaking' => 1]);
+        $DB->insert_record('smoothlingua_speaking', ['nodeid' => $task->id, 'mode' => 'individual']);
+        $answers = $this->answers($pageid, $task, 1);
+        $this->assert_answers(false, $answers);
+
+        $userid = (int) $this->student->id;
+        $cm = $this->assignment_cm($userid);
+        $sent = conversation::act($cm, $task->id, $userid, null, null, [
+            'action' => 'send', 'operation' => str_repeat('a', 32), 'passno' => null,
+            'text' => 'A personal response.', 'voice' => null,
+        ]);
+        $this->assertSame('applied', $sent['status']);
+        $this->assert_answers(false, $answers);
+
+        $done = conversation::act($cm, $task->id, $userid, null, (int) $sent['scope']['chat']->id, [
+            'action' => 'done', 'operation' => str_repeat('b', 32), 'passno' => null, 'workid' => 0,
+        ]);
+        $this->assertSame('applied', $done['status']);
+        $this->assert_answers(true, $answers);
+        $this->setUser($peer);
+        $this->assert_answers(false, $answers);
     }
 
     /** Описание принадлежит единственному соседнему изображению в исходном полном порядке. */

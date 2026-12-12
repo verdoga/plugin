@@ -23,6 +23,7 @@ use core\context\system;
 use core\lock\lock;
 use core\lock\lock_config;
 use core_course\modinfo;
+use mod_smoothlingua\local\assignment\cycle;
 use mod_smoothlingua\local\assignment\peer_rules;
 use mod_smoothlingua\local\assignment\reconcile;
 use moodle_exception;
@@ -538,6 +539,7 @@ final class cleanup {
         $params = ['lessonid' => $lessonid];
         return $DB->record_exists_select('smoothlingua_attempt', "nodeid IN ($nodes)", $params)
             || $DB->record_exists_select('smoothlingua_response', "nodeid IN ($nodes)", $params)
+            || $DB->record_exists_select('smoothlingua_spchat', "nodeid IN ($nodes)", $params)
             || $DB->record_exists_select('smoothlingua_nodecontent', "nodeid IN ($nodes)", $params);
     }
 
@@ -626,10 +628,44 @@ final class cleanup {
             if ($freshcmid !== $cmid || ($fresh->deletioncmid !== null && (int) $fresh->deletioncmid !== $cmid)) {
                 throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');
             }
-            self::remove_instance_data($fresh, $cm);
+            self::remove_with_assignment_locks($fresh, $cm);
             return true;
         } finally {
             $lessonlock->release();
+        }
+    }
+
+    /**
+     * Удерживает действующие назначения до завершения удаления под блокировками курса и урока.
+     *
+     * @param stdClass $instance Повторно прочитанный экземпляр урока.
+     * @param stdClass|false $cm Подтверждённая нативная запись либо её отсутствие.
+     */
+    private static function remove_with_assignment_locks(stdClass $instance, stdClass|false $cm): void {
+        $cursor = 0;
+        $locks = [];
+        try {
+            do {
+                $ids = reconcile::active_ids_for_lesson(
+                    (int) $instance->course,
+                    (int) $instance->lessonid,
+                    $cursor,
+                    self::MODULE_BATCH,
+                );
+                foreach ($ids as $id) {
+                    $lock = cycle::lock_assignment($id, self::NATIVE_LOCK_LIFETIME);
+                    if ($lock === false) {
+                        throw new moodle_exception('importdefer_lock', 'mod_smoothlingua');
+                    }
+                    $locks[] = $lock;
+                    $cursor = $id;
+                }
+            } while (count($ids) === self::MODULE_BATCH);
+            self::remove_instance_data($instance, $cm);
+        } finally {
+            foreach (array_reverse($locks) as $lock) {
+                $lock->release();
+            }
         }
     }
 
@@ -715,6 +751,7 @@ final class cleanup {
         $transaction = $DB->start_delegated_transaction();
         try {
             if ($instance->deletioncmid === null) {
+                self::require_speaking_scope($lessonid);
                 $DB->set_field('smoothlingua_lesson', 'currentcontentid', null, ['id' => $lessonid]);
                 self::discard_lesson_trees($lessonid);
                 self::discard_history($lessonid);
@@ -952,6 +989,7 @@ final class cleanup {
                 || $DB->record_exists_sql($foreignresponses, $responseparams)) {
             throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');
         }
+        self::discard_speaking_chats($lessonid);
         $courseid = (int) $DB->get_field('smoothlingua_lesson', 'courseid', ['id' => $lessonid], MUST_EXIST);
         peer_rules::delete_lesson($courseid, $lessonid);
         reconcile::discard_lesson($lessonid);
@@ -960,5 +998,150 @@ final class cleanup {
         $DB->delete_records_subquery('smoothlingua_attempt', 'nodeid', 'id', $nodes, $params);
         $DB->delete_records_subquery('smoothlingua_speaking', 'nodeid', 'id', $nodes, $params);
         $DB->delete_records('smoothlingua_node', $params);
+    }
+
+    /**
+     * Отбрасывает операцию удаления при несогласованных ссылках из урока или на его данные.
+     *
+     * @param int $lessonid Постоянный урок под ограждением удаления и блокировкой урока.
+     */
+    public static function require_speaking_scope(int $lessonid): void {
+        global $DB;
+
+        $owners = "SELECT 1
+                     FROM {smoothlingua_spchat} c
+                LEFT JOIN {smoothlingua_node} n ON n.id = c.nodeid
+                LEFT JOIN {smoothlingua_grpassign} a ON a.id = c.ownerid AND c.ownertype = 'joint'
+                LEFT JOIN {smoothlingua_groupcfg} cfg ON cfg.id = a.cfgid
+                LEFT JOIN {smoothlingua_node} an ON an.id = cfg.nodeid
+                LEFT JOIN {smoothlingua_spmsg} m ON m.id = c.publishedthroughid
+                LEFT JOIN {smoothlingua_spchat} mc ON mc.id = m.chatid
+                LEFT JOIN {smoothlingua_node} mn ON mn.id = mc.nodeid
+                    WHERE (n.lessonid = :lessonid OR an.lessonid = :ownerlessonid OR mn.lessonid = :messagelessonid)
+                      AND (c.ownertype NOT IN ('individual', 'joint')
+                           OR (c.ownertype = 'joint' AND (n.id IS NULL OR an.id IS NULL OR n.lessonid <> an.lessonid))
+                           OR (c.ownertype = 'individual' AND EXISTS (
+                               SELECT 1 FROM {smoothlingua_spmsg} im
+                                WHERE im.chatid = c.id AND (im.userid IS NULL OR im.userid <> c.ownerid)
+                           ))
+                           OR (c.publishedthroughid IS NOT NULL
+                               AND (c.ownertype <> 'joint' OR m.id IS NULL OR m.chatid <> c.id)))";
+        if ($DB->record_exists_sql($owners, [
+            'lessonid' => $lessonid,
+            'ownerlessonid' => $lessonid,
+            'messagelessonid' => $lessonid,
+        ])) {
+            throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');
+        }
+        self::require_speaking_work_scope($lessonid);
+        self::require_speaking_delivery_scope($lessonid);
+    }
+
+    /**
+     * Сверяет попытки, принадлежность доказательства и обе стороны ссылок на границы.
+     *
+     * @param int $lessonid Постоянный урок.
+     */
+    private static function require_speaking_work_scope(int $lessonid): void {
+        global $DB;
+
+        $sql = "SELECT 1
+                  FROM {smoothlingua_spwork} w
+             LEFT JOIN {smoothlingua_attempt} a ON a.id = w.attemptid
+             LEFT JOIN {smoothlingua_grpwork} gw ON gw.attemptid = a.id
+             LEFT JOIN {smoothlingua_node} an ON an.id = a.nodeid
+             LEFT JOIN {smoothlingua_spchat} c ON c.id = w.chatid
+             LEFT JOIN {smoothlingua_node} cn ON cn.id = c.nodeid
+             LEFT JOIN {smoothlingua_spmsg} proof ON proof.id = w.proofmessageid
+                 WHERE (an.lessonid = :attemptlesson OR cn.lessonid = :chatlesson)
+                   AND (an.id IS NULL OR cn.id IS NULL OR a.nodeid <> c.nodeid
+                        OR (c.ownertype = 'individual' AND (gw.id IS NOT NULL OR a.userid <> c.ownerid))
+                        OR (c.ownertype = 'joint' AND (gw.id IS NULL OR gw.assignmentid <> c.ownerid))
+                        OR (w.proofmessageid IS NOT NULL AND (proof.id IS NULL OR proof.userid IS NULL
+                            OR proof.userid <> a.userid OR proof.kind NOT IN ('text', 'voice')
+                            OR (gw.id IS NULL AND proof.passno IS NOT NULL)
+                            OR (gw.id IS NOT NULL AND (proof.passno IS NULL OR proof.passno <> gw.passno)))))";
+        if ($DB->record_exists_sql($sql, ['attemptlesson' => $lessonid, 'chatlesson' => $lessonid])) {
+            throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');
+        }
+        foreach (['aftermessageid', 'proofmessageid', 'throughmessageid'] as $field) {
+            self::require_speaking_boundary_scope($lessonid, $field);
+        }
+    }
+
+    /**
+     * Сверяет принадлежность сообщения, на которое ссылаются запись или другой чат.
+     *
+     * @param int $lessonid Постоянный урок.
+     * @param string $field Столбец границы из фиксированного списка вызывающего метода.
+     */
+    private static function require_speaking_boundary_scope(int $lessonid, string $field): void {
+        global $DB;
+
+        $sql = "SELECT 1
+                  FROM {smoothlingua_spwork} w
+             LEFT JOIN {smoothlingua_spchat} wc ON wc.id = w.chatid
+             LEFT JOIN {smoothlingua_node} wn ON wn.id = wc.nodeid
+             LEFT JOIN {smoothlingua_spmsg} m ON m.id = w.$field
+             LEFT JOIN {smoothlingua_spchat} mc ON mc.id = m.chatid
+             LEFT JOIN {smoothlingua_node} mn ON mn.id = mc.nodeid
+                 WHERE (wn.lessonid = :worklesson OR mn.lessonid = :messagelesson)
+                   AND w.$field IS NOT NULL AND (m.id IS NULL OR m.chatid <> w.chatid)";
+        if ($DB->record_exists_sql($sql, ['worklesson' => $lessonid, 'messagelesson' => $lessonid])) {
+            throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');
+        }
+    }
+
+    /**
+     * Подтверждает связь квитанций с точным модулем и участником совместного чата.
+     *
+     * @param int $lessonid Постоянный урок.
+     */
+    private static function require_speaking_delivery_scope(int $lessonid): void {
+        global $DB;
+
+        $sql = "SELECT 1
+                  FROM {smoothlingua_spnotify} d
+             LEFT JOIN {smoothlingua_spmsg} m ON m.id = d.messageid
+             LEFT JOIN {smoothlingua_spchat} c ON c.id = m.chatid
+             LEFT JOIN {smoothlingua_node} n ON n.id = c.nodeid
+             LEFT JOIN {smoothlingua_lesson} l ON l.id = n.lessonid
+             LEFT JOIN {course_modules} cm ON cm.id = d.cmid
+             LEFT JOIN {modules} mo ON mo.id = cm.module AND mo.name = :modname
+             LEFT JOIN {smoothlingua} s ON s.id = cm.instance AND s.course = cm.course AND mo.id IS NOT NULL
+                 WHERE (n.lessonid = :chatlesson OR s.lessonid = :deliverylesson)
+                   AND (n.id IS NULL OR l.id IS NULL OR s.id IS NULL OR s.lessonid <> n.lessonid OR s.course <> l.courseid
+                        OR c.ownertype <> 'joint' OR m.userid IS NULL OR m.userid = d.recipientid
+                        OR NOT EXISTS (SELECT 1 FROM {smoothlingua_grprole} r
+                                        WHERE r.assignmentid = c.ownerid AND r.userid = d.recipientid))";
+        if ($DB->record_exists_sql($sql, ['chatlesson' => $lessonid, 'deliverylesson' => $lessonid, 'modname' => 'smoothlingua'])) {
+            throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');
+        }
+    }
+
+    /**
+     * Удаляет граф чатов всего урока или только личные чаты указанных владельцев.
+     *
+     * @param int $lessonid Урок с проверенными связями. Вызывающая сторона удерживает блокировки и транзакцию.
+     * @param list<int>|null $userids Владельцы удаляемых личных чатов или NULL для всех чатов урока.
+     */
+    public static function discard_speaking_chats(int $lessonid, ?array $userids = null): void {
+        global $DB;
+
+        $selector = 'nodeid IN (SELECT id FROM {smoothlingua_node} WHERE lessonid = :lessonid)';
+        $params = ['lessonid' => $lessonid];
+        if ($userids !== null) {
+            [$owners, $ids] = $DB->get_in_or_equal($userids, SQL_PARAMS_NAMED, 'chatuser');
+            $selector .= " AND ownertype = :individual AND ownerid $owners";
+            $params += $ids + ['individual' => 'individual'];
+        }
+        $chats = "SELECT id FROM {smoothlingua_spchat} WHERE $selector";
+        $messages = "SELECT id FROM {smoothlingua_spmsg} WHERE chatid IN ($chats)";
+        $DB->delete_records_subquery('smoothlingua_spnotify', 'messageid', 'id', $messages, $params);
+        $DB->delete_records_subquery('smoothlingua_spvoice', 'messageid', 'id', $messages, $params);
+        $DB->delete_records_subquery('smoothlingua_spwork', 'chatid', 'id', $chats, $params);
+        $DB->set_field_select('smoothlingua_spchat', 'publishedthroughid', null, $selector, $params);
+        $DB->delete_records_subquery('smoothlingua_spmsg', 'chatid', 'id', $chats, $params);
+        $DB->delete_records_select('smoothlingua_spchat', $selector, $params);
     }
 }

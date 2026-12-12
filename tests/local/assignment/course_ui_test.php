@@ -95,15 +95,15 @@ final class course_ui_test extends advanced_testcase {
         self::assertSame($role !== 'student' || $grant === self::SPEAKING, has_capability(self::SPEAKING, $context));
         self::assertSame($role !== 'student' || $grant === self::PEER, has_capability(self::PEER, $context));
 
-        $navigation = $this->course_navigation($course);
-        $node = $navigation->get(self::NAVKEY, navigation_node::TYPE_SETTING);
+        $nodes = $this->assignment_navigation($course);
+        self::assertCount($page === null ? 0 : 1, $nodes);
         if ($page === null) {
-            self::assertCount(0, $navigation->children);
             return;
         }
 
-        self::assertCount(1, $navigation->children);
-        self::assertInstanceOf(navigation_node::class, $node);
+        $node = $nodes[0];
+        self::assertSame(self::NAVKEY, $node->key);
+        self::assertSame(navigation_node::TYPE_SETTING, $node->type);
         self::assertInstanceOf(url::class, $node->action);
         $expected = new url('/mod/smoothlingua/' . $page, ['id' => $course->id]);
         self::assertSame($expected->out(false), $node->action->out(false));
@@ -120,14 +120,14 @@ final class course_ui_test extends advanced_testcase {
         $this->grant_to_students($course, self::PEER);
 
         $this->setUser($user);
-        self::assertCount(1, $this->course_navigation($course)->children);
-        self::assertCount(0, $this->course_navigation($other)->children);
+        self::assertCount(1, $this->assignment_navigation($course));
+        self::assertCount(0, $this->assignment_navigation($other));
 
         $this->setGuestUser();
-        self::assertCount(0, $this->course_navigation($course)->children);
+        self::assertCount(0, $this->assignment_navigation($course));
 
         $this->setAdminUser();
-        self::assertCount(0, $this->course_navigation(get_site())->children);
+        self::assertCount(0, $this->assignment_navigation(get_site()));
     }
 
     /** Ролевой доступ к взаимопроверке действует самостоятельно даже при пустом курсе. */
@@ -230,11 +230,22 @@ final class course_ui_test extends advanced_testcase {
         ];
     }
 
-    /** Собирает дерево того же типа, куда ядро добавляет настройки курса. */
-    private function course_navigation(stdClass $course): navigation_node {
+    /** @return list<navigation_node> Пункты навигации к страницам настройки назначений курса. */
+    private function assignment_navigation(stdClass $course): array {
         $navigation = navigation_node::create('Course settings');
         \mod_smoothlingua_extend_navigation_course($navigation, $course, course_context::instance($course->id));
-        return $navigation;
+        $paths = [
+            (new url('/mod/smoothlingua/assignments.php'))->get_path(),
+            (new url('/mod/smoothlingua/peerassignments.php'))->get_path(),
+        ];
+        $nodes = [];
+        foreach ($navigation->children as $node) {
+            $action = $node->action;
+            if ($node->key === self::NAVKEY || ($action instanceof url && in_array($action->get_path(), $paths, true))) {
+                $nodes[] = $node;
+            }
+        }
+        return $nodes;
     }
 
     /** @return array{stdClass, int} Курс и текущий пользователь с одним выданным правом. */

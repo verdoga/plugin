@@ -31,9 +31,9 @@ use context_module;
 use core\component;
 use core\plugin_manager;
 use mod_smoothlingua\integration\meeting_provider;
-use mod_smoothlingua\integration\speaking_provider;
 use mod_smoothlingua\local\assignment\context as assignment_context;
 use mod_smoothlingua\local\content\work_tree;
+use mod_smoothlingua\local\speaking\provider as speaking_provider;
 use moodle_url;
 use Throwable;
 
@@ -215,7 +215,7 @@ final class assignments {
         $routes = array_column($routes, null, 'nodeid');
 
         $keys = self::speaking_keys($binding, $routes);
-        [$state, $statuses, $chatdir] = self::read_statuses($binding, array_values($routes), $keys, $purpose);
+        [$state, $statuses] = self::read_statuses($binding, array_values($routes), $keys, $purpose);
         $meetings = [];
         $meetingdir = '';
         if ($purpose === 'page') {
@@ -230,7 +230,6 @@ final class assignments {
                 $state,
                 $statuses[$nodeid] ?? [],
                 $meetings[$nodeid] ?? [],
-                $chatdir,
                 $meetingdir,
                 $purpose,
             );
@@ -318,27 +317,20 @@ final class assignments {
     }
 
     /**
-     * Читает факт сдачи и, для страницы, цель чата у одного настроенного владельца.
+     * Читает личный факт сдачи и, для страницы, цель штатного чата.
      *
      * @param array $context Проверенный контекст провайдера.
      * @param list<array> $routes Только нужные допущенные задачи.
      * @param array<int,array<string,array>> $keys Ожидаемые личные ключи.
      * @param string $purpose Режим page либо answers.
-     * @return array{0:string,1:array,2:string} Состояние, сопоставленные сведения и каталог владельца чата.
+     * @return array{0:string,1:array} Состояние чтения и сопоставленные сведения.
      */
     private static function read_statuses(array $context, array $routes, array $keys, string $purpose): array {
-        [$state, $provider, $directory] = self::provider('speakingprovider', speaking_provider::class);
-        if (!$provider instanceof speaking_provider) {
-            return [$state === 'unbound' ? 'unavailable' : $state, [], ''];
-        }
         try {
-            $reply = $provider->status($context, $routes, $purpose);
-            if (!array_is_list($reply)) {
-                return ['error', [], ''];
-            }
-            return ['ready', self::match_replies($reply, $keys, $purpose === 'page'), $directory];
+            $reply = (new speaking_provider())->status($context, $routes, $purpose);
+            return ['ready', self::match_replies($reply, $keys, $purpose === 'page')];
         } catch (Throwable) {
-            return ['error', [], ''];
+            return ['error', []];
         }
     }
 
@@ -360,8 +352,8 @@ final class assignments {
         if ($joint === []) {
             return [[], ''];
         }
-        [, $provider, $directory] = self::provider('meetingprovider', meeting_provider::class);
-        if (!$provider instanceof meeting_provider) {
+        [$provider, $directory] = self::meeting_provider();
+        if ($provider === null) {
             return [[], ''];
         }
         try {
@@ -414,7 +406,6 @@ final class assignments {
      * @param string $state Состояние чтения факта сдачи.
      * @param array<string,array|null> $statuses Однозначные факты статуса и чата.
      * @param array<string,array|null> $meetings Однозначные цели встреч.
-     * @param string $chatdir Собственный каталог компонента чатов.
      * @param string $meetingdir Собственный каталог компонента встреч.
      * @param string $purpose Режим page либо answers.
      * @return array{state:string,rows:list<array>,accepted:list<array>,completed:bool} Личный результат задачи.
@@ -426,7 +417,6 @@ final class assignments {
         string $state,
         array $statuses,
         array $meetings,
-        string $chatdir,
         string $meetingdir,
         string $purpose,
     ): array {
@@ -444,7 +434,7 @@ final class assignments {
                     $userid,
                     $assignment,
                     $submitted,
-                    self::local_target($status['url'] ?? null, $chatdir),
+                    self::local_target($status['url'] ?? null, '/mod/smoothlingua', true),
                     self::local_target($meetings[$index]['url'] ?? null, $meetingdir),
                 );
             }
@@ -494,37 +484,31 @@ final class assignments {
     }
 
     /**
-     * Проверяет установленную и доступную привязку Moodle до создания объекта интеграции.
+     * Проверяет настроенного поставщика встреч перед чтением его маршрутов.
      *
-     * @param string $setting Ключ настройки mod_smoothlingua.
-     * @param class-string $contract Точный интерфейс владельца.
-     * @return array{0:string,1:object|null,2:string} Состояние, поставщик и опубликованный каталог владельца.
+     * @return array{0:?meeting_provider,1:string} Поставщик и опубликованный каталог владельца.
      */
-    private static function provider(string $setting, string $contract): array {
-        $component = get_config('mod_smoothlingua', $setting);
-        if ($component === false || $component === '') {
-            return ['unbound', null, ''];
-        }
+    private static function meeting_provider(): array {
+        $component = get_config('mod_smoothlingua', 'meetingprovider');
         if (!is_string($component) || preg_match('/\A[a-z][a-z0-9]*_[a-z][a-z0-9_]*\z/D', $component) !== 1) {
-            return ['unavailable', null, ''];
+            return [null, ''];
         }
         [$type, $name] = component::normalize_component($component);
         if (!component::is_valid_plugin_name($type, $name) || $type . '_' . $name !== $component) {
-            return ['unavailable', null, ''];
+            return [null, ''];
         }
         try {
             $info = plugin_manager::instance()->get_plugin_info($component);
             if ($info === null || !$info->is_installed_and_upgraded() || $info->is_enabled() === false) {
-                return ['unavailable', null, ''];
+                return [null, ''];
             }
-            $class = '\\' . $component . '\\smoothlingua\\' . substr($contract, strrpos($contract, '\\') + 1);
-            if (!class_exists($class) || !is_a($class, $contract, true)) {
-                return ['unavailable', null, ''];
+            $class = '\\' . $component . '\\smoothlingua\\meeting_provider';
+            if (!class_exists($class) || !is_a($class, meeting_provider::class, true)) {
+                return [null, ''];
             }
-            $provider = new $class();
-            return $provider instanceof $contract ? ['ready', $provider, $info->get_dir()] : ['unavailable', null, ''];
+            return [new $class(), $info->get_dir()];
         } catch (Throwable) {
-            return ['error', null, ''];
+            return [null, ''];
         }
     }
 
@@ -533,9 +517,10 @@ final class assignments {
      *
      * @param mixed $candidate Адрес из проверяемого ответа.
      * @param string $directory Каталог компонента от Moodle Plugin API.
+     * @param bool $chat Разрешить параметр назначения штатного чата.
      * @return moodle_url|null Действие чтения для выдачи.
      */
-    private static function local_target(mixed $candidate, string $directory): ?moodle_url {
+    private static function local_target(mixed $candidate, string $directory, bool $chat = false): ?moodle_url {
         if (!$candidate instanceof moodle_url || $directory === '' || $directory === '/') {
             return null;
         }
@@ -551,7 +536,7 @@ final class assignments {
             $path = $parts['path'] ?? '';
             if (!str_starts_with($path, $prefix) || preg_match('#\A(?:/[a-zA-Z0-9_~-][a-zA-Z0-9._~-]*)+/?\z#D', $path) !== 1
                     || preg_match('/\A[A-Za-z0-9._~-]*\z/D', $parts['fragment'] ?? '') !== 1
-                    || self::unsafe_action(substr($path, strlen($prefix))) || !self::safe_query($parts['query'] ?? '')) {
+                    || self::unsafe_action(substr($path, strlen($prefix))) || !self::safe_query($parts['query'] ?? '', $chat)) {
                 return null;
             }
             return $url;
@@ -564,9 +549,10 @@ final class assignments {
      * Разрешает только канонические идентификаторы Moodle и известные команды чтения.
      *
      * @param string $query Каноническая строка параметров Moodle URL.
+     * @param bool $chat Разрешить параметр назначения штатного чата.
      * @return bool Все параметры распознаны и однозначны.
      */
-    private static function safe_query(string $query): bool {
+    private static function safe_query(string $query, bool $chat): bool {
         if ($query === '') {
             return true;
         }
@@ -579,6 +565,7 @@ final class assignments {
                 'id', 'courseid', 'cmid', 'lessonid', 'nodeid', 'userid', 'groupid', 'groupingid', 'scopeid',
                 'branchid', 'meetingid', 'chatid', 'roomid', 'conversationid', 'chapterid' =>
                     (int) $value > 0 && (string) (int) $value === $value,
+                'assignmentid' => $chat && (int) $value > 0 && (string) (int) $value === $value,
                 'action', 'command', 'do', 'op', 'operation', 'function', 'handler', 'method', 'mode', 'page',
                 'route', 'task' => in_array($value, self::READ_ACTIONS, true),
                 default => false,
