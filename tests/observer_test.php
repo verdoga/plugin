@@ -117,13 +117,13 @@ final class observer_test extends \advanced_testcase {
         $this->assertFalse($DB->record_exists('smoothlingua_lesson', ['id' => $lesson->lessonid]));
     }
 
-    /** Core удаляет неподдерживаемую ревизию при выключенной корзине. */
+    /** Core удаляет активность с повреждённой меткой формата при выключенной корзине. */
     public function test_unsupported_publication_can_be_deleted_without_recycle_bin(): void {
         global $DB;
 
         $course = $this->getDataGenerator()->create_course(['format' => 'topics']);
-        $lesson = $this->published($course, course_create_section($course), 'Historical activity');
-        $DB->set_field('smoothlingua_content', 'renderformat', 'legacy', [
+        $lesson = $this->published($course, course_create_section($course), 'Damaged activity');
+        $DB->set_field('smoothlingua_content', 'renderformat', 'invalid-format', [
             'id' => $lesson->contentid, 'lessonid' => $lesson->lessonid,
         ]);
         formatactions::cm($course)->delete($lesson->cmid);

@@ -18,7 +18,6 @@ declare(strict_types=1);
 
 namespace mod_smoothlingua\local\player;
 
-use mod_smoothlingua\integration\assignment_provider;
 use mod_smoothlingua\integration\meeting_provider;
 use mod_smoothlingua\integration\speaking_provider;
 use mod_smoothlingua\local\assignment\assignment_fixture;
@@ -60,11 +59,6 @@ final class assignments_test extends \advanced_testcase {
     private int $partner;
     /** @var int Третий зачисленный ученик. */
     private int $third;
-
-    /** Сохранённая сигнатура прежнего интерфейса позволяет загрузить существующий компонент. */
-    public function test_f10_assignment_port_contract(): void {
-        $this->assert_port(assignment_provider::class, 'assignments', ['context' => 'array', 'scopes' => 'array']);
-    }
 
     /** Проверяет сигнатуру существующего порта чтения речевого статуса. */
     public function test_f11_speaking_port_contract(): void {
@@ -251,8 +245,6 @@ final class assignments_test extends \advanced_testcase {
         $this->assertSame([], $free['scopes'][$target]['assignments']);
         $this->assertTrue($free['visible'][$this->placements['nested-material']]);
 
-        set_config('assignmentsprovider', 'local_missingdisplayqa', 'mod_smoothlingua');
-        $this->assertSame($free, $this->resolve());
         $this->configure('choice', 'pair');
         $this->assert_closed($this->resolve(), 'waiting');
 
@@ -747,23 +739,24 @@ final class assignments_test extends \advanced_testcase {
             'nodeid' => $nodeid, 'sourceid' => 'personal-speaking', 'scopeid' => $nodeid, 'branchid' => null,
             'ownerpath' => [], 'mode' => 'individual', 'assignments' => [null],
         ];
-        $legacy = [
+        $key = [
             'courseid' => $this->courseid, 'cmid' => $this->cmid, 'lessonid' => $this->lessonid,
-            'nodeid' => $nodeid, 'userid' => $this->actor, 'assignmentid' => null,
-            'sourceid' => 'personal-speaking', 'scopeid' => $nodeid, 'branchid' => null, 'ownerpath' => [],
+            'nodeid' => $nodeid, 'userid' => $this->actor, 'targetnodeid' => $nodeid,
+            'branchnodeid' => null, 'ownerpath' => [], 'assignmentid' => null, 'passno' => null,
         ];
         $chat = new \moodle_url('/mod/page/view.php', ['id' => 9]);
-        $reply = $legacy + ['submitted' => true, 'url' => $chat];
-        assignments_test_feed::$replies['speaking'] = [array_replace($reply, ['sourceid' => 'foreign-speaking'])];
-        $foreign = $this->speaking([$route], 'page')[$nodeid];
-        $this->assertFalse($foreign['completed']);
-        $this->assertSame([], $foreign['accepted']);
-        $this->assertNull($foreign['rows'][0]['submitted']);
-        $this->assertSame([], $foreign['rows'][0]['links']);
+        $reply = $key + ['submitted' => true, 'url' => $chat];
+        $foreign = array_replace($reply, ['targetnodeid' => $this->nodes['choice']]);
+        $withoutpass = array_diff_key($reply, ['passno' => true]);
+        foreach ([$foreign, $withoutpass] as $invalid) {
+            assignments_test_feed::$replies['speaking'] = [$invalid];
+            $result = $this->speaking([$route], 'page')[$nodeid];
+            $this->assertFalse($result['completed']);
+            $this->assertSame([], $result['accepted']);
+            $this->assertNull($result['rows'][0]['submitted']);
+            $this->assertSame([], $result['rows'][0]['links']);
+        }
 
-        $key = array_diff_key($legacy, array_flip(['sourceid', 'scopeid', 'branchid'])) + [
-            'targetnodeid' => $nodeid, 'branchnodeid' => null, 'passno' => null,
-        ];
         assignments_test_feed::$replies['speaking'] = [$reply];
         $page = $this->speaking([$route], 'page')[$nodeid];
         $this->assertTrue($page['completed']);

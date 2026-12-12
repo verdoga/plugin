@@ -236,14 +236,14 @@ final class staging_test extends \advanced_testcase {
         $this->assertSame('building', $content->status);
         $this->assertSame($contentid, staging::begin($owner->id, '1.0', revision_format::MULTIFILL));
 
-        $DB->set_field('smoothlingua_content', 'renderformat', 'legacy', ['id' => $contentid]);
+        $DB->set_field('smoothlingua_content', 'renderformat', 'invalid-format', ['id' => $contentid]);
         try {
             staging::begin($owner->id, '1.0');
             $this->fail('Повторная резервация приняла несовместимую сохранённую ревизию.');
         } catch (moodle_exception $exception) {
             $this->assertSame('invalidcontentlink', $exception->errorcode);
         }
-        $content->renderformat = 'legacy';
+        $content->renderformat = 'invalid-format';
         $this->assertEquals($content, $DB->get_record('smoothlingua_content', ['importlessonid' => $owner->id], '*', MUST_EXIST));
     }
 

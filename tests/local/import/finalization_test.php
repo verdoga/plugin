@@ -256,23 +256,4 @@ final class finalization_test extends \advanced_testcase {
             $this->assertTrue($DB->record_exists('smoothlingua', ['id' => $owner->instanceid, 'lessonid' => $owner->lessonid]));
         }
     }
-
-    /** Экземпляр 0.1.1 без маркера завершается при доказанном отсутствии именно его прежнего CM и контекста. */
-    public function test_legacy_orphan_completes_under_the_worker_course_lock(): void {
-        global $DB;
-
-        $course = $this->getDataGenerator()->create_course();
-        $stage = $this->staged_lesson((int) $course->id, 'Legacy');
-        $instance = $DB->get_record('smoothlingua', ['id' => $stage->instanceid], '*', MUST_EXIST);
-        formatactions::cm($course)->delete($stage->cmid);
-        $this->assert_native_absence($stage);
-
-        // Возвращаем только состояние плагина до фиксации маркера, сохраняя исходные ID всех участников.
-        $this->assertFalse($DB->record_exists('smoothlingua', ['id' => $stage->instanceid]));
-        $this->assertTrue($DB->record_exists('smoothlingua_lesson', ['id' => $stage->lessonid, 'currentcontentid' => null]));
-        $this->assertNull($instance->deletioncmid);
-        $DB->import_record('smoothlingua', $instance);
-        $DB->set_field('smoothlingua_imp_lesson', 'cmid', $stage->cmid, ['id' => $stage->planid]);
-        $this->assert_cleanup_completes($stage);
-    }
 }

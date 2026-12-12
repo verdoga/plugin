@@ -305,53 +305,6 @@ final class reader_multifill_test extends \advanced_testcase {
         ], reader::read_answer_keys($this->cmid, $otherid)[0]);
     }
 
-    /** Состояния квитанции, включая действующую метку multifill. */
-    public static function legacy_receipts(): array {
-        return [
-            'matching multifill receipt' => [['cursorstate' => 'multifill-v1']],
-            '0.1.0' => [['cursorstate' => null]],
-            'old copy cursor' => [['cursorstate' => 'copy']],
-            'case-sensitive marker' => [['cursorstate' => 'MULTIFILL-v1']],
-            'later piece' => [['sortindex' => 2]],
-            'different phase' => [['phase' => 'lessonemit']],
-            'unfinished copy' => [['status' => 'running']],
-            'missing piece' => [['missing' => true]],
-            'foreign plan lesson' => [['foreignlesson' => true]],
-        ];
-    }
-
-    /** Прежний формат требует переимпорта при любом состоянии квитанции. */
-    #[DataProvider('legacy_receipts')]
-    public function test_legacy_format_requires_reimport_independently_of_receipt(array $change): void {
-        global $DB;
-        $legacy = $this->revision(renderformat: 'legacy');
-        $this->revision(2);
-        if (isset($change['missing'])) {
-            $DB->delete_records('smoothlingua_imp_piece', ['id' => $legacy->pieceid]);
-        } else if (isset($change['foreignlesson'])) {
-            $DB->set_field('smoothlingua_imp_lesson', 'lessonid', $this->lesson('foreign'), ['id' => $legacy->planid]);
-        } else {
-            $DB->update_record('smoothlingua_imp_piece', ['id' => $legacy->pieceid] + $change);
-        }
-        $this->publish($legacy);
-        $nodeid = $this->node('old');
-        $placement = $this->place($legacy, $nodeid, checked: null);
-        $literal = '\\_____ \\{L\\} _____{LEGACY}';
-        $this->data($placement, 0, 'body', $literal, ['retained-key'], 'legacy hint');
-        foreach ([
-            fn() => reader::read_page($this->cmid),
-            fn() => reader::read_answer_keys($this->cmid, $nodeid),
-        ] as $read) {
-            try {
-                $read();
-                $this->fail('Старая ревизия доступна без переимпорта.');
-            } catch (\moodle_exception $exception) {
-                $this->assertSame('lessonreimportrequired', $exception->errorcode);
-                $this->assertSame('mod_smoothlingua', $exception->module);
-            }
-        }
-    }
-
     /** После удаления журнала публичные координаты и серверные эталоны сохраняются. */
     public function test_multifill_survives_removal_of_import_log(): void {
         global $DB;

@@ -33,13 +33,12 @@ enum revision_format: string {
      *
      * @param string $stored Маркер сохранённой ревизии.
      * @return self Формат, поддерживаемый чтением урока.
-     * @throws \moodle_exception Если нужен переимпорт или маркер повреждён.
+     * @throws \moodle_exception Если маркер не подтверждает исполняемый формат.
      */
     public static function require_supported(string $stored): self {
-        return match ($stored) {
-            self::MULTIFILL->value => self::MULTIFILL,
-            'legacy' => throw new \moodle_exception('lessonreimportrequired', 'mod_smoothlingua'),
-            default => throw new \moodle_exception('invalidcontentlink', 'mod_smoothlingua'),
-        };
+        if ($stored !== self::MULTIFILL->value) {
+            throw new \moodle_exception('invalidcontentlink', 'mod_smoothlingua');
+        }
+        return self::MULTIFILL;
     }
 }

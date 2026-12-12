@@ -368,7 +368,7 @@ function smoothlingua_check_exception(moodle_exception $exception): ?array {
         'deletingcourseasynchronously_exception', 'accessdenied' => smoothlingua_check_error('denied', 'accessdenied'),
         'lessonchanged', 'viewexpired', 'workchanged', 'requestconflict' =>
             smoothlingua_check_error('conflict', $exception->errorcode),
-        'lessonreimportrequired', 'invalidcontentlink' => smoothlingua_check_error('lessonerror', $exception->errorcode),
+        'invalidcontentlink' => smoothlingua_check_error('lessonerror', $exception->errorcode),
         default => null,
     };
 }

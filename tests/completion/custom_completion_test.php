@@ -169,10 +169,7 @@ final class custom_completion_test extends advanced_testcase {
             'nodeid' => $speaking->id, 'userid' => (int) $this->student->id, 'targetnodeid' => $speaking->id,
             'branchnodeid' => null, 'ownerpath' => [], 'assignmentid' => null, 'passno' => null,
         ];
-        $provider = $this->use_speaking_provider(array_diff_key($key, array_flip(['targetnodeid', 'branchnodeid', 'passno'])) + [
-            'sourceid' => 'node-' . $pageid . '-1', 'scopeid' => $speaking->id, 'branchid' => null,
-            'submitted' => true, 'url' => null,
-        ]);
+        $provider = $this->use_speaking_provider($key + ['submitted' => true, 'url' => null]);
         self::assertSame(COMPLETION_INCOMPLETE, $this->state());
 
         $local = $this->use_local_speaking_submission();
@@ -321,7 +318,7 @@ final class custom_completion_test extends advanced_testcase {
             /** Число запросов браузерного контракта. */
             public static int $calls = 0;
 
-            /** @var array Подтверждение личной сдачи в прежнем формате. */
+            /** @var array Подтверждение личной сдачи с полным ключом. */
             public static array $reply = [];
 
             /** Возвращает подготовленное подтверждение личной сдачи. */

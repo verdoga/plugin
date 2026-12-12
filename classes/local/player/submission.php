@@ -1384,7 +1384,7 @@ final class submission {
                 => self::error('conflict', $exception->errorcode, $url),
             'lessonunpublished' => self::error('conflict', 'lessonchanged', $url),
             'invalidrequest' => self::error('requesterror', 'invalidrequest'),
-            'invalidcontentlink', 'lessonreimportrequired' => self::error('lessonerror', $exception->errorcode),
+            'invalidcontentlink' => self::error('lessonerror', $exception->errorcode),
             'temporarilyunavailable' => self::error('busy', 'temporarilyunavailable'),
             default => throw $exception,
         };

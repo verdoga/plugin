@@ -258,14 +258,13 @@ final class read_check_keys_test extends advanced_testcase {
         self::assertSame([['sibling']], array_column($keys[$sibling], 'answers'));
     }
 
-    /** Неподготовленную ревизию нельзя открыть через дерево или серверное чтение эталонов. */
+    /** Повреждённая метка формата закрывает выдачу дерева, страницы и эталонов. */
     public function test_unsupported_publication_is_rejected_before_projection(): void {
-        global $DB;
-        [$content, $page] = $this->revision($this->lessonid, 1, 'legacy');
-        $node = $this->node($this->lessonid, 'Legacy');
+        [$content, $page] = $this->revision($this->lessonid, 1, 'invalid-format');
+        $node = $this->node($this->lessonid, 'Invalid format');
         $placement = $this->placement($content, $page, $node, 0);
-        $this->datum($placement, 0, 'body', '_____{private-body}', ['private-answer']);
-        $DB->set_field('smoothlingua_page', 'sourcekey', hash('sha256', 'different'), ['id' => $page]);
+        $this->datum($placement, 0, 'body', 'private-body _____');
+        $this->datum($placement, multifill_markup::GAP_SORT_BASE + 13, 'gap', '_____', ['private-answer']);
         $cmid = (int) $this->cm->id;
         $reads = [
             fn() => reader::read_display_publication($this->cm),
@@ -273,17 +272,28 @@ final class read_check_keys_test extends advanced_testcase {
             fn() => reader::read_answer_keys($cmid, $node),
         ];
         foreach ($reads as $read) {
-            $this->assert_format_rejection($read, 'lessonreimportrequired');
+            $this->assert_publication_rejection($read, 'invalidcontentlink');
         }
-        $DB->set_field('smoothlingua_content', 'renderformat', 'unknown', ['id' => $content]);
-        $this->assert_format_rejection($reads[0], 'invalidcontentlink');
+    }
+
+    /** Подмена ключа страницы закрывает выдачу при действующей метке формата. */
+    public function test_mismatched_page_sourcekey_is_rejected(): void {
+        global $DB;
+        [$content, $page] = $this->revision($this->lessonid, 1);
+        $node = $this->node($this->lessonid, 'Page key');
+        $placement = $this->placement($content, $page, $node, 0, 'question');
+        $this->datum($placement, 0, 'body', 'private-body', ['private-answer']);
+        $DB->set_field('smoothlingua_page', 'sourcekey', hash('sha256', 'different'), ['id' => $page]);
+
+        $this->assert_publication_rejection(fn() => reader::read_display_publication($this->cm), 'identitycollision');
+        $this->assert_publication_rejection(fn() => reader::read_page((int) $this->cm->id), 'identitycollision');
     }
 
     /** Сверяет безопасную причину отказа независимо от точки входа. */
-    private function assert_format_rejection(callable $read, string $reason): void {
+    private function assert_publication_rejection(callable $read, string $reason): void {
         try {
             $read();
-            self::fail('Читатель принял неподдерживаемый формат.');
+            self::fail('Читатель принял повреждённую публикацию.');
         } catch (moodle_exception $exception) {
             self::assertSame('mod_smoothlingua', $exception->module);
             self::assertSame($reason, $exception->errorcode);

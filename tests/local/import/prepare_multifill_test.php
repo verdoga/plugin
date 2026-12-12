@@ -346,26 +346,40 @@ final class prepare_multifill_test extends advanced_testcase {
         self::assertNull($lesson->timepublished);
     }
 
-    /** Первая порция старого импорта завершается отказом и штатной уборкой. */
-    public function test_legacy_copy_receipt_requires_reimport(): void {
+    /** Повреждённый курсор первой порции приводит к отказу и штатной уборке. */
+    public function test_invalid_cursor_rejects_initial_copy(): void {
         global $DB;
-        $id = $this->submit([[self::node('historical', '_____')]]);
+        $id = $this->submit([[self::node('initial', '_____{answer}')]]);
         $first = $this->active($id);
-        $DB->set_field('smoothlingua_imp_piece', 'cursorstate', null, ['id' => $first->id]);
-        $this->assert_copy_rejection($id, $first, 'importreimportrequired');
+        self::assertSame('copyzip', $first->phase);
+        $DB->set_field('smoothlingua_imp_piece', 'cursorstate', 'invalid-cursor', ['id' => $first->id]);
+        $this->assert_copy_receipt_rejection($id, $first);
     }
 
-    /** Проверяет итог уборки и отсутствие уроков или публикаций для отклонённого импорта. */
-    private function assert_copy_rejection(int $id, stdClass $piece, string $reason): void {
+    /** Проверяет уборку отклонённой ревизии и сохранность действующих публикаций. */
+    private function assert_copy_receipt_rejection(int $id, stdClass $piece): void {
         global $DB;
+        $published = $DB->get_records('smoothlingua_content', ['status' => 'published'], 'id');
+        $pointers = $DB->get_records_select_menu(
+            'smoothlingua_lesson',
+            'currentcontentid IS NOT NULL',
+            [],
+            'id',
+            'id,currentcontentid',
+        );
         $this->run_piece($piece);
         self::assertSame('cleantree', $this->active($id)->phase);
         $job = $this->finish($id, 'failed');
-        self::assertSame($reason, $job->errorcode);
+        self::assertSame('importworkspacemissing', $job->errorcode);
         self::assertGreaterThan(0, (int) $job->timecleaned);
-        self::assertFalse($DB->record_exists('smoothlingua_content', []));
-        self::assertFalse($DB->record_exists_select('smoothlingua_lesson', 'courseid = ? AND currentcontentid IS NOT NULL',
-            [$job->courseid]));
+        self::assertEquals($published, $DB->get_records('smoothlingua_content', [], 'id'));
+        self::assertSame($pointers, $DB->get_records_select_menu(
+            'smoothlingua_lesson',
+            'currentcontentid IS NOT NULL',
+            [],
+            'id',
+            'id,currentcontentid',
+        ));
     }
 
     /** @return array<string,array{string,string|int}> Отличия от собственной подтверждённой первой порции. */
@@ -383,7 +397,7 @@ final class prepare_multifill_test extends advanced_testcase {
     public function test_reservation_and_ready_require_matching_copy_receipt(string $field, string|int $value): void {
         global $DB;
         $otherid = $this->submit([[self::node('neighbour', '_____{valid}')]]);
-        $id = $this->submit([[self::node('historical', '_____{old}{}')]]);
+        $id = $this->submit([[self::node('target', '_____{answer}{}')]]);
         $this->run_piece($this->active($otherid));
         self::assertSame('multifill-v1', $DB->get_field('smoothlingua_imp_piece', 'cursorstate', [
             'importid' => $otherid, 'sortindex' => 1, 'phase' => 'copyzip', 'status' => 'done',
@@ -391,17 +405,24 @@ final class prepare_multifill_test extends advanced_testcase {
         $first = $this->active($id);
         $begin = $this->reach($id, 'lessonbegin');
         $DB->set_field('smoothlingua_imp_piece', $field, $value, ['id' => $first->id]);
-        $this->assert_copy_rejection($id, $begin, 'importworkspacemissing');
+        $this->assert_copy_receipt_rejection($id, $begin);
     }
 
-    /** Старая квитанция при переходе к готовности закрывает публикацию и удаляет незавершённую ревизию. */
-    public function test_old_receipt_rejects_lesson_before_ready(): void {
+    /** Повреждённая квитанция перед готовностью закрывает публикацию замены и удаляет подготовленную ревизию. */
+    public function test_invalid_copy_receipt_rejects_replacement_before_ready(): void {
         global $DB;
-        $id = $this->submit([[self::node('historical', '_____{old}')]]);
+        $this->finish($this->submit([[self::node('target', '_____{original}')]]), 'done');
+        self::assertEquals(1, $DB->count_records('smoothlingua_content', ['status' => 'published']));
+        $this->setAdminUser();
+        $id = $this->submit([[self::node('target', '_____{replacement}')]], version: 2);
         $first = $this->active($id);
         $ready = $this->reach($id, 'lessonready');
-        $DB->set_field('smoothlingua_imp_piece', 'cursorstate', 'copy', ['id' => $first->id]);
-        $this->assert_copy_rejection($id, $ready, 'importreimportrequired');
+        self::assertTrue($DB->record_exists('smoothlingua_content', [
+            'importlessonid' => $ready->importlessonid,
+            'status' => 'building',
+        ]));
+        $DB->set_field('smoothlingua_imp_piece', 'cursorstate', 'invalid-cursor', ['id' => $first->id]);
+        $this->assert_copy_receipt_rejection($id, $ready);
     }
 
     /** Ошибка последней ноды второго урока оставляет обе текущие публикации на прежних ревизиях. */

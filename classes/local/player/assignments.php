@@ -38,7 +38,7 @@ use moodle_url;
 use Throwable;
 
 /**
- * Сопоставляет зафиксированное дерево с ответами настроенных компонентов Moodle.
+ * Проецирует действующие назначения и сведения владельцев речевой практики и встреч.
  *
  * @internal Вызывается снимком после допуска к текущему элементу курса.
  */
@@ -336,7 +336,7 @@ final class assignments {
             if (!array_is_list($reply)) {
                 return ['error', [], ''];
             }
-            return ['ready', self::match_replies($reply, $keys, $purpose === 'page', array_column($routes, 'sourceid', 'nodeid')), $directory];
+            return ['ready', self::match_replies($reply, $keys, $purpose === 'page'), $directory];
         } catch (Throwable) {
             return ['error', [], ''];
         }
@@ -381,10 +381,9 @@ final class assignments {
      * @param list<mixed> $replies Ответы владельца.
      * @param array<int,array<string,array>> $keys Ожидаемые ключи задачи и назначения.
      * @param bool $withurl Предусмотрена ли выдача цели в текущем чтении.
-     * @param array<int,string> $sources Исходные ID только для сверки личных ответов старого формата.
      * @return array<int,array<string,array|null>> Однозначные ответы либо null при повторе.
      */
-    private static function match_replies(array $replies, array $keys, bool $withurl, array $sources = []): array {
+    private static function match_replies(array $replies, array $keys, bool $withurl): array {
         $matched = [];
         foreach ($replies as $reply) {
             if (!is_array($reply) || !self::positive_int($reply['nodeid'] ?? null) || !array_key_exists('assignmentid', $reply)
@@ -394,14 +393,6 @@ final class assignments {
             $nodeid = $reply['nodeid'];
             $index = self::assignment_index($reply['assignmentid']);
             $expected = $keys[$nodeid][$index] ?? null;
-            if ($reply['assignmentid'] === null) {
-                // Личный ответ прежнего поставщика использует имена scopeid и branchid.
-                if (!array_key_exists('targetnodeid', $reply) && array_key_exists('scopeid', $reply)
-                        && array_key_exists('branchid', $reply) && ($reply['sourceid'] ?? null) === ($sources[$nodeid] ?? null)) {
-                    $reply += ['targetnodeid' => $reply['scopeid'], 'branchnodeid' => $reply['branchid']];
-                }
-                $reply += ['passno' => null];
-            }
             if ($expected === null || !self::matches($reply, $expected)) {
                 continue;
             }

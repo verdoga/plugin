@@ -79,7 +79,7 @@ final class workflow {
      *
      * @param int $importid Задание, которому принадлежит первая порция.
      * @param stdClass|null $piece Допущенная активная порция или NULL при ожидании выбора.
-     * @return string|null Диагностика старого задания или повреждённой квитанции.
+     * @return string|null Диагностика неподтверждённой квитанции.
      */
     public static function import_format_issue(int $importid, ?stdClass $piece): ?string {
         global $DB;
@@ -100,12 +100,7 @@ final class workflow {
         if ($piece !== null && $piece->phase === 'copyzip' && $piece->cursorstate !== $first->cursorstate) {
             return 'importworkspacemissing';
         }
-        return match ($first->cursorstate) {
-            multifill_preparation::IMPORT_CURSOR => null,
-            'copy' => 'importreimportrequired',
-            null => $activefirst ? 'importreimportrequired' : 'importworkspacemissing',
-            default => 'importworkspacemissing',
-        };
+        return $first->cursorstate === multifill_preparation::IMPORT_CURSOR ? null : 'importworkspacemissing';
     }
 
     /**

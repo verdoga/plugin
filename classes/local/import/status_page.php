@@ -84,7 +84,7 @@ final class status_page {
         'coursematchunavailable', 'coursetargetchanged', 'coursevisibilitychanged', 'duplicateid', 'identitycollision',
         'importactorunavailable', 'importcoursechoicerequired', 'importdefer_budget', 'importdefer_lock', 'importdefer_reservation',
         'importio',
-        'importpermissiondenied', 'importprofilelimit', 'importreimportrequired', 'importretryexhausted', 'importworkspacemissing',
+        'importpermissiondenied', 'importprofilelimit', 'importretryexhausted', 'importworkspacemissing',
         'invalidcontentlink',
         'invalidmoodlename', 'jsoninvalid', 'jsonschemainvalid', 'lessondifferentcourse', 'lessontargetchanged', 'manifestorder',
         'manifestsectionduplicate', 'metadatamismatch', 'mixedimportmode', 'moodlenameoverflow', 'multifillmarkup',

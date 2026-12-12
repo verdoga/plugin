@@ -61,17 +61,27 @@ final class restore_activity_task_test extends \advanced_testcase {
         require_once($CFG->dirroot . '/backup/util/includes/restore_includes.php');
     }
 
-    /** Архив с прежним форматом отклоняется до записи графа и чтения вложений. */
-    public function test_old_archive_requires_reimport_before_restoring_payload(): void {
+    /** @return array<string,array{string}> Независимые нарушения заголовка свежего архива. */
+    public static function archive_header_errors(): array {
+        return [
+            'отсутствует версия архива' => ['missingversion'],
+            'неизвестная версия архива' => ['unknownversion'],
+            'неизвестный формат ревизии' => ['unknownrenderformat'],
+        ];
+    }
+
+    /** Повреждённый заголовок отклоняется до записи графа и чтения вложений. */
+    #[DataProvider('archive_header_errors')]
+    public function test_invalid_archive_header_rejects_before_restoring_payload(string $damage): void {
         $source = $this->lesson();
         $archive = $this->backup($source);
         $target = $this->getDataGenerator()->create_course(['format' => 'topics']);
         $before = $this->state((int) $target->id);
-        $controller = $this->controller($archive, (int) $target->id, damage: 'legacy');
+        $controller = $this->controller($archive, (int) $target->id, damage: $damage);
         $probe = $this->observe($controller, $source);
 
         try {
-            $this->assert_rejection($controller, 'restorereimportrequired');
+            $this->assert_rejection($controller, 'restoreinvalidarchive');
             self::assertFalse($probe->started);
             self::assertSame($before, $this->state((int) $target->id));
             self::assertSame(self::MEDIA, $this->asset($source->cmid, $source->assetid)->get_content());
@@ -377,8 +387,8 @@ final class restore_activity_task_test extends \advanced_testcase {
         $tempdir = restore_controller::get_tempdir_name($courseid, $USER->id);
         $path = make_backup_temp_directory($tempdir);
         get_file_packer('application/vnd.moodle.backup')->extract_to_pathname($archive, $path);
-        if ($damage === 'legacy') {
-            $this->mark_archive_legacy($path);
+        if (in_array($damage, ['missingversion', 'unknownversion', 'unknownrenderformat'], true)) {
+            $this->damage_archive_header($path, $damage);
         } else if ($damage !== null) {
             $this->damage_media($path, $damage);
         }
@@ -390,16 +400,26 @@ final class restore_activity_task_test extends \advanced_testcase {
         return $controller;
     }
 
-    /** Воспроизводит архив прежнего формата на копии XML штатного Backup. */
-    private function mark_archive_legacy(string $path): void {
+    /** Меняет или удаляет ровно одно обязательное поле заголовка. */
+    private function damage_archive_header(string $path, string $damage): void {
+        [$tag, $expected, $value] = match ($damage) {
+            'missingversion' => ['archiveversion', '2', null],
+            'unknownversion' => ['archiveversion', '2', '99'],
+            'unknownrenderformat' => ['lesson/content/renderformat', 'multifill', 'unknown'],
+        };
         $files = glob($path . '/activities/smoothlingua_*/smoothlingua.xml');
         self::assertCount(1, $files);
         $xml = new \DOMDocument();
-        self::assertTrue($xml->load($files[0]));
-        $format = (new \DOMXPath($xml))->query('/activity/smoothlingua/lesson/content/renderformat');
-        self::assertCount(1, $format);
-        self::assertSame('multifill', $format->item(0)->textContent);
-        $format->item(0)->textContent = 'legacy';
+        self::assertTrue($xml->load($files[0], LIBXML_NONET));
+        $elements = (new \DOMXPath($xml))->query('/activity/smoothlingua/' . $tag);
+        self::assertCount(1, $elements);
+        $element = $elements->item(0);
+        self::assertSame($expected, $element->textContent);
+        if ($value === null) {
+            $element->parentNode->removeChild($element);
+        } else {
+            $element->textContent = $value;
+        }
         self::assertNotFalse($xml->save($files[0]));
     }
 

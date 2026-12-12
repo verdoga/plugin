@@ -74,7 +74,7 @@ try {
         'lessonpagenotfound', 'lessonvariantunavailable', 'assignmentstale' => ['denied', 'notavailable'],
         'lessonunpublished' => ['denied', 'unpublished'],
         'lessonchanged' => ['operationfailure', 'changed'],
-        'invalidcontentlink', 'lessonreimportrequired' => ['contentreadfailure', 'invalidcontent'],
+        'invalidcontentlink' => ['contentreadfailure', 'invalidcontent'],
         default => null,
     } : null;
     if ($diagnosis === null) {
@@ -93,15 +93,9 @@ try {
     ])->trigger();
     if ($exception->link === '') {
         $fallbackurl = match ($exception->errorcode) {
-            'lessonunpublished', 'invalidcontentlink', 'lessonreimportrequired' => $courseurl,
+            'lessonunpublished', 'invalidcontentlink' => $courseurl,
             default => $viewurl,
         };
-        if ($exception->errorcode === 'lessonreimportrequired' && has_all_capabilities(
-            ['moodle/site:config', 'mod/smoothlingua:import'],
-            context_system::instance(),
-        )) {
-            $fallbackurl = new moodle_url('/mod/smoothlingua/imports.php');
-        }
         $exception->link = $fallbackurl->out(false);
     }
     throw $exception;

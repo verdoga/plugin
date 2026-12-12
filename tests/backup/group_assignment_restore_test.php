@@ -21,6 +21,7 @@ namespace mod_smoothlingua\backup;
 use backup;
 use backup_controller;
 use core\context\user;
+use core\exception\moodle_exception;
 use core_courseformat\formatactions;
 use mod_smoothlingua\local\assignment\assignment_fixture;
 use PHPUnit\Framework\Attributes\CoversClass;
@@ -74,6 +75,15 @@ final class group_assignment_restore_test extends \advanced_testcase {
         $withoutmapping = $this->restore_course($archive, $author, false);
         $partial = $this->restored_assignment($withoutmapping);
         $this->assert_unmapped_author_has_no_work($partial, $author);
+        $this->delete_restored_lesson($withoutmapping);
+
+        try {
+            $this->restore_course($archive, $author, true, invalidpass: true);
+            self::fail('Восстановление приняло попытку без доказанного прохода.');
+        } catch (moodle_exception $exception) {
+            self::assertSame('mod_smoothlingua', $exception->module);
+            self::assertSame('restoreinvalidarchive', $exception->errorcode);
+        }
     }
 
     /** @return array{int,int,int} Автор принятой попытки, назначение и владелец учебной работы. */
@@ -147,13 +157,16 @@ final class group_assignment_restore_test extends \advanced_testcase {
     }
 
     /** Восстанавливает тот же полный архив независимым планом Moodle. */
-    private function restore_course(stored_file $archive, int $author, bool $withmapping): int {
+    private function restore_course(stored_file $archive, int $author, bool $withmapping, bool $invalidpass = false): int {
         global $DB, $USER;
 
         $targetid = (int) $this->getDataGenerator()->create_course(['format' => 'topics'])->id;
         $tempdir = restore_controller::get_tempdir_name($targetid, $USER->id);
         $path = make_backup_temp_directory($tempdir);
         self::assertNotFalse($archive->extract_to_pathname(get_file_packer('application/vnd.moodle.backup'), $path));
+        if ($invalidpass) {
+            $this->damage_joint_pass($path);
+        }
         $controller = new restore_controller(
             $tempdir,
             $targetid,
@@ -179,6 +192,19 @@ final class group_assignment_restore_test extends \advanced_testcase {
             $controller->destroy();
         }
         return $targetid;
+    }
+
+    /** Закрытый проход не может ссылаться на номер, которого нет в архивном составе. */
+    private function damage_joint_pass(string $path): void {
+        $filename = $path . "/activities/smoothlingua_{$this->cmid}/smoothlingua.xml";
+        $xml = new \DOMDocument();
+        self::assertTrue($xml->load($filename, LIBXML_NONET));
+        $passes = (new \DOMXPath($xml))->query('/activity/smoothlingua/lesson/attempts/attempt[workkind="joint"]/passno');
+        self::assertCount(1, $passes);
+        $pass = $passes->item(0);
+        self::assertSame('1', $pass->textContent);
+        $pass->textContent = '2';
+        self::assertNotFalse($xml->save($filename));
     }
 
     /** Освобождает глобальный исходный ID перед повторным восстановлением того же архива. */

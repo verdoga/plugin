@@ -141,6 +141,9 @@ final class restore_smoothlingua_prepare_structure_step extends restore_structur
     /** @param array $data Поля архивного экземпляра. */
     protected function process_smoothlingua(array $data): void {
         $this->instance = $this->single($this->instance, $data);
+        if ($this->number($this->instance['archiveversion'] ?? null, 1) !== 2) {
+            throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
+        }
     }
 
     /** @param array $data Поля исходного урока. */
@@ -262,12 +265,10 @@ final class restore_smoothlingua_prepare_structure_step extends restore_structur
     /** @param array $data Наличие потомка в собственной структуре. */
     protected function process_attempt(array $data): void {
         $this->haschildren = true;
-        $version = $this->number($this->instance['archiveversion'] ?? null, 1);
         $kind = $data['workkind'] ?? null;
         $assignmentid = $data['assignmentid'] ?? null;
         $passno = $data['passno'] ?? null;
-        if (($version === 1 && $kind !== null) || ($version === 2 && !in_array($kind, ['personal', 'joint'], true))
-                || ($kind !== 'joint' && ($assignmentid !== null || $passno !== null))) {
+        if (!in_array($kind, ['personal', 'joint'], true) || ($kind === 'personal' && ($assignmentid !== null || $passno !== null))) {
             throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
         }
         if ($kind === 'joint') {
@@ -485,7 +486,7 @@ final class restore_smoothlingua_prepare_structure_step extends restore_structur
     /** @return bool Архивный локальный признак передачи истории. */
     private function marker_history(): bool {
         $history = $this->number($this->instance['historyincluded'] ?? null, 0);
-        if (!in_array($this->number($this->instance['archiveversion'] ?? null, 1), [1, 2], true) || $history > 1
+        if ($history > 1
                 || !in_array($this->instance['state'] ?? null, ['published', 'pending_add', 'delete_retry'], true)) {
             throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
         }
@@ -501,11 +502,7 @@ final class restore_smoothlingua_prepare_structure_step extends restore_structur
             if ($this->lesson === null || $this->content === null) {
                 throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
             }
-            $format = $this->content['renderformat'] ?? null;
-            if ($format === 'legacy') {
-                throw new moodle_exception('restorereimportrequired', 'mod_smoothlingua');
-            }
-            if ($format !== revision_format::MULTIFILL->value) {
+            if (($this->content['renderformat'] ?? null) !== revision_format::MULTIFILL->value) {
                 throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
             }
             return;
@@ -525,11 +522,8 @@ final class restore_smoothlingua_prepare_structure_step extends restore_structur
      * @return array<int,true> Ноды, обязательные из-за сохранённых настроек.
      */
     private function validate_assignment_graph(bool $history): array {
-        $version = $this->number($this->instance['archiveversion'] ?? null, 1);
-        if (($version === 1 && $this->assignments !== []) || (!$history && (
-            isset($this->assignments['groupassignment']) || isset($this->assignments['grouprole'])
-                || isset($this->assignments['grouppass']) || $this->jointattempts !== []
-        ))) {
+        if (!$history && (isset($this->assignments['groupassignment']) || isset($this->assignments['grouprole'])
+                || isset($this->assignments['grouppass']) || $this->jointattempts !== [])) {
             throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
         }
         $settings = $this->assignments['groupconfig'] ?? [];
@@ -1489,9 +1483,8 @@ final class restore_smoothlingua_activity_structure_step extends restore_activit
      */
     private function joint_context(int $id, array $data): ?array {
         $kind = $data['workkind'] ?? null;
-        $version = $this->number($this->manifest['instance']['archiveversion'], 1);
-        if ($version === 1 || $kind === 'personal') {
-            if (($version === 1 && $kind !== null) || ($data['assignmentid'] ?? null) !== null || ($data['passno'] ?? null) !== null
+        if ($kind === 'personal') {
+            if (($data['assignmentid'] ?? null) !== null || ($data['passno'] ?? null) !== null
                     || isset($this->manifest['jointattempts'][$id])) {
                 throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
             }

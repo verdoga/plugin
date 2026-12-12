@@ -658,7 +658,7 @@ function smoothlingua_log_managed_fragment_failure(context_module $context, mood
         'lessonpagenotfound', 'lessonvariantunavailable' => ['denied', 'notavailable'],
         'lessonunpublished' => ['denied', 'unpublished'],
         'lessonchanged', 'viewexpired' => ['operationfailure', 'changed'],
-        'invalidcontentlink', 'identitycollision', 'lessonreimportrequired' => ['contentreadfailure', 'invalidcontent'],
+        'invalidcontentlink', 'identitycollision' => ['contentreadfailure', 'invalidcontent'],
         default => null,
     };
     if ($diagnosis === null) {

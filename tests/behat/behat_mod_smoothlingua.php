@@ -44,15 +44,6 @@ final class behat_mod_smoothlingua extends behat_base {
     /** @var array<string, array> Содержимое учебных таблиц перед чтением. */
     private array $snapshots = [];
 
-    /** @var array Контракт единственного стендового поставщика для текущего сценария. */
-    private array $provider = [];
-
-    /** @var array Исходные назначения до административного изменения. */
-    private array $initialprovider = [];
-
-    /** @var array<string, mixed> Ссылки, показанные обучающемуся штатной страницей. */
-    private array $bookmarks = [];
-
     /** @var string|null Точный адрес дорожки, выбранной для проверки пропажи файла. */
     private ?string $subtitleurl = null;
 
@@ -957,147 +948,9 @@ JS, [$this->subtitleurl]);
     }
 
     /**
-     * @Given /^the SmoothLingua managed A\/B lesson is published as "([^"]+)" in course "([^"]+)" for "([^"]+)"$/
+     * @Given /^I start observing SmoothLingua widget actions$/
      */
-    public function managed_lesson(string $name, string $course, string $username): void {
-        global $CFG, $DB;
-        require_once($CFG->dirroot . '/group/lib.php');
-        $this->fixture_site();
-        $component = '\local_smoothlingua_displayqa\smoothlingua\assignment_provider';
-        $this->check(class_exists($component) && $component::on_stand(), 'Install the controlled QA provider on its isolated Behat site.');
-        $this->publish_fixture('managed', $name, $course, $name);
-        $lesson = $this->lessons[$name];
-        \core_courseformat\formatactions::cm($lesson->courseid)->set_groupmode($lesson->cmid, SEPARATEGROUPS);
-        $this->enable_reviews($lesson->courseid);
-        $attempt = $this->attempt($name, 'recorded', $username, 1, true);
-        $this->value($this->response($name, 'recorded-question', $attempt, 'question', null, null), 1, ['textvalue' => fixture_data::cases('behat/revisions.json', ['managed-recorded'])['managed-recorded']]);
-        $this->attempt($name, 'later-practice', $username, 1, true);
-        $scope = $this->nodeid($name, 'branches');
-        $userid = (int) $DB->get_field('user', 'id', ['username' => $username], MUST_EXIST);
-        $this->provider = ['courseid' => $lesson->courseid, 'lessonid' => $lesson->lessonid, 'cmid' => $lesson->cmid,
-            'lessonsourceid' => 'managedab', 'contentid' => (int) $DB->get_field('smoothlingua_lesson', 'currentcontentid', ['id' => $lesson->lessonid], MUST_EXIST),
-            'userid' => $userid, 'scopes' => [['scopeid' => $scope, 'scopesourceid' => 'branches', 'state' => 'assigned',
-                'branches' => [], 'assignments' => []]], 'speaking' => [], 'reviews' => [], 'failures' => []];
-        foreach (['A' => 'wren', 'B' => 'jay'] as $label => $username2) {
-            $id = strtolower($label);
-            $partner = $DB->get_record('user', ['username' => $username2], '*', MUST_EXIST);
-            $actor = $DB->get_record('user', ['id' => $userid], '*', MUST_EXIST);
-            $groupid = groups_create_group((object) ['courseid' => $lesson->courseid, 'name' => 'G-' . $label]);
-            groups_add_member($groupid, $userid);
-            groups_add_member((int) $groupid, (int) $partner->id);
-            $branch = $this->nodeid($name, $id);
-            $talk = $this->nodeid($name, "talk-$id");
-            $smode = $DB->get_record('smoothlingua_speaking', ['nodeid' => $talk]);
-            if ($smode) {
-                $DB->set_field('smoothlingua_speaking', 'mode', 'pair', ['id' => $smode->id]);
-            } else {
-                $DB->insert_record('smoothlingua_speaking', ['nodeid' => $talk, 'mode' => 'pair']);
-            }
-            $this->provider['scopes'][0]['branches'][] = $branch;
-            $this->provider['scopes'][0]['assignments'][] = ['id' => 'qa-' . $label, 'scopeid' => $scope, 'branchid' => $branch,
-                'mode' => 'pair', 'groupid' => (int) $groupid, 'role' => $label === 'A' ? 'Speaker' : 'Listener', 'members' => [
-                    ['userid' => $userid, 'nickname' => fullname($actor)], ['userid' => (int) $partner->id, 'nickname' => fullname($partner)],
-                ]];
-            $offset = $label === 'A' ? 1 : 2;
-            $this->provider['speaking'][] = ['nodeid' => $talk, 'sourceid' => "talk-$id", 'scopeid' => $scope, 'branchid' => $branch,
-                'ownerpath' => [$scope, $branch], 'assignmentid' => 'qa-' . $label, 'submitted' => $label === 'A',
-                'chatid' => 8100 + $offset, 'meetingid' => 8200 + $offset];
-        }
-        foreach (['peer' => 'reviewed', 'teacher' => 'pending'] as $kind => $state) {
-            $this->provider['reviews'][] = ['ownerid' => $this->nodeid($name, 'recorded'), 'attemptid' => $attempt,
-                'kind' => $kind, 'state' => $state, 'routeid' => $kind === 'peer' ? 8301 : 8402];
-        }
-        $this->initialprovider = $this->provider;
-        $this->save_provider();
-    }
-
-    /** Атомарно меняет только серверный источник стендовых фактов. */
-    private function save_provider(): void {
-        $this->fixture_site();
-        set_config('scenario', json_encode($this->provider, JSON_THROW_ON_ERROR), 'local_smoothlingua_displayqa');
-    }
-
-    /**
-     * @Given /^the SmoothLingua display QA provider changes "([^"]+)" for "([^"]+)"$/
-     */
-    public function provider_change(string $fact, string $username): void {
-        global $DB;
-        $userid = (int) $DB->get_field('user', 'id', ['username' => $username], MUST_EXIST);
-        $this->check($userid === $this->provider['userid'], 'Mismatched fixture user.');
-        $scope = &$this->provider['scopes'][0];
-        switch ($fact) {
-            case 'restore both assignments':
-                $this->provider = $this->initialprovider;
-                break;
-            case 'revoke assignment B':
-                $scope['assignments'] = [$scope['assignments'][0]];
-                $scope['branches'] = [$scope['branches'][0]];
-                break;
-            case 'change only personal role on assignment B':
-                $scope['assignments'][1]['role'] = 'Narrator';
-                break;
-            case 'replace partner on assignment B':
-                $user = $DB->get_record('user', ['username' => 'wren'], '*', MUST_EXIST);
-                groups_add_member($scope['assignments'][1]['groupid'], $user->id);
-                $scope['assignments'][1]['members'][1] = ['userid' => (int) $user->id, 'nickname' => fullname($user)];
-                $this->provider['speaking'][1]['chatid'] = 8112;
-                $this->provider['speaking'][1]['meetingid'] = 8212;
-                break;
-            case 'remove Robin from the Moodle group used by B':
-                groups_remove_member($scope['assignments'][1]['groupid'], $userid);
-                break;
-            case 'report confirmed waiting':
-                $scope['state'] = 'waiting';
-                $scope['assignments'] = [];
-                $scope['branches'] = [];
-                break;
-            case 'fail the bound assignment service':
-                $this->provider['failures'] = ['assignments'];
-                break;
-            case 'revoke meeting destination':
-            case 'revoke chat destination':
-                $this->provider['speaking'][1][$fact === 'revoke chat destination' ? 'chatid' : 'meetingid'] = null;
-                break;
-            case 'revoke peer review link':
-            case 'revoke teacher review link':
-                $this->provider['reviews'][$fact === 'revoke peer review link' ? 0 : 1]['routeid'] = null;
-                break;
-            default:
-                throw new InvalidArgumentException("Unrecognised provider fixture fact: $fact");
-        }
-        $this->save_provider();
-    }
-
-    /**
-     * @Given /^the existing SmoothLingua work on "([^"]+)" in "([^"]+)" is marked completed for "([^"]+)"$/
-     */
-    public function complete_fixture(string $owner, string $name, string $username): void {
-        global $DB;
-        $this->fixture_site();
-        $match = ['nodeid' => $this->nodeid($name, $this->slug($owner)), 'userid' => $DB->get_field('user', 'id', ['username' => $username], MUST_EXIST)];
-        $attempt = $DB->get_record('smoothlingua_attempt', $match, '*', MUST_EXIST);
-        $DB->set_field('smoothlingua_attempt', 'iscomplete', 1, ['id' => $attempt->id]);
-    }
-
-    /**
-     * @Given /^the next SmoothLingua publication in "([^"]+)" moves the common question to a different exercise$/
-     */
-    public function move_common(string $name): void {
-        global $DB;
-        $lesson = $this->lessons[$name];
-        $pages = $lesson->doc['pages'];
-        $question = array_shift($pages[0]['nodes'][0]['nodes']);
-        $this->check($question['id'] === 'common-question', 'Unexpected owner of the common field.');
-        $pages[0]['nodes'][] = $this->titled('replacement-owner', 'task', 'New field owner', [$question]);
-        $this->publish($name, $lesson->shortcourse, 'managedab', $name, $pages);
-        $this->provider['contentid'] = (int) $DB->get_field('smoothlingua_lesson', 'currentcontentid', ['id' => $lesson->lessonid], MUST_EXIST);
-        $this->save_provider();
-    }
-
-    /**
-     * @Given /^I start observing SmoothLingua (widget actions|managed reads)$/
-     */
-    public function observe_actions(string $kind): void {
+    public function observe_actions(): void {
         $this->execute_script(<<<'JS'
             const qa = window.slBehat = {requests: [], events: [], notices: [], errors: [], fields: new Set(),
                 edits: new Map(), local: new Map(Object.entries(localStorage)), session: new Map(Object.entries(sessionStorage))};
@@ -1107,7 +960,6 @@ JS, [$this->subtitleurl]);
                 const text = typeof body === 'string' ? body : body instanceof URLSearchParams ? body.toString() : '';
                 const req = {method: method.toUpperCase(), path: u.pathname, query: u.searchParams.get('info'), body: text};
                 qa.requests.push(req);
-                return req;
             }
             if (!window.slBehatInstalled) {
                 window.slBehatInstalled = true;
@@ -1119,11 +971,7 @@ JS, [$this->subtitleurl]);
                 XMLHttpRequest.prototype.send = function(body) {
                     try {
                         if (this.slBehatRequest) {
-                            const req=window.slBehat.inspect(...this.slBehatRequest,body);
-                            if(req?.body.includes('core_get_fragment')) this.addEventListener('loadend',()=>{
-                                req.status=this.status;
-                                if(!this.responseType || this.responseType==='text') req.response=this.responseText;
-                            },{once:true});
+                            window.slBehat.inspect(...this.slBehatRequest,body);
                         }
                     } catch(error) {
                         window.slBehat.errors.push('XHR observation: '+error.name);
@@ -1134,11 +982,7 @@ JS, [$this->subtitleurl]);
                 window.fetch = function(input, init) {
                     const result = fetchOriginal.apply(this,arguments);
                     try {
-                        const req=window.slBehat.inspect(init?.method || input.method || 'GET',input.url || input,init?.body);
-                        if(req?.body.includes('core_get_fragment')) result.then(r=>{
-                            req.status=r.status;
-                            return r.clone().text().then(text=>{req.response=text;});
-                        }).catch(error=>window.slBehat.errors.push('Fetch observation: '+error.name));
+                        window.slBehat.inspect(init?.method || input.method || 'GET',input.url || input,init?.body);
                     } catch(error) {
                         window.slBehat.errors.push('Fetch observation: '+error.name);
                     }
@@ -1171,9 +1015,6 @@ JS, [$this->subtitleurl]);
             }
             qa.inspect = inspect;
 JS);
-        if ($kind === 'managed reads') {
-            $this->observe_fragment_delivery();
-        }
     }
 
     /**
@@ -1225,105 +1066,16 @@ JS);
     }
 
     /**
-     * @Then /^the managed reads and persistent browser storage should omit these SmoothLingua drafts:$/
-     */
-    public function no_managed_drafts(TableNode $table): void {
-        foreach ($table->getRows() as [$draft]) {
-            $needle = json_encode($draft, JSON_THROW_ON_ERROR);
-            $found = $this->evaluate_script("(() => {
-                const draft = $needle;
-                return window.slBehat.requests.some(r => r.body.includes(draft)) ||
-                    [localStorage,sessionStorage].some(s => JSON.stringify(s).includes(draft));
-            })()");
-            $this->check(!$found, 'A draft left the current document.');
-        }
-    }
-
-    /**
-     * @Then /^there should be no SmoothLingua managed read requests$/
-     */
-    public function no_reads(): void {
-        $this->check($this->evaluate_script("window.slBehat.requests.filter(r => r.body.includes('core_get_fragment')).length") === 0,
-            'Local selection issued a managed read.');
-    }
-
-    /**
-     * @When /^I remember the SmoothLingua common question and disclosure nodes$/
-     */
-    public function remember_common(): void {
-        $this->execute_js_on_node($this->find_field('Common question'), 'window.slBehatCommon = arguments[0];');
-        $this->execute_js_on_node($this->find_button('Common hint'), 'window.slBehatHint = arguments[0];');
-    }
-
-    /**
-     * @Then /^the SmoothLingua common question and disclosure should be the remembered DOM nodes$/
-     */
-    public function same_common(): void {
-        $field = $this->get_webdriver_element_from_node_element($this->find_field('Common question'));
-        $hint = $this->get_webdriver_element_from_node_element($this->find_button('Common hint'));
-        $result = $this->getSession()->getDriver()->getWebDriver()->executeScript(
-            'return window.slBehatCommon === arguments[0] && window.slBehatHint === arguments[1];', [$field, $hint]);
-        $this->check($result === true, 'A common field or disclosure was remounted.');
-    }
-
-    /** Ищет точную подпись ссылки внутри навигации вариантов урока. */
-    private function managed_tab_link(string $tab): Behat\Mink\Element\NodeElement {
-        $label = $this->getSession()->getSelectorsHandler()->xpathLiteral($tab);
-        return $this->find('xpath', "//*[@data-sl-lesson]//*[@data-sl-variant]//a[@data-sl-tab][normalize-space(.)=$label]");
-    }
-
-    /**
-     * @When /^I activate the SmoothLingua tab "([^"]+)" with "(pointer|Enter)"$/
-     */
-    public function activate_tab(string $tab, string $input): void {
-        $link = $this->managed_tab_link($tab);
-        $eventname = $input === 'pointer' ? 'click' : 'keydown';
-        $this->execute_js_on_node($link, <<<JS
-            if (window.slBehatLate && window.slBehatLate.revoked===null) window.slBehatLate.revoked=performance.now();
-            const q = window.slBehat;
-            if (!q) return;
-            const link = arguments[0];
-            const root = link.closest('[data-sl-lesson]');
-            const eventName = '$eventname';
-            const target = eventName === 'click' ? document : root;
-            q.activationListener?.abort();
-            q.visibleObserver?.disconnect();
-            q.activationListener = new AbortController();
-            q.activations = 0;
-            q.visibility = [];
-            const sample = () => q.visibility.push([...root.querySelectorAll('[role=tabpanel]')].some(panel =>
-                panel.getClientRects().length && panel.innerText.includes('B material')));
-            target.addEventListener(eventName, event => {
-                if (!event.isTrusted || !link.contains(event.target) || (eventName === 'keydown' && event.key !== 'Enter')) return;
-                q.activations++;
-                sample();
-                q.visibleObserver = new MutationObserver(sample);
-                q.visibleObserver.observe(root, {childList:true, subtree:true, attributes:true, characterData:true});
-            }, {signal:q.activationListener.signal});
-JS);
-        if ($input === 'pointer') {
-            $link->click();
-        } else {
-            $link->focus();
-            $this->execute('behat_general::i_press_named_key', ['', 'enter']);
-        }
-    }
-
-    /**
-     * @Then /^no SmoothLingua field should contain "([^"]+)"$/
-     */
-    public function fields_omit(string $text): void {
-        $needle = json_encode($text, JSON_THROW_ON_ERROR);
-        $valid = $this->evaluate_script("[...document.querySelectorAll('[data-sl-lesson] input,[data-sl-lesson] textarea')].every(f => !f.value.includes($needle))");
-        $this->check($valid, 'Former draft remains in the current document.');
-    }
-
-    /**
      * @Then /^the SmoothLingua protected content, lesson heading and both lesson navigations should be unavailable$/
      */
     public function content_unavailable(): void {
-        $valid = $this->evaluate_script("!document.querySelector('[data-sl-lesson] h2,[data-sl-entry],[data-sl-page-select],.block_smoothlingua_toc nav') &&
-            !document.querySelector('main')?.textContent.includes('B material')");
+        $valid = $this->evaluate_script(<<<'JS'
+            (() => {
+                const content = document.querySelector('[role="main"]')?.textContent ?? '';
+                return !document.querySelector('[data-sl-lesson] h2,[data-sl-entry],[data-sl-page-select],.block_smoothlingua_toc nav')
+                    && ['North field work', 'South field work', 'Common field notice'].every(text => !content.includes(text));
+            })()
+JS);
         $this->check($valid, 'Protected content or navigation remains.');
     }
 
@@ -1873,22 +1625,27 @@ JS, [$cue]);
     }
 
     /**
-     * @Given /^the SmoothLingua lesson "([^"]+)" points to an unsupported historical revision$/
+     * Повреждает маркер единственной текущей публикации тестового урока.
+     *
+     * @param string $name Имя урока в сценарии.
+     * @Given /^the current SmoothLingua publication of "([^"]+)" has a damaged format marker$/
      */
-    public function unsupported_revision(string $name): void {
+    public function damage_current_format(string $name): void {
         global $DB;
         $this->fixture_site();
         $lessonid = $this->lessons[$name]->lessonid;
         $contentid = $DB->get_field('smoothlingua_lesson', 'currentcontentid', ['id' => $lessonid], MUST_EXIST);
-        $DB->set_field('smoothlingua_content', 'renderformat', 'legacy', ['id' => $contentid, 'lessonid' => $lessonid]);
+        $DB->set_field('smoothlingua_content', 'renderformat', 'damaged', ['id' => $contentid, 'lessonid' => $lessonid]);
     }
 
     /**
      * Проверяет ожидаемую страницу ошибки Moodle, сохраняя исходный документ для hooks Behat.
      *
-     * @Then /^reading the SmoothLingua lesson "([^"]+)" should require reimport with "([^"]+)" and omit "([^"]+)"$/
+     * @param string $name Имя урока в сценарии.
+     * @param string $prompt Авторский текст, который сервер не должен раскрыть.
+     * @Then /^reading SmoothLingua lesson "([^"]+)" should reject the damaged publication and omit "([^"]+)"$/
      */
-    public function reimport_required(string $name, string $message, string $prompt): void {
+    public function reject_damaged_publication(string $name, string $prompt): void {
         $url = new moodle_url('/mod/smoothlingua/view.php', ['id' => $this->lessons[$name]->cmid]);
         $address = $url->out(false);
         $response = $this->http_read($address);
@@ -1896,9 +1653,11 @@ JS, [$cue]);
         $error = $doc->querySelector('div[data-rel="fatalerror"]');
         $text = $error?->querySelector('.errormessage')?->textContent;
         $link = $error?->querySelector('.errorcode a')?->getAttribute('href');
+        $message = get_string('invalidcontentlink', 'mod_smoothlingua');
         $this->check($response['status'] === 404 && $response['url'] === $address && $text === $message
-            && str_ends_with($link ?? '', '/error/mod_smoothlingua/lessonreimportrequired'), 'Expected the Moodle reimport error.');
-        $this->check($doc->querySelector('[data-sl-lesson]') === null && !str_contains($response['text'], $prompt),
+            && str_ends_with($link ?? '', '/error/mod_smoothlingua/invalidcontentlink'), 'Expected the Moodle content link error.');
+        $this->check($doc->querySelector('[data-sl-lesson],[data-sl-entry],[data-sl-page-select],.block_smoothlingua_toc nav') === null
+            && !str_contains($response['text'], $prompt),
             'The refused publication exposed lesson content.');
     }
 
@@ -2143,605 +1902,5 @@ JS, [$row['kind'], (int) $row['number'], $row['hint']]);
 JS, [(int) $row['original item'], $row['position index'], $row['place index'], $row['mark']]);
             $this->check($valid, 'Recorded original ordering placement or mark differs.');
         }
-    }
-
-    /**
-     * Сохраняет наблюдение сетевого чтения до штатной активации ссылки.
-     *
-     * @BeforeStep
-     */
-    public function before_managed_action(\Behat\Behat\Hook\Scope\BeforeStepScope $scope): void {
-        if (!isset($this->lessons['Managed lesson']) || !$this->running_javascript()) {
-            return;
-        }
-        if (!preg_match('/^(I click on "[AB]"|I activate the SmoothLingua tab|I select SmoothLingua)/', $scope->getStep()->getText())) {
-            return;
-        }
-        if (!$this->evaluate_script('!!window.slBehat')) {
-            $this->observe_actions('managed reads');
-        }
-    }
-
-    /**
-     * @Given /^I remember the authorised SmoothLingua card, file and selection URLs for "([AB])"$/
-     */
-    public function remember_branch_links(string $label): void {
-        $page = $this->getSession()->getPage();
-        $id = strtolower($label);
-        $node = hash('sha256', "player-$id");
-        $original = null;
-        foreach ($this->assets('Managed lesson', "player-$id") as $asset) {
-            if ($asset->datarole === 'body') {
-                $original = $asset;
-            }
-        }
-        $this->check($original !== null, 'The fixture has no published branch audio.');
-        $this->bookmarks['assignment'] = $this->provider['scopes'][0]['assignments'][$label === 'A' ? 0 : 1]['id'];
-        $this->bookmarks['filehash'] = $original->contenthash;
-        $card = $page->find('css', 'a[href*="card.php"][href*="' . $node . '"]');
-        $file = $page->find('css', 'a[href*="pluginfile.php"][href*="/' . $original->id . '/"]');
-        $selection = $this->managed_tab_link($label);
-        $this->check($card !== null && $file !== null && $selection->getAttribute('href') !== null, 'Expected visible branch selection and its published actions.');
-        foreach (['card' => $card, 'file' => $file, 'selection' => $selection] as $key => $link) {
-            $this->bookmarks[$key] = $link->getAttribute('href');
-        }
-        $this->bookmarks['marker'] = "$label material";
-        $this->bookmarks['title'] = "Branch $label recording";
-    }
-
-    /**
-     * @Then /^the display QA provider record for assignment B should still have its bookmarked ID$/
-     */
-    public function unchanged_assignment(): void {
-        $data = json_decode(get_config('local_smoothlingua_displayqa', 'scenario'), true, flags: JSON_THROW_ON_ERROR);
-        $this->check($this->bookmarks['assignment'] === $data['scopes'][0]['assignments'][1]['id'], 'The stable assignment ID changed.');
-    }
-
-    /** Новая обычная навигация в том же сеансе для Goutte либо запрос того же адреса от браузера. */
-    private function read_branch_url(string $url, bool $binary = false): array {
-        if ($this->running_javascript()) {
-            return $this->http_read($url, $binary);
-        }
-        $session = $this->getSession();
-        $original = $session->getCurrentUrl();
-        try {
-            $session->visit($url);
-            $text = $session->getDriver()->getContent();
-            return ['text' => $text, 'sha1' => sha1($text), 'status' => $session->getStatusCode()];
-        } finally {
-            $session->visit($original);
-        }
-    }
-
-    /**
-     * @Then /^the remembered SmoothLingua card, file and selection should deny B to the current learner$/
-     */
-    public function denied_bookmarks(): void {
-        foreach (['card', 'selection'] as $entry) {
-            $result = $this->read_branch_url($this->bookmarks[$entry]);
-            $this->check(!str_contains($result['text'], $this->bookmarks['title']) &&
-                !str_contains($result['text'], $this->bookmarks['marker']), 'Revoked sample remains visible through its original ' . $entry . ' link.');
-        }
-        $this->denied_file();
-    }
-
-    /**
-     * @Then /^a fresh request for the bookmarked file should return no original bytes, partial content or not-modified response$/
-     */
-    public function denied_file(): void {
-        $result = $this->read_branch_url($this->bookmarks['file'], true);
-        $this->check(!in_array($result['status'], [206, 304], true) && $result['sha1'] !== $this->bookmarks['filehash'],
-            'The revoked synthetic file still returned original content or a cache validation.');
-    }
-
-    /**
-     * @Given /^I remember the SmoothLingua destination "([^"]+)" from the current page$/
-     */
-    public function remember_destination(string $label): void {
-        $this->bookmarks['external'] = $this->find_link($label)->getAttribute('href');
-        $this->bookmarks['destinationtitle'] = $this->destination_title($label);
-        $read = $this->http_read($this->bookmarks['external']);
-        $this->check($read['status'] === 200 && str_contains($read['text'], $this->bookmarks['destinationtitle']), 'Original authorized destination did not open.');
-    }
-
-    /** Ожидаемые заголовки независимого испытательного компонента. */
-    private function destination_title(string $label): string {
-        return match (true) {
-            str_contains($label, 'chat') => 'QA chat',
-            str_contains($label, 'meeting') => 'QA meeting',
-            str_contains($label, 'peer') => 'QA peer review',
-            str_contains($label, 'teacher') => 'QA teacher review',
-            default => throw new InvalidArgumentException('Unknown provider route.'),
-        };
-    }
-
-    /**
-     * @Then /^the bookmarked SmoothLingua destination should deny its old content in the learner session$/
-     */
-    public function denied_destination(): void {
-        $read = $this->http_read($this->bookmarks['external']);
-        $this->check(!str_contains($read['text'], $this->bookmarks['destinationtitle']), 'The unavailable provider destination still exposes its record.');
-    }
-
-    /**
-     * @Then /^the SmoothLingua destination "([^"]+)" should open its existing authorised record$/
-     */
-    public function allowed_destination(string $label): void {
-        $read = $this->http_read($this->find_link($label)->getAttribute('href'));
-        $this->check($read['status'] === 200 && str_contains($read['text'], $this->destination_title($label)), 'The independent provider record did not open.');
-    }
-
-    /** Читает настоящий конверт одного запроса Moodle AJAX, без вывода cookie и ключей сеанса. */
-    private function last_fragment(): string {
-        $code = <<<'JS'
-            (() => {
-                const records = (window.slBehat?.requests || []).filter(r=>r.response && r.body.includes('core_get_fragment'));
-                if (!records.length) return '';
-                const entries=JSON.parse(records.at(-1).response);
-                const result=entries.find(x=>!x.error && typeof x.data?.html==='string');
-                return result?.data.html || '';
-            })()
-JS;
-        $this->check($this->getSession()->wait(5000, $code . " !== ''"), 'No evaluated native Moodle Fragment response was observed.');
-        return $this->evaluate_script($code);
-    }
-
-    /**
-     * @Then /^the last SmoothLingua fragment should contain the outcome "(denied|refresh)"$/
-     */
-    public function fragment_outcome(string $expected): void {
-        $fragment = $this->last_fragment();
-        $this->check(preg_match('/\bdata-[a-z0-9-]*outcome=["\']' . $expected . '["\']/', $fragment) === 1,
-            "The native Fragment did not return '$expected'.");
-    }
-
-    /** @Given /^I observe the next SmoothLingua refresh across navigation$/ */
-    public function observe_refresh(): void {
-        $this->observe_actions('managed reads');
-        $this->execute_script(<<<'JS'
-            sessionStorage.removeItem('sl-behat-native-refresh');
-            window.slBehatRefreshSource = document;
-JS);
-    }
-
-    /** @Then /^the native SmoothLingua refresh should have opened a fresh lesson document$/ */
-    public function fresh_document(): void {
-        try {
-            $ready = $this->getSession()->wait(10000, "window.slBehatRefreshSource !== document &&
-                sessionStorage.getItem('sl-behat-native-refresh') === 'refresh' && !!document.querySelector('[data-sl-lesson]')");
-        } finally {
-            $this->execute_script("sessionStorage.removeItem('sl-behat-native-refresh');");
-        }
-        $this->check($ready, 'Expected a native refresh response followed by a new lesson document.');
-    }
-
-    /**
-     * @Then /^the denied SmoothLingua fragment and the entire player DOM should omit the bookmarked B material, work and links$/
-     */
-    public function denied_surface(): void {
-        $html = $this->last_fragment() . $this->getSession()->getPage()->getContent();
-        foreach (['marker', 'title', 'file', 'card'] as $key) {
-            $this->check(!str_contains(html_entity_decode($html, ENT_QUOTES | ENT_HTML5), $this->bookmarks[$key]), 'The revoked branch remains in the ' . $key . ' surface.');
-        }
-    }
-
-    /**
-     * @Then /^the branch B material should be "(present|absent)" in the SmoothLingua fragment and player$/
-     */
-    public function branch_visibility(string $state): void {
-        $expected = $state === 'present';
-        $body = $this->evaluate_script("document.querySelector('[data-sl-lesson]')?.innerText || ''");
-        $this->check(str_contains($this->last_fragment(), 'B material') === $expected && str_contains($body, 'B material') === $expected,
-            'Native Fragment and rendered branch disagree with assigned visibility.');
-    }
-
-    /**
-     * @Then /^the current SmoothLingua assignment state should read "(waiting|error)"$/
-     */
-    public function assignment_state(string $state): void {
-        $text = $this->getSession()->getPage()->getText();
-        $pattern = $state === 'waiting' ? '/wait|not yet assigned/i' : '/unavailable|could not|failed|error/i';
-        $this->check(preg_match($pattern, $text) === 1, 'No user-visible assignment status.');
-    }
-
-    /**
-     * @Then /^both SmoothLingua navigation controls should point to the current canonical selection$/
-     */
-    public function navigation_agrees(): void {
-        $valid = $this->evaluate_script(<<<'JS'
-            (() => {
-                const select=document.querySelector('[data-sl-page-select] select[name=jump]');
-                const link=document.querySelector('.block_smoothlingua_toc a[aria-current=page]');
-                if(!select?.selectedOptions.length || !link) return false;
-                const current=new URL(location.href), menu=new URL(select.value,location.href), toc=new URL(link.href);
-                return ['id','page','variant'].every(k => menu.searchParams.get(k)===toc.searchParams.get(k) &&
-                    (k==='page' && !current.searchParams.has('page') || menu.searchParams.get(k)===current.searchParams.get(k)));
-            })()
-JS);
-        $this->check($valid, 'The current canonical selection is inconsistent across the page switcher and block.');
-    }
-
-    /**
-     * @Then /^the SmoothLingua (selection, personal role and partners|personal speaking and review statuses|shared content and denial of B) should match a fresh authorised GET$/
-     */
-    public function matches_get(string $which): void {
-        $driver = $this->getSession()->getDriver()->getWebDriver();
-        $denied = $which === 'shared content and denial of B';
-        $urls = $denied ? [$this->bookmarks['file'], $this->bookmarks['card'], $this->bookmarks['selection']] : [];
-        $result = $driver->executeAsyncScript(<<<'JS'
-            const [denied,bookmarks,done]=arguments;
-            function visibleFacts(doc) {
-                const root=doc.querySelector('[data-sl-lesson]');
-                if(!root) throw Error('Missing published lesson');
-                const included = el => !denied || !el.closest('[data-sl-variant],[data-sl-status]');
-                let text = root.textContent;
-                let allowed = [];
-                if (denied) {
-                    const scope = root.querySelector('[data-sl-variant]');
-                    if (!scope) throw Error('Missing assignment selector');
-                    allowed = [...scope.querySelectorAll('a[data-sl-tab][href]')].map(a =>
-                        [a.textContent.trim(), a.getAttribute('href')]);
-                    if (allowed.length !== 1 || allowed[0][0] !== 'A') throw Error('Expected only assignment A');
-                    const links = [...root.querySelectorAll('a[href]')].map(a => new URL(a.getAttribute('href'), location.href).href);
-                    if (bookmarks.some(url => links.includes(new URL(url,location.href).href)) ||
-                            ['B material','Branch B recording'].some(text => root.textContent.includes(text))) {
-                        throw Error('Revoked B material or link in the lesson');
-                    }
-                    if (doc === document && (scope.textContent.includes('A material') ||
-                            scope.querySelector('[data-sl-tab][aria-selected=true],[data-sl-tab][aria-current=true]'))) {
-                        throw Error('Denied update mounted another selection');
-                    }
-                    const shared = [];
-                    const walker = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-                    while (walker.nextNode()) {
-                        if (included(walker.currentNode.parentElement)) shared.push(walker.currentNode.textContent);
-                    }
-                    text = shared.join(' ');
-                    for (const label of ['Common input','Common question','Common hint','Recorded work','Recorded question']) {
-                        if (!text.includes(label)) throw Error('Missing shared exercise: ' + label);
-                    }
-                }
-                const links=[...root.querySelectorAll('a[href]')].filter(a=>included(a) && a.href.includes('/local/smoothlingua_displayqa/'))
-                    .map(a=>[a.textContent.trim(),a.getAttribute('href')]).sort();
-                const names=['Robin Reed','Wren Wood','Jay Finch','Speaker','Listener','Narrator'];
-                const selected=[...root.querySelectorAll('[role=tab],[aria-current=true]')].filter(a=>included(a) &&
-                    (a.getAttribute('aria-selected')==='true' || a.getAttribute('aria-current')==='true')).map(a=>a.textContent.trim());
-                const statuses=[...text.matchAll(/(?:peer|teacher) review (?:pending|completed)|submitted|not submitted/gi)].map(m=>m[0].toLowerCase()).sort();
-                return {links,names:names.filter(s=>text.includes(s)),selected,statuses,allowed};
-            }
-            fetch(location.href,{credentials:'same-origin',cache:'no-store'}).then(r=>{
-                if (!r.ok) throw Error('Fresh GET failed');
-                return r.text();
-            }).then(text=>{
-                const fresh=new DOMParser().parseFromString(text,'text/html');
-                const current = visibleFacts(document), canonical = visibleFacts(fresh);
-                done(Object.keys(current).filter(key => JSON.stringify(current[key]) !== JSON.stringify(canonical[key])));
-            }).catch(error=>done(error.message));
-JS, [$denied, $urls]);
-        $this->check($result === [], "Current $which differ from the separately rendered GET. " . json_encode($result));
-        if ($denied) {
-            $this->fragment_outcome('denied');
-            $this->denied_surface();
-        }
-    }
-
-    /**
-     * @When /^I start playback using the stock player in SmoothLingua managed branch "([AB])"$/
-     */
-    public function play_branch(string $label): void {
-        $id = 'player-' . strtolower($label);
-        $this->play_stock($id);
-        $this->material_js($id, <<<'JS'
-            const v=window.require('media_videojs/video-lazy'), player=v.getPlayer(stock.id);
-            if(!player || player.isDisposed()) throw Error('No registered native branch player');
-            window.slBehatBranchPlayer={player, media, id:stock.id, disposed:0, played:0};
-            const q=window.slBehatBranchPlayer;
-            player.one('dispose',()=>q.disposed++);
-            media.addEventListener('playing',()=>q.played++);
-            return true;
-JS);
-    }
-
-    /**
-     * @Then /^the remembered SmoothLingua branch player should be disposed with no further playback$/
-     */
-    public function branch_disposed(): void {
-        $this->check($this->getSession()->wait(5000, 'window.slBehatBranchPlayer?.player.isDisposed()'), 'Original player was not disposed.');
-        $this->check($this->evaluate_script('window.slBehatBranchPlayer.disposed === 1 && window.slBehatBranchPlayer.played === 0 &&
-            !window.slBehatBranchPlayer.media.isConnected'), 'Disposal count or original element lifetime differs.');
-    }
-
-    /**
-     * @Then /^the replacement stock player in SmoothLingua managed branch "([AB])" should be ready and paused$/
-     */
-    public function replacement_player(string $label): void {
-        $this->await_material('player-' . strtolower($label), <<<'JS'
-            const player=stock && window.require('media_videojs/video-lazy').getPlayer(stock.id);
-            return player && player !== window.slBehatBranchPlayer.player && !player.isDisposed() && player.paused() && media.readyState >= 1;
-JS);
-    }
-
-    /**
-     * Откладывает продолжение штатного загрузчика Video.js. Сам модуль, HTMLMediaElement и setup остаются штатными.
-     *
-     * @Given /^I defer native Video\.js setup for the next SmoothLingua branch player$/
-     */
-    public function defer_video_setup(): void {
-        $driver = $this->getSession()->getDriver()->getWebDriver();
-        $ready = $driver->executeAsyncScript(<<<'JS'
-            const done=arguments[arguments.length-1];
-            require(['media_videojs/video-lazy'], function(videojs) {
-                const q = window.slBehatLate = {videojs, originalAll:Promise.all, setups:0, disposals:0, events:[], errors:[],
-                    resources:[], held:false, tag:null, id:'', sources:[], revoked:null};
-                const hook = player => {
-                    if(player.id() !== q.id) return;
-                    q.setups++;
-                    player.one('dispose',()=>q.disposals++);
-                };
-                videojs.hook('setup',hook);
-                q.releaseHook=()=>videojs.removeHook('setup',hook);
-                const observer=new PerformanceObserver(list=>q.resources.push(...list.getEntries().map(e=>[e.name,e.startTime])));
-                observer.observe({entryTypes:['resource']});
-                for(const event of ['playing','loadedmetadata','error']) document.addEventListener(event,e=>{
-                    if (e.target===q.tag) q.events.push({event,time:performance.now()});
-                },true);
-                window.addEventListener('error', e=>q.errors.push(String(e.message)));
-                window.addEventListener('unhandledrejection', e=>q.errors.push(String(e.reason)));
-                // Загрузчик ядра объединяет языковой пакет и сам videojs; другие Promise.all отдаются неизменными по содержимому.
-                Promise.all = function(iterable) {
-                    const complete=q.originalAll.call(this,iterable);
-                    return complete.then(values=>{
-                        if (!q.held && values[1]===videojs && values[0] && typeof values[0]==='object') {
-                            q.held=true;
-                            Promise.all=q.originalAll;
-                            return new Promise(resolve=>{q.release=()=>resolve(values);});
-                        }
-                        return values;
-                    });
-                };
-                done(true);
-            },()=>done(false));
-JS);
-        $this->check($ready === true, 'The authorized browser did not load the stock Video.js library.');
-    }
-
-    /** @When /^I select SmoothLingua "([AB])" and wait for its original media tag to load metadata before Video\.js setup$/ */
-    public function branch_metadata(string $label): void {
-        $this->managed_tab_link($label)->click();
-        $this->check($this->getSession()->wait(6000, 'window.slBehatLate?.held === true'), 'The stock setup continuation did not reach the native gate.');
-        $this->material_js('player-' . strtolower($label), <<<'JS'
-            const q=window.slBehatLate;
-            if (!(media instanceof HTMLMediaElement) || !media.id || q.videojs.getPlayer(media.id)) throw Error('Expected the original pre-setup tag.');
-            q.id=media.id;
-            q.tag=media;
-            q.sources=[media.currentSrc,media.getAttribute('src'),media.getAttribute('poster'),
-                ...[...media.querySelectorAll('source,track')].map(e=>e.src)].filter(Boolean).map(s=>new URL(s,location.href).href);
-            if(!q.sources.length) throw Error('Missing published AV resources');
-            if(media.readyState<1){media.preload='metadata';media.load();}
-            return true;
-JS);
-        $this->check($this->getSession()->wait(10000, 'window.slBehatLate.tag.readyState >= 1 && window.slBehatLate.tag.currentSrc.length > 0'),
-            'The original media tag did not load genuine metadata.');
-    }
-
-    /** @Then /^the original SmoothLingua media element should retain its Core ID in a hidden inert container$/ */
-    public function quarantined_media(): void {
-        $valid = $this->evaluate_script('(() => {
-            const q=window.slBehatLate,m=q.tag;
-            return m.isConnected && m.id===q.id && !!m.closest("[hidden]") && !!m.closest("[inert]") && !m.getClientRects().length;
-        })()');
-        $this->check($valid, 'The original tag did not retain its Core ID inside a hidden inert container.');
-    }
-
-    /** @Then /^the temporary SmoothLingua media container should have no text or actions and its tag should have preload none$/ */
-    public function quiet_media_container(): void {
-        $valid = $this->evaluate_script("(() => {
-            const m=window.slBehatLate.tag, c=m.closest('[inert]');
-            return c && !c.textContent.trim() && !c.querySelector('a[href],button,input,textarea,select') && m.preload==='none';
-        })()");
-        $this->check((bool) $valid, 'The temporary media container exposes text, controls or preload.');
-    }
-
-    /** @Then /^the original SmoothLingua media element should be paused with no src, srcObject, poster, sources, tracks or controls$/ */
-    public function stripped_media(): void {
-        $valid = $this->evaluate_script("(() => {
-            const m=window.slBehatLate.tag;
-            return m.paused && !m.hasAttribute('src') && m.srcObject===null && !m.hasAttribute('poster') &&
-                !m.querySelector('source,track') && !m.controls;
-        })()");
-        $this->check($valid, 'The original tag still owns a revoked source, track or control.');
-    }
-
-    /** @Then /^the revoked SmoothLingua resource URLs should be absent from new markup, active links and browser history$/ */
-    public function no_revoked_routes(): void {
-        $urls = $this->evaluate_script('window.slBehatLate.sources');
-        $this->check(count($urls) > 0, 'No original resource URLs were observed.');
-        $driver = new ChromeDevToolsDriver($this->getSession()->getDriver()->getWebDriver());
-        $history = $driver->execute('Page.getNavigationHistory')['entries'];
-        $paths = $this->evaluate_script("[...document.querySelectorAll('[href],[src],[poster]')].flatMap(e =>
-            ['href','src','poster'].filter(a=>e.hasAttribute(a)).map(a=>new URL(e.getAttribute(a),location.href).href))");
-        foreach ($urls as $url) {
-            $this->check(!in_array($url, $paths, true) && !in_array($url, array_column($history, 'url'), true), 'Original media URL persists in a link, media source or browser history.');
-        }
-    }
-
-    /** @When /^I let the deferred SmoothLingua player reach "(stock setup before the deadline|30 seconds with setup still on hold)"$/ */
-    public function settle_late_player(string $boundary): void {
-        if ($boundary === 'stock setup before the deadline') {
-            $this->execute_script('window.slBehatLate.release();');
-        }
-        $this->check($this->getSession()->wait($boundary === 'stock setup before the deadline' ? 10000 : 35000,
-            '!window.slBehatLate.tag.isConnected'), 'The original tag was not retired within the real media disposal bound.');
-        if ($boundary === '30 seconds with setup still on hold') {
-            $elapsed = $this->evaluate_script('performance.now() - window.slBehatLate.revoked');
-            $this->check($elapsed >= 29500, 'The fallback was exercised before the 30-second boundary.');
-        }
-    }
-
-    /** @Then /^the original SmoothLingua media tag and registered Video\.js player should be gone at that boundary$/ */
-    public function no_late_player(): void {
-        $this->check($this->evaluate_script('(() => {const q=window.slBehatLate;return !q.tag.isConnected && !document.getElementById(q.id) && !q.videojs.getPlayer(q.id);})()'),
-            'Original media tag or registered Video.js player remains.');
-    }
-
-    /** @Then /^the SmoothLingua media trace should show "(\d+)" native setups and "(\d+)" player disposals for the original ID$/ */
-    public function late_counts(string $setups, string $disposals): void {
-        $actual = $this->evaluate_script('[window.slBehatLate.setups,window.slBehatLate.disposals]');
-        $this->check($actual === [(int) $setups, (int) $disposals], 'Native setup/disposal counts differ for the original ID.');
-    }
-
-    /** @Then /^the media trace since revocation should show no resumed playback, requests for revoked resources or invalid ID errors$/ */
-    public function media_after_denial(): void {
-        $valid = $this->evaluate_script("(() => {
-            const q=window.slBehatLate;
-            return Number.isFinite(q.revoked) && !q.events.some(e=>e.event==='playing' && e.time>=q.revoked) &&
-                ![...q.resources,...performance.getEntriesByType('resource').map(e=>[e.name,e.startTime])]
-                    .some(([url,start])=>start>=q.revoked && q.sources.includes(url)) &&
-                !q.errors.some(e=>/invalid.*id|element.*(not found|does not exist)|valid element or id/i.test(e));
-        })()");
-        $this->check($valid, 'Observed playback, a new revoked media request, or an invalid ID error after removal.');
-    }
-
-    /** Подписывается на подлинное завершение Fragment, замену разрешённой панели и текст одной live-области. */
-    private function observe_fragment_delivery(): void {
-        $driver = $this->getSession()->getDriver()->getWebDriver();
-        $labels = [];
-        foreach (['A', 'B'] as $label) {
-            $labels[$this->nodeid('Managed lesson', strtolower($label))] = $label;
-        }
-        $ready = $driver->executeAsyncScript(<<<'JS'
-            const [labels,pending,done]=arguments;
-            require(['core/fragment','jquery'],(fragment,$)=>{
-                const q=window.slBehat;
-                q.deliveries=[];q.updates=[];q.labels=labels;
-                q.finalNoticeCount = () => q.notices.filter(note => note.message !== pending).length;
-                if(!window.slBehatFragmentWrapped){
-                    window.slBehatFragmentWrapped=true;
-                    const load=fragment.loadFragment;
-                    fragment.loadFragment=function(component,callback,contextid,params) {
-                        const native=load.apply(this,arguments);
-                        if(component!=='mod_smoothlingua'||callback!=='managed_variant')return native;
-                        const qa=window.slBehat;
-                        const branch = Number(params?.branch);
-                        const label = qa.labels?.[branch] || 'unrecognised branch ' + (Number.isSafeInteger(branch) ? branch : '(missing)');
-
-                        const held=qa.holdNext===label;
-                        if(held)qa.holdNext=null;
-                        const delivered=held ? $.Deferred() : null;
-                        native.done((html,js)=>{
-                            if (window.slBehatRefreshSource === document && /\bdata-[a-z0-9-]*outcome=["']refresh["']/.test(html)) {
-                                sessionStorage.setItem('sl-behat-native-refresh', 'refresh');
-                            }
-                            // Для теста порядка удерживается только естественное завершение текущего успешного чтения.
-                            const record=()=>qa.deliveries.push({label,html,notices:qa.finalNoticeCount(),updates:qa.updates.length});
-                            if(!held){record();return;}
-                            if(!html.includes(label+' material')) {
-                                qa.gateError='Native response did not contain the expected authorized branch';
-                                delivered.resolve(html,js);
-                                return;
-                            }
-                            qa.ready=true;
-                            qa.release=()=>{record();delivered.resolve(html,js);};
-                        });
-                        if(held)native.fail((...error)=>delivered.reject(...error));
-                        return held ? delivered.promise() : native;
-                    };
-                    document.addEventListener('core_filters/contentUpdated',e=>{
-                        const q=window.slBehat;
-                        const nodes=Array.from(e.detail?.nodes || []);
-                        const structure = '[role=tabpanel],[role=tablist],[data-sl-panel],[data-sl-tablist]';
-                        if (nodes.some(n => n instanceof Element && (n.matches(structure) || n.querySelector(structure) ||
-                                n.closest(structure + ',[data-sl-variant-content]')))) {
-                            q.updates.push(performance.now());
-                        }
-                    });
-                }
-                done(true);
-            },()=>done(false));
-JS, [$labels, get_string('playervariantloading', 'mod_smoothlingua')]);
-        $this->check($ready === true, 'Native core/fragment observation could not be installed.');
-    }
-
-    /** Снимок видимой панели, активного элемента, меню, адреса и записи истории. */
-    private function render_state(): array {
-        return $this->evaluate_script(<<<'JS'
-            (() => {
-                const root=document.querySelector('[data-sl-lesson]');
-                const live=document.querySelector('[data-sl-status][role=status]');
-                return {html:root?.innerHTML||'', focus:document.activeElement?.outerHTML||'',
-                    menu:[...document.querySelectorAll('.dropdown-menu.show')].map(e=>e.id),
-                    live:live?.textContent,url:location.href,length:history.length,state:history.state};
-            })()
-JS);
-    }
-
-    /** @When /^I select SmoothLingua "([AB])" and select "([AB])" before releasing the first fragment response$/ */
-    public function reorder_reads(string $first, string $next): void {
-        $this->observe_actions('managed reads');
-        $this->execute_script('window.slBehat.holdNext = ' . json_encode($first) . ';');
-        $this->managed_tab_link($first)->click();
-        $this->check($this->getSession()->wait(10000, 'window.slBehat.ready === true || !!window.slBehat.gateError')
-            && $this->evaluate_script('window.slBehat.ready === true'), 'The original native authorized Fragment did not reach the timing gate.');
-        $this->bookmarks['pending'] = $this->evaluate_script(<<<'JS'
-            (() => {
-                const tabs=[...document.querySelectorAll('a[role=tab]')].filter(a=>['A','B'].includes(a.textContent.trim()));
-                const visible=[...document.querySelectorAll('[role=tabpanel]')].filter(p=>p.getClientRects().length && p.innerText.trim());
-                return tabs.length===2 && tabs.every(a=>a.href && a.getAttribute('aria-disabled')!=='true' && a.getClientRects().length) && visible.length===0;
-            })()
-JS);
-        $this->managed_tab_link($next)->click();
-        $this->check($this->getSession()->wait(10000, "window.slBehat.deliveries.length === 1 && window.slBehat.finalNoticeCount() > 0 &&
-            [...document.querySelectorAll('a[role=tab][aria-selected=true]')].some(a=>a.textContent.trim()===" . json_encode($next) . ')'),
-            'The later authorized selection was not accepted.');
-        $this->bookmarks['beforelate'] = $this->render_state();
-        $this->execute_script('window.slBehat.release();');
-        $this->check($this->getSession()->wait(3000, 'window.slBehat.deliveries.length === 2'), 'The original held completion did not resolve.');
-    }
-
-    /** @Then /^the pending SmoothLingua selection should have hidden its panel and kept both tabs operable$/ */
-    public function pending_visible(): void {
-        $this->check(($this->bookmarks['pending'] ?? false) === true, 'Pending panel remains visible or a tab cannot be operated.');
-    }
-
-    /** @Then /^releasing the stale SmoothLingua response should preserve the recorded DOM, focus, menu, route and history$/ */
-    public function stale_unchanged(): void {
-        $this->check(isset($this->bookmarks['beforelate']) && $this->bookmarks['beforelate'] === $this->render_state(),
-            'Older completion changed the current document, selected route or history.');
-    }
-
-    /** @Then /^the denied SmoothLingua view should remain unchanged after its native requests settle$/ */
-    public function denied_view_settles(): void {
-        $this->fragment_outcome('denied');
-        $before = $this->render_state();
-        $this->wait_for_pending_js();
-        $this->check($before === $this->render_state(), 'Settling native requests changed the denied lesson, focus, menu or history.');
-    }
-
-    /** @Then /^the SmoothLingua browser trace should contain these managed read results in delivery order:$/ */
-    public function delivery_order(TableNode $table): void {
-        $rows = $this->evaluate_script(<<<'JS'
-            (() => {
-                const q=window.slBehat;
-                if(q.errors.length)throw Error(q.errors.join(', '));
-                return q.deliveries.map((d,i)=>{
-                    const next=q.deliveries[i+1];
-                    const updates=(next?.updates??q.updates.length)-d.updates;
-                    const notices=(next?.notices??q.finalNoticeCount())-d.notices;
-                    const denied=/\bdata-[a-z0-9-]*outcome=["']denied["']/.test(d.html);
-                    if (!denied && (!/\bdata-[a-z0-9-]*outcome=["']selected["']/.test(d.html) ||
-                            !d.html.includes(d.label + ' material'))) throw Error('Missing authorised branch in actual response ' + d.label);
-                    return [d.label, updates===0?'no':(denied?'denied':'yes'),String(updates),String(notices)];
-                });
-            })()
-JS);
-        $expected = array_map(static fn(array $r): array => array_values($r), $table->getHash());
-        $this->check($expected === $rows, 'Delivered Fragment, actual content updates or final notices differ: ' . json_encode($rows));
-    }
-
-    /** @Then /^the revoked B body should never have been made visible during the repeat selection$/ */
-    public function no_revoked_panel(): void {
-        $valid = $this->evaluate_script('window.slBehat.activations === 1 && window.slBehat.visibility.length > 0 &&
-            window.slBehat.visibility.every(value => !value)');
-        $this->check($valid, 'The previously selected B body was visible during its repeat selection.');
     }
 }

@@ -92,7 +92,7 @@ final class worker {
     private const array REJECTIONS = [
         'assetmismatch', 'assetnameinvalid', 'badzip', 'base64invalid', 'coursematchunavailable', 'coursetargetchanged',
         'coursevisibilitychanged', 'duplicateid', 'identitycollision', 'importactorunavailable', 'importpermissiondenied',
-        'importprofilelimit', 'importreimportrequired', 'importworkspacemissing', 'invalidcontentlink',
+        'importprofilelimit', 'importworkspacemissing', 'invalidcontentlink',
         'invalidmoodlename', 'jsoninvalid',
         'jsonschemainvalid', 'lessondifferentcourse', 'lessontargetchanged', 'manifestorder', 'manifestsectionduplicate',
         'metadatamismatch', 'mixedimportmode', 'moodlenameoverflow', 'multifillmarkup', 'placementchanged', 'reservationconflict',

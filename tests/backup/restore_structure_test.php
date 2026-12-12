@@ -406,15 +406,19 @@ final class restore_structure_test extends \advanced_testcase {
         self::assertNull($value->choicelabel);
     }
 
-    /** Меняет одно выбранное поле в рабочей копии архива, требуя однозначного исходного значения. */
-    private function change_xml(string $filename, string $xpath, string $value): void {
+    /** Меняет или удаляет ровно одно найденное поле в рабочей копии архива. */
+    private function change_xml(string $filename, string $xpath, ?string $value): void {
         $document = new \DOMDocument();
         self::assertTrue($document->load($filename, LIBXML_NONET));
         $nodes = (new \DOMXPath($document))->query($xpath);
         self::assertCount(1, $nodes);
         $node = $nodes->item(0);
-        self::assertNotSame($value, $node->nodeValue);
-        $node->nodeValue = $value;
+        if ($value === null) {
+            $node->parentNode->removeChild($node);
+        } else {
+            self::assertNotSame($value, $node->nodeValue);
+            $node->nodeValue = $value;
+        }
         self::assertNotFalse($document->save($filename));
     }
 
@@ -431,6 +435,38 @@ final class restore_structure_test extends \advanced_testcase {
         self::assertFalse($DB->record_exists('smoothlingua_lesson', ['courseid' => $targetid]));
         $moduleid = $DB->get_field('modules', 'id', ['name' => 'smoothlingua'], MUST_EXIST);
         self::assertFalse($DB->record_exists('course_modules', ['course' => $targetid, 'module' => $moduleid]));
+    }
+
+    /** @return array<string,array{string,?string}> Нарушения обязательной маркировки личной попытки v2. */
+    public static function archive_attempt_errors(): array {
+        return [
+            'нет типа работы' => ['workkind', null],
+            'неизвестный тип работы' => ['workkind', 'unknown'],
+            'личной работе приписано назначение' => ['assignmentid', '99'],
+        ];
+    }
+
+    /** Попытка с противоречивой маркировкой не создаёт урок, ответ или личную историю. */
+    #[DataProvider('archive_attempt_errors')]
+    public function test_rejects_inconsistent_personal_attempt(string $field, ?string $value): void {
+        global $DB;
+
+        $generator = $this->getDataGenerator();
+        $source = $generator->create_course(['format' => 'topics']);
+        $target = $generator->create_course();
+        $student = $generator->create_user();
+        $generator->enrol_user($student->id, $source->id, 'student');
+        $old = $this->publish($source);
+        $this->record_history((int) $old->id, (int) $student->id);
+        $directory = $this->extract($this->backup_module($old));
+        $xml = make_backup_temp_directory($directory) . "/activities/smoothlingua_{$old->id}/smoothlingua.xml";
+        $this->change_xml($xml, '/activity/smoothlingua/lesson/attempts/attempt/' . $field, $value);
+        formatactions::cm($source->id)->delete((int) $old->id);
+
+        $this->assert_rejected($directory, (int) $target->id, 'restoreinvalidarchive');
+        foreach (['smoothlingua_attempt', 'smoothlingua_response', 'smoothlingua_grpwork'] as $table) {
+            self::assertFalse($DB->record_exists($table, []), $table);
+        }
     }
 
     /** Валидный вариант написания глобального ID конфликтует с живым источником после полной Unicode-свёртки. */

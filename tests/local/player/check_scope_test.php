@@ -90,11 +90,11 @@ final class check_scope_test extends advanced_testcase {
     }
 
     /** Переключает текущую публикацию, сохраняя прежние записи истории. */
-    private function publish(int $version = 1, string $format = 'multifill'): void {
+    private function publish(int $version = 1): void {
         global $DB;
         $this->contentid = (int) $DB->insert_record('smoothlingua_content', [
             'lessonid' => $this->lessonid, 'version' => $version, 'formatversion' => '1.0',
-            'renderformat' => $format, 'title' => 'v' . $version, 'linecount' => 1,
+            'renderformat' => 'multifill', 'title' => 'v' . $version, 'linecount' => 1,
             'sourcecreatedat' => '2026-01-01T00:00:00Z', 'status' => 'published',
         ]);
         $DB->set_field('smoothlingua_lesson', 'currentcontentid', $this->contentid, ['id' => $this->lessonid]);
@@ -613,14 +613,22 @@ final class check_scope_test extends advanced_testcase {
         self::assertSame([$newowner->placementid], array_column($scope['widgets'], 'placementid'));
     }
 
-    /** Для прежнего формата проверка принадлежности владельца предшествует запросу на переимпорт. */
-    public function test_historical_format_keeps_owner_identity_but_requires_reimport_to_open(): void {
-        $this->publish(2, 'legacy');
+    /** Повреждённая публикация позволяет сверить постоянного владельца и закрывает выдачу. */
+    public function test_invalid_renderformat_keeps_stable_owner_identity_and_blocks_display(): void {
+        global $DB;
         $owner = $this->question($this->page());
+        $this->publish(2);
+        $currentowner = $this->question($this->page(), sourceid: $owner->sourceid);
+        self::assertSame($owner->id, $currentowner->id);
+        self::assertNotSame($owner->placementid, $currentowner->placementid);
+        $DB->set_field('smoothlingua_content', 'renderformat', 'invalid-marker', ['id' => $this->contentid]);
+
         $snapshot = $this->read(foraction: true);
         $identity = $snapshot->submission_owner($owner->id);
         self::assertSame($owner->id, $identity['ownerid']);
-        $this->assert_refused(fn() => $this->read()->open_view(hash('sha256', 'page')), 'lessonreimportrequired');
+        self::assertSame($this->contentid, $identity['contentid']);
+        $this->assert_refused(fn() => $snapshot->open_view(hash('sha256', 'page')), 'invalidcontentlink');
+        $this->assert_refused(fn() => $this->read()->page('page'), 'invalidcontentlink');
     }
 
     /** Нативная выдача сессии прекращается после выхода даже для того же участника. */

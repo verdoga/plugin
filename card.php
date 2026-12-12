@@ -82,11 +82,11 @@ try {
         'lessonunpublished' => ['denied', 'unpublished'],
         'lessoncardnotfound' => ['denied', 'notavailable'],
         'viewexpired', 'assignmentstale' => ['denied', 'notavailable'],
-        'invalidcontentlink', 'lessonreimportrequired' => ['contentreadfailure', 'invalidcontent'],
+        'invalidcontentlink' => ['contentreadfailure', 'invalidcontent'],
         default => throw $exception,
     };
     smoothlingua_card_report_failure($context, $category, $reason);
-    $fallback = in_array($exception->errorcode, ['lessonunpublished', 'invalidcontentlink', 'lessonreimportrequired'], true)
+    $fallback = in_array($exception->errorcode, ['lessonunpublished', 'invalidcontentlink'], true)
         ? new moodle_url('/course/view.php', ['id' => $course->id]) : $viewurl;
     $errorcode = in_array($exception->errorcode, ['viewexpired', 'assignmentstale'], true)
         ? 'lessoncardnotfound' : $exception->errorcode;
@@ -155,7 +155,7 @@ function smoothlingua_card_read(
             try {
                 $card = $snapshot->card($sourceid, $locator);
             } catch (moodle_exception $exception) {
-                $terminal = ['invalidcontentlink', 'lessonreimportrequired', 'lessoncardnotfound', 'lessonunpublished'];
+                $terminal = ['invalidcontentlink', 'lessoncardnotfound', 'lessonunpublished'];
                 if ($exception->module === 'mod_smoothlingua' && in_array($exception->errorcode, $terminal, true)) {
                     // Смена публикации может выглядеть как окончательный отказ при чтении закреплённых данных.
                     $snapshot->assert_current();

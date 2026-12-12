@@ -433,11 +433,7 @@ final class finalization {
         if ($cmid === null) {
             throw new coding_exception('Missing original course module ID for staged instance');
         }
-        // Старый экземпляр без признака мог остаться без CM после прерывания удаления.
-        $finished = $instance->deletioncmid === null
-            ? cleanup::delete_instance($instanceid)
-            : cleanup::finish_deleted_module($courseid, $cmid, $instanceid);
-        if (!$finished) {
+        if (!cleanup::finish_deleted_module($courseid, $cmid, $instanceid)) {
             $this->reject('importdefer_lock', 'stagecmdelete', $cmid);
         }
     }

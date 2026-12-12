@@ -233,7 +233,7 @@ final class asset_file {
                 [$category, $reason] = match ($exception->errorcode) {
                     'lessonchanged' => ['contentreadfailure', 'changed'],
                     'lessonunpublished' => ['contentreadfailure', 'unpublished'],
-                    'invalidcontentlink', 'lessonreimportrequired' => ['contentreadfailure', 'invalidcontent'],
+                    'invalidcontentlink' => ['contentreadfailure', 'invalidcontent'],
                     'viewexpired', 'assignmentstale' => ['denied', 'notavailable'],
                     default => throw $exception,
                 };

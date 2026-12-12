@@ -305,18 +305,20 @@ Feature: Practise with local SmoothLingua fields and read my recorded work
       | PROJECTION-KEY-TWO |
     And the SmoothLingua learning state in "Field notebook" should match the recorded state
 
-  Scenario: A historical publication requires reimport
-    Given the SmoothLingua lesson "Field notebook" points to an unsupported historical revision
-    When I log in as "robin"
-    Then reading the SmoothLingua lesson "Field notebook" should require reimport with "The lesson material needs to be updated. Contact your teacher." and omit "What grows here?"
+  Scenario: A damaged current publication denies access until a valid publication replaces it
+    Given I am on the "widgetlab" "activity" page logged in as "robin"
+    And I press "Fieldwork"
+    And I should see "What grows here?"
+    When the current SmoothLingua publication of "Field notebook" has a damaged format marker
+    Then reading SmoothLingua lesson "Field notebook" should reject the damaged publication and omit "What grows here?"
     When the SmoothLingua widget lesson is published as "Field notebook" in course "CEDAR"
-    And I am on the "widgetlab" "activity" page logged in as "robin"
+    And I am on the "widgetlab" "activity" page
     And I press "Fieldwork"
     Then I should see "What grows here?"
 
   Scenario: A saved erroneous choice and a saved group placement use their original instance numbers
     # Both checkbox labels are Leaf. Both item labels are Seed. Positions are 2, 1 in that authored order.
-    # No extra group/placement marks are available from the legacy tables. Position 1 here means index, not label.
+    # These responses have no individual group or placement marks. Position 1 is the instance index.
     Given the SmoothLingua widget lesson "Field notebook" has these accepted choices and placements for "robin" using "recorded-choices"
     And I record the SmoothLingua learning state in "Field notebook"
     When I am on the "widgetlab" "activity" page logged in as "robin"

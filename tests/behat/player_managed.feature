@@ -4,12 +4,6 @@ Feature: Read the currently assigned SmoothLingua variant
   I want to switch between the materials I can currently read
   So that I can keep working on the common exercises during this visit
 
-  # Native cases use Moodle groups. The provider-only cases have a separate tag.
-  # Robin belongs to the two assignments A (with Wren) and B (with Jay). The lesson has two practice pages.
-  # Each branch owns its distinct card, file and ordinary work. B also has partner speaking and a captioned player.
-  # Recorded work is a separate, read-only common exercise. Common input accepts an unsaved draft.
-  # A bookmark records a real successful response in Robin's session, its URL and a branch-specific content marker.
-  # Repeat requests use the same session and leave the open lesson in place. HTTP probes run after passive media observation.
   Background:
     Given the following "users" exist:
       | username | firstname | lastname | email             | lang |
@@ -139,36 +133,6 @@ Feature: Read the currently assigned SmoothLingua variant
       | pointer |
       | Enter   |
 
-  # The retired provider rewrites the role or participant under one ID. P5 and R5 cover Moodle roster changes and pass transitions.
-  @javascript @sl_legacy_assignment_provider
-  Scenario Outline: Changing a personal assignment under the same ID invalidates a previous branch draft
-    Given the following config values are set as admin:
-      | assignmentsprovider | local_smoothlingua_displayqa | mod_smoothlingua |
-      | speakingprovider    | local_smoothlingua_displayqa | mod_smoothlingua |
-      | meetingprovider     | local_smoothlingua_displayqa | mod_smoothlingua |
-      | reviewprovider      | local_smoothlingua_displayqa | mod_smoothlingua |
-    And the SmoothLingua managed A/B lesson is published as "Managed lesson" in course "CEDAR" for "robin"
-    And I am on the "managedab" "activity" page logged in as "robin"
-    And I activate the SmoothLingua tab "B" with "pointer"
-    And I should see "B material"
-    And I press "Practice B"
-    And I set the field "Branch question" to "Draft under old role"
-    And I remember the authorised SmoothLingua card, file and selection URLs for "B"
-    And I activate the SmoothLingua tab "A" with "pointer"
-    And I should see "A material"
-    And the SmoothLingua display QA provider changes "<fact>" for "robin"
-    When I activate the SmoothLingua tab "B" with "pointer"
-    Then the display QA provider record for assignment B should still have its bookmarked ID
-    And the SmoothLingua <comparison> should match a fresh authorised GET
-    And the branch B material should be "<access>" in the SmoothLingua fragment and player
-    And no SmoothLingua field should contain "Draft under old role"
-
-    Examples:
-      | fact                                         | access  | comparison                            |
-      | change only personal role on assignment B    | present | selection, personal role and partners |
-      | replace partner on assignment B              | present | selection, personal role and partners |
-      | remove Robin from the Moodle group used by B | absent  | shared content and denial of B        |
-
   @javascript @sl_managed_native
   Scenario: The denied view remains unchanged after a learner loses assignment B
     Given I am on the "Cedar fieldwork" "smoothlingua activity" page logged in as "robin"
@@ -225,35 +189,6 @@ Feature: Read the currently assigned SmoothLingua variant
     And the url should match "/course/view\.php\?id=[0-9]+"
     And I should see "Course Cedar"
 
-  # Waiting and failure are injected by the retired provider. Native roster invalidation is covered here and in P5.
-  @javascript @sl_legacy_assignment_provider
-  Scenario Outline: A bound provider reports waiting or failure and returns only common materials
-    Given the following config values are set as admin:
-      | assignmentsprovider | local_smoothlingua_displayqa | mod_smoothlingua |
-      | speakingprovider    | local_smoothlingua_displayqa | mod_smoothlingua |
-      | meetingprovider     | local_smoothlingua_displayqa | mod_smoothlingua |
-      | reviewprovider      | local_smoothlingua_displayqa | mod_smoothlingua |
-    And the SmoothLingua managed A/B lesson is published as "Managed lesson" in course "CEDAR" for "robin"
-    And I am on the "managedab" "activity" page logged in as "robin"
-    And I activate the SmoothLingua tab "B" with "pointer"
-    And I should see "B material"
-    And I remember the authorised SmoothLingua card, file and selection URLs for "B"
-    And the SmoothLingua display QA provider changes "<fact>" for "robin"
-    When I activate the SmoothLingua tab "A" with "pointer"
-    Then the current SmoothLingua assignment state should read "<state>"
-    And I should see "Common input"
-    And "//*[normalize-space(text())='A material' or normalize-space(text())='B material']" "xpath_element" should not exist
-    And the remembered SmoothLingua card, file and selection should deny B to the current learner
-    And the SmoothLingua display QA provider changes "restore both assignments" for "robin"
-    And I am on the "managedab" "activity" page
-    And I activate the SmoothLingua tab "B" with "pointer"
-    And I should see "B material"
-
-    Examples:
-      | fact                              | state   |
-      | report confirmed waiting          | waiting |
-      | fail the bound assignment service | error   |
-
   @sl_managed_native
   Scenario: Without JavaScript each managed selection is an ordinary authorised page read
     Given I am on the "Cedar fieldwork" "smoothlingua activity" page logged in as "robin"
@@ -289,71 +224,3 @@ Feature: Read the currently assigned SmoothLingua variant
     And I should see "North field work"
     And I should not see "South field work"
     And the SmoothLingua tabs should have made no managed Fragment request
-
-  # The old provider fabricates external destinations. P4 covers admission without an external speaking owner.
-  @javascript @sl_legacy_assignment_provider
-  Scenario Outline: Losing one external destination preserves independently authorised actions
-    Given the following config values are set as admin:
-      | assignmentsprovider | local_smoothlingua_displayqa | mod_smoothlingua |
-      | speakingprovider    | local_smoothlingua_displayqa | mod_smoothlingua |
-      | meetingprovider     | local_smoothlingua_displayqa | mod_smoothlingua |
-      | reviewprovider      | local_smoothlingua_displayqa | mod_smoothlingua |
-    And the SmoothLingua managed A/B lesson is published as "Managed lesson" in course "CEDAR" for "robin"
-    And I am on the "managedab" "activity" page logged in as "robin"
-    And I activate the SmoothLingua tab "B" with "pointer"
-    And I should see "B material"
-    And I should see "Show in chat: Jay Finch"
-    And I should see "Open meeting: Jay Finch"
-    And "View peer review" "link" should exist
-    And "View teacher review" "link" should exist
-    And I remember the SmoothLingua destination "<lost>" from the current page
-    And the SmoothLingua display QA provider changes "<fact>" for "robin"
-    When I activate the SmoothLingua tab "B" with "pointer"
-    Then "<lost>" "link" should not exist
-    And "<other>" "link" should be visible
-    And the SmoothLingua personal speaking and review statuses should match a fresh authorised GET
-    And the bookmarked SmoothLingua destination should deny its old content in the learner session
-    And the SmoothLingua destination "<other>" should open its existing authorised record
-
-    Examples:
-      | fact                       | lost                    | other                   |
-      | revoke meeting destination | Open meeting: Jay Finch | Show in chat: Jay Finch |
-      | revoke chat destination    | Show in chat: Jay Finch | Open meeting: Jay Finch |
-      | revoke teacher review link | View teacher review     | View peer review        |
-      | revoke peer review link    | View peer review        | View teacher review     |
-
-  # This is a provider-based media lifecycle case. It stays outside the text-only assignment run.
-  @javascript @sl_legacy_assignment_provider
-  Scenario Outline: Revocation strips the original media tag before a delayed Moodle Video.js setup
-    Given the following config values are set as admin:
-      | assignmentsprovider | local_smoothlingua_displayqa | mod_smoothlingua |
-      | speakingprovider    | local_smoothlingua_displayqa | mod_smoothlingua |
-      | meetingprovider     | local_smoothlingua_displayqa | mod_smoothlingua |
-      | reviewprovider      | local_smoothlingua_displayqa | mod_smoothlingua |
-    And the SmoothLingua managed A/B lesson is published as "Managed lesson" in course "CEDAR" for "robin"
-    And I am on the "managedab" "activity" page logged in as "robin"
-    And I defer native Video.js setup for the next SmoothLingua branch player
-    And I select SmoothLingua "B" and wait for its original media tag to load metadata before Video.js setup
-    And I remember the authorised SmoothLingua card, file and selection URLs for "B"
-    And the SmoothLingua display QA provider changes "revoke assignment B" for "robin"
-    When I activate the SmoothLingua tab "B" with "pointer"
-    Then the last SmoothLingua fragment should contain the outcome "denied"
-    And the denied SmoothLingua fragment and the entire player DOM should omit the bookmarked B material, work and links
-    And the original SmoothLingua media element should retain its Core ID in a hidden inert container
-    And the temporary SmoothLingua media container should have no text or actions and its tag should have preload none
-    And the original SmoothLingua media element should be paused with no src, srcObject, poster, sources, tracks or controls
-    And the revoked SmoothLingua resource URLs should be absent from new markup, active links and browser history
-    # Sample immediately after removal and at setup's next microtask or the 30-second fallback, respectively.
-    # A browser can retain the previously authorised read-only currentSrc while networkState is NETWORK_EMPTY.
-    When I let the deferred SmoothLingua player reach "<boundary>"
-    Then the original SmoothLingua media tag and registered Video.js player should be gone at that boundary
-    And the SmoothLingua media trace should show "<setups>" native setups and "<disposals>" player disposals for the original ID
-    And the media trace since revocation should show no resumed playback, requests for revoked resources or invalid ID errors
-    # Start separate, explicit requests after checking the passive network trace.
-    And the remembered SmoothLingua card, file and selection should deny B to the current learner
-    And a fresh request for the bookmarked file should return no original bytes, partial content or not-modified response
-
-    Examples:
-      | boundary                            | setups | disposals |
-      | stock setup before the deadline     | 1      | 1         |
-      | 30 seconds with setup still on hold | 0      | 0         |

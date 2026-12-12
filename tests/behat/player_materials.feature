@@ -8,16 +8,12 @@ Feature: Read, open and play the materials published in a SmoothLingua lesson
     Given the following "users" exist:
       | username | firstname | lastname | email             | lang |
       | robin    | Robin     | Reed     | robin@example.com | en   |
-      | wren     | Wren      | Wood     | wren@example.com  | en   |
-      | jay      | Jay       | Finch    | jay@example.com   | en   |
     And the following "courses" exist:
       | fullname     | shortname | format |
       | Course Cedar | CEDAR     | topics |
     And the following "course enrolments" exist:
       | user  | course | role    |
       | robin | CEDAR  | student |
-      | wren  | CEDAR  | student |
-      | jay   | CEDAR  | student |
 
   # The fixture publishes through Moodle. Node IDs below address this activity's authored node, not a document-wide text match.
   # "listen" is the only passive child card of "listening-practice"; its other child is the editable Observation.
@@ -318,45 +314,3 @@ Feature: Read, open and play the materials published in a SmoothLingua lesson
     And I activate the Script disclosure in SmoothLingua node "video"
     And I should see "Jay watched the leaves."
     And I should read the published SmoothLingua "five-column double header" structure of node "table"
-
-  Scenario: Switching from a playing managed branch disposes its registered player and returning creates a paused player
-    Given the following config values are set as admin:
-      | assignmentsprovider | local_smoothlingua_displayqa | mod_smoothlingua |
-    And the SmoothLingua managed A/B lesson is published as "Managed lesson" in course "CEDAR" for "robin"
-    And I am on the "managedab" "activity" page logged in as "robin"
-    And I activate the SmoothLingua tab "B" with "pointer"
-    And I should see "B material"
-    And I start playback using the stock player in SmoothLingua managed branch "B"
-    And I observe the next SmoothLingua material announcement
-    When I activate the SmoothLingua tab "A" with "pointer"
-    Then I should see "A material"
-    And the remembered SmoothLingua branch player should be disposed with no further playback
-    And I should receive one SmoothLingua material announcement for "variant selected with playback paused" on node "A"
-    And the focused element is "//*[@data-sl-lesson]//*[@data-sl-variant]//a[@data-sl-tab and normalize-space(.)='A']" "xpath_element"
-    And I activate the SmoothLingua tab "B" with "pointer"
-    And I should see "B material"
-    And the replacement stock player in SmoothLingua managed branch "B" should be ready and paused
-
-  # Hold the genuine Core loader after it captured the media ID, without replacing the player constructor,
-  # simulating a setup event or inserting a second tag. Record requests before removal and before explicit ACL probes.
-  Scenario: Replacing a revoked managed panel frees the late stock player without a new request to its old resources
-    Given the following config values are set as admin:
-      | assignmentsprovider | local_smoothlingua_displayqa | mod_smoothlingua |
-    And the SmoothLingua managed A/B lesson is published as "Managed lesson" in course "CEDAR" for "robin"
-    And I am on the "managedab" "activity" page logged in as "robin"
-    And I defer native Video.js setup for the next SmoothLingua branch player
-    And I select SmoothLingua "B" and wait for its original media tag to load metadata before Video.js setup
-    And I remember the authorised SmoothLingua card, file and selection URLs for "B"
-    And the SmoothLingua display QA provider changes "revoke assignment B" for "robin"
-    When I activate the SmoothLingua tab "B" with "pointer"
-    Then the last SmoothLingua fragment should contain the outcome "denied"
-    And the original SmoothLingua media element should retain its Core ID in a hidden inert container
-    And the temporary SmoothLingua media container should have no text or actions and its tag should have preload none
-    And the original SmoothLingua media element should be paused with no src, srcObject, poster, sources, tracks or controls
-    And the revoked SmoothLingua resource URLs should be absent from new markup, active links and browser history
-    # A previously authorised URL can still be the original tag's read-only currentSrc, including at NETWORK_EMPTY.
-    When I let the deferred SmoothLingua player reach "stock setup before the deadline"
-    Then the original SmoothLingua media tag and registered Video.js player should be gone at that boundary
-    And the SmoothLingua media trace should show "1" native setups and "1" player disposals for the original ID
-    And the media trace since revocation should show no resumed playback, requests for revoked resources or invalid ID errors
-    And a fresh request for the bookmarked file should return no original bytes, partial content or not-modified response

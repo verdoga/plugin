@@ -174,7 +174,6 @@ final class page_view {
                 'lessonpagenotfound',
                 'lessonvariantunavailable',
                 'invalidcontentlink',
-                'lessonreimportrequired',
                 'workchanged',
                 'accessdenied',
             )) {
@@ -230,7 +229,6 @@ final class page_view {
                 'lessonunpublished',
                 'lessonpagenotfound',
                 'lessonvariantunavailable',
-                'lessonreimportrequired',
                 'invalidcontentlink',
             )) {
                 throw $exception;

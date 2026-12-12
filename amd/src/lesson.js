@@ -48,7 +48,7 @@ const workAction = 'button[data-sl-work-action]';
 const workOperations = ['check', 'submit', 'nextstep', 'redostep', 'redo'];
 const stepOperations = ['check', 'nextstep', 'redostep'];
 const workReasons = ['accessdenied', 'viewexpired', 'lessonchanged', 'workchanged', 'requestconflict',
-    'temporarilyunavailable', 'lessonreimportrequired', 'invalidwidgetdata', 'invalidcontentlink', 'emptyinput',
+    'temporarilyunavailable', 'invalidwidgetdata', 'invalidcontentlink', 'emptyinput',
     'invalidrequest', 'invalidsesskey', 'playerchoosevariant', 'assignmentstale'];
 const initialised = new WeakSet();
 const maxPhpInt = '9223372036854775807';

@@ -572,6 +572,91 @@ final class install_schema_test extends advanced_testcase {
         ]);
     }
 
+    /** Прямые вставки используют нативные значения по умолчанию для формата и выполнения. */
+    public function test_native_defaults_apply_to_new_content_and_activity(): void {
+        global $DB;
+
+        $this->resetAfterTest();
+        $course = $this->getDataGenerator()->create_course();
+        $lessonid = $this->create_lesson((int) $course->id);
+        $content = [
+            'lessonid' => $lessonid, 'formatversion' => '1.0', 'title' => $course->fullname,
+            'linecount' => 1, 'sourcecreatedat' => '2026-01-01T00:00:00Z', 'status' => 'published',
+        ];
+        $contentid = $DB->insert_record('smoothlingua_content', ['version' => 1] + $content);
+        $instanceid = $DB->insert_record('smoothlingua', [
+            'course' => $course->id, 'lessonid' => $lessonid, 'name' => $course->fullname,
+            'timecreated' => $course->timecreated, 'timemodified' => $course->timecreated,
+        ]);
+        self::assertSame('multifill', $DB->get_field('smoothlingua_content', 'renderformat', ['id' => $contentid], MUST_EXIST));
+        self::assertSame(0, (int) $DB->get_field('smoothlingua', 'completionalltasks', ['id' => $instanceid], MUST_EXIST));
+    }
+
+    /** Свежая схема хранит необязательные метаданные незавершённой и сданной попыток. */
+    public function test_native_history_columns_allow_optional_submission_data(): void {
+        global $DB;
+
+        $this->resetAfterTest();
+        $generator = $this->getDataGenerator();
+        $course = $generator->create_course();
+        $student = $generator->create_user();
+        $lessonid = $this->create_lesson((int) $course->id);
+        $sourceid = 'exercise-' . $lessonid;
+        $nodeid = $DB->insert_record('smoothlingua_node', [
+            'lessonid' => $lessonid, 'sourceid' => $sourceid, 'sourcekey' => hash('sha256', $sourceid),
+        ]);
+        $time = (int) $course->timecreated;
+        $attempt = ['nodeid' => $nodeid, 'userid' => $student->id, 'timecreated' => $time, 'timemodified' => $time];
+        $pendingattemptid = $DB->insert_record('smoothlingua_attempt', $attempt + ['attemptno' => 1]);
+        $steps = ['route' => [], 'steps' => []];
+        $submissionkey = substr(hash('sha256', $sourceid), 0, 32);
+        $submissionhash = hash('sha256', $student->id . ':' . $sourceid);
+        $submittedattemptid = $DB->insert_record('smoothlingua_attempt', $attempt + [
+            'attemptno' => 2, 'timesubmitted' => $time + 1, 'contentversion' => 2,
+            'steps' => json_encode($steps, JSON_THROW_ON_ERROR), 'submissionkey' => $submissionkey,
+            'submissionhash' => $submissionhash,
+        ]);
+        $response = ['nodeid' => $nodeid, 'inputkind' => 'multifill', 'timecreated' => $time, 'timemodified' => $time];
+        $pendingresponseid = $DB->insert_record('smoothlingua_response', $response + ['attemptid' => $pendingattemptid]);
+        $feedback = ['marks' => [['scope' => 'field', 'inputindex' => 1, 'choiceindex' => null, 'mark' => 'missing']]];
+        $submittedresponseid = $DB->insert_record('smoothlingua_response', $response + [
+            'attemptid' => $submittedattemptid, 'correctunits' => 0, 'totalunits' => 1, 'timechecked' => $time + 1,
+            'feedback' => json_encode($feedback, JSON_THROW_ON_ERROR),
+        ]);
+
+        $pendingattempt = $DB->get_record('smoothlingua_attempt', ['id' => $pendingattemptid], '*', MUST_EXIST);
+        $pendingresponse = $DB->get_record('smoothlingua_response', ['id' => $pendingresponseid], '*', MUST_EXIST);
+        foreach (['timesubmitted', 'contentversion', 'steps', 'submissionkey', 'submissionhash'] as $field) {
+            self::assertNull($pendingattempt->{$field}, $field);
+        }
+        foreach (['correctunits', 'totalunits', 'timechecked', 'feedback'] as $field) {
+            self::assertNull($pendingresponse->{$field}, $field);
+        }
+
+        $submittedattempt = $DB->get_record('smoothlingua_attempt', [
+            'nodeid' => $nodeid, 'userid' => $student->id, 'submissionkey' => $submissionkey,
+        ], '*', MUST_EXIST);
+        $submittedresponse = $DB->get_record('smoothlingua_response', ['id' => $submittedresponseid], '*', MUST_EXIST);
+        self::assertSame((int) $submittedattemptid, (int) $submittedattempt->id);
+        self::assertSame($submissionhash, $submittedattempt->submissionhash);
+        self::assertSame(2, (int) $submittedattempt->contentversion);
+        self::assertSame($steps, json_decode($submittedattempt->steps, true, flags: JSON_THROW_ON_ERROR));
+        self::assertContains($submittedresponse->correctunits, [0, '0']);
+        self::assertSame(1, (int) $submittedresponse->totalunits);
+        self::assertSame($time + 1, (int) $submittedresponse->timechecked);
+        self::assertSame($feedback, json_decode($submittedresponse->feedback, true, flags: JSON_THROW_ON_ERROR));
+    }
+
+    /** Создаёт постоянную идентичность урока в курсе Moodle. */
+    private function create_lesson(int $courseid): int {
+        global $DB;
+
+        $sourceid = 'lesson-' . $courseid;
+        return (int) $DB->insert_record('smoothlingua_lesson', [
+            'courseid' => $courseid, 'sourceid' => $sourceid, 'sourcekey' => identity::lesson_key($sourceid),
+        ]);
+    }
+
     /**
      * Имена наборов позволяют запускать проверки отдельной таблицы.
      *

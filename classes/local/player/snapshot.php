@@ -266,7 +266,7 @@ final class snapshot {
         } catch (moodle_exception $exception) {
             if ($exception->module === 'mod_smoothlingua' && in_array(
                 $exception->errorcode,
-                ['lessonchanged', 'lessonreimportrequired', 'invalidcontentlink'],
+                ['lessonchanged', 'invalidcontentlink'],
                 true,
             )) {
                 return false;
