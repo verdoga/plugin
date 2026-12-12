@@ -21,13 +21,17 @@ namespace mod_smoothlingua\local\player;
 use mod_smoothlingua\integration\assignment_provider;
 use mod_smoothlingua\integration\meeting_provider;
 use mod_smoothlingua\integration\speaking_provider;
+use mod_smoothlingua\local\assignment\assignment_fixture;
+use mod_smoothlingua\local\assignment\context as assignment_context;
 use mod_smoothlingua\local\content\identity;
-use mod_smoothlingua\local\content\revision_format;
+use mod_smoothlingua\local\content\reader;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\PreserveGlobalState;
 use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
 use PHPUnit\Framework\Attributes\TestWith;
+
+require_once(__DIR__ . '/../assignment/assignment_fixture.php');
 
 /**
  * Проверки границы допуска по текущим назначениям и персональной сдаче.
@@ -40,8 +44,12 @@ use PHPUnit\Framework\Attributes\TestWith;
 #[RunTestsInSeparateProcesses]
 #[PreserveGlobalState(false)]
 final class assignments_test extends \advanced_testcase {
-    /** @var int Курс с принудительным режимом групп. */
-    private int $courseid;
+    use assignment_fixture;
+
+    /** @var array<string,int> Постоянные ноды по исходному ID. */
+    private array $nodes;
+    /** @var array<string,int> Размещения текущей публикации по исходному ID. */
+    private array $placements;
     /** @var int Группировка элемента курса. */
     private int $groupingid;
     /** @var int Совместная группа в группировке. */
@@ -52,24 +60,18 @@ final class assignments_test extends \advanced_testcase {
     private int $partner;
     /** @var int Третий зачисленный ученик. */
     private int $third;
-    /** @var int Постоянный ID урока. */
-    private int $lessonid;
-    /** @var int Настоящий элемент SmoothLingua в курсе. */
-    private int $cmid;
-    /** @var array Метаданные опубликованного дерева по контракту F04. */
-    private array $publication;
 
-    /** Проверяет контракт F10 отдельно от F08, F11 и F12. */
+    /** Сохранённая сигнатура прежнего интерфейса позволяет загрузить существующий компонент. */
     public function test_f10_assignment_port_contract(): void {
         $this->assert_port(assignment_provider::class, 'assignments', ['context' => 'array', 'scopes' => 'array']);
     }
 
-    /** Проверяет контракт F11 отдельно от F08, F10 и F12. */
+    /** Проверяет сигнатуру существующего порта чтения речевого статуса. */
     public function test_f11_speaking_port_contract(): void {
         $this->assert_port(speaking_provider::class, 'status', ['context' => 'array', 'tasks' => 'array', 'purpose' => 'string']);
     }
 
-    /** Проверяет контракт F12 отдельно от F08, F10 и F11. */
+    /** Проверяет сигнатуру существующего порта чтения встреч. */
     public function test_f12_meeting_port_contract(): void {
         $this->assert_port(meeting_provider::class, 'targets', ['context' => 'array', 'tasks' => 'array']);
     }
@@ -92,7 +94,7 @@ final class assignments_test extends \advanced_testcase {
         $this->assertSame($parameters, $signature);
     }
 
-    /** Контекст Moodle сохраняется настоящим при замене только внешнего ответа. */
+    /** Создаёт опубликованный урок, принудительный режим и состав в группировке Moodle. */
     private function create_activity(): void {
         global $CFG, $DB;
         require_once($CFG->dirroot . '/course/lib.php');
@@ -102,11 +104,11 @@ final class assignments_test extends \advanced_testcase {
         $generator = $this->getDataGenerator();
         $course = $generator->create_course(['groupmode' => SEPARATEGROUPS, 'groupmodeforce' => 1]);
         $this->courseid = (int) $course->id;
-        $this->actor = $this->enrol_student();
-        $this->partner = $this->enrol_student();
-        $this->third = $this->enrol_student();
+        $this->teacherid = (int) $generator->create_user()->id;
+        $this->assertTrue($generator->enrol_user($this->teacherid, $this->courseid, 'editingteacher'));
+        [$this->actor, $this->partner, $this->third] = $this->assignment_users(3);
         $this->groupingid = (int) $generator->create_grouping(['courseid' => $this->courseid])->id;
-        $this->groupid = $this->group($this->courseid, [$this->actor, $this->partner], $this->groupingid);
+        $this->groupid = $this->grouped([$this->actor, $this->partner]);
         $this->lessonid = (int) $DB->insert_record('smoothlingua_lesson', [
             'courseid' => $this->courseid, 'sourceid' => 'Lesson-A', 'sourcekey' => identity::lesson_key('Lesson-A'),
         ]);
@@ -119,61 +121,55 @@ final class assignments_test extends \advanced_testcase {
             'module' => $DB->get_field('modules', 'id', ['name' => 'smoothlingua'], MUST_EXIST),
         ]);
         course_add_cm_to_section($course, $this->cmid, 0);
-        $this->publication = $this->topology($instance);
+        // Непубликуемая нода разводит последовательности постоянных ID и ID размещений.
+        $DB->insert_record('smoothlingua_node', [
+            'lessonid' => $this->lessonid, 'sourceid' => 'unplaced', 'sourcekey' => hash('sha256', 'unplaced'),
+        ]);
+        $this->publish_topology();
         $this->setUser($this->actor);
     }
 
-    /** Регистрирует действительного ученика курса. */
-    private function enrol_student(): int {
-        $generator = $this->getDataGenerator();
-        $userid = (int) $generator->create_user()->id;
-        $generator->enrol_user($userid, $this->courseid, 'student');
-        return $userid;
-    }
-
-    /** Группа Moodle и членство устанавливаются независимо от DTO поставщика. */
-    private function group(int $courseid, array $userids, ?int $groupingid = null): int {
-        $groupid = (int) $this->getDataGenerator()->create_group(['courseid' => $courseid])->id;
-        foreach ($userids as $userid) {
-            groups_add_member($groupid, $userid);
-        }
-        if ($groupingid !== null) {
-            groups_assign_grouping($groupingid, $groupid);
-        }
+    /** Включает существующих участников в группу из группировки учебного элемента. */
+    private function grouped(array $userids): int {
+        $groupid = $this->assignment_group($userids);
+        $this->assertTrue(groups_assign_grouping($this->groupingid, $groupid));
         return $groupid;
     }
 
-    /** Идентификаторы размещений намеренно отличаются от постоянных ID нод. */
-    private function topology(int $instance): array {
-        $nodes = [
-            [30, null, 'text'], [10, null, 'variants'], [11, 10, 'variant'], [13, 11, 'task'],
-            [14, 13, 'step'], [15, 14, 'task', 'pair'], [12, 10, 'variant'], [20, 12, 'variants'],
-            [21, 20, 'variant'], [22, 20, 'variant'], [23, 21, 'text'], [31, null, 'task', 'pair'],
-            [32, null, 'task', 'individual'], [40, null, 'variants'], [41, 40, 'variant'], [42, 40, 'variant'],
-            [50, 31, 'answerKey'], [51, 50, 'variants'], [52, 51, 'variant'], [53, 52, 'task', 'pair'],
-            [54, 50, 'task', 'pair'],
-        ];
-        $placements = [];
-        $sort = [];
-        foreach ($nodes as $node) {
-            [$id, $parent, $type] = $node;
-            $sort[$parent ?? 0] = ($sort[$parent ?? 0] ?? 0) + 1;
-            $placements[] = [
-                'placementid' => 1000 + $id, 'parentplacementid' => $parent === null ? null : 1000 + $parent,
-                'pageid' => 91, 'nodeid' => $id, 'sourceid' => "N-$id", 'locator' => hash('sha256', "N-$id"),
-                'nodetype' => $type, 'sortindex' => $sort[$parent ?? 0], 'speaking' => isset($node[3]) ? true : null,
-                'speakingmode' => $node[3] ?? null, 'stepped' => $id === 13 ? true : null, 'checkable' => null,
-                'altcandidate' => null,
-            ];
-        }
-        return [
-            'cmid' => $this->cmid, 'courseid' => $this->courseid, 'instanceid' => $instance,
-            'contextid' => (int) \context_module::instance($this->cmid)->id, 'lessonid' => $this->lessonid,
-            'contentid' => 77, 'sourceid' => 'Lesson-A', 'title' => 'Lesson', 'subtitle' => null, 'instancename' => 'Lesson',
-            'format' => revision_format::MULTIFILL, 'pages' => [[
-                'pageid' => 91, 'sourceid' => 'Page', 'locator' => hash('sha256', 'Page'), 'title' => null, 'sortindex' => 1,
-            ]], 'placements' => $placements,
-        ];
+    /** Публикует отдельные области, пошаговую речь, вложенные варианты и частные ответы. */
+    private function publish_topology(): void {
+        $this->nodes = $this->publish_assignment_revision([
+            ['common', 'text', null],
+            ['choice', 'variants', null],
+            ['left', 'variant', 'choice'],
+            ['left-task', 'task', 'left'],
+            ['left-step', 'step', 'left-task'],
+            ['left-speaking', 'task', 'left-step', true],
+            ['right', 'variant', 'choice'],
+            ['right-speaking', 'task', 'right', true],
+            ['group-speaking', 'task', null, true],
+            ['personal-speaking', 'task', null, true],
+            ['outer', 'variants', null],
+            ['outer-left', 'variant', 'outer'],
+            ['outer-right', 'variant', 'outer'],
+            ['nested', 'variants', 'outer-right'],
+            ['nested-left', 'variant', 'nested'],
+            ['nested-material', 'text', 'nested-left'],
+            ['nested-right', 'variant', 'nested'],
+            ['answers', 'answerKey', 'group-speaking'],
+            ['private-choice', 'variants', 'answers'],
+            ['private-branch', 'variant', 'private-choice'],
+            ['private-speaking', 'task', 'private-branch', true],
+            ['private-standalone', 'task', 'answers', true],
+        ]);
+        $this->placements = array_column($this->publication()['placements'], 'placementid', 'sourceid');
+    }
+
+    /** Читает действующую публикацию с текущими настройками самостоятельной речи. */
+    private function publication(): array {
+        $publication = reader::read_display_publication($this->assignment_cm());
+        $this->assertNotNull($publication);
+        return $publication;
     }
 
     /** Параметры, которые внешний владелец вправе получить о текущей выдаче. */
@@ -190,38 +186,19 @@ final class assignments_test extends \advanced_testcase {
     private function resolve(): array {
         global $USER;
         $cm = get_fast_modinfo($this->courseid)->get_cm($this->cmid);
-        return assignments::resolve($cm, \context_module::instance($this->cmid), $this->publication, (int) $USER->id);
+        return assignments::resolve($cm, \context_module::instance($this->cmid), $this->publication(), (int) $USER->id);
     }
 
-    /** Ответ одной области содержит своё полное удостоверение. */
-    private function decision(int $scope, string $state, array $branches = [], array $assignments = []): array {
+    /** Возвращает поддерживаемый стык Player для проверки ответа по совместному речевому ключу. */
+    private function pair(int $assignmentid = 101, int $passno = 1, int $roleindex = 1, ?array $partner = null): array {
         return [
-            'scopeid' => $scope, 'scopesourceid' => "N-$scope", 'courseid' => $this->courseid, 'cmid' => $this->cmid,
-            'lessonid' => $this->lessonid, 'userid' => $this->actor, 'state' => $state,
-            'branches' => $branches, 'assignments' => $assignments,
-        ];
-    }
-
-    /** Настоящие участники, входящие в подтверждённое назначение. */
-    private function pair(int $scope = 10, ?int $branch = 11, string $id = 'pair-a'): array {
-        return [
-            'id' => $id, 'scopeid' => $scope, 'branchid' => $branch, 'courseid' => $this->courseid, 'cmid' => $this->cmid,
-            'lessonid' => $this->lessonid, 'userid' => $this->actor, 'mode' => 'pair', 'groupid' => $this->groupid,
-            'role' => 'Reader', 'members' => [
-                ['userid' => $this->actor, 'nickname' => 'A'], ['userid' => $this->partner, 'nickname' => 'B'],
+            'assignmentid' => $assignmentid, 'passno' => $passno, 'targetnodeid' => $this->nodes['choice'],
+            'branchnodeid' => $this->nodes['left'], 'mode' => 'pair', 'roleindex' => $roleindex,
+            'members' => [
+                ['userid' => $this->actor, 'nickname' => 'A'],
+                $partner ?? ['userid' => $this->partner, 'nickname' => 'B'],
             ],
         ];
-    }
-
-    /** Одна установка алиаса на процесс. Код установленных компонентов не меняется. */
-    private function bind_assignments(): void {
-        $stub = new class implements assignment_provider {
-            public function assignments(array $context, array $scopes): array {
-                $reply = assignments_test_feed::read('assignment', $context, $scopes);
-                return array_intersect_key($reply, array_flip(array_column($scopes, 'nodeid')));
-            }
-        };
-        $this->bind('mod_folder', 'assignment_provider', 'assignmentsprovider', $stub);
     }
 
     /** Настраивает независимых владельцев чата и встречи. */
@@ -264,83 +241,108 @@ final class assignments_test extends \advanced_testcase {
         $this->assertFalse(groups_is_member($this->groupid, $this->third));
     }
 
-    /** Отсутствие привязки и сбой привязанного источника имеют разные результаты. */
-    public function test_unbound_unavailable_error_waiting_and_recovery(): void {
+    /** Свободная топология, ожидание и восстановление читаются из актуальной настройки Moodle. */
+    public function test_free_waiting_and_recovery_use_native_assignment(): void {
         $this->create_activity();
-        unset_config('assignmentsprovider', 'mod_smoothlingua');
+        $target = $this->nodes['choice'];
         $free = $this->resolve();
-        $this->assertSame('free', $free['scopes'][10]['state']);
-        $this->assertSame([11, 12], $free['scopes'][10]['branches']);
-        $this->assertSame([], $free['scopes'][10]['assignments']);
-        $this->assertTrue($free['visible'][1023]);
+        $this->assertSame('free', $free['scopes'][$target]['state']);
+        $this->assertSame([$this->nodes['left'], $this->nodes['right']], $free['scopes'][$target]['branches']);
+        $this->assertSame([], $free['scopes'][$target]['assignments']);
+        $this->assertTrue($free['visible'][$this->placements['nested-material']]);
 
-        foreach (['local_missingdisplayqa', 'mod_url'] as $component) {
-            set_config('assignmentsprovider', $component, 'mod_smoothlingua');
-            $this->assert_closed($this->resolve(), 'unavailable');
-        }
-        $this->bind('mod_assign', 'assignment_provider', 'assignmentsprovider', new class {
-        });
-        $this->assert_closed($this->resolve(), 'unavailable');
-        $this->bind_assignments();
-        assignments_test_feed::$replies['assignment'] = new \RuntimeException();
-        $this->assert_closed($this->resolve(), 'error');
-        assignments_test_feed::$replies['assignment'] = [10 => $this->decision(10, 'waiting')];
+        set_config('assignmentsprovider', 'local_missingdisplayqa', 'mod_smoothlingua');
+        $this->assertSame($free, $this->resolve());
+        $this->configure('choice', 'pair');
         $this->assert_closed($this->resolve(), 'waiting');
 
-        $pair = $this->pair();
-        assignments_test_feed::$replies['assignment'] = [
-            10 => $this->decision(10, 'assigned', [11], [$pair]),
-            20 => $this->decision(20, 'free', [21, 22]),
-        ];
+        $bindings = $this->configure('choice', 'pair', [$this->groupid]);
         $result = $this->resolve();
-        $this->assertSame('assigned', $result['scopes'][10]['state']);
-        $this->assertSame([11], $result['scopes'][10]['branches']);
-        $this->assert_dto([$pair], $result['scopes'][10]['assignments']);
-        $this->assertTrue($result['visible'][1015]);
-        $this->assertArrayNotHasKey(1023, $result['visible']);
+        $scope = $result['scopes'][$target];
+        $this->assertSame('assigned', $scope['state']);
+        $this->assertSame([$bindings[$this->groupid]], array_column($scope['assignments'], 'assignmentid'));
+        $branch = $scope['assignments'][0]['branchnodeid'];
+        $this->assertSame([$branch], $scope['branches']);
+        $visible = $branch === $this->nodes['left'] ? 'left-speaking' : 'right-speaking';
+        $hidden = $visible === 'left-speaking' ? 'right-speaking' : 'left-speaking';
+        $this->assertTrue($result['visible'][$this->placements[$visible]]);
+        $this->assertArrayNotHasKey($this->placements[$hidden], $result['visible']);
+        $this->assertTrue($result['visible'][$this->placements['nested-material']]);
     }
 
-    /** Общая информация сохраняется, а защищённые ветви закрываются вместе с потомками. */
+    /** Общий материал сохраняется, а недоступные ветви закрываются вместе с речью. */
     private function assert_closed(array $result, string $state): void {
-        $this->assertSame($state, $result['scopes'][10]['state']);
-        $this->assertSame([], $result['scopes'][10]['assignments']);
-        $this->assertSame([], $result['scopes'][10]['branches']);
-        $this->assertTrue($result['visible'][1030]);
-        foreach ([1011, 1012, 1015, 1023] as $placement) {
-            $this->assertArrayNotHasKey($placement, $result['visible']);
+        $scope = $result['scopes'][$this->nodes['choice']];
+        $this->assertSame($state, $scope['state']);
+        $this->assertSame([], $scope['assignments']);
+        $this->assertSame([], $scope['branches']);
+        $this->assertTrue($result['visible'][$this->placements['common']]);
+        $this->assertTrue($result['visible'][$this->placements['nested-material']]);
+        foreach (['left', 'right', 'left-speaking', 'right-speaking'] as $private) {
+            $this->assertArrayNotHasKey($this->placements[$private], $result['visible']);
         }
     }
 
-    /** Отдельное задание запрашивает своё назначение, вложенное принадлежит области variants. */
-    public function test_requested_scopes_exclude_private_answer_descendants(): void {
+    /** Применяет штатное изменение цели и возвращает назначения по идентификаторам групп. */
+    private function configure(string $source, string $mode, array $groupids = [], string $operation = 'replace'): array {
+        global $USER;
+        $userid = (int) $USER->id;
+        $this->setUser($this->teacherid);
+        try {
+            $command = $this->assignment_command($this->nodes[$source], $mode, $groupids, operation: $operation, waitconfirmed: true);
+            $result = $this->apply_assignment($command);
+            $this->assertSame('saved', $result['status']);
+            return array_column($result['bindings'], 'assignmentid', 'groupid');
+        } finally {
+            $this->setUser($userid);
+        }
+    }
+
+    /** Вложенная речь получает область ветви, а потомки Answers не создают области назначений. */
+    public function test_native_scopes_exclude_private_answer_descendants(): void {
         $this->create_activity();
-        $this->bind_assignments();
-        assignments_test_feed::$replies['assignment'] = [
-            10 => $this->decision(10, 'free', [11, 12]), 20 => $this->decision(20, 'free', [21, 22]),
-            31 => $this->decision(31, 'waiting'), 32 => $this->decision(32, 'free'),
-            40 => $this->decision(40, 'free', [42]),
-        ];
-        $result = $this->resolve();
-        $scopes = [];
-        foreach (assignments_test_feed::$calls['assignment'] as [$context, $batch]) {
-            $this->assert_dto($this->context($this->actor), $context);
-            foreach ($batch as $scope) {
-                $scopes[$scope['nodeid']] = $scope;
-            }
+        $this->configure('group-speaking', 'pair');
+        $scopes = $this->resolve()['scopes'];
+        $this->assertSame('free', $scopes[$this->nodes['choice']]['state']);
+        $this->assertSame('waiting', $scopes[$this->nodes['group-speaking']]['state']);
+        $this->assertSame('free', $scopes[$this->nodes['personal-speaking']]['state']);
+        $this->assertSame([$this->nodes['nested-left'], $this->nodes['nested-right']], $scopes[$this->nodes['nested']]['branches']);
+
+        $private = array_intersect_key($this->nodes, array_flip(['private-choice', 'private-speaking', 'private-standalone']));
+        foreach ([$this->nodes['left-speaking'], ...array_values($private)] as $nodeid) {
+            $this->assertArrayNotHasKey($nodeid, $scopes);
         }
-        $this->assert_dto([
-            'nodeid' => 10, 'sourceid' => 'N-10', 'type' => 'variants', 'mode' => null,
-            'branches' => [['nodeid' => 11, 'sourceid' => 'N-11'], ['nodeid' => 12, 'sourceid' => 'N-12']],
-        ], $scopes[10]);
-        $this->assert_dto([
-            'nodeid' => 31, 'sourceid' => 'N-31', 'type' => 'task', 'mode' => 'pair', 'branches' => [],
-        ], $scopes[31]);
-        foreach ([15, 51, 53, 54] as $private) {
-            $this->assertArrayNotHasKey($private, $scopes);
+        $resolved = assignment_context::resolve($this->assignment_cm(), $this->publication(), $this->actor, array_values($private));
+        $this->assertSame(array_fill_keys(array_values($private), 'denied'), array_map(
+            static fn(array $scope): string => $scope['state'],
+            $resolved,
+        ));
+    }
+
+    /** Неподходящая численность закрывает только настроенную цель. */
+    #[TestWith([1])]
+    #[TestWith([3])]
+    public function test_wrong_pair_size_closes_only_its_scope(int $count): void {
+        $this->create_activity();
+        $groupid = $this->grouped(array_slice([$this->actor, $this->partner, $this->third], 0, $count));
+        $this->assertSame([], $this->configure('choice', 'pair', [$groupid]));
+        $this->assert_closed($this->resolve(), 'waiting');
+    }
+
+    /** Участие в подходящей паре другого курса не открывает ветвь этого урока. */
+    public function test_foreign_course_group_does_not_open_a_native_scope(): void {
+        $this->create_activity();
+        $this->setAdminUser();
+        $generator = $this->getDataGenerator();
+        $foreign = (int) $generator->create_course()->id;
+        $groupid = (int) $generator->create_group(['courseid' => $foreign])->id;
+        foreach ([$this->actor, $this->partner] as $userid) {
+            $this->assertTrue($generator->enrol_user($userid, $foreign, 'student'));
+            $this->assertTrue(groups_add_member($groupid, $userid));
         }
-        $this->assertSame([42], $result['scopes'][40]['branches']);
-        $this->assertArrayNotHasKey(1041, $result['visible']);
-        $this->assertTrue($result['visible'][1042]);
+        $this->assertSame([], $this->configure('choice', 'pair', [$groupid]));
+        $this->setUser($this->actor);
+        $this->assert_closed($this->resolve(), 'waiting');
     }
 
     /** Сравнивает типы и состав полей независимо от порядка ключей объекта. */
@@ -358,252 +360,165 @@ final class assignments_test extends \advanced_testcase {
         }
     }
 
-    /** Каждое нарушенное поле меняется отдельно при корректной соседней области. */
-    public static function invalid_assignment_cases(): array {
-        $cases = [];
-        foreach (['scopeid', 'courseid', 'cmid', 'lessonid', 'userid'] as $field) {
-            $cases["scope/$field"] = ['scope', $field];
-            $cases["assignment/$field"] = ['assignment', $field];
-            $cases["wrong-scope/$field"] = ['wrong-scope', $field];
-            $cases["wrong-assignment/$field"] = ['wrong-assignment', $field];
-        }
-        foreach (['scopesourceid', 'state'] as $field) {
-            $cases["scope/$field"] = ['scope', $field];
-        }
-        foreach (['id', 'branchid', 'mode', 'groupid', 'role', 'members'] as $field) {
-            $cases["assignment/$field"] = ['assignment', $field];
-        }
-        foreach (['missing-role', 'foreign-branch', 'outside-grouping', 'foreign-course', 'missing-partner',
-                'missing-actor', 'duplicate-member', 'one-member', 'three-members', 'duplicate-id'] as $field) {
-            $cases[$field] = ['composition', $field];
-        }
-        return $cases;
-    }
-
-    /** Совпадения остальных полей, видимость других групп и соседние назначения не расширяют область. */
-    #[DataProvider('invalid_assignment_cases')]
-    public function test_invalid_tuple_closes_only_its_scope(string $part, string $field): void {
-        $this->create_activity();
-        $this->bind_assignments();
-        $scope = $this->decision(10, 'assigned', [11], [$this->pair()]);
-        if ($part === 'wrong-scope') {
-            $scope[$field] += 1;
-        } else if ($part === 'wrong-assignment') {
-            $scope['assignments'][0][$field] += 1;
-        } else if ($part === 'scope') {
-            $scope[$field] = is_int($scope[$field]) ? (string) $scope[$field] : 'unrelated';
-        } else if ($part === 'assignment') {
-            $row = &$scope['assignments'][0];
-            $row[$field] = is_int($row[$field]) ? (string) $row[$field] : 42;
-            unset($row);
-        } else {
-            $scope = $this->invalid_composition($scope, $field);
-        }
-        assignments_test_feed::$replies['assignment'] = [
-            10 => $scope, 40 => $this->decision(40, 'free', [41]),
-        ];
-        $result = $this->resolve();
-        $this->assertSame([], $result['scopes'][10]['assignments']);
-        $this->assertSame([], $result['scopes'][10]['branches']);
-        $this->assertArrayNotHasKey(1011, $result['visible']);
-        $this->assertArrayNotHasKey(1015, $result['visible']);
-        $this->assertTrue($result['visible'][1030]);
-        $this->assertTrue($result['visible'][1041]);
-    }
-
-    /** Воспроизводит независимо неверные состав, принадлежность к курсу, группировку или область. */
-    private function invalid_composition(array $scope, string $field): array {
-        $row = &$scope['assignments'][0];
-        switch ($field) {
-            case 'missing-role':
-                unset($row['role']);
-                break;
-            case 'foreign-branch':
-                $row['branchid'] = 41;
-                break;
-            case 'outside-grouping':
-                $row['groupid'] = $this->group($this->courseid, [$this->actor, $this->partner]);
-                break;
-            case 'foreign-course':
-                $foreign = (int) $this->getDataGenerator()->create_course()->id;
-                foreach ([$this->actor, $this->partner] as $userid) {
-                    $this->getDataGenerator()->enrol_user($userid, $foreign, 'student');
-                }
-                $row['groupid'] = $this->group($foreign, [$this->actor, $this->partner]);
-                break;
-            case 'missing-partner':
-                $row['members'][1]['userid'] = $this->third;
-                break;
-            case 'missing-actor':
-                groups_add_member($this->groupid, $this->third);
-                $row['members'][0]['userid'] = $this->third;
-                break;
-            case 'duplicate-member':
-                $row['members'][1] = $row['members'][0];
-                break;
-            case 'one-member':
-                array_pop($row['members']);
-                break;
-            case 'three-members':
-                groups_add_member($this->groupid, $this->third);
-                $row['members'][] = ['userid' => $this->third, 'nickname' => 'C'];
-                break;
-            case 'duplicate-id':
-                $scope['assignments'][] = array_replace($row, ['branchid' => 12]);
-                $scope['branches'][] = 12;
-                break;
-            default:
-                self::fail($field);
-        }
-        return $scope;
-    }
-
-    /** Выборка сохраняет актуальную роль, стабильный ID и порядок каждого состава. */
+    /** Выборка сохраняет текущие роли, стабильные ID и независимые ветви двух Moodle-составов. */
     public function test_refresh_role_membership_and_independent_branches(): void {
         $this->create_activity();
-        $this->bind_assignments();
-        $first = $this->pair();
-        $second = $this->pair(10, 12, 'pair-b');
-        $second['groupid'] = $this->group($this->courseid, [$this->actor, $this->third], $this->groupingid);
-        $second['members'][1] = ['userid' => $this->third, 'nickname' => 'C'];
-        $second['role'] = null;
-        assignments_test_feed::$replies['assignment'] = [10 => $this->decision(10, 'assigned', [12, 11], [$second, $first])];
-        $decision = $this->resolve()['scopes'][10];
-        $this->assertSame([11, 12], $decision['branches']);
-        $this->assert_dto([$second, $first], $decision['assignments']);
-        $first['role'] = 'Listener';
-        assignments_test_feed::$replies['assignment'][10] = $this->decision(10, 'assigned', [11], [$first]);
+        $secondgroup = $this->grouped([$this->actor, $this->third]);
+        $ids = $this->configure('choice', 'pair', [$this->groupid, $secondgroup]);
+        $this->use_distinct_branches($ids[$this->groupid], $ids[$secondgroup]);
+        $target = $this->nodes['choice'];
+        $scope = $this->resolve()['scopes'][$target];
+        $this->assertSame([$this->nodes['left'], $this->nodes['right']], $scope['branches']);
+        $this->assertSame(array_values($ids), array_column($scope['assignments'], 'assignmentid'));
+        [$first, $second] = $scope['assignments'];
+        $this->assertNotSame($first['roleindex'], $second['roleindex']);
+        $this->assertNotSame($first['branchnodeid'], $second['branchnodeid']);
+
+        $this->configure('choice', 'pair', [$secondgroup], operation: 'remove');
         $updated = $this->resolve();
-        $this->assert_dto([$first], $updated['scopes'][10]['assignments']);
-        $this->assertArrayNotHasKey(1012, $updated['visible']);
-        groups_remove_member($this->groupid, $this->partner);
-        $revoked = $this->resolve();
-        $this->assertSame([], $revoked['scopes'][10]['assignments']);
-        $this->assertArrayNotHasKey(1015, $revoked['visible']);
+        $this->assertSame([$first['branchnodeid']], $updated['scopes'][$target]['branches']);
+        $this->assert_dto([$first], $updated['scopes'][$target]['assignments']);
+        $hidden = array_search($second['branchnodeid'], $this->nodes, true);
+        $this->assertArrayNotHasKey($this->placements[$hidden], $updated['visible']);
+
+        $this->assertTrue(groups_remove_member($this->groupid, $this->partner));
+        $this->assert_closed($this->resolve(), 'waiting');
+    }
+
+    /** Фиксирует допустимый результат случайного распределения с разными ролями участника. */
+    private function use_distinct_branches(int $first, int $second): void {
+        global $DB;
+        $role = $DB->get_field('smoothlingua_grprole', 'roleindex', ['assignmentid' => $first, 'userid' => $this->actor], MUST_EXIST);
+        $roles = $DB->get_records('smoothlingua_grprole', ['assignmentid' => $second], 'roleindex ASC');
+        $users = array_column($roles, 'userid', 'roleindex');
+        if ((int) $users[$role] !== $this->actor) {
+            return;
+        }
+        $DB->delete_records('smoothlingua_grprole', ['assignmentid' => $second]);
+        foreach ($roles as $row) {
+            unset($row->id);
+            $row->userid = $users[3 - (int) $row->roleindex];
+            $DB->insert_record('smoothlingua_grprole', $row);
+        }
     }
 
     /** Разрешение Moodle видеть все группы не удостоверяет личное членство. */
     public function test_accessallgroups_does_not_replace_current_users_group_membership(): void {
         global $DB;
         $this->create_activity();
-        $this->bind_assignments();
         $context = \context_module::instance($this->cmid);
         $studentrole = $DB->get_field('role', 'id', ['shortname' => 'student'], MUST_EXIST);
         assign_capability('moodle/site:accessallgroups', CAP_ALLOW, $studentrole, $context->id, true);
-        $outsiders = $this->group($this->courseid, [$this->partner, $this->third], $this->groupingid);
-        $this->setUser($this->actor);
-        $cm = get_fast_modinfo($this->courseid)->get_cm($this->cmid);
+        $outsiders = $this->grouped([$this->partner, $this->third]);
+        $this->configure('choice', 'pair', [$outsiders]);
+        $cm = $this->assignment_cm();
         $this->assertTrue(has_capability('moodle/site:accessallgroups', $context));
         $this->assertArrayHasKey($outsiders, groups_get_activity_allowed_groups($cm, $this->actor));
         $this->assertFalse(groups_is_member($outsiders, $this->actor));
-        $pair = array_replace($this->pair(), ['groupid' => $outsiders]);
-        assignments_test_feed::$replies['assignment'] = [10 => $this->decision(10, 'assigned', [11], [$pair])];
-        $result = $this->resolve();
-        $this->assertSame([], $result['scopes'][10]['assignments']);
-        $this->assertArrayNotHasKey(1015, $result['visible']);
+        $this->assert_closed($this->resolve(), 'waiting');
     }
 
-    /** Групповая и индивидуальная выдачи допускают только свои режимы и численность. */
+    /** Распад групповой речи закрывает её, сохраняя отдельный личный режим. */
     public function test_group_and_personal_assignments_have_different_membership_rules(): void {
         $this->create_activity();
-        $this->bind_assignments();
-        groups_add_member($this->groupid, $this->third);
-        $group = $this->pair();
-        $group['mode'] = 'group';
-        $group['members'][] = ['userid' => $this->third, 'nickname' => 'C'];
-        $individual = $this->pair(32, null, 'personal');
-        $individual['mode'] = 'individual';
-        $individual['groupid'] = null;
-        $individual['role'] = null;
-        $individual['members'] = [$individual['members'][0]];
-        assignments_test_feed::$replies['assignment'] = [
-            10 => $this->decision(10, 'assigned', [11], [$group]),
-            32 => $this->decision(32, 'assigned', [], [$individual]),
-        ];
+        $this->assertTrue(groups_add_member($this->groupid, $this->third));
+        $bound = $this->configure('group-speaking', 'group', [$this->groupid]);
+        $shared = $this->nodes['group-speaking'];
+        $personal = $this->nodes['personal-speaking'];
         $scopes = $this->resolve()['scopes'];
-        $this->assert_dto([$group], $scopes[10]['assignments']);
-        $this->assert_dto([$individual], $scopes[32]['assignments']);
-        $group['members'] = [$group['members'][0]];
-        $individual['groupid'] = $this->groupid;
-        assignments_test_feed::$replies['assignment'] = [
-            10 => $this->decision(10, 'assigned', [11], [$group]),
-            32 => $this->decision(32, 'assigned', [], [$individual]),
-        ];
+        $this->assertSame('assigned', $scopes[$shared]['state']);
+        [$group] = $scopes[$shared]['assignments'];
+        $this->assertSame($bound[$this->groupid], $group['assignmentid']);
+        $this->assertSame('group', $group['mode']);
+        $this->assertEqualsCanonicalizing([$this->actor, $this->partner, $this->third], array_column($group['members'], 'userid'));
+        $this->assertSame('free', $scopes[$personal]['state']);
+        $this->assertSame([], $scopes[$personal]['assignments']);
+
+        $this->assertTrue(groups_remove_member($this->groupid, $this->partner));
+        $this->assertTrue(groups_remove_member($this->groupid, $this->third));
         $scopes = $this->resolve()['scopes'];
-        $this->assertSame([], $scopes[10]['assignments']);
-        $this->assertSame([], $scopes[32]['assignments']);
+        $this->assertSame('waiting', $scopes[$shared]['state']);
+        $this->assertSame([], $scopes[$shared]['assignments']);
+        $this->assertSame('free', $scopes[$personal]['state']);
+        $this->assertSame([], $scopes[$personal]['assignments']);
     }
 
-    /** Просмотр преподавателя не создаёт учебный состав, после смены роли действует отказ. */
+    /** Смена эффективной роли преподавателя закрывает служебный просмотр. */
     public function test_staff_preview_and_switched_role_use_effective_capability(): void {
         global $DB;
         $this->create_activity();
-        $generator = $this->getDataGenerator();
-        $teacher = $generator->create_user();
-        $generator->enrol_user($teacher->id, $this->courseid, 'editingteacher');
-        $this->setUser($teacher);
+        $this->configure('choice', 'pair', [$this->groupid]);
+        $this->setUser($this->teacherid);
         $context = \context_module::instance($this->cmid);
-        set_config('assignmentsprovider', 'local_missingdisplayqa', 'mod_smoothlingua');
         $this->assertTrue(has_capability('mod/smoothlingua:viewallvariants', $context));
         $preview = $this->resolve();
-        $this->assertSame('preview', $preview['scopes'][10]['state']);
-        $this->assertSame([], $preview['scopes'][10]['assignments']);
-        $this->assertTrue($preview['visible'][1023]);
+        $this->assertSame('preview', $preview['scopes'][$this->nodes['choice']]['state']);
+        $this->assertSame([], $preview['scopes'][$this->nodes['choice']]['assignments']);
+        $this->assertTrue($preview['visible'][$this->placements['left-speaking']]);
+        $this->assertTrue($preview['visible'][$this->placements['right-speaking']]);
         $coursecontext = \context_course::instance($this->courseid);
         $studentrole = $DB->get_field('role', 'id', ['shortname' => 'student'], MUST_EXIST);
         role_switch($studentrole, $coursecontext);
         try {
             $this->assertTrue(has_capability('mod/smoothlingua:view', $context));
             $this->assertFalse(has_capability('mod/smoothlingua:viewallvariants', $context));
-            $this->assert_closed($this->resolve(), 'unavailable');
+            $this->assert_closed($this->resolve(), 'waiting');
         } finally {
             role_switch(0, $coursecontext);
         }
+        $this->assertSame($preview, $this->resolve());
     }
 
-    /** Маршрут передаётся F08 уже после допуска и нормализации, как в snapshot. */
+    /** Маршрут принятого внутреннего стыка содержит авторскую ветвь и полный путь вложенной речи. */
     private function route(array $assignments): array {
+        $right = $assignments[0]['branchnodeid'] === $this->nodes['right'];
+        $source = $right ? 'right-speaking' : 'left-speaking';
+        $scope = $this->nodes['choice'];
+        $branch = $this->nodes[$right ? 'right' : 'left'];
         return [
-            'nodeid' => 15, 'sourceid' => 'N-15', 'scopeid' => 10, 'branchid' => 11,
-            'ownerpath' => [10, 11, 14], 'mode' => 'pair', 'assignments' => $assignments,
+            'nodeid' => $this->nodes[$source], 'sourceid' => $source, 'scopeid' => $scope, 'branchid' => $branch,
+            'ownerpath' => $right ? [$scope, $branch] : [$scope, $branch, $this->nodes['left-step']],
+            'mode' => 'pair', 'assignments' => $assignments,
         ];
     }
 
-    /** Эталон подтверждения не извлекается из того запроса, который получил поставщик. */
-    private function key(?string $assignmentid = 'pair-a'): array {
+    /** Эталон полного ключа соответствует исходной ветви и номеру прохода. */
+    private function key(int $assignmentid = 101, int $passno = 1, string $branch = 'left'): array {
+        $scope = $this->nodes['choice'];
+        $branchid = $this->nodes[$branch];
         return [
             'courseid' => $this->courseid, 'cmid' => $this->cmid, 'lessonid' => $this->lessonid,
-            'nodeid' => 15, 'sourceid' => 'N-15', 'userid' => $this->actor,
-            'scopeid' => 10, 'branchid' => 11, 'ownerpath' => [10, 11, 14], 'assignmentid' => $assignmentid,
+            'nodeid' => $this->nodes[$branch . '-speaking'], 'userid' => $this->actor,
+            'targetnodeid' => $scope, 'branchnodeid' => $branchid,
+            'ownerpath' => $branch === 'left' ? [$scope, $branchid, $this->nodes['left-step']] : [$scope, $branchid],
+            'assignmentid' => $assignmentid, 'passno' => $passno,
         ];
     }
 
     /** Одна выдача страницы или закрытого материала для действующего ученика. */
     private function speaking(array $tasks, string $purpose): array {
         $cm = get_fast_modinfo($this->courseid)->get_cm($this->cmid);
-        return assignments::speaking($cm, $this->publication, $this->actor, $tasks, $purpose);
+        return assignments::speaking($cm, $this->publication(), $this->actor, $tasks, $purpose);
     }
 
     /** Точный набор собственных сдач является единственным основанием для Answers. */
     public function test_answers_requires_every_current_personal_key_without_links_or_meeting_reads(): void {
         $this->create_activity();
         $this->bind_speaking();
-        $second = $this->pair(10, 11, 'pair-b');
-        $second['groupid'] = $this->group($this->courseid, [$this->actor, $this->third], $this->groupingid);
-        $second['members'][1] = ['userid' => $this->third, 'nickname' => 'C'];
+        $second = $this->pair(102, partner: ['userid' => $this->third, 'nickname' => 'C']);
         $tasks = [$this->route([$this->pair(), $second])];
         $keya = $this->key();
-        $keyb = $this->key('pair-b');
+        $keyb = $this->key(102);
         $present = $keya + ['submitted' => true, 'url' => null];
         $pending = $keyb + ['submitted' => false, 'url' => null];
         $foreign = array_replace($keyb, ['userid' => $this->third]) + ['submitted' => true, 'url' => null];
         assignments_test_feed::$replies['speaking'] = [$present, $pending, $foreign];
-        $partial = $this->speaking($tasks, 'answers')[15];
+        $partial = $this->speaking($tasks, 'answers')[$tasks[0]['nodeid']];
         $this->assertFalse($partial['completed']);
         $this->assertSame([], $partial['rows']);
         $this->assert_dto([$keya], $partial['accepted']);
         assignments_test_feed::$replies['speaking'][1]['submitted'] = true;
-        $complete = $this->speaking($tasks, 'answers')[15];
+        $complete = $this->speaking($tasks, 'answers')[$tasks[0]['nodeid']];
         $this->assertTrue($complete['completed']);
         $this->assert_dto([$keya, $keyb], $complete['accepted']);
         $this->assertSame([], $complete['rows']);
@@ -618,8 +533,8 @@ final class assignments_test extends \advanced_testcase {
     /** Изменение ровно одной координаты исключает факт и обе цели из текущей строки. */
     public static function foreign_speaking_keys(): array {
         $cases = [];
-        foreach (['courseid', 'cmid', 'lessonid', 'nodeid', 'sourceid', 'userid',
-                'scopeid', 'branchid', 'ownerpath', 'assignmentid'] as $field) {
+        foreach (['courseid', 'cmid', 'lessonid', 'nodeid', 'userid', 'targetnodeid',
+                'branchnodeid', 'ownerpath', 'assignmentid', 'passno'] as $field) {
             $cases[$field] = [$field];
         }
         return $cases;
@@ -632,9 +547,7 @@ final class assignments_test extends \advanced_testcase {
         $this->bind_speaking();
         $foreign = $this->key();
         $foreign[$field] = match ($field) {
-            'ownerpath' => [11, 10, 14],
-            'assignmentid' => 'revoked-pair',
-            'sourceid' => 'n-15',
+            'ownerpath' => array_reverse($foreign['ownerpath']),
             'userid' => $this->partner,
             default => $foreign[$field] + 1,
         };
@@ -642,7 +555,8 @@ final class assignments_test extends \advanced_testcase {
             'submitted' => true, 'url' => new \moodle_url('/mod/page/view.php', ['id' => 9]),
         ]];
         assignments_test_feed::$replies['meeting'] = [$foreign + ['url' => new \moodle_url('/mod/book/view.php', ['id' => 8])]];
-        $result = $this->speaking([$this->route([$this->pair()])], 'page')[15];
+        $tasks = [$this->route([$this->pair()])];
+        $result = $this->speaking($tasks, 'page')[$tasks[0]['nodeid']];
         $this->assertFalse($result['completed']);
         $this->assertSame([], $result['accepted']);
         $this->assertCount(1, $result['rows']);
@@ -654,19 +568,21 @@ final class assignments_test extends \advanced_testcase {
     public function test_reassignment_and_non_boolean_facts_do_not_inherit_submission(): void {
         $this->create_activity();
         $this->bind_speaking();
-        $new = $this->pair(10, 11, 'replacement');
-        $tasks = [$this->route([$new])];
-        $old = $this->key() + ['submitted' => true, 'url' => null];
-        $current = $this->key('replacement');
+        $tasks = [$this->route([$this->pair(103, passno: 2)])];
+        $oldassignment = $this->key() + ['submitted' => true, 'url' => null];
+        $oldpass = $this->key(103) + ['submitted' => true, 'url' => null];
+        $current = $this->key(103, passno: 2);
         foreach ([null, false, 1, '1'] as $value) {
-            assignments_test_feed::$replies['speaking'] = [$old, $current + ['submitted' => $value, 'url' => null]];
-            $answers = $this->speaking($tasks, 'answers')[15];
+            assignments_test_feed::$replies['speaking'] = [
+                $oldassignment, $oldpass, $current + ['submitted' => $value, 'url' => null],
+            ];
+            $answers = $this->speaking($tasks, 'answers')[$tasks[0]['nodeid']];
             $this->assertFalse($answers['completed']);
             $this->assertSame([], $answers['accepted']);
             $this->assertSame([], $answers['rows']);
         }
         unset_config('speakingprovider', 'mod_smoothlingua');
-        $unknown = $this->speaking($tasks, 'answers')[15];
+        $unknown = $this->speaking($tasks, 'answers')[$tasks[0]['nodeid']];
         $this->assertFalse($unknown['completed']);
         $this->assertSame([], $unknown['accepted']);
         $this->assertSame([], $unknown['rows']);
@@ -683,7 +599,7 @@ final class assignments_test extends \advanced_testcase {
         $spoken = $this->key() + ['submitted' => true, 'url' => $chat];
         $scheduled = $this->key() + ['url' => $meeting];
         assignments_test_feed::$replies = ['speaking' => [$spoken], 'meeting' => [$scheduled]];
-        $page = $this->speaking($tasks, 'page')[15];
+        $page = $this->speaking($tasks, 'page')[$tasks[0]['nodeid']];
         $this->assertTrue($page['completed']);
         $this->assert_dto([$this->key()], $page['accepted']);
         $this->assertCount(1, $page['rows']);
@@ -692,7 +608,7 @@ final class assignments_test extends \advanced_testcase {
         sort($fields);
         $this->assertSame(['label', 'links', 'role', 'submitted'], $fields);
         $this->assertSame('ready', $page['state']);
-        $this->assertSame('Reader', $row['role']);
+        $this->assertSame('1', $row['role']);
         $this->assertStringContainsString('B', $row['label']);
         $this->assertTrue($row['submitted']);
         $this->assert_links(['chat' => $chat, 'meeting' => $meeting], $row);
@@ -705,12 +621,12 @@ final class assignments_test extends \advanced_testcase {
         }
 
         assignments_test_feed::$replies['meeting'] = new \RuntimeException();
-        $withoutmeeting = $this->speaking($tasks, 'page')[15];
+        $withoutmeeting = $this->speaking($tasks, 'page')[$tasks[0]['nodeid']];
         $this->assertTrue($withoutmeeting['completed']);
         $this->assertTrue($withoutmeeting['rows'][0]['submitted']);
         $this->assert_links(['chat' => $chat], $withoutmeeting['rows'][0]);
         assignments_test_feed::$replies = ['speaking' => new \RuntimeException(), 'meeting' => [$scheduled]];
-        $withoutspeaking = $this->speaking($tasks, 'page')[15];
+        $withoutspeaking = $this->speaking($tasks, 'page')[$tasks[0]['nodeid']];
         $this->assertFalse($withoutspeaking['completed']);
         $this->assertSame([], $withoutspeaking['accepted']);
         $this->assertNull($withoutspeaking['rows'][0]['submitted']);
@@ -733,28 +649,25 @@ final class assignments_test extends \advanced_testcase {
     public function test_two_pairs_match_rows_by_key_when_responses_arrive_out_of_order(): void {
         $this->create_activity();
         $this->bind_speaking();
-        $second = $this->pair(10, 11, 'pair-b');
-        $second['groupid'] = $this->group($this->courseid, [$this->actor, $this->third], $this->groupingid);
-        $second['members'][1] = ['userid' => $this->third, 'nickname' => 'C'];
-        $second['role'] = 'Listener';
+        $second = $this->pair(102, roleindex: 2, partner: ['userid' => $this->third, 'nickname' => 'C']);
         $tasks = [$this->route([$this->pair(), $second])];
         $chat = new \moodle_url('/mod/page/view.php', ['id' => 12]);
         $meeting = new \moodle_url('/mod/book/view.php', ['id' => 18]);
         assignments_test_feed::$replies['speaking'] = [
-            $this->key('pair-b') + ['submitted' => null, 'url' => $chat],
+            $this->key(102) + ['submitted' => null, 'url' => $chat],
             $this->key() + ['submitted' => false, 'url' => null],
         ];
         assignments_test_feed::$replies['meeting'] = [$this->key() + ['url' => $meeting]];
-        $page = $this->speaking($tasks, 'page')[15];
+        $page = $this->speaking($tasks, 'page')[$tasks[0]['nodeid']];
         $this->assertFalse($page['completed']);
         $this->assertSame([], $page['accepted']);
         $this->assertCount(2, $page['rows']);
         [$firstrow, $secondrow] = $page['rows'];
-        $this->assertSame('Reader', $firstrow['role']);
+        $this->assertSame('1', $firstrow['role']);
         $this->assertStringContainsString('B', $firstrow['label']);
         $this->assertFalse($firstrow['submitted']);
         $this->assert_links(['meeting' => $meeting], $firstrow);
-        $this->assertSame('Listener', $secondrow['role']);
+        $this->assertSame('2', $secondrow['role']);
         $this->assertStringContainsString('C', $secondrow['label']);
         $this->assertNull($secondrow['submitted']);
         $this->assert_links(['chat' => $chat], $secondrow);
@@ -770,10 +683,9 @@ final class assignments_test extends \advanced_testcase {
         $page = $generator->create_module('page', ['course' => $this->courseid]);
         $book = $generator->create_module('book', ['course' => $this->courseid]);
         $this->setUser($this->actor);
-        $this->bind_assignments();
+        $bindings = $this->configure('choice', 'pair', [$this->groupid]);
         $this->bind_speaking();
-        assignments_test_feed::$replies['assignment'] = [10 => $this->decision(10, 'assigned', [11], [$this->pair()])];
-        $scope = $this->resolve()['scopes'][10];
+        $scope = $this->resolve()['scopes'][$this->nodes['choice']];
         $this->assertSame('assigned', $scope['state']);
         $tasks = [$this->route($scope['assignments'])];
         $links = [
@@ -781,11 +693,12 @@ final class assignments_test extends \advanced_testcase {
             'meeting' => new \moodle_url('/mod/book/view.php', ['id' => $book->cmid]),
         ];
         $links[$privatekind]->param('answer', 'sampleWord');
-        $key = $this->key();
+        $branch = $tasks[0]['branchid'] === $this->nodes['left'] ? 'left' : 'right';
+        $key = $this->key($bindings[$this->groupid], branch: $branch);
         assignments_test_feed::$replies['speaking'] = [$key + ['submitted' => true, 'url' => $links['chat']]];
         assignments_test_feed::$replies['meeting'] = [$key + ['url' => $links['meeting']]];
 
-        $result = $this->speaking($tasks, 'page')[15];
+        $result = $this->speaking($tasks, 'page')[$tasks[0]['nodeid']];
         $this->assertTrue($result['completed']);
         $this->assert_dto([$key], $result['accepted']);
         $this->assertCount(1, $result['rows']);
@@ -806,19 +719,19 @@ final class assignments_test extends \advanced_testcase {
         $other = new \moodle_url('/course/view.php', ['id' => $this->courseid]);
         foreach ([$meeting, $other, new \moodle_url('https://outside.invalid/view.php'), $chat->out(false), null] as $bad) {
             assignments_test_feed::$replies = ['speaking' => [array_replace($proof, ['url' => $bad])], 'meeting' => [$target]];
-            $page = $this->speaking($tasks, 'page')[15];
+            $page = $this->speaking($tasks, 'page')[$tasks[0]['nodeid']];
             $this->assertTrue($page['completed']);
             $this->assertTrue($page['rows'][0]['submitted']);
             $this->assert_links(['meeting' => $meeting], $page['rows'][0]);
         }
         foreach ([[], [array_replace($target, ['url' => $chat])], [$target, $target]] as $badtargets) {
             assignments_test_feed::$replies = ['speaking' => [$proof], 'meeting' => $badtargets];
-            $page = $this->speaking($tasks, 'page')[15];
+            $page = $this->speaking($tasks, 'page')[$tasks[0]['nodeid']];
             $this->assertTrue($page['completed']);
             $this->assert_links(['chat' => $chat], $page['rows'][0]);
         }
         assignments_test_feed::$replies = ['speaking' => [$proof, $proof], 'meeting' => [$target]];
-        $ambiguous = $this->speaking($tasks, 'page')[15];
+        $ambiguous = $this->speaking($tasks, 'page')[$tasks[0]['nodeid']];
         $this->assertFalse($ambiguous['completed']);
         $this->assertSame([], $ambiguous['accepted']);
         $this->assertNull($ambiguous['rows'][0]['submitted']);
@@ -829,27 +742,45 @@ final class assignments_test extends \advanced_testcase {
     public function test_free_individual_has_own_key_without_a_meeting(): void {
         $this->create_activity();
         $this->bind_speaking();
+        $nodeid = $this->nodes['personal-speaking'];
         $route = [
-            'nodeid' => 32, 'sourceid' => 'N-32', 'scopeid' => 32, 'branchid' => null,
+            'nodeid' => $nodeid, 'sourceid' => 'personal-speaking', 'scopeid' => $nodeid, 'branchid' => null,
             'ownerpath' => [], 'mode' => 'individual', 'assignments' => [null],
         ];
-        $key = array_replace($this->key(null), [
-            'nodeid' => 32, 'sourceid' => 'N-32', 'scopeid' => 32, 'branchid' => null, 'ownerpath' => [],
-        ]);
+        $legacy = [
+            'courseid' => $this->courseid, 'cmid' => $this->cmid, 'lessonid' => $this->lessonid,
+            'nodeid' => $nodeid, 'userid' => $this->actor, 'assignmentid' => null,
+            'sourceid' => 'personal-speaking', 'scopeid' => $nodeid, 'branchid' => null, 'ownerpath' => [],
+        ];
         $chat = new \moodle_url('/mod/page/view.php', ['id' => 9]);
-        assignments_test_feed::$replies['speaking'] = [$key + ['submitted' => true, 'url' => $chat]];
-        $page = $this->speaking([$route], 'page')[32];
+        $reply = $legacy + ['submitted' => true, 'url' => $chat];
+        assignments_test_feed::$replies['speaking'] = [array_replace($reply, ['sourceid' => 'foreign-speaking'])];
+        $foreign = $this->speaking([$route], 'page')[$nodeid];
+        $this->assertFalse($foreign['completed']);
+        $this->assertSame([], $foreign['accepted']);
+        $this->assertNull($foreign['rows'][0]['submitted']);
+        $this->assertSame([], $foreign['rows'][0]['links']);
+
+        $key = array_diff_key($legacy, array_flip(['sourceid', 'scopeid', 'branchid'])) + [
+            'targetnodeid' => $nodeid, 'branchnodeid' => null, 'passno' => null,
+        ];
+        assignments_test_feed::$replies['speaking'] = [$reply];
+        $page = $this->speaking([$route], 'page')[$nodeid];
         $this->assertTrue($page['completed']);
         $this->assert_dto([$key], $page['accepted']);
         $this->assertCount(1, $page['rows']);
         $this->assertNull($page['rows'][0]['role']);
         $this->assert_links(['chat' => $chat], $page['rows'][0]);
+        $answers = $this->speaking([$route], 'answers')[$nodeid];
+        $this->assertTrue($answers['completed']);
+        $this->assert_dto([$key], $answers['accepted']);
+        $this->assertSame([], $answers['rows']);
         $this->assertArrayNotHasKey('meeting', assignments_test_feed::$calls);
     }
 }
 
 /**
- * Управляемые ответы трёх раздельных тестовых поставщиков на синхронные запросы.
+ * Управляемые ответы поставщиков речевого статуса и встреч на синхронные запросы.
  *
  * @package    mod_smoothlingua
  * @copyright  2026 SmoothLingua

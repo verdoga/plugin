@@ -234,7 +234,7 @@ final class asset_file {
                     'lessonchanged' => ['contentreadfailure', 'changed'],
                     'lessonunpublished' => ['contentreadfailure', 'unpublished'],
                     'invalidcontentlink', 'lessonreimportrequired' => ['contentreadfailure', 'invalidcontent'],
-                    'viewexpired' => ['denied', 'notavailable'],
+                    'viewexpired', 'assignmentstale' => ['denied', 'notavailable'],
                     default => throw $exception,
                 };
                 self::report_file_failure($context, $category, $reason);

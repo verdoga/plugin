@@ -58,7 +58,11 @@ final class page_view {
             }
         }
         $choices = array_key_exists('variant', $query) ? self::parse_choices($query['variant']) : [];
-        return ['sourceid' => $sourceid, 'locator' => $locator, 'choices' => $choices];
+        $route = ['sourceid' => $sourceid, 'locator' => $locator, 'choices' => $choices];
+        if (array_key_exists('assignment', $query)) {
+            $route['assignments'] = self::parse_choices($query['assignment']);
+        }
+        return $route;
     }
 
     /**
@@ -166,6 +170,7 @@ final class page_view {
                 $exception,
                 'viewexpired',
                 'lessonchanged',
+                'assignmentstale',
                 'lessonpagenotfound',
                 'lessonvariantunavailable',
                 'invalidcontentlink',
@@ -214,13 +219,14 @@ final class page_view {
             if ($export !== null) {
                 return $export['cardhtml'];
             }
-            $safe = self::view_url($viewer['cmid'], $page['locator'], $page['selectedchoices']);
+            $safe = self::view_url($viewer['cmid'], $page['locator'], $page['selectedchoices'], $page['assignmentchoices'] ?? []);
         } catch (moodle_exception $exception) {
             if (!self::is_failure(
                 $exception,
                 'accessdenied',
                 'viewexpired',
                 'lessonchanged',
+                'assignmentstale',
                 'lessonunpublished',
                 'lessonpagenotfound',
                 'lessonvariantunavailable',
@@ -369,12 +375,27 @@ final class page_view {
     private static function read_view_page(snapshot $snapshot, array $route, ?array $pick, bool $openview): array {
         $nonce = $pick['viewnonce'] ?? '';
         try {
-            if ($nonce !== '') {
+            $choices = $route['assignments'] ?? [];
+            if ($pick === null) {
+                $route['choices'] = $snapshot->select_page_assignments($choices, $route['choices']);
+            } else if ($nonce === '') {
+                $snapshot->select_assignments($choices);
+            } else if (isset($choices[$pick['block']])) {
+                $allowed = $snapshot->switch_assignment_view(
+                    $nonce, $route['locator'], $pick['block'], $pick['branch'], $choices,
+                );
+                if (!$allowed) {
+                    unset($route['choices'][$pick['block']]);
+                    [$page] = self::read_page($snapshot, $route, null);
+                    return [$page, 'assignmentstale'];
+                }
+            } else {
+                $snapshot->select_assignments($choices);
                 $snapshot->use_view($nonce, $route['locator']);
             }
             [$page, $reason] = self::read_page($snapshot, $route, $pick);
         } catch (moodle_exception $exception) {
-            if ($nonce === '' || !self::is_failure($exception, 'viewexpired', 'lessonchanged')) {
+            if ($nonce === '' || !self::is_failure($exception, 'viewexpired', 'lessonchanged', 'assignmentstale')) {
                 throw $exception;
             }
             return [null, $exception->errorcode];
@@ -468,7 +489,7 @@ final class page_view {
         if ($reason === null && ($page['selectedchoices'][$block] ?? null) !== $pick['branch']) {
             return [null, $refresh, true];
         }
-        if (!self::matches_target($target, $index, $route['choices'], $pick['branch'], $reason !== null)) {
+        if (!self::matches_target($target, $index, $route['choices'], $pick['branch'], $reason)) {
             return [null, $refresh, true];
         }
 
@@ -478,7 +499,7 @@ final class page_view {
             $index = self::index_nodes($page['nodes'], $page['viewkeys']);
         }
         $page = self::add_keys($page, $index, $pages, $identity);
-        $canonical = self::view_url($viewer['cmid'], $locator, $page['selectedchoices']);
+        $canonical = self::view_url($viewer['cmid'], $locator, $page['selectedchoices'], $page['assignmentchoices'] ?? []);
         if (!hash_equals($page['keepkeys'][$block], $pick['keepkey'])) {
             $safe = $reason === null ? $canonical : $safe;
             $refresh = self::managed('refresh', $block, $safe, $locator, reason: 'playervariantreadfailed');
@@ -489,6 +510,7 @@ final class page_view {
         }
         $outcome = $reason === null ? 'selected' : 'denied';
         $managed = self::managed($outcome, $block, $canonical, $locator, $page, $pick['navkey'], $reason);
+        $managed['baseviewnonce'] = $pick['viewnonce'] ?? '';
         return [$page, $managed, $reason !== null];
     }
 
@@ -499,10 +521,10 @@ final class page_view {
      * @param array<int,array> $index Индекс допущенных узлов.
      * @param array<int,int> $choices Точные пары запроса.
      * @param int $branch Целевая ветвь.
-     * @param bool $denied Снимок вернул отказ для исходного выбора.
+     * @param string|null $reason Безопасная причина отказа для исходного выбора.
      * @return bool Цель пригодна для локальной замены.
      */
-    private static function matches_target(?array $target, array $index, array $choices, int $branch, bool $denied): bool {
+    private static function matches_target(?array $target, array $index, array $choices, int $branch, ?string $reason): bool {
         if ($target === null || ($target['node']['variantmode'] ?? null) !== 'managed') {
             return false;
         }
@@ -512,8 +534,11 @@ final class page_view {
                 return false;
             }
         }
-        return $denied ? !in_array($branch, array_column($target['node']['choices'], 'nodeid'), true)
-            : $target['node']['selectedbranch'] === $branch;
+        if ($reason === null) {
+            return $target['node']['selectedbranch'] === $branch;
+        }
+        // Та же ветвь может оставаться доступной в другом собственном составе.
+        return $reason === 'assignmentstale' || !in_array($branch, array_column($target['node']['choices'], 'nodeid'), true);
     }
 
     /**
@@ -544,6 +569,7 @@ final class page_view {
             unset($page['viewkeys'][$block]);
         }
         $node['selectedbranch'] = null;
+        unset($node['materialassignment'], $node['materialmarker']);
         $node['nodes'] = $common;
         $page['selectedchoices'] = array_diff_key($page['selectedchoices'], $removed);
         $page['viewkeys'] = array_diff_key($page['viewkeys'], $removed);
@@ -644,6 +670,7 @@ final class page_view {
             $keepkeys[$block] = self::digest([
                 'keep', $identity, $target['path'],
                 array_slice($proofs, 0, $target['start']), array_slice($proofs, $target['end']),
+                self::shared_variant_proof($target['node'], $index, $proofs),
             ]);
             $branch = $page['selectedchoices'][$block] ?? null;
             $scopekey = $page['viewkeys'][$block] ?? null;
@@ -663,6 +690,25 @@ final class page_view {
             'branchkeys' => $branchkeys,
             'navkey' => self::navigation_key($pages, $page['locator']),
         ];
+    }
+
+    /**
+     * Проверяет общий материал блока, сохраняемый при замене одной панели.
+     *
+     * @param array $node Блок вариантов.
+     * @param array<int,array> $index Индекс допущенных нод.
+     * @param list<string> $proofs Ключи проекции по порядку нод.
+     * @return array Ключи общего тела и дочерних областей.
+     */
+    private static function shared_variant_proof(array $node, array $index, array $proofs): array {
+        $common = [self::digest($node['data'] ?? [])];
+        foreach ($node['nodes'] as $child) {
+            if ($child['nodetype'] !== 'variant') {
+                $entry = $index[$child['nodeid']];
+                $common[] = array_slice($proofs, $entry['start'], $entry['end'] - $entry['start']);
+            }
+        }
+        return $common;
     }
 
     /**
@@ -691,7 +737,7 @@ final class page_view {
             $id = $node['nodeid'];
             $path = [...$parentpath, [$id, $node['nodetype'], $node['sortindex']]];
             $projection = $node;
-            unset($projection['nodes']);
+            unset($projection['nodes'], $projection['viewnonce'], $projection['materialmarker']);
             $index[$id] = [
                 'node' => $node,
                 'path' => $path,
@@ -750,7 +796,9 @@ final class page_view {
             return array_map(self::canonical(...), $value);
         }
         if ($value instanceof moodle_url) {
-            return $value->out(false);
+            $url = clone $value;
+            $url->remove_params('viewnonce');
+            return $url->out(false);
         }
         if ($value instanceof stored_file && !$value->is_external_file()) {
             return [
@@ -791,7 +839,7 @@ final class page_view {
      * @param array<int,int> $choices Только подтверждённые пары, если есть.
      * @return moodle_url Канонический URL просмотра.
      */
-    private static function view_url(int $cmid, ?string $locator, array $choices = []): moodle_url {
+    private static function view_url(int $cmid, ?string $locator, array $choices = [], array $assignments = []): moodle_url {
         $params = ['id' => $cmid];
         if ($locator !== null) {
             $params['page'] = $locator;
@@ -804,7 +852,25 @@ final class page_view {
             }
             $params['variant'] = implode(',', $pairs);
         }
+        if ($assignments !== []) {
+            $params['assignment'] = self::encode_choices($assignments);
+        }
         return new moodle_url('/mod/smoothlingua/view.php', $params);
+    }
+
+    /**
+     * Формирует устойчивое представление пар маршрута для URL и Fragment API.
+     *
+     * @param array<int,int> $choices Подтверждённые пары.
+     * @return string Строка десятичных пар.
+     */
+    public static function encode_choices(array $choices): string {
+        ksort($choices, SORT_NUMERIC);
+        $pairs = [];
+        foreach ($choices as $target => $value) {
+            $pairs[] = "$target.$value";
+        }
+        return implode(',', $pairs);
     }
 
     /**

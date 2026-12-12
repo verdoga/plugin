@@ -4,6 +4,7 @@ Feature: Read the currently assigned SmoothLingua variant
   I want to switch between the materials I can currently read
   So that I can keep working on the common exercises during this visit
 
+  # Native cases use Moodle groups. The provider-only cases have a separate tag.
   # Robin belongs to the two assignments A (with Wren) and B (with Jay). The lesson has two practice pages.
   # Each branch owns its distinct card, file and ordinary work. B also has partner speaking and a captioned player.
   # Recorded work is a separate, read-only common exercise. Common input accepts an unsaved draft.
@@ -14,6 +15,8 @@ Feature: Read the currently assigned SmoothLingua variant
       | username | firstname | lastname | email             | lang |
       | robin    | Robin     | Reed     | robin@example.com | en   |
       | wren     | Wren      | Wood     | wren@example.com  | en   |
+      | coach    | Taylor    | Finch    | coach@example.com | en   |
+      | lee      | Lee       | Finch    | lee@example.com   | en   |
       | jay      | Jay       | Finch    | jay@example.com   | en   |
     And the following "courses" exist:
       | fullname     | shortname | format |
@@ -23,136 +26,129 @@ Feature: Read the currently assigned SmoothLingua variant
       | robin | CEDAR  | student |
       | wren  | CEDAR  | student |
       | jay   | CEDAR  | student |
-    And the following config values are set as admin:
-      | assignmentsprovider | local_smoothlingua_displayqa | mod_smoothlingua |
-      | speakingprovider    | local_smoothlingua_displayqa | mod_smoothlingua |
-      | meetingprovider     | local_smoothlingua_displayqa | mod_smoothlingua |
-      | reviewprovider      | local_smoothlingua_displayqa | mod_smoothlingua |
-    And the SmoothLingua managed A/B lesson is published as "Managed lesson" in course "CEDAR" for "robin"
+      | coach | CEDAR  | editingteacher |
+      | lee   | CEDAR  | student |
+    And the following "groups" exist:
+      | name   | course | idnumber |
+      | Pair A | CEDAR  | cedar-a  |
+      | Pair B | CEDAR  | cedar-b  |
+      | Pair C | CEDAR  | cedar-c  |
+    And the following "group members" exist:
+      | group   | user  |
+      | cedar-a | robin |
+      | cedar-a | wren  |
+      | cedar-b | robin |
+      | cedar-b | jay   |
+      | cedar-c | robin |
+      | cedar-c | lee   |
+    And the following SmoothLingua lesson "Cedar fieldwork" is published in "CEDAR":
+      | id        | parent    | type     | title               | answer | page  |
+      | routes    |           | variants | Cedar routes        |        | field |
+      | shared    | routes    | text     | Common field notice |        | field |
+      | sharedjob | routes    | task     | Common field work   |        | field |
+      | sharedq   | sharedjob | question | Common field colour | red    | field |
+      | north     | routes    | variant  | North               |        | field |
+      | northdoc  | north     | file     | North cedar handout |        | field |
+      | northjob  | north     | task     | North field work    |        | field |
+      | northq    | northjob  | question | North field colour  | red    | field |
+      | south     | routes    | variant  | South               |        | field |
+      | southdoc  | south     | file     | South cedar handout |        | field |
+      | southjob  | south     | task     | South field work    |        | field |
+      | southq    | southjob  | question | South field colour  | red    | field |
+      | notesjob  |           | task     | Notes practice      |        | notes |
+      | notesq    | notesjob  | question | Notes field colour  | red    | notes |
+    And the SmoothLingua lesson "Cedar fieldwork" has group mode "Visible groups"
+    And I log in as "coach"
+    And I open the SmoothLingua "speech" assignments page for "CEDAR"
+    And I set the field "Select Cedar routes" to "1"
+    And I preview SmoothLingua "Replace groups" in "Pair" mode for "Pair A,Pair B,Pair C"
+    And I press "Apply changes"
+    And I log out
 
-  @javascript
+  @javascript @sl_managed_native
   Scenario: Returning to the same assignment restores local work and keeps the common nodes mounted
-    Given I am on the "managedab" "activity" page logged in as "robin"
-    And I record the SmoothLingua learning state in "Managed lesson"
-    And I start observing SmoothLingua managed reads
-    And I activate the SmoothLingua tab "A" with "pointer"
-    And I should see "A material"
-    And I press "Common input"
-    And I set the field "Common question" to "Local only"
-    And I press "Common hint"
-    And I remember the SmoothLingua common question and disclosure nodes
-    And I press "Practice A"
-    And I set the field "Branch question" to "Draft in A"
-    And I place the SmoothLingua ordering item "Oak" in "Canopy"
-    When I activate the SmoothLingua tab "B" with "pointer"
-    Then I should see "B material"
-    And the SmoothLingua common question and disclosure should be the remembered DOM nodes
-    And the field "Common question" matches value "Local only"
-    And I should see "Common hint body"
-    And I press "Practice B"
-    And the field "Branch question" matches value ""
-    And I set the field "Branch question" to "Draft in B"
-    And I activate the SmoothLingua tab "A" with "pointer"
-    And the field "Branch question" matches value "Draft in A"
-    And the SmoothLingua ordering item "Oak" should be in "Canopy"
-    And the SmoothLingua common question and disclosure should be the remembered DOM nodes
-    And I should see "Common hint body"
-    And the field "Common question" matches value "Local only"
-    And the managed reads and persistent browser storage should omit these SmoothLingua drafts:
-      | Local only |
-      | Draft in A |
-      | Draft in B |
-    And I reload the page
-    And I should see "A material"
-    And I press "Common input"
-    And the field "Common question" matches value ""
-    And I press "Recorded work"
-    And the field "Recorded question" matches value "Recorded"
-    And I press "Practice A"
-    And the field "Branch question" matches value ""
-    And the SmoothLingua ordering item "Oak" should be in "Unassigned"
-    And the SmoothLingua learning state in "Managed lesson" should match the recorded state
+    Given I am on the "Cedar fieldwork" "smoothlingua activity" page logged in as "robin"
+    And I choose the SmoothLingua composition "Pair A"
+    And I open SmoothLingua work "sharedjob"
+    And I enter "Common draft" in input "1" of SmoothLingua node "sharedq"
+    And I remember the SmoothLingua common field node "sharedq"
+    And I enter "Draft A" in SmoothLingua branch work "1"
+    When I choose the SmoothLingua composition "Pair B"
+    Then the SmoothLingua common field node "sharedq" should still be mounted
+    And SmoothLingua input "1" of "sharedq" should be editable with value "Common draft"
+    And SmoothLingua branch work "1" should be editable with value ""
+    When I enter "Draft B" in SmoothLingua branch work "1"
+    And I choose the SmoothLingua composition "Pair A"
+    Then SmoothLingua branch work "1" should be editable with value "Draft A"
+    And the SmoothLingua common field node "sharedq" should still be mounted
+    When I reload the page
+    And I open SmoothLingua work "sharedjob"
+    Then SmoothLingua input "1" of "sharedq" should be editable with value ""
+    And SmoothLingua branch work "1" should be editable with value ""
 
-  @javascript
+  @javascript @sl_managed_native
   Scenario: A released older response cannot change the later selection or announce it
-    Given I am on the "managedab" "activity" page logged in as "robin"
-    And I activate the SmoothLingua tab "A" with "pointer"
-    And I should see "A material"
-    # Hold the genuine authorised B response after HTTP evaluation. Drive both clicks without Behat's idle wait.
-    When I select SmoothLingua "B" and select "A" before releasing the first fragment response
-    Then the pending SmoothLingua selection should have hidden its panel and kept both tabs operable
-    And the SmoothLingua browser trace should contain these managed read results in delivery order:
-      | requested | accepted | content updates | final notices |
-      | A         | yes      | 1               | 1             |
-      | B         | no       | 0               | 0             |
-    And releasing the stale SmoothLingua response should preserve the recorded DOM, focus, menu, route and history
-    And I should see "A material"
-    And "//*[@data-sl-variant]//a[@role='tab' and @aria-selected='true' and @tabindex='0' and normalize-space(.)='A']" "xpath_element" should exist
-    And "//*[normalize-space(text())='B material']" "xpath_element" should not exist
-    And I reload the page
-    And I should see "A material"
+    Given I am on the "Cedar fieldwork" "smoothlingua activity" page logged in as "robin"
+    And I remember two SmoothLingua compositions with the same branch
+    And I choose remembered SmoothLingua composition "matching second"
+    And I enter "Current composition" in SmoothLingua branch work "1"
+    When I deliver a late read for "matching first" after selecting "matching second" in SmoothLingua
+    Then the late SmoothLingua read should preserve the newer panel and focus
+    And SmoothLingua branch work "1" should be editable with value "Current composition"
 
-  @javascript
+  @javascript @sl_managed_native
   Scenario: A progress change on another page updates both navigation regions together
-    Given I am on the "managedab" "activity" page logged in as "robin"
-    And I click on "Close block drawer" "button"
-    And "Open block drawer" "button" should be visible
-    And I click on "Open block drawer" "button"
-    And I activate the SmoothLingua tab "A" with "pointer"
-    And I press "Common input"
-    And I set the field "Common question" to "Local only"
-    And I remember the SmoothLingua common question and disclosure nodes
+    Given I am on the "Cedar fieldwork" "smoothlingua activity" page logged in as "robin"
+    And I choose the SmoothLingua composition "Pair A"
+    And I open SmoothLingua work "sharedjob"
+    And I enter "Common draft" in input "1" of SmoothLingua node "sharedq"
+    And I remember the SmoothLingua common field node "sharedq"
     And I should see "0 of 2 practice pages completed" in the "[data-sl-page-select]" "css_element"
     And I should see "0 of 2 practice pages completed" in the ".block_smoothlingua_toc" "css_element"
-    And the existing SmoothLingua work on "Later practice" in "Managed lesson" is marked completed for "robin"
-    And I start observing SmoothLingua managed reads
-    When I activate the SmoothLingua tab "B" with "pointer"
-    Then I should see "B material"
-    And the SmoothLingua common question and disclosure should be the remembered DOM nodes
-    And the field "Common question" matches value "Local only"
+    And I open the same SmoothLingua activity in a separate Moodle session for "robin"
+    And I click on "Notes" "link"
+    And I open SmoothLingua work "notesjob"
+    And I enter "red" in input "1" of SmoothLingua node "notesq"
+    And I activate "Done" in SmoothLingua work "notesjob"
+    And SmoothLingua work "notesjob" should be completed
+    And I return to the "first" SmoothLingua learner session
+    When I choose the SmoothLingua composition "Pair B"
+    Then the SmoothLingua common field node "sharedq" should still be mounted
+    And SmoothLingua input "1" of "sharedq" should be editable with value "Common draft"
     And I should see "1 of 2 practice pages completed" in the "[data-sl-page-select]" "css_element"
     And I should see "1 of 2 practice pages completed" in the ".block_smoothlingua_toc" "css_element"
-    And "//select[@name='jump']/option[normalize-space(.)='Later practice (Completed)']" "xpath_element" should exist
-    And I should see "Completed" in the "Later practice" "link"
-    And both SmoothLingua navigation controls should point to the current canonical selection
-    And the SmoothLingua browser trace should contain these managed read results in delivery order:
-      | requested | accepted | content updates | final notices |
-      | B         | yes      | 1               | 1             |
 
-  @javascript
+  @javascript @sl_managed_native
   Scenario Outline: An explicit repeat selection removes a revoked branch and keeps confirmed common content
-    Given I am on the "managedab" "activity" page logged in as "robin"
-    And I activate the SmoothLingua tab "B" with "pointer"
-    And I should see "B material"
-    And I remember the authorised SmoothLingua card, file and selection URLs for "B"
-    And I press "Common input"
-    And I set the field "Common question" to "Local only"
-    And I press "Common hint"
-    And I remember the SmoothLingua common question and disclosure nodes
-    And the SmoothLingua display QA provider changes "revoke assignment B" for "robin"
-    And I start observing SmoothLingua managed reads
-    When I activate the SmoothLingua tab "B" with "<input>"
-    Then the last SmoothLingua fragment should contain the outcome "denied"
-    And the denied SmoothLingua fragment and the entire player DOM should omit the bookmarked B material, work and links
-    And the SmoothLingua common question and disclosure should be the remembered DOM nodes
-    And the field "Common question" matches value "Local only"
-    And I should see "Common hint body"
-    And the revoked B body should never have been made visible during the repeat selection
-    And "//*[@data-sl-variant]//a[normalize-space(.)='A']" "xpath_element" should be visible
-    And "//*[@data-sl-variant]//a[normalize-space(.)='B']" "xpath_element" should not exist
-    And both SmoothLingua navigation controls should point to the current canonical selection
-    And the remembered SmoothLingua card, file and selection should deny B to the current learner
-    And I activate the SmoothLingua tab "A" with "pointer"
-    And I should see "A material"
+    Given I am on the "Cedar fieldwork" "smoothlingua activity" page logged in as "robin"
+    And I choose the SmoothLingua composition "Pair B"
+    And I bookmark the current SmoothLingua branch resources
+    And I open SmoothLingua work "sharedjob"
+    And I enter "Common draft" in input "1" of SmoothLingua node "sharedq"
+    And I remember the SmoothLingua common field node "sharedq"
+    And Moodle deletes group "Pair B" in course "CEDAR"
+    When I activate SmoothLingua composition "Pair B" with "<input>"
+    Then the removed SmoothLingua composition "Pair B" should be unavailable
+    And the SmoothLingua common field node "sharedq" should still be mounted
+    And SmoothLingua input "1" of "sharedq" should be editable with value "Common draft"
+    And the bookmarked SmoothLingua branch resources should be denied
+    And I choose the SmoothLingua composition "Pair A"
 
     Examples:
       | input   |
       | pointer |
       | Enter   |
 
-  @javascript
+  # The retired provider rewrites the role or participant under one ID. P5 and R5 cover Moodle roster changes and pass transitions.
+  @javascript @sl_legacy_assignment_provider
   Scenario Outline: Changing a personal assignment under the same ID invalidates a previous branch draft
-    Given I am on the "managedab" "activity" page logged in as "robin"
+    Given the following config values are set as admin:
+      | assignmentsprovider | local_smoothlingua_displayqa | mod_smoothlingua |
+      | speakingprovider    | local_smoothlingua_displayqa | mod_smoothlingua |
+      | meetingprovider     | local_smoothlingua_displayqa | mod_smoothlingua |
+      | reviewprovider      | local_smoothlingua_displayqa | mod_smoothlingua |
+    And the SmoothLingua managed A/B lesson is published as "Managed lesson" in course "CEDAR" for "robin"
+    And I am on the "managedab" "activity" page logged in as "robin"
     And I activate the SmoothLingua tab "B" with "pointer"
     And I should see "B material"
     And I press "Practice B"
@@ -173,62 +169,72 @@ Feature: Read the currently assigned SmoothLingua variant
       | replace partner on assignment B              | present | selection, personal role and partners |
       | remove Robin from the Moodle group used by B | absent  | shared content and denial of B        |
 
-  @javascript
+  @javascript @sl_managed_native
   Scenario: The denied view remains unchanged after a learner loses assignment B
-    Given I am on the "managedab" "activity" page logged in as "robin"
-    And I activate the SmoothLingua tab "B" with "pointer"
-    And I should see "B material"
-    And I remember the authorised SmoothLingua card, file and selection URLs for "B"
-    And I start observing SmoothLingua managed reads
-    And I activate the SmoothLingua tab "A" with "pointer"
-    And I should see "A material"
-    And the SmoothLingua display QA provider changes "revoke assignment B" for "robin"
-    When I activate the SmoothLingua tab "B" with "pointer"
-    Then the SmoothLingua browser trace should contain these managed read results in delivery order:
-      | requested | accepted | content updates | final notices |
-      | A         | yes      | 1               | 1             |
-      | B         | denied   | 1               | 1             |
-    And the denied SmoothLingua view should remain unchanged after its native requests settle
-    And the denied SmoothLingua fragment and the entire player DOM should omit the bookmarked B material, work and links
-    And the remembered SmoothLingua card, file and selection should deny B to the current learner
+    Given I am on the "Cedar fieldwork" "smoothlingua activity" page logged in as "robin"
+    And I choose the SmoothLingua composition "Pair B"
+    And I bookmark the current SmoothLingua branch resources
+    And I choose the SmoothLingua composition "Pair A"
+    And Moodle deletes group "Pair B" in course "CEDAR"
+    When I activate SmoothLingua composition "Pair B" with "pointer"
+    Then the removed SmoothLingua composition "Pair B" should be unavailable
+    And the bookmarked SmoothLingua branch resources should be denied
+    And I should see "Common field notice"
+    And I reload the page
+    And the removed SmoothLingua composition "Pair B" should be unavailable
 
-  @javascript
+  @javascript @sl_managed_native
   Scenario: Reassigning the common field to a different owner requires a fresh authorised page
-    Given I am on the "managedab" "activity" page logged in as "robin"
-    And I activate the SmoothLingua tab "A" with "pointer"
-    And I should see "A material"
-    And I press "Common input"
-    And I set the field "Common question" to "Draft from former owner"
-    And the next SmoothLingua publication in "Managed lesson" moves the common question to a different exercise
-    And I record the SmoothLingua learning state in "Managed lesson"
-    And I observe the next SmoothLingua refresh across navigation
-    When I activate the SmoothLingua tab "B" with "pointer"
-    Then the native SmoothLingua refresh should have opened a fresh lesson document
-    And the SmoothLingua selection, personal role and partners should match a fresh authorised GET
-    And I press "New field owner"
-    And the field "Common question" matches value ""
-    And no SmoothLingua field should contain "Draft from former owner"
-    And the SmoothLingua learning state in "Managed lesson" should match the recorded state
+    Given I am on the "Cedar fieldwork" "smoothlingua activity" page logged in as "robin"
+    And I choose the SmoothLingua composition "Pair A"
+    And I open SmoothLingua work "sharedjob"
+    And I enter "Draft from the old owner" in input "1" of SmoothLingua node "sharedq"
+    And I observe a native SmoothLingua refresh for the next revision
+    And the following SmoothLingua lesson "Cedar fieldwork" is published in "CEDAR":
+      | id        | parent    | type     | title               | answer | page  |
+      | routes    |           | variants | Cedar routes        |        | field |
+      | shared    | routes    | text     | Common field notice |        | field |
+      | newshared | routes    | task     | Updated common work |        | field |
+      | sharedq   | newshared | question | Common field colour | red    | field |
+      | north     | routes    | variant  | North               |        | field |
+      | northdoc  | north     | file     | North cedar handout |        | field |
+      | northjob  | north     | task     | North field work    |        | field |
+      | northq    | northjob  | question | North field colour  | red    | field |
+      | south     | routes    | variant  | South               |        | field |
+      | southdoc  | south     | file     | South cedar handout |        | field |
+      | southjob  | south     | task     | South field work    |        | field |
+      | southq    | southjob  | question | South field colour  | red    | field |
+      | notesjob  |           | task     | Notes practice      |        | notes |
+      | notesq    | notesjob  | question | Notes field colour  | red    | notes |
+    When I activate SmoothLingua composition "Pair B" with "pointer"
+    Then the changed SmoothLingua revision should open a fresh authorised document
+    And I open SmoothLingua work "newshared"
+    And SmoothLingua input "1" of "sharedq" should be editable with value ""
+    And I should not see "Common field work"
 
-  @javascript
+  @javascript @sl_managed_native
   Scenario: Capability loss removes both navigation controls and offers a working exit
-    Given I am on the "managedab" "activity" page logged in as "robin"
-    And I activate the SmoothLingua tab "B" with "pointer"
-    And I should see "B material"
-    And I remember the authorised SmoothLingua card, file and selection URLs for "B"
-    And the following "permission overrides" exist:
-      | capability            | permission | role    | contextlevel    | reference |
-      | mod/smoothlingua:view | Prohibit   | student | Activity module | managedab |
-    When I activate the SmoothLingua tab "A" with "pointer"
+    Given I am on the "Cedar fieldwork" "smoothlingua activity" page logged in as "robin"
+    And I choose the SmoothLingua composition "Pair B"
+    And I bookmark the current SmoothLingua branch resources
+    And Moodle prohibits "view" for role "student" in SmoothLingua lesson "Cedar fieldwork"
+    When I activate SmoothLingua composition "Pair A" with "pointer"
     Then the SmoothLingua protected content, lesson heading and both lesson navigations should be unavailable
-    And the remembered SmoothLingua card, file and selection should deny B to the current learner
+    And the bookmarked SmoothLingua branch resources should be denied
     And I click on "Go to contents" "link" in the "[data-sl-exit]" "css_element"
     And the url should match "/course/view\.php\?id=[0-9]+"
     And I should see "Course Cedar"
 
-  @javascript
+  # Waiting and failure are injected by the retired provider. Native roster invalidation is covered here and in P5.
+  @javascript @sl_legacy_assignment_provider
   Scenario Outline: A bound provider reports waiting or failure and returns only common materials
-    Given I am on the "managedab" "activity" page logged in as "robin"
+    Given the following config values are set as admin:
+      | assignmentsprovider | local_smoothlingua_displayqa | mod_smoothlingua |
+      | speakingprovider    | local_smoothlingua_displayqa | mod_smoothlingua |
+      | meetingprovider     | local_smoothlingua_displayqa | mod_smoothlingua |
+      | reviewprovider      | local_smoothlingua_displayqa | mod_smoothlingua |
+    And the SmoothLingua managed A/B lesson is published as "Managed lesson" in course "CEDAR" for "robin"
+    And I am on the "managedab" "activity" page logged in as "robin"
     And I activate the SmoothLingua tab "B" with "pointer"
     And I should see "B material"
     And I remember the authorised SmoothLingua card, file and selection URLs for "B"
@@ -248,40 +254,52 @@ Feature: Read the currently assigned SmoothLingua variant
       | report confirmed waiting          | waiting |
       | fail the bound assignment service | error   |
 
+  @sl_managed_native
   Scenario: Without JavaScript each managed selection is an ordinary authorised page read
-    Given I am on the "managedab" "activity" page logged in as "robin"
-    And "//*[@data-sl-variant]//a[normalize-space(.)='B' and contains(@href,'view.php') and contains(@href,'variant=')]" "xpath_element" should exist
-    When I click on "//*[@data-sl-variant]//a[normalize-space(.)='B']" "xpath_element"
-    Then I should see "B material"
-    And "//*[@data-sl-variant]//a[normalize-space(.)='B' and @aria-current='true']" "xpath_element" should exist
-    And "//*[normalize-space(text())='A material']" "xpath_element" should not exist
-    And I remember the authorised SmoothLingua card, file and selection URLs for "B"
-    And I click on "//*[@data-sl-variant]//a[normalize-space(.)='A']" "xpath_element"
-    And I should see "A material"
-    And the SmoothLingua display QA provider changes "revoke assignment B" for "robin"
-    And the remembered SmoothLingua card, file and selection should deny B to the current learner
-    And I reload the page
-    And I should see "A material"
+    Given I am on the "Cedar fieldwork" "smoothlingua activity" page logged in as "robin"
+    Then "//a[normalize-space(.)='Pair B' and contains(@href,'view.php') and contains(@href,'assignment=')]" "xpath_element" should exist
+    When I choose the SmoothLingua composition "Pair B"
+    Then the url should match "view.php.*assignment="
+    And I bookmark the current SmoothLingua branch resources
+    And the bookmarked SmoothLingua branch resources should be available
+    And Moodle deletes group "Pair B" in course "CEDAR"
+    When I reload the page
+    Then the removed SmoothLingua composition "Pair B" should be unavailable
+    And I should see "Common field notice"
+    And "[data-sl-variant-panel] [data-sl-work-owner]" "css_element" should not exist
+    And the bookmarked SmoothLingua branch resources should be denied
+    And I choose the SmoothLingua composition "Pair A"
 
-  @javascript
+  @javascript @sl_managed_native
   Scenario: Without an assignment binding the authored variants work locally
-    Given the following config values are set as admin:
-      | assignmentsprovider | | mod_smoothlingua |
-    And I am on the "managedab" "activity" page logged in as "robin"
-    And "//button[@role='tab' and normalize-space(.)='A' and @tabindex='0']" "xpath_element" should exist
+    Given I log in as "coach"
+    And I open the SmoothLingua "speech" assignments page for "CEDAR"
+    And I set the field "Select Cedar routes" to "1"
+    And I preview SmoothLingua "Set individual mode" in "Individual" mode for ""
+    And I press "Apply changes"
+    And I log out
+    And I am on the "Cedar fieldwork" "smoothlingua activity" page logged in as "robin"
+    And "//button[@role='tab' and normalize-space(.)='North' and @tabindex='0']" "xpath_element" should exist
     And "[data-sl-lesson] [role='tab'][aria-selected='true']" "css_element" should not exist
-    And I start observing SmoothLingua managed reads
-    When I press "B"
-    Then I should see "B material"
-    And I set the focus on the "B" "button"
+    And I observe the SmoothLingua managed Fragment requests on this page
+    When I press "South"
+    Then I should see "South field work"
+    And I set the focus on the "South" "button"
     And I press the home key
-    And I should see "A material"
-    And I should not see "B material"
-    And there should be no SmoothLingua managed read requests
+    And I should see "North field work"
+    And I should not see "South field work"
+    And the SmoothLingua tabs should have made no managed Fragment request
 
-  @javascript
+  # The old provider fabricates external destinations. P4 covers admission without an external speaking owner.
+  @javascript @sl_legacy_assignment_provider
   Scenario Outline: Losing one external destination preserves independently authorised actions
-    Given I am on the "managedab" "activity" page logged in as "robin"
+    Given the following config values are set as admin:
+      | assignmentsprovider | local_smoothlingua_displayqa | mod_smoothlingua |
+      | speakingprovider    | local_smoothlingua_displayqa | mod_smoothlingua |
+      | meetingprovider     | local_smoothlingua_displayqa | mod_smoothlingua |
+      | reviewprovider      | local_smoothlingua_displayqa | mod_smoothlingua |
+    And the SmoothLingua managed A/B lesson is published as "Managed lesson" in course "CEDAR" for "robin"
+    And I am on the "managedab" "activity" page logged in as "robin"
     And I activate the SmoothLingua tab "B" with "pointer"
     And I should see "B material"
     And I should see "Show in chat: Jay Finch"
@@ -304,9 +322,16 @@ Feature: Read the currently assigned SmoothLingua variant
       | revoke teacher review link | View teacher review     | View peer review        |
       | revoke peer review link    | View peer review        | View teacher review     |
 
-  @javascript
+  # This is a provider-based media lifecycle case. It stays outside the text-only assignment run.
+  @javascript @sl_legacy_assignment_provider
   Scenario Outline: Revocation strips the original media tag before a delayed Moodle Video.js setup
-    Given I am on the "managedab" "activity" page logged in as "robin"
+    Given the following config values are set as admin:
+      | assignmentsprovider | local_smoothlingua_displayqa | mod_smoothlingua |
+      | speakingprovider    | local_smoothlingua_displayqa | mod_smoothlingua |
+      | meetingprovider     | local_smoothlingua_displayqa | mod_smoothlingua |
+      | reviewprovider      | local_smoothlingua_displayqa | mod_smoothlingua |
+    And the SmoothLingua managed A/B lesson is published as "Managed lesson" in course "CEDAR" for "robin"
+    And I am on the "managedab" "activity" page logged in as "robin"
     And I defer native Video.js setup for the next SmoothLingua branch player
     And I select SmoothLingua "B" and wait for its original media tag to load metadata before Video.js setup
     And I remember the authorised SmoothLingua card, file and selection URLs for "B"

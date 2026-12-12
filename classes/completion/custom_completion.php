@@ -19,6 +19,9 @@ declare(strict_types=1);
 namespace mod_smoothlingua\completion;
 
 use cm_info;
+use completion_info;
+use core\exception\moodle_exception;
+use core\lock\lock_config;
 use core_completion\activity_custom_completion;
 use mod_smoothlingua\local\player\snapshot;
 
@@ -42,6 +45,46 @@ final class custom_completion extends activity_custom_completion {
 
         $cm = cm_info::create($this->cm, $this->userid);
         return $cm !== null && snapshot::completion($cm, $this->userid) ? COMPLETION_COMPLETE : COMPLETION_INCOMPLETE;
+    }
+
+    /**
+     * Обновляет штатный Moodle completion после фиксации нового доказательства.
+     *
+     * @param int $cmid ID элемента SmoothLingua.
+     * @param int $userid Субъект выполнения.
+     */
+    public static function refresh(int $cmid, int $userid): void {
+        global $CFG, $DB;
+
+        require_once($CFG->libdir . '/completionlib.php');
+        $courseid = $DB->get_field('course_modules', 'course', ['id' => $cmid]);
+        if ($courseid === false || $userid <= 0 || !\core_user::is_real_user($userid)
+                || !$DB->record_exists('user', ['id' => $userid, 'deleted' => 0])) {
+            return;
+        }
+        $lock = lock_config::get_lock_factory('mod_smoothlingua_player')->get_lock("completion:$cmid:$userid", 2, 30);
+        if ($lock === false) {
+            throw new moodle_exception('temporarilyunavailable', 'mod_smoothlingua');
+        }
+        try {
+            $modinfo = get_fast_modinfo((int) $courseid, $userid);
+            $cm = $modinfo->get_cms()[$cmid] ?? null;
+            if ($cm === null || $cm->modname !== 'smoothlingua' || $cm->deletioninprogress
+                    || !is_enrolled($cm->context, $userid, '', true)) {
+                return;
+            }
+            $completion = new completion_info($modinfo->get_course());
+            if ((int) $completion->is_enabled($cm) !== COMPLETION_TRACKING_AUTOMATIC) {
+                return;
+            }
+            if (!empty($cm->customdata['customcompletionrules']['completionalltasks'])
+                    && snapshot::completion_evidence($cm, $userid) === null) {
+                return;
+            }
+            $completion->update_state($cm, COMPLETION_UNKNOWN, $userid);
+        } finally {
+            $lock->release();
+        }
     }
 
     /** @return list<string> Дополнительные условия SmoothLingua. */

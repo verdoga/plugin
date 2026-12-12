@@ -48,6 +48,11 @@ function xmldb_smoothlingua_upgrade($oldversion): bool {
         upgrade_mod_savepoint(true, 2026120800, 'smoothlingua');
     }
 
+    if ($oldversion < 2026121200) {
+        mod_smoothlingua_upgrade_022($DB);
+        upgrade_mod_savepoint(true, 2026121200, 'smoothlingua');
+    }
+
     return true;
 }
 
@@ -120,6 +125,29 @@ function mod_smoothlingua_upgrade_021(moodle_database $db): void {
     $index = new xmldb_index('node-user-submission', XMLDB_INDEX_NOTUNIQUE, ['nodeid', 'userid', 'submissionkey']);
     if (!$dbman->index_exists($attempt, $index)) {
         $dbman->add_index($attempt, $index);
+    }
+}
+
+/**
+ * Создаёт таблицы назначений и правил по той же схеме, что и чистая установка.
+ *
+ * @param moodle_database $db База данных Moodle.
+ */
+function mod_smoothlingua_upgrade_022(moodle_database $db): void {
+    $file = new xmldb_file(__DIR__ . '/install.xml');
+    if (!$file->loadXMLStructure()) {
+        throw new upgrade_exception('mod_smoothlingua', 2026121200, 'Cannot load the assignment schema');
+    }
+    $structure = $file->getStructure();
+    $dbman = $db->get_manager();
+    foreach (['groupcfg', 'grpassign', 'groupbind', 'grprole', 'grppass', 'grpwork', 'peerrule'] as $name) {
+        $table = $structure->getTable('smoothlingua_' . $name);
+        if (!$table instanceof xmldb_table) {
+            throw new upgrade_exception('mod_smoothlingua', 2026121200, 'Missing assignment table: ' . $name);
+        }
+        if (!$dbman->table_exists($table)) {
+            $dbman->create_table($table);
+        }
     }
 }
 

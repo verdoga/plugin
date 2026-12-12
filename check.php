@@ -168,7 +168,18 @@ function smoothlingua_check_request(mixed $payload): array {
         throw new moodle_exception('invalidrequest');
     }
     $keys = ['operation', 'page', 'contentid', 'ownerid', 'managedchoices', 'freechoices', 'viewnonce', 'workversion', 'requestid', 'input'];
-    $request = smoothlingua_check_fields($raw, $withstep ? [...$keys, 'stepid'] : $keys);
+    if ($withstep) {
+        $keys[] = 'stepid';
+    }
+    $joint = isset($raw->assignmentid) || isset($raw->passno);
+    if ($joint) {
+        $keys = [...$keys, 'assignmentid', 'passno'];
+    }
+    $request = smoothlingua_check_fields($raw, $keys);
+    if ($joint) {
+        $request['assignmentid'] = smoothlingua_check_id($request['assignmentid']);
+        $request['passno'] = smoothlingua_check_id($request['passno']);
+    }
     $request['page'] = smoothlingua_check_token($request['page'], 64);
     $request['viewnonce'] = smoothlingua_check_token($request['viewnonce'], 32);
     $request['requestid'] = smoothlingua_check_token($request['requestid'], 32);

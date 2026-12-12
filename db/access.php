@@ -41,6 +41,22 @@ $capabilities = [
             'manager' => CAP_ALLOW,
         ],
     ],
+    'mod/smoothlingua:manageassignments' => [
+        'captype' => 'write',
+        'contextlevel' => CONTEXT_COURSE,
+        'archetypes' => [
+            'editingteacher' => CAP_ALLOW,
+            'manager' => CAP_ALLOW,
+        ],
+    ],
+    'mod/smoothlingua:managepeerassignments' => [
+        'captype' => 'write',
+        'contextlevel' => CONTEXT_COURSE,
+        'archetypes' => [
+            'editingteacher' => CAP_ALLOW,
+            'manager' => CAP_ALLOW,
+        ],
+    ],
     'mod/smoothlingua:view' => [
         'captype' => 'read',
         'contextlevel' => CONTEXT_MODULE,

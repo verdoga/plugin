@@ -31,6 +31,7 @@ use core\exception\moodle_exception;
 use core\plugin_manager;
 use JsonException;
 use mod_smoothlingua\integration\review_provider;
+use mod_smoothlingua\local\assignment\context as assignment_context;
 use mod_smoothlingua\local\content\text_storage;
 use moodle_url;
 use stdClass;
@@ -63,6 +64,7 @@ final class work {
      * @param list<int> $owners Допущенные обычные владельцы работы.
      * @param array<int,int> $responsenodes Нужный вложенный виджет и его текущий владелец.
      * @param bool $withsteps Включить доказательство маршрута и шагов.
+     * @param array<int,array> $contexts Совместные ключи по владельцам.
      * @return array{accepted:array<int,int>,responseattempts:array<int,int>,steps?:array<int,?array>} Подтверждения.
      */
     public static function answer_proofs(
@@ -72,8 +74,9 @@ final class work {
         array $owners,
         array $responsenodes,
         bool $withsteps = false,
+        array $contexts = [],
     ): array {
-        $attempts = self::latest_attempts($cm, $lessonid, $userid, $owners, identityonly: !$withsteps);
+        $attempts = self::latest_attempts($cm, $lessonid, $userid, $owners, identityonly: !$withsteps, contexts: $contexts);
         $accepted = [];
         foreach ($attempts as $ownerid => $attempt) {
             $accepted[$ownerid] = (int) $attempt->id;
@@ -102,6 +105,7 @@ final class work {
      * @param array<int,array{ownerid:int,stepid:?int,nodetype:string,checkable:?bool}> $responsenodes Допущенные виджеты.
      * @param array<int,array{state:string,rows:array,accepted:array,completed:bool}> $speaking Подтверждённый контекст speaking.
      * @param int|null $contentversion Версия отображаемой публикации.
+     * @param array<int,array> $contexts Совместные ключи по владельцам.
      * @return array{accepted:array<int,array{attemptid:int,ownerid:int,timesubmitted:int,steps:?array}>,work:array<int,array>,
      *     completed:array<int,bool>,responseattempts:array<int,int>,historicalowners:array<int,int>}
      *     Работы и внутренние подтверждения снимка. historicalowners связывает виджет с прежним владельцем
@@ -115,8 +119,9 @@ final class work {
         array $responsenodes,
         array $speaking,
         ?int $contentversion = null,
+        array $contexts = [],
     ): array {
-        $attempts = self::latest_attempts($cm, $lessonid, $userid, $owners, identityonly: false);
+        $attempts = self::latest_attempts($cm, $lessonid, $userid, $owners, identityonly: false, contexts: $contexts);
         $ownerbynode = [];
         foreach ($responsenodes as $nodeid => $node) {
             $ownerbynode[$nodeid] = $node['ownerid'];
@@ -128,7 +133,7 @@ final class work {
             static fn(int $id): bool => $id !== $ownerbynode[$id] && isset($ordinary[$ownerbynode[$id]]),
         );
         $proofs = self::response_attempts(array_intersect_key($responses, array_fill_keys($proofnodes, true)));
-        $history = self::read_history($cm, $lessonid, $userid, $ownerbynode, $responses, $speaking);
+        $history = self::read_history($cm, $lessonid, $userid, $ownerbynode, $responses, $speaking, $contexts);
         $values = self::read_values($responses + $history);
 
         $accepted = [];
@@ -163,59 +168,312 @@ final class work {
     }
 
     /**
-     * Читает только факты завершения, необходимые Moodle completion.
+     * Читает последние принятые доказательства обычных работ для расчёта.
      *
-     * @param cm_info $cm Допущенный элемент курса.
-     * @param int $lessonid ID зафиксированного урока.
+     * @param cm_info $cm Допущенный элемент.
+     * @param int $lessonid ID урока.
      * @param int $userid Субъект расчёта.
-     * @param list<int> $owners Допущенные обязательные владельцы.
-     * @param array<int,array> $speaking Подтверждённые speaking-контексты.
-     * @return array<int,bool> Подтверждённые статусы завершения.
+     * @param list<int> $owners Обязательные владельцы.
+     * @param array<int,array> $contexts Совместный ключ для каждого совместного владельца.
+     * @return array<int,bool> Факты работы по владельцу.
      */
-    public static function completion(cm_info $cm, int $lessonid, int $userid, array $owners, array $speaking): array {
-        $ordinary = array_diff($owners, array_keys($speaking));
-        $attempts = self::latest_attempts($cm, $lessonid, $userid, $ordinary, identityonly: false);
-        return self::completed($owners, $attempts, $speaking);
+    public static function completion(cm_info $cm, int $lessonid, int $userid, array $owners, array $contexts = []): array {
+        $attempts = self::latest_attempts($cm, $lessonid, $userid, $owners, identityonly: false, contexts: $contexts);
+        return self::completed($owners, $attempts, []);
     }
 
     /**
-     * Выбирает последнюю целую работу, сохраняя сданную попытку с пустым вводом.
+     * Читает готовность каждого участника точно для роли согласованного прохода.
+     *
+     * @param cm_info $cm Элемент курса.
+     * @param array $publication Текущая публикация.
+     * @param array $assignment ID назначения, цели, прохода и роли по участникам.
+     * @param int|null $deadlinens Абсолютный дедлайн импорта.
+     * @return array<int,?bool> Результат по каждому участнику.
+     */
+    public static function assignment_completion(cm_info $cm, array $publication, array $assignment, ?int $deadlinens = null): array {
+        $completion = [];
+        foreach ($assignment['roles'] as $userid => $role) {
+            if ($deadlinens !== null && hrtime(true) >= $deadlinens) {
+                throw new moodle_exception('importprofilelimit', 'mod_smoothlingua');
+            }
+            $completion[$userid] = snapshot::pass_progress($cm, $publication, $userid, $assignment, $role);
+        }
+        if ($deadlinens !== null && hrtime(true) >= $deadlinens) {
+            throw new moodle_exception('importprofilelimit', 'mod_smoothlingua');
+        }
+        return $completion;
+    }
+
+    /**
+     * Возвращает ID последней принятой попытки владельца внутри одного рабочего ключа.
+     *
+     * @param cm_info $cm Проверенный элемент курса.
+     * @param int $lessonid Стабильный ID урока.
+     * @param int $userid Автор работы.
+     * @param int $ownerid Владелец попытки.
+     * @param array $context Совместный ключ либо пустой личный контекст.
+     * @return int|null Последняя принятая попытка.
+     */
+    public static function latest_id(cm_info $cm, int $lessonid, int $userid, int $ownerid, array $context): ?int {
+        $attempt = self::latest_attempts($cm, $lessonid, $userid, [$ownerid], true, [$ownerid => $context])[$ownerid] ?? null;
+        return $attempt === null ? null : (int) $attempt->id;
+    }
+
+    /**
+     * Выбирает последнюю целую работу в точном контексте каждого владельца.
      *
      * @param cm_info $cm Проверенный элемент курса.
      * @param int $lessonid ID зафиксированного урока.
      * @param int $userid ID действующего пользователя.
      * @param list<int> $owners Допущенные стабильные ID владельцев.
      * @param bool $identityonly Ограничить результат ID попытки и владельца.
+     * @param array<int,array> $contexts Совместные ключи по владельцам.
      * @return array<int,stdClass> По одному результату на владельца в порядке его ID.
      */
-    private static function latest_attempts(cm_info $cm, int $lessonid, int $userid, array $owners, bool $identityonly): array {
-        global $DB;
-
+    private static function latest_attempts(
+        cm_info $cm,
+        int $lessonid,
+        int $userid,
+        array $owners,
+        bool $identityonly,
+        array $contexts = [],
+    ): array {
         $attempts = [];
-        $owners = array_unique(array_filter($owners, static fn($id): bool => is_int($id) && $id > 0));
-        $fields = $identityonly ? 'a.id, a.nodeid' : 'a.id, a.nodeid, a.timesubmitted,
-            a.iscomplete, a.ispeerreviewed, a.isteacherreviewed, a.steps';
-        foreach (array_chunk($owners, self::BATCH_SIZE) as $batch) {
-            [$in, $params] = $DB->get_in_or_equal($batch, SQL_PARAMS_NAMED, 'owner');
-            $sql = "SELECT $fields
-                      FROM {smoothlingua_attempt} a
-                      JOIN {smoothlingua_node} n ON n.id = a.nodeid
-                      JOIN {smoothlingua_lesson} l ON l.id = n.lessonid
-                      JOIN {smoothlingua} s ON s.lessonid = l.id AND s.course = l.courseid
-                     WHERE s.id = :instanceid AND l.id = :lessonid AND l.courseid = :courseid
-                       AND a.userid = :userid AND a.nodeid $in AND a.timesubmitted IS NOT NULL
-                       AND NOT EXISTS (SELECT 1
-                                         FROM {smoothlingua_attempt} later
-                                        WHERE later.nodeid = a.nodeid AND later.userid = a.userid
-                                          AND (later.timesubmitted > a.timesubmitted OR (
-                                              later.timesubmitted = a.timesubmitted AND later.id > a.id)))";
-            $params += ['instanceid' => $cm->instance, 'lessonid' => $lessonid, 'courseid' => $cm->course, 'userid' => $userid];
-            foreach ($DB->get_records_sql($sql, $params) as $attempt) {
-                $attempts[(int) $attempt->nodeid] = $attempt;
+        foreach (self::group_contexts($owners, $contexts) as $scope) {
+            foreach (array_chunk($scope['nodes'], self::BATCH_SIZE) as $batch) {
+                $attempts += self::attempt_batch($cm, $lessonid, $userid, $batch, $identityonly, $scope['context']);
             }
         }
         ksort($attempts, SORT_NUMERIC);
         return $attempts;
+    }
+
+    /**
+     * Сводит ID нод к пачкам с одинаковой областью чтения.
+     *
+     * @param list<int> $nodes Проверенные ID нод.
+     * @param array<int,array> $contexts Контексты по ID нод.
+     * @return array Пачки нод по связанному рабочему ключу.
+     */
+    private static function group_contexts(array $nodes, array $contexts): array {
+        $groups = [];
+        foreach (array_unique($nodes) as $nodeid) {
+            if (!is_int($nodeid) || $nodeid <= 0) {
+                continue;
+            }
+            $context = $contexts[$nodeid] ?? [];
+            $key = ($context['assignmentid'] ?? '') . ':' . ($context['passno'] ?? '');
+            $groups[$key]['context'] = $context;
+            $groups[$key]['nodes'][] = $nodeid;
+        }
+        return $groups;
+    }
+
+    /**
+     * Читает пачку последних попыток с одинаковой областью сдачи.
+     *
+     * @param cm_info $cm Проверенный элемент курса.
+     * @param int $lessonid ID урока.
+     * @param int $userid ID автора.
+     * @param list<int> $batch ID владельцев.
+     * @param bool $identityonly Ограничить список полей.
+     * @param array $context Совместный ключ или отсутствие назначения.
+     * @return array<int,stdClass> Попытки по владельцу.
+     */
+    private static function attempt_batch(
+        cm_info $cm,
+        int $lessonid,
+        int $userid,
+        array $batch,
+        bool $identityonly,
+        array $context,
+    ): array {
+        global $DB;
+
+        [$in, $params] = $DB->get_in_or_equal($batch, SQL_PARAMS_NAMED, 'owner');
+        [$current, $later, $scopeparams] = self::work_conditions($context);
+        $fields = $identityonly ? 'a.id, a.nodeid' : 'a.id, a.nodeid, a.timesubmitted,
+            a.iscomplete, a.ispeerreviewed, a.isteacherreviewed, a.steps';
+        $sql = "SELECT $fields
+                  FROM {smoothlingua_attempt} a
+                  JOIN {smoothlingua_node} n ON n.id = a.nodeid
+                  JOIN {smoothlingua_lesson} l ON l.id = n.lessonid
+                  JOIN {smoothlingua} s ON s.lessonid = l.id AND s.course = l.courseid
+             LEFT JOIN {smoothlingua_grpwork} g ON g.attemptid = a.id
+                 WHERE s.id = :instanceid AND l.id = :lessonid AND l.courseid = :courseid
+                   AND a.userid = :userid AND a.nodeid $in AND a.timesubmitted IS NOT NULL AND $current
+                   AND NOT EXISTS (SELECT 1
+                                     FROM {smoothlingua_attempt} later
+                                LEFT JOIN {smoothlingua_grpwork} gl ON gl.attemptid = later.id
+                                    WHERE later.nodeid = a.nodeid AND later.userid = a.userid AND $later
+                                      AND (later.timesubmitted > a.timesubmitted OR (
+                                          later.timesubmitted = a.timesubmitted AND later.id > a.id)))";
+        $params += ['instanceid' => $cm->instance, 'lessonid' => $lessonid, 'courseid' => $cm->course, 'userid' => $userid];
+        $attempts = $DB->get_records_sql($sql, $params + $scopeparams);
+        return array_column($attempts, null, 'nodeid');
+    }
+
+    /**
+     * Связывает текущую и более позднюю попытки с одной областью сдачи.
+     *
+     * @param array $context Совместный ключ или отсутствие назначения.
+     * @return array Условия для строк g и gl и их параметры DML.
+     */
+    private static function work_conditions(array $context): array {
+        if (!isset($context['assignmentid'])) {
+            return ['g.id IS NULL', 'gl.id IS NULL', []];
+        }
+        return [
+            'g.assignmentid = :assignmentid AND g.passno = :passno',
+            'gl.assignmentid = g.assignmentid AND gl.passno = g.passno',
+            ['assignmentid' => $context['assignmentid'], 'passno' => $context['passno']],
+        ];
+    }
+
+    /**
+     * Перечисляет собственные принятые работы по уроку, включая ушедшие роли.
+     *
+     * @param cm_info $cm Элемент курса.
+     * @param int $userid Автор из текущей Moodle-сессии.
+     * @param int|null $beforeattemptid Курсор по ID ранее выданной попытки.
+     * @param int $limit Максимальное число возвращаемых попыток.
+     * @return list<array> Допущенные работы в обратном порядке ID.
+     */
+    public static function list_history(cm_info $cm, int $userid, ?int $beforeattemptid, int $limit): array {
+        $rows = self::history_rows($cm, $userid, null, $beforeattemptid, max(1, min(100, $limit)));
+        $result = [];
+        foreach ($rows as $row) {
+            $history = self::history_context($cm, $userid, $row);
+            if ($history !== null) {
+                $result[] = self::history_summary($row, $history);
+            }
+        }
+        return $result;
+    }
+
+    /**
+     * Открывает один собственный сохранённый результат без выдачи живой ветви.
+     *
+     * @param cm_info $cm Элемент курса.
+     * @param int $userid Автор из текущей Moodle-сессии.
+     * @param int $attemptid Точный ID принятой попытки.
+     * @param bool $details Читать сохранённые ответы и факты владельца проверки.
+     * @return array|null Сохранённая работа и ответы либо отсутствие доступа.
+     */
+    public static function read_history_attempt(cm_info $cm, int $userid, int $attemptid, bool $details = true): ?array {
+        global $DB;
+
+        $rows = self::history_rows($cm, $userid, $attemptid, null, 1);
+        if ($rows === []) {
+            return null;
+        }
+        $row = reset($rows);
+        $history = self::history_context($cm, $userid, $row);
+        if ($history === null) {
+            return null;
+        }
+        $summary = self::history_summary($row, $history);
+        if (!$details) {
+            return $summary;
+        }
+        $sql = "SELECT r.id, r.nodeid, r.inputkind, r.correctunits, r.totalunits, r.feedback, r.timechecked, n.sourceid
+                  FROM {smoothlingua_response} r
+                  JOIN {smoothlingua_node} n ON n.id = r.nodeid AND n.lessonid = :lessonid
+                 WHERE r.attemptid = :attemptid
+              ORDER BY r.id";
+        $responses = $DB->get_records_sql($sql, ['lessonid' => (int) $row->lessonid, 'attemptid' => $attemptid]);
+        $values = self::read_values($responses);
+        $answers = [];
+        foreach ($responses as $response) {
+            $answers[] = [
+                'label' => self::decode($response->sourceid),
+                'values' => $values[(int) $response->id] ?? [],
+                'result' => self::result($response),
+                'feedback' => self::decode_feedback($response->feedback),
+            ];
+        }
+        $reviewcontext = [
+            'courseid' => (int) $cm->course, 'cmid' => (int) $cm->id, 'lessonid' => (int) $row->lessonid, 'userid' => $userid,
+        ];
+        $ownerid = (int) $row->nodeid;
+        $requests = array_map(
+            static fn(string $kind): array => ['ownerid' => $ownerid, 'attemptid' => $attemptid, 'kind' => $kind],
+            array_keys(self::REVIEW_FLAGS),
+        );
+        $reviews = self::provider_reviews($reviewcontext, $requests)[$ownerid] ?? [];
+        return $summary + ['answers' => $answers, 'reviews' => $reviews];
+    }
+
+    /**
+     * Выбирает собственные работы в границах действующего курса и элемента Moodle.
+     *
+     * @param cm_info $cm Элемент курса.
+     * @param int $userid Автор из текущей Moodle-сессии.
+     * @param int|null $attemptid Точный ID.
+     * @param int|null $beforeattemptid Курсор списка.
+     * @param int $limit Размер выборки.
+     * @return array<int,stdClass> Строки попыток по ID.
+     */
+    private static function history_rows(cm_info $cm, int $userid, ?int $attemptid, ?int $beforeattemptid, int $limit): array {
+        global $DB, $USER;
+
+        if ($userid <= 0 || $userid !== (int) $USER->id || isguestuser($userid) || $cm->modname !== 'smoothlingua'
+                || !$cm->uservisible || $cm->deletioninprogress
+                || !has_capability('mod/smoothlingua:view', $cm->context, $userid)) {
+            return [];
+        }
+        $sql = "SELECT a.id, a.nodeid, a.timesubmitted, a.iscomplete, n.lessonid, n.sourceid, g.assignmentid, g.passno
+                  FROM {smoothlingua_attempt} a
+                  JOIN {smoothlingua_node} n ON n.id = a.nodeid
+                  JOIN {smoothlingua} s ON s.lessonid = n.lessonid
+             LEFT JOIN {smoothlingua_grpwork} g ON g.attemptid = a.id
+                 WHERE s.id = :instanceid AND s.course = :courseid
+                   AND a.userid = :userid AND a.timesubmitted IS NOT NULL";
+        $params = ['instanceid' => $cm->instance, 'courseid' => $cm->course, 'userid' => $userid];
+        if ($attemptid !== null) {
+            $sql .= ' AND a.id = :attemptid';
+            $params['attemptid'] = $attemptid;
+        }
+        if ($beforeattemptid !== null) {
+            $sql .= ' AND a.id < :beforeattemptid';
+            $params['beforeattemptid'] = $beforeattemptid;
+        }
+        return $DB->get_records_sql($sql . ' ORDER BY a.id DESC', $params, 0, $limit);
+    }
+
+    /**
+     * Подтверждает принадлежность сохранённой связки автору и исторической роли.
+     *
+     * @param cm_info $cm Элемент курса.
+     * @param int $userid Автор истории.
+     * @param stdClass $attempt Сохранённая попытка.
+     * @return array|null Историческая роль, пустой личный контекст или отказ.
+     */
+    private static function history_context(cm_info $cm, int $userid, stdClass $attempt): ?array {
+        if ($attempt->assignmentid === null) {
+            return [];
+        }
+        return assignment_context::history(
+            (int) $cm->id, (int) $attempt->nodeid, $userid, (int) $attempt->assignmentid, (int) $attempt->passno,
+        );
+    }
+
+    /**
+     * Формирует краткое описание сохранённой работы для ссылки и самой истории.
+     *
+     * @param stdClass $attempt Подтверждённая попытка.
+     * @param array $history Допущенный исходный контекст назначения.
+     * @return array Метаданные принятой работы.
+     */
+    private static function history_summary(stdClass $attempt, array $history): array {
+        return [
+            'attemptid' => (int) $attempt->id,
+            'timesubmitted' => (int) $attempt->timesubmitted,
+            'label' => self::decode($attempt->sourceid),
+            'complete' => (int) $attempt->iscomplete === 1,
+            'context' => $history,
+        ];
     }
 
     /**
@@ -336,6 +594,7 @@ final class work {
      * @param array<int,int> $ownerbynode Допущенные виджеты и их владельцы.
      * @param array<int,stdClass> $responses Точные строки ответа в принятой работе.
      * @param array<int,array> $speaking Подтверждённые speaking-контексты.
+     * @param array<int,array> $contexts Совместные ключи по владельцам.
      * @return array<int,stdClass> Последний собственный ответ по каждому перенесённому виджету.
      */
     private static function read_history(
@@ -345,6 +604,7 @@ final class work {
         array $ownerbynode,
         array $responses,
         array $speaking,
+        array $contexts,
     ): array {
         $history = [];
         $moved = [];
@@ -353,11 +613,17 @@ final class work {
                 $moved[] = $nodeid;
             }
         }
-        foreach (array_chunk($moved, self::BATCH_SIZE) as $nodes) {
-            foreach (self::historical_responses($cm, $lessonid, $userid, $nodes) as $row) {
-                $nodeid = (int) $row->nodeid;
-                if ((int) $row->ownerid !== $ownerbynode[$nodeid]) {
-                    $history[$nodeid] = $row;
+        $nodecontexts = [];
+        foreach ($moved as $nodeid) {
+            $nodecontexts[$nodeid] = $contexts[$ownerbynode[$nodeid]] ?? [];
+        }
+        foreach (self::group_contexts($moved, $nodecontexts) as $scope) {
+            foreach (array_chunk($scope['nodes'], self::BATCH_SIZE) as $nodes) {
+                foreach (self::historical_responses($cm, $lessonid, $userid, $nodes, $scope['context']) as $row) {
+                    $nodeid = (int) $row->nodeid;
+                    if ((int) $row->ownerid !== $ownerbynode[$nodeid]) {
+                        $history[$nodeid] = $row;
+                    }
                 }
             }
         }
@@ -371,11 +637,13 @@ final class work {
      * @param int $lessonid ID зафиксированного урока.
      * @param int $userid ID действующего пользователя.
      * @param list<int> $nodes Виджеты без своей принятой работы.
+     * @param array $context Совместный ключ виджетов или отсутствие назначения.
      * @return array<int,stdClass> Исторические строки с исходным ID владельца и временем сдачи.
      */
-    private static function historical_responses(cm_info $cm, int $lessonid, int $userid, array $nodes): array {
+    private static function historical_responses(cm_info $cm, int $lessonid, int $userid, array $nodes, array $context): array {
         global $DB;
 
+        [$current, $later, $scopeparams] = self::work_conditions($context);
         [$nodein, $nodeparams] = $DB->get_in_or_equal($nodes, SQL_PARAMS_NAMED, 'node');
         $sql = "SELECT r.id, r.nodeid, r.inputkind, r.correctunits, r.totalunits, r.feedback, r.timechecked,
                        a.contentversion, a.nodeid AS ownerid, former.sourceid AS ownerlabel, a.timesubmitted
@@ -385,18 +653,20 @@ final class work {
                   JOIN {smoothlingua_node} former ON former.id = a.nodeid AND former.lessonid = n.lessonid
                   JOIN {smoothlingua_lesson} l ON l.id = n.lessonid
                   JOIN {smoothlingua} s ON s.lessonid = l.id AND s.course = l.courseid
+             LEFT JOIN {smoothlingua_grpwork} g ON g.attemptid = a.id
                  WHERE s.id = :instanceid AND l.id = :lessonid AND l.courseid = :courseid
-                   AND a.userid = :userid AND a.timesubmitted IS NOT NULL
+                   AND a.userid = :userid AND a.timesubmitted IS NOT NULL AND $current
                    AND r.nodeid $nodein
                    AND NOT EXISTS (SELECT 1
                                      FROM {smoothlingua_response} rr
                                      JOIN {smoothlingua_attempt} later ON later.id = rr.attemptid
                                      JOIN {smoothlingua_node} ln ON ln.id = later.nodeid AND ln.lessonid = n.lessonid
-                                    WHERE rr.nodeid = r.nodeid AND later.userid = a.userid
+                                LEFT JOIN {smoothlingua_grpwork} gl ON gl.attemptid = later.id
+                                    WHERE rr.nodeid = r.nodeid AND later.userid = a.userid AND $later
                                       AND (later.timesubmitted > a.timesubmitted OR (
                                           later.timesubmitted = a.timesubmitted AND later.id > a.id)))";
         $params = ['instanceid' => $cm->instance, 'lessonid' => $lessonid, 'courseid' => $cm->course, 'userid' => $userid];
-        return $DB->get_records_sql($sql, $params + $nodeparams);
+        return $DB->get_records_sql($sql, $params + $nodeparams + $scopeparams);
     }
 
     /**
@@ -739,26 +1009,23 @@ final class work {
         }
         $config = $DB->get_record('smoothlingua_coursecfg', ['courseid' => $cm->course], implode(', ', self::REVIEW_FLAGS));
         $enabled = array_filter(self::REVIEW_FLAGS, static fn(string $field): bool => (int) ($config->$field ?? 0) === 1);
-        if ($enabled === []) {
-            return [];
-        }
         $applicability = self::review_applicability($attempts, $nodes, $responses, $values);
         $reviews = [];
         $requests = [];
         foreach ($attempts as $ownerid => $attempt) {
             $scope = $applicability[$ownerid] ?? 'unknown';
-            foreach (array_keys($enabled) as $kind) {
+            foreach (array_keys(self::REVIEW_FLAGS) as $kind) {
                 $reviewed = (int) $attempt->{'is' . $kind . 'reviewed'} === 1;
-                if ($reviewed || $scope !== 'automatic') {
+                if (isset($enabled[$kind]) && ($reviewed || $scope !== 'automatic')) {
                     $state = $reviewed ? 'reviewed' : ($scope === 'manual' ? 'pending' : null);
                     $reviews[$ownerid][$kind] = ['state' => $state, 'url' => null];
-                    $requests[] = ['ownerid' => $ownerid, 'attemptid' => (int) $attempt->id, 'kind' => $kind];
                 }
+                $requests[] = ['ownerid' => $ownerid, 'attemptid' => (int) $attempt->id, 'kind' => $kind];
             }
         }
         $context = ['courseid' => (int) $cm->course, 'cmid' => (int) $cm->id, 'lessonid' => $lessonid, 'userid' => $userid];
         foreach (self::provider_reviews($context, $requests) as $ownerid => $kinds) {
-            $reviews[$ownerid] = $kinds + $reviews[$ownerid];
+            $reviews[$ownerid] = $kinds + ($reviews[$ownerid] ?? []);
         }
         return $reviews;
     }

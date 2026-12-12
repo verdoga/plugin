@@ -18,7 +18,10 @@ declare(strict_types=1);
 
 namespace mod_smoothlingua;
 
+use core\event\base;
 use core\event\course_content_deleted;
+use mod_smoothlingua\local\assignment\peer_rules;
+use mod_smoothlingua\task\reconcile_assignments;
 use core\event\course_deleted;
 use core\event\course_module_deleted;
 use core\event\course_section_deleted;
@@ -41,6 +44,43 @@ final class observer {
 
     /** @var int Срок короткой блокировки курса для ремонта привязок. */
     private const int LOCK_LIFETIME = 15;
+
+    /**
+     * Ставит сверку подтверждённых изменений источников состава и полномочий Moodle.
+     *
+     * @param base $event Событие после подтверждения транзакции Core.
+     */
+    public static function assignment_sources_changed(base $event): void {
+        global $DB;
+        if ($event->is_restored() || $DB->is_transaction_started()) {
+            return;
+        }
+        $name = $event->get_data()['eventname'];
+        $level = (int) $event->contextlevel;
+        $courseid = $level >= CONTEXT_COURSE ? self::positive_id($event->courseid) : 0;
+        if ($level === CONTEXT_MODULE) {
+            $sql = "SELECT 1 FROM {course_modules} cm
+                      JOIN {modules} m ON m.id = cm.module
+                     WHERE cm.id = :cmid AND cm.course = :courseid AND m.name = 'smoothlingua'";
+            if (!$DB->record_exists_sql($sql, ['cmid' => $event->contextinstanceid, 'courseid' => $courseid])) {
+                return;
+            }
+        }
+        $shortname = substr($name, strrpos($name, '\\') + 1);
+        $groupid = match ($shortname) {
+            'group_member_added', 'group_member_removed', 'group_deleted', 'group_updated' => self::positive_id($event->objectid),
+            'grouping_group_assigned', 'grouping_group_unassigned' => self::positive_id($event->other['groupid'] ?? null),
+            default => 0,
+        };
+        $userid = match ($shortname) {
+            'user_enrolment_created', 'user_enrolment_updated', 'user_enrolment_deleted', 'role_assigned', 'role_unassigned'
+                => self::positive_id($event->relateduserid),
+            'user_updated', 'user_deleted' => self::positive_id($event->objectid),
+            default => 0,
+        };
+        $categoryid = $level === CONTEXT_COURSECAT ? self::positive_id($event->contextinstanceid) : 0;
+        reconcile_assignments::queue($courseid, $groupid, $userid, $categoryid, self::positive_id($event->userid));
+    }
 
     /**
      * Завершает удаление точного экземпляра после исчезновения модуля и его контекста.
@@ -150,7 +190,7 @@ final class observer {
         if ($course === false || !empty($course->deletioninprogress)) {
             return;
         }
-        self::repair_course_links($courseid, self::EVENT_ROW_LIMIT);
+        self::repair_course_links($courseid, self::EVENT_ROW_LIMIT, $sectionid);
     }
 
     /**
@@ -158,9 +198,10 @@ final class observer {
      *
      * @param int $courseid Курс, выбранный по устойчивым признакам в БД.
      * @param int $rowlimit Максимум кандидатов каждого вида.
+     * @param int|null $sectionid ID подтверждённо удалённого раздела.
      * @return bool Все выбранные связи обработаны и оставшихся кандидатов нет.
      */
-    public static function repair_course_links(int $courseid, int $rowlimit): bool {
+    public static function repair_course_links(int $courseid, int $rowlimit, ?int $sectionid = null): bool {
         global $DB;
 
         if (min($courseid, $rowlimit) < 1 || $DB->is_transaction_started()) {
@@ -172,7 +213,7 @@ final class observer {
             return false;
         }
         try {
-            return self::repair_locked_course_links($courseid, $rowlimit) && $modulesfinished;
+            return self::repair_locked_course_links($courseid, $rowlimit, $sectionid) && $modulesfinished;
         } finally {
             $lock->release();
         }
@@ -239,15 +280,19 @@ final class observer {
      *
      * @param int $courseid Курс привязок.
      * @param int $rowlimit Максимум записей каждого вида.
+     * @param int|null $sectionid ID подтверждённо удалённого раздела.
      * @return bool Не осталось кандидатов на следующую порцию.
      */
-    private static function repair_locked_course_links(int $courseid, int $rowlimit): bool {
+    private static function repair_locked_course_links(int $courseid, int $rowlimit, ?int $sectionid): bool {
         global $DB;
 
         $transaction = $DB->start_delegated_transaction();
         try {
             if (!$DB->record_exists('course', ['id' => $courseid])) {
+                peer_rules::delete_course($courseid);
                 $DB->delete_records('smoothlingua_coursecfg', ['courseid' => $courseid]);
+            } else if ($sectionid !== null && !$DB->record_exists('course_sections', ['id' => $sectionid])) {
+                peer_rules::delete_section($courseid, $sectionid);
             }
             $scopesfinished = self::remove_dangling_scopes($courseid, $rowlimit);
             $plansfinished = self::detach_dangling_plan_scopes($courseid, $rowlimit);

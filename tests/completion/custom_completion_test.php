@@ -24,7 +24,10 @@ use completion_info;
 use core_completion\activity_custom_completion;
 use mod_smoothlingua\integration\speaking_provider;
 use mod_smoothlingua\local\content\identity;
+use mod_smoothlingua\local\speaking\submission as speaking_submission;
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\PreserveGlobalState;
+use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 use stdClass;
 
 /**
@@ -107,9 +110,6 @@ final class custom_completion_test extends advanced_testcase {
         self::assertSame(COMPLETION_INCOMPLETE, $this->state());
         $this->attempt($leftsecond, 1, 103, true);
         self::assertSame(COMPLETION_COMPLETE, $this->state());
-
-        set_config('assignmentsprovider', 'local_smoothlingua_missing', 'mod_smoothlingua');
-        self::assertSame(COMPLETION_INCOMPLETE, $this->state());
     }
 
     /** Последний принятый результат около порога определяет выполнение при любом ручном статусе. */
@@ -151,25 +151,47 @@ final class custom_completion_test extends advanced_testcase {
         self::assertSame(COMPLETION_INCOMPLETE, $this->state($teacher));
     }
 
-    /** Подтверждение речевой практики применяется независимо от сохранённой обычной сдачи. */
+    /** Учитывает только сохранённый личный речевой факт с полным ключом субъекта. */
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
     public function test_speaking_requires_a_confirmed_personal_status(): void {
         $this->activity();
+        $teacher = $this->enrolled_user('editingteacher');
         $pageid = $this->page(0);
         $ordinary = $this->node($pageid, 'task', 0);
-        $this->node($pageid, 'task', 1, flags: ['speaking' => 1]);
+        $speaking = $this->node($pageid, 'task', 1, flags: ['speaking' => 1]);
         $this->attempt($ordinary, 1, 100, true);
         $this->setUser($this->student);
         self::assertSame(COMPLETION_INCOMPLETE, $this->state());
 
-        $provider = $this->use_speaking_provider();
-        try {
-            $provider::$submitted = false;
-            self::assertSame(COMPLETION_INCOMPLETE, $this->state());
-            $provider::$submitted = true;
-            self::assertSame(COMPLETION_COMPLETE, $this->state());
-        } finally {
-            $provider::$submitted = null;
-        }
+        $key = [
+            'courseid' => (int) $this->course->id, 'cmid' => $this->cmid, 'lessonid' => $this->lessonid,
+            'nodeid' => $speaking->id, 'userid' => (int) $this->student->id, 'targetnodeid' => $speaking->id,
+            'branchnodeid' => null, 'ownerpath' => [], 'assignmentid' => null, 'passno' => null,
+        ];
+        $provider = $this->use_speaking_provider(array_diff_key($key, array_flip(['targetnodeid', 'branchnodeid', 'passno'])) + [
+            'sourceid' => 'node-' . $pageid . '-1', 'scopeid' => $speaking->id, 'branchid' => null,
+            'submitted' => true, 'url' => null,
+        ]);
+        self::assertSame(COMPLETION_INCOMPLETE, $this->state());
+
+        $local = $this->use_local_speaking_submission();
+        $this->setUser($teacher);
+        $local::$replies = [$key + ['submitted' => false]];
+        self::assertSame(COMPLETION_INCOMPLETE, $this->state());
+        self::assertCount(1, $local::$requested);
+        [$requested] = $local::$requested;
+        ksort($requested);
+        ksort($key);
+        self::assertSame($key, $requested);
+
+        $local::$replies = [array_replace($key, ['userid' => (int) $teacher->id]) + ['submitted' => true]];
+        self::assertSame(COMPLETION_INCOMPLETE, $this->state());
+        $local::$replies = [$key + ['submitted' => true]];
+        self::assertSame(COMPLETION_COMPLETE, $this->state());
+        $local::$replies[] = $key + ['submitted' => true];
+        self::assertSame(COMPLETION_INCOMPLETE, $this->state());
+        self::assertSame(0, $provider::$calls);
     }
 
     /** Выключенное отслеживание курса имеет приоритет над сохранённым правилом элемента. */
@@ -294,26 +316,21 @@ final class custom_completion_test extends advanced_testcase {
     }
 
     /** Подключает локальный двойник чтения статусов через контракт существующего компонента Moodle. */
-    private function use_speaking_provider(): speaking_provider {
+    private function use_speaking_provider(array $reply): speaking_provider {
         $provider = new class implements speaking_provider {
-            /** Текущее подтверждение личной сдачи от тестового поставщика. */
-            public static ?bool $submitted = null;
+            /** Число запросов браузерного контракта. */
+            public static int $calls = 0;
 
-            /** Возвращает личные статусы для всех запрошенных ключей. */
+            /** @var array Подтверждение личной сдачи в прежнем формате. */
+            public static array $reply = [];
+
+            /** Возвращает подготовленное подтверждение личной сдачи. */
             public function status(array $context, array $tasks, string $purpose): array {
-                $identity = array_intersect_key($context, array_flip(['courseid', 'cmid', 'lessonid', 'userid']));
-                $statuskeys = array_flip(['nodeid', 'sourceid', 'scopeid', 'branchid', 'ownerpath']);
-                $states = [];
-                foreach ($tasks as $task) {
-                    foreach ($task['assignments'] as $assignment) {
-                        $states[] = $identity + array_intersect_key($task, $statuskeys) + [
-                            'assignmentid' => $assignment['id'] ?? null, 'submitted' => self::$submitted, 'url' => null,
-                        ];
-                    }
-                }
-                return $states;
+                self::$calls++;
+                return [self::$reply];
             }
         };
+        $provider::$reply = $reply;
         $classname = 'mod_book\\smoothlingua\\speaking_provider';
         if (!class_exists($classname, false)) {
             class_alias($provider::class, $classname);
@@ -321,5 +338,24 @@ final class custom_completion_test extends advanced_testcase {
         self::assertInstanceOf($classname, $provider);
         set_config('speakingprovider', 'mod_book', 'mod_smoothlingua');
         return $provider;
+    }
+
+    /** Устанавливает локальный двойник владельца принятых речевых сдач в изолированном процессе. */
+    private function use_local_speaking_submission(): object {
+        $local = new class {
+            /** @var list<array> Сохранённые речевые факты. */
+            public static array $replies = [];
+
+            /** @var list<array> Ключи последнего запроса Moodle completion. */
+            public static array $requested = [];
+
+            /** Читает подготовленные локальные факты для проверки их сопоставления. */
+            public static function read_accepted(array $keys): array {
+                self::$requested = $keys;
+                return self::$replies;
+            }
+        };
+        self::assertTrue(class_alias($local::class, speaking_submission::class));
+        return $local;
     }
 }

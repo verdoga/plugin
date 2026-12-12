@@ -261,6 +261,61 @@ final class install_schema_test extends advanced_testcase {
             'failures' => ['I', 10, true, '0'],
             'errorparams' => ['X', null, false, null],
         ],
+        'smoothlingua_groupcfg' => [
+            'nodeid' => ['I', 10, true, null],
+            'targetkind' => ['C', 12, true, null],
+            'variantmode' => ['C', 12, false, null],
+            'swaproles' => ['I', 1, true, '0'],
+            'reason' => ['C', 32, false, null],
+            'usermodified' => ['I', 10, true, null],
+            'timemodified' => ['I', 10, true, null],
+        ],
+        'smoothlingua_grpassign' => [
+            'cfgid' => ['I', 10, true, null],
+            'groupid' => ['I', 10, true, null],
+            'groupname' => ['C', 254, true, null],
+            'mode' => ['C', 12, true, null],
+            'swaproles' => ['I', 1, true, '0'],
+            'passcount' => ['I', 10, true, null],
+            'currentpass' => ['I', 10, true, '1'],
+            'confirmversion' => ['I', 10, true, '1'],
+            'timecreated' => ['I', 10, true, null],
+            'timeclosed' => ['I', 10, false, null],
+        ],
+        'smoothlingua_groupbind' => [
+            'cfgid' => ['I', 10, true, null],
+            'groupid' => ['I', 10, true, null],
+            'assignmentid' => ['I', 10, false, null],
+            'reason' => ['C', 32, false, null],
+        ],
+        'smoothlingua_grprole' => [
+            'assignmentid' => ['I', 10, true, null],
+            'roleindex' => ['I', 10, true, null],
+            'userid' => ['I', 10, true, null],
+            'branchnodeid' => ['I', 10, false, null],
+            'branchname' => ['X', null, false, null],
+        ],
+        'smoothlingua_grppass' => [
+            'assignmentid' => ['I', 10, true, null],
+            'passno' => ['I', 10, true, null],
+            'userid' => ['I', 10, true, null],
+            'timecomplete' => ['I', 10, false, null],
+            'timeswap' => ['I', 10, false, null],
+        ],
+        'smoothlingua_grpwork' => [
+            'attemptid' => ['I', 10, true, null],
+            'assignmentid' => ['I', 10, true, null],
+            'passno' => ['I', 10, true, null],
+        ],
+        'smoothlingua_peerrule' => [
+            'courseid' => ['I', 10, true, null],
+            'scopekind' => ['C', 12, true, null],
+            'scopeid' => ['I', 10, true, null],
+            'groupid' => ['I', 10, true, null],
+            'enabled' => ['I', 1, true, '1'],
+            'usermodified' => ['I', 10, true, null],
+            'timemodified' => ['I', 10, true, null],
+        ],
     ];
 
     /** @var array Списки полей уникальных индексов в порядке ключа. */
@@ -284,6 +339,13 @@ final class install_schema_test extends advanced_testcase {
         'smoothlingua_imp_scope' => ['importid,sortindex'],
         'smoothlingua_imp_lesson' => ['importid,sourcekey', 'importid,entryname', 'planscopeid,sortindex'],
         'smoothlingua_imp_piece' => ['importid,sortindex'],
+        'smoothlingua_groupcfg' => ['nodeid'],
+        'smoothlingua_grpassign' => [],
+        'smoothlingua_groupbind' => ['cfgid,groupid'],
+        'smoothlingua_grprole' => ['assignmentid,roleindex', 'assignmentid,userid'],
+        'smoothlingua_grppass' => ['assignmentid,passno,userid'],
+        'smoothlingua_grpwork' => ['attemptid'],
+        'smoothlingua_peerrule' => ['courseid,scopekind,scopeid,groupid'],
     ];
 
     /** @var array Объявленные неуникальные индексы по имени XMLDB и порядку полей. */
@@ -317,6 +379,9 @@ final class install_schema_test extends advanced_testcase {
             'importlesson-phase-asset' => 'importlessonid,phase,assetid',
             'snapshotpieceid' => 'snapshotpieceid',
         ],
+        'smoothlingua_groupbind' => ['groupid' => 'groupid'],
+        'smoothlingua_grpwork' => ['assignment-pass' => 'assignmentid,passno'],
+        'smoothlingua_peerrule' => ['groupid' => 'groupid'],
     ];
 
     /** @var array Внешние ключи XMLDB по исходному полю и целевой таблице, везде ссылка на id. */
@@ -402,6 +467,34 @@ final class install_schema_test extends advanced_testcase {
             'nodecontentid' => 'smoothlingua_nodecontent',
             'dataid' => 'smoothlingua_data',
         ],
+        'smoothlingua_groupcfg' => [
+            'nodeid' => 'smoothlingua_node',
+            'usermodified' => 'user',
+        ],
+        'smoothlingua_grpassign' => [
+            'cfgid' => 'smoothlingua_groupcfg',
+        ],
+        'smoothlingua_groupbind' => [
+            'cfgid' => 'smoothlingua_groupcfg',
+            'assignmentid' => 'smoothlingua_grpassign',
+        ],
+        'smoothlingua_grprole' => [
+            'assignmentid' => 'smoothlingua_grpassign',
+            'userid' => 'user',
+            'branchnodeid' => 'smoothlingua_node',
+        ],
+        'smoothlingua_grppass' => [
+            'assignmentid' => 'smoothlingua_grpassign',
+            'userid' => 'user',
+        ],
+        'smoothlingua_grpwork' => [
+            'attemptid' => 'smoothlingua_attempt',
+            'assignmentid' => 'smoothlingua_grpassign',
+        ],
+        'smoothlingua_peerrule' => [
+            'courseid' => 'course',
+            'usermodified' => 'user',
+        ],
     ];
 
     /** Набор установленного компонента включает ровно таблицы договора. */
@@ -420,9 +513,9 @@ final class install_schema_test extends advanced_testcase {
     public function test_installed_release(): void {
         $plugin = \core\plugin_manager::instance()->get_present_plugins('mod')['smoothlingua'];
         self::assertSame('mod_smoothlingua', $plugin->component);
-        self::assertSame('0.2.1', $plugin->release);
+        self::assertSame('0.2.2', $plugin->release);
         self::assertSame(2026100500, $plugin->requires);
-        self::assertSame(2026120800, $plugin->version);
+        self::assertSame(2026121200, $plugin->version);
         self::assertSame((string) $plugin->version, get_config('mod_smoothlingua', 'version'));
     }
 
@@ -561,7 +654,7 @@ final class install_schema_test extends advanced_testcase {
         self::assertTrue($file->fileExists(), $path);
         self::assertTrue($file->loadXMLStructure(), $path);
         $schema = $file->getStructure();
-        self::assertSame('20261208', $schema->getVersion());
+        self::assertSame('20261212', $schema->getVersion());
         $provenance = $schema->getTable('smoothlingua_content')->getKey('importlessonid');
         self::assertInstanceOf(\xmldb_key::class, $provenance);
         self::assertSame(XMLDB_KEY_FOREIGN_UNIQUE, $provenance->getType());

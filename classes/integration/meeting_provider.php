@@ -31,7 +31,7 @@ interface meeting_provider {
      *
      * Страница передаёт нормализованные маршруты после проверки текущего пользователя, топологии и членства.
      * В ownerpath перечислены стабильные ID охватывающих variants, variant и step в порядке от предка к задаче.
-     * Вне ветви branchid равен null. Для каждой цели assignmentid совпадает с ID действующего назначения.
+     * Вне ветви branchnodeid равен null. assignmentid и passno относятся к действующему назначению и проходу.
      *
      * Поставщик сопоставляет весь ключ с существующей встречей и проверяет доступ пользователя. По одному ключу
      * допускается только одна однозначная цель. Если подходящей доступной встречи нет, ключ опускается.
@@ -45,13 +45,13 @@ interface meeting_provider {
      * @param list<array{
      *     nodeid:int,sourceid:string,scopeid:int,branchid:?int,ownerpath:list<int>,mode:'pair'|'group',
      *     assignments:list<array{
-     *         id:string,scopeid:int,branchid:?int,courseid:int,cmid:int,lessonid:int,userid:int,
-     *         mode:'pair'|'group',groupid:int,role:?string,members:list<array{userid:int,nickname:string}>
+     *         assignmentid:int,targetnodeid:int,branchnodeid:?int,passno:int,passcount:int,roleindex:int,
+     *         mode:'pair'|'group',groupid:int,members:list<array{userid:int,nickname:string}>
      *     }>
      * }> $tasks Допущенные задачи с собственными действующими назначениями пары или группы в порядке запроса.
      * @return list<array{
-     *     courseid:int,cmid:int,lessonid:int,nodeid:int,sourceid:string,userid:int,scopeid:int,branchid:?int,
-     *     ownerpath:list<int>,assignmentid:?string,url:\moodle_url
+     *     courseid:int,cmid:int,lessonid:int,nodeid:int,userid:int,targetnodeid:int,branchnodeid:?int,
+     *     ownerpath:list<int>,assignmentid:int,passno:int,url:\moodle_url
      * }> Полные ключи и защищённые ссылки существующих встреч.
      */
     public function targets(array $context, array $tasks): array;

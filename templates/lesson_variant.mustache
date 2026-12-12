@@ -110,6 +110,10 @@
         </ul>
     </nav>
 {{/haschoices}}
+{{#assignmentselectionneeded}}
+    <p>{{#str}}assignmentselect, mod_smoothlingua{{/str}}</p>
+{{/assignmentselectionneeded}}
+{{> mod_smoothlingua/lesson_assignment_rows }}
 {{#assignmentmessage}}
     <p class="alert alert-info">{{.}}</p>
 {{/assignmentmessage}}
@@ -125,13 +129,17 @@
         {{/node}}
         {{#panel}}
             <div class="mb-3" id="{{panelid}}" data-sl-variant-panel data-sl-branch="{{branchid}}" data-sl-scope
-                aria-labelledby="{{tabid}}"{{#free}} role="tabpanel" tabindex="0"{{/free}}{{#hidden}} hidden{{/hidden}}>
+                aria-labelledby="{{tabid}}"{{#free}} role="tabpanel" tabindex="0"{{/free}}
+                {{#assignmentpanel}}role="region" tabindex="0"{{/assignmentpanel}}{{#hidden}} hidden{{/hidden}}>
                 {{#body}}
                     {{> mod_smoothlingua/material }}
                 {{/body}}
                 {{#children}}
                     {{> mod_smoothlingua/lesson_node }}
                 {{/children}}
+                {{#materialform}}
+                    {{> mod_smoothlingua/lesson_assignment_form }}
+                {{/materialform}}
             </div>
         {{/panel}}
     {{/items}}

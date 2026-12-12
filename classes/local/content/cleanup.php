@@ -23,6 +23,8 @@ use core\context\system;
 use core\lock\lock;
 use core\lock\lock_config;
 use core_course\modinfo;
+use mod_smoothlingua\local\assignment\peer_rules;
+use mod_smoothlingua\local\assignment\reconcile;
 use moodle_exception;
 use stdClass;
 use Throwable;
@@ -950,6 +952,9 @@ final class cleanup {
                 || $DB->record_exists_sql($foreignresponses, $responseparams)) {
             throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');
         }
+        $courseid = (int) $DB->get_field('smoothlingua_lesson', 'courseid', ['id' => $lessonid], MUST_EXIST);
+        peer_rules::delete_lesson($courseid, $lessonid);
+        reconcile::discard_lesson($lessonid);
         $DB->delete_records_subquery('smoothlingua_responsevalue', 'responseid', 'id', $responses, $responseparams);
         $DB->delete_records_subquery('smoothlingua_response', 'id', 'id', $responses, $responseparams);
         $DB->delete_records_subquery('smoothlingua_attempt', 'nodeid', 'id', $nodes, $params);

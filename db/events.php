@@ -48,3 +48,18 @@ $observers = [
         'internal' => false,
     ],
 ];
+
+foreach ([
+    'group_member_added', 'group_member_removed', 'group_deleted', 'group_updated',
+    'grouping_group_assigned', 'grouping_group_unassigned', 'grouping_deleted',
+    'user_enrolment_created', 'user_enrolment_updated', 'user_enrolment_deleted',
+    'enrol_instance_updated', 'enrol_instance_deleted', 'role_assigned', 'role_unassigned',
+    'capability_assigned', 'capability_unassigned', 'role_capabilities_updated',
+    'course_module_updated', 'course_updated', 'user_updated', 'user_deleted',
+] as $eventname) {
+    $observers[] = [
+        'eventname' => '\core\event\\' . $eventname,
+        'callback' => '\mod_smoothlingua\observer::assignment_sources_changed',
+        'internal' => false,
+    ];
+}

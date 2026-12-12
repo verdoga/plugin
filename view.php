@@ -30,6 +30,7 @@ use core_filters\filter_manager;
 use mod_smoothlingua\event\course_module_viewed;
 use mod_smoothlingua\event\lesson_read_failed;
 use mod_smoothlingua\local\player\page_view;
+use mod_smoothlingua\local\player\work;
 use mod_smoothlingua\output\lesson;
 
 require_once(__DIR__ . '/../../config.php');
@@ -70,7 +71,7 @@ try {
 } catch (moodle_exception $exception) {
     $diagnosis = $exception->module === 'mod_smoothlingua' ? match ($exception->errorcode) {
         'lessonpageinvalid' => ['denied', 'invalidcontent'],
-        'lessonpagenotfound', 'lessonvariantunavailable' => ['denied', 'notavailable'],
+        'lessonpagenotfound', 'lessonvariantunavailable', 'assignmentstale' => ['denied', 'notavailable'],
         'lessonunpublished' => ['denied', 'unpublished'],
         'lessonchanged' => ['operationfailure', 'changed'],
         'invalidcontentlink', 'lessonreimportrequired' => ['contentreadfailure', 'invalidcontent'],
@@ -110,15 +111,19 @@ $page = $prepared['page'];
 $urlparams = [];
 if ($page !== null) {
     $urlparams['page'] = $page['locator'];
-    $choices = $page['selectedchoices'];
-    if ($choices !== []) {
-        ksort($choices, SORT_NUMERIC);
-        $selectedpairs = [];
-        foreach ($choices as $blockid => $branchid) {
-            $selectedpairs[] = "$blockid.$branchid";
-        }
-        $urlparams['variant'] = implode(',', $selectedpairs);
+    if ($page['selectedchoices'] !== []) {
+        $urlparams['variant'] = page_view::encode_choices($page['selectedchoices']);
     }
+    if (($page['assignmentchoices'] ?? []) !== []) {
+        $urlparams['assignment'] = page_view::encode_choices($page['assignmentchoices']);
+    }
+}
+$before = $_GET['historybefore'] ?? null;
+if ($before !== null && (!is_string($before) || (string) (int) $before !== $before || (int) $before <= 0)) {
+    throw new moodle_exception('invalidrequest');
+}
+if ($before !== null) {
+    $urlparams['historybefore'] = (int) $before;
 }
 
 $PAGE->set_url($viewurl, $urlparams);
@@ -133,6 +138,28 @@ core_media_manager::instance($PAGE);
 filter_manager::instance()->setup_page_for_filters($PAGE, $context);
 $output = $PAGE->get_renderer('core');
 $templatecontext = lesson::export($output, $cmid, $courseurl, $prepared, $preferences);
+
+$history = isguestuser() ? [] : work::list_history($cm, (int) $USER->id, $before === null ? null : (int) $before, 21);
+$templatecontext['hasacceptedhistory'] = $history !== [];
+$templatecontext['acceptedhistory'] = [];
+$lastid = null;
+foreach (array_slice($history, 0, 20) as $item) {
+    $lastid = $item['attemptid'];
+    $parts = [$item['label'] ?: get_string('acceptedwork', 'mod_smoothlingua')];
+    if ($item['context'] !== []) {
+        $parts[] = $item['context']['groupname'];
+        $parts[] = get_string('assignmenthistorypass', 'mod_smoothlingua', $item['context']['passno']);
+    }
+    $templatecontext['acceptedhistory'][] = [
+        'label' => implode(' · ', $parts),
+        'date' => userdate($item['timesubmitted']),
+        'url' => (new moodle_url('/mod/smoothlingua/workhistory.php', ['id' => $cmid, 'attemptid' => $lastid]))->out(false),
+    ];
+}
+if (count($history) > 20) {
+    $templatecontext['olderhistoryurl'] = (new moodle_url($viewurl, ['historybefore' => $lastid] + $urlparams))
+        ->out(false);
+}
 
 $lessontitle = $prepared['metadata']['title'];
 if ($lessontitle === '') {

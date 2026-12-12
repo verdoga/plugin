@@ -81,14 +81,15 @@ try {
         'lessonchanged' => ['operationfailure', 'changed'],
         'lessonunpublished' => ['denied', 'unpublished'],
         'lessoncardnotfound' => ['denied', 'notavailable'],
-        'viewexpired' => ['denied', 'notavailable'],
+        'viewexpired', 'assignmentstale' => ['denied', 'notavailable'],
         'invalidcontentlink', 'lessonreimportrequired' => ['contentreadfailure', 'invalidcontent'],
         default => throw $exception,
     };
     smoothlingua_card_report_failure($context, $category, $reason);
     $fallback = in_array($exception->errorcode, ['lessonunpublished', 'invalidcontentlink', 'lessonreimportrequired'], true)
         ? new moodle_url('/course/view.php', ['id' => $course->id]) : $viewurl;
-    $errorcode = $exception->errorcode === 'viewexpired' ? 'lessoncardnotfound' : $exception->errorcode;
+    $errorcode = in_array($exception->errorcode, ['viewexpired', 'assignmentstale'], true)
+        ? 'lessoncardnotfound' : $exception->errorcode;
     throw new moodle_exception($errorcode, 'mod_smoothlingua', $fallback->out(false));
 }
 

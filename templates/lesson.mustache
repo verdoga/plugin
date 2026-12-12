@@ -92,6 +92,7 @@
     data-sl-contextid="{{contextid}}"
     data-sl-locator="{{locator}}"
     data-sl-choices="{{selectedchoicesjson}}"
+    data-sl-assignment-choices="{{assignmentchoices}}"
     data-sl-nav-key="{{navkey}}"
     {{#viewnonce}}
         data-sl-view-nonce="{{.}}" data-sl-content-id="{{contentid}}"
@@ -152,6 +153,12 @@
                 <p>{{#str}}playernoscript, mod_smoothlingua{{/str}}</p>
             </noscript>
         {{/hasitems}}
+        {{#staleassignment}}
+            <p class="alert alert-warning" role="status">
+                {{#str}}assignmentstale, mod_smoothlingua{{/str}}
+                <a class="alert-link" href="{{canonicalurl}}">{{#str}}reload, core{{/str}}</a>
+            </p>
+        {{/staleassignment}}
         <p class="alert alert-info" data-sl-filter-empty{{^showfilterempty}} hidden{{/showfilterempty}}>
             {{#str}}filteremptypage, mod_smoothlingua{{/str}}
         </p>
@@ -166,4 +173,15 @@
         <a class="alert-link ms-3" href="{{courseurl}}">{{#str}}lessongotocontents, mod_smoothlingua{{/str}}</a>
     </div>
     <div role="status" aria-live="polite" aria-atomic="true" data-sl-status></div>
+{{#hasacceptedhistory}}
+    <section class="mt-4" aria-labelledby="{{rootid}}-history">
+        <h3 id="{{rootid}}-history">{{#str}}acceptedworkhistory, mod_smoothlingua{{/str}}</h3>
+        <ul>
+            {{#acceptedhistory}}
+                <li><a href="{{url}}">{{label}}</a> <span class="text-body-secondary">{{date}}</span></li>
+            {{/acceptedhistory}}
+        </ul>
+        {{#olderhistoryurl}}<a href="{{.}}">{{#str}}acceptedworkolder, mod_smoothlingua{{/str}}</a>{{/olderhistoryurl}}
+    </section>
+{{/hasacceptedhistory}}
 </div>

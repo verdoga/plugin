@@ -25,6 +25,8 @@
 declare(strict_types=1);
 
 use core\lock\lock_config;
+use core\navigation\navigation_node;
+use core\url;
 use core_course\cached_cm_info;
 use mod_smoothlingua\event\lesson_read_failed;
 use mod_smoothlingua\local\content\asset_file;
@@ -46,10 +48,38 @@ defined('MOODLE_INTERNAL') || die();
 function smoothlingua_supports($feature) {
     return match ($feature) {
         FEATURE_MOD_INTRO, FEATURE_SHOW_DESCRIPTION, FEATURE_BACKUP_MOODLE2,
-        FEATURE_COMPLETION_HAS_RULES, FEATURE_COMPLETION_TRACKS_VIEWS => true,
+        FEATURE_COMPLETION_HAS_RULES, FEATURE_COMPLETION_TRACKS_VIEWS, FEATURE_GROUPS, FEATURE_GROUPINGS => true,
         FEATURE_MOD_PURPOSE => MOD_PURPOSE_CONTENT,
         default => null,
     };
+}
+
+/**
+ * Добавляет настройки назначений в навигацию обычного курса.
+ *
+ * @param navigation_node $navigation Узел настроек курса.
+ * @param stdClass $course Запись курса Moodle.
+ * @param context_course $context Контекст курса.
+ */
+function mod_smoothlingua_extend_navigation_course($navigation, $course, $context): void {
+    if ((int) $course->id === (int) SITEID || !isloggedin() || isguestuser()) {
+        return;
+    }
+    if (has_capability('mod/smoothlingua:manageassignments', $context)) {
+        $path = '/mod/smoothlingua/assignments.php';
+    } else if (has_capability('mod/smoothlingua:managepeerassignments', $context)) {
+        $path = '/mod/smoothlingua/peerassignments.php';
+    } else {
+        // Пока владелец ручной проверки не предоставляет API списка работ.
+        return;
+    }
+    $navigation->add(
+        get_string('courseassignments', 'mod_smoothlingua'),
+        new url($path, ['id' => $course->id]),
+        navigation_node::TYPE_SETTING,
+        null,
+        'smoothlingua_assignments',
+    );
 }
 
 /**
@@ -476,7 +506,8 @@ function smoothlingua_require_fragment_module(mixed $context): array {
  */
 function smoothlingua_parse_work_variant_fragment(array $args): ?array {
     $keys = ['page', 'contentid', 'ownerid', 'viewnonce', 'managedchoices', 'freechoices'];
-    if (count($args) !== count($keys) + 1) {
+    $hasassignment = array_key_exists('assignment', $args);
+    if (count($args) !== count($keys) + 1 + (int) $hasassignment || ($hasassignment && !is_string($args['assignment']))) {
         return null;
     }
     foreach ($keys as $key) {
@@ -495,7 +526,7 @@ function smoothlingua_parse_work_variant_fragment(array $args): ?array {
             || array_intersect_key($managed, $free) !== []) {
         return null;
     }
-    return [
+    $request = [
         'page' => $args['page'],
         'contentid' => $contentid,
         'ownerid' => $ownerid,
@@ -503,6 +534,10 @@ function smoothlingua_parse_work_variant_fragment(array $args): ?array {
         'managedchoices' => array_values($managed),
         'freechoices' => array_values($free),
     ];
+    if ($hasassignment) {
+        $request['assignment'] = $args['assignment'];
+    }
+    return $request;
 }
 
 /**
@@ -566,7 +601,7 @@ function smoothlingua_work_variant_id(mixed $value): ?int {
  *
  * @internal
  * @param array $args Именованные аргументы Fragment API.
- * @return array{array{sourceid:?string,locator:?string,choices:array<int,int>},
+ * @return array{array{sourceid:?string,locator:?string,choices:array<int,int>,assignments?:array<int,int>},
  *     array{block:int,branch:int,keepkey:string,navkey:string,viewnonce?:string}} Маршрут и подтверждённая форма выбора.
  */
 function smoothlingua_parse_managed_fragment(array $args): array {
@@ -583,7 +618,14 @@ function smoothlingua_parse_managed_fragment(array $args): array {
 
     $block = (int) $args['block'];
     $branch = (int) $args['branch'];
-    $route = page_view::parse_request(['page' => $args['page'], 'variant' => $args['variant']]);
+    $query = ['page' => $args['page'], 'variant' => $args['variant']];
+    if (array_key_exists('assignment', $args)) {
+        if (!is_string($args['assignment'])) {
+            throw new moodle_exception('lessonpageinvalid', 'mod_smoothlingua');
+        }
+        $query['assignment'] = $args['assignment'];
+    }
+    $route = page_view::parse_request($query);
     if ((string) $block !== $args['block'] || (string) $branch !== $args['branch']
             || ($route['choices'][$block] ?? null) !== $branch) {
         throw new moodle_exception('lessonpageinvalid', 'mod_smoothlingua');

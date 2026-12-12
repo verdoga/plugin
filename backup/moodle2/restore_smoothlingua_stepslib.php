@@ -74,6 +74,13 @@ final class restore_smoothlingua_prepare_structure_step extends restore_structur
     private array $nativefiles = [];
     /** @var bool Были ли обнаружены прочие собственные потомки. */
     private bool $haschildren = false;
+    /** @var array<int,array> Постоянные ноды, объявленные архивом. */
+    private array $nodes = [];
+    /** @var array<string,array<int,array>> Настройки и история состава по исходным ID. */
+    private array $assignments = [];
+    /** @var array<int,array> Подтверждаемые ссылки совместных попыток. */
+    private array $jointattempts = [];
+
     /** @var array Проверенный результат прохода. */
     private array $manifest = [];
 
@@ -106,6 +113,11 @@ final class restore_smoothlingua_prepare_structure_step extends restore_structur
             'page' => self::CONTENT . '/pages/page',
             'answerkey' => self::CONTENT . '/answerkeys/answerkey',
             'speaking' => self::LESSON . '/speakings/speaking',
+            'groupconfig' => self::LESSON . '/groupconfigs/groupconfig',
+            'groupbinding' => self::LESSON . '/groupbindings/groupbinding',
+            'groupassignment' => self::LESSON . '/groupassignments/groupassignment',
+            'grouprole' => self::LESSON . '/grouproles/grouprole',
+            'grouppass' => self::LESSON . '/grouppasses/grouppass',
             'attempt' => self::LESSON . '/attempts/attempt',
             'response' => self::LESSON . '/responses/response',
             'responsevalue' => self::LESSON . '/responsevalues/responsevalue',
@@ -192,6 +204,7 @@ final class restore_smoothlingua_prepare_structure_step extends restore_structur
     /** @param array $data Наличие потомка в собственной структуре. */
     protected function process_node(array $data): void {
         $this->haschildren = true;
+        $this->add_row($this->nodes, $data);
     }
 
     /** @param array $data Наличие потомка в собственной структуре. */
@@ -209,9 +222,58 @@ final class restore_smoothlingua_prepare_structure_step extends restore_structur
         $this->haschildren = true;
     }
 
+    /** @param array $data Архивная запись состава. */
+    protected function process_groupconfig(array $data): void {
+        $this->read_assignment_row('groupconfig', $data);
+    }
+
+    /** @param array $data Архивная запись состава. */
+    protected function process_groupbinding(array $data): void {
+        $this->read_assignment_row('groupbinding', $data);
+    }
+
+    /** @param array $data Архивная запись состава. */
+    protected function process_groupassignment(array $data): void {
+        $this->read_assignment_row('groupassignment', $data);
+    }
+
+    /** @param array $data Архивная запись состава. */
+    protected function process_grouprole(array $data): void {
+        $this->read_assignment_row('grouprole', $data);
+    }
+
+    /** @param array $data Архивная запись состава. */
+    protected function process_grouppass(array $data): void {
+        $this->read_assignment_row('grouppass', $data);
+    }
+
+    /**
+     * Запоминает исходную строку для проверки графа и повторного чтения.
+     *
+     * @param string $kind Семейство записи состава.
+     * @param array $data Строка XML.
+     */
+    private function read_assignment_row(string $kind, array $data): void {
+        $this->haschildren = true;
+        $this->assignments[$kind] ??= [];
+        $this->add_row($this->assignments[$kind], $data);
+    }
+
     /** @param array $data Наличие потомка в собственной структуре. */
     protected function process_attempt(array $data): void {
         $this->haschildren = true;
+        $version = $this->number($this->instance['archiveversion'] ?? null, 1);
+        $kind = $data['workkind'] ?? null;
+        $assignmentid = $data['assignmentid'] ?? null;
+        $passno = $data['passno'] ?? null;
+        if (($version === 1 && $kind !== null) || ($version === 2 && !in_array($kind, ['personal', 'joint'], true))
+                || ($kind !== 'joint' && ($assignmentid !== null || $passno !== null))) {
+            throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
+        }
+        if ($kind === 'joint') {
+            $this->number($data['timesubmitted'] ?? null, 0);
+            $this->add_row($this->jointattempts, $data);
+        }
     }
 
     /** @param array $data Наличие потомка в собственной структуре. */
@@ -234,11 +296,15 @@ final class restore_smoothlingua_prepare_structure_step extends restore_structur
         $media = $this->validate_media();
         $files = $this->validate_files($owner, $media, $catalogues);
         $this->validate_published($files, $history);
+        $settingnodes = $this->validate_assignment_graph($history);
         [$sourceid, $sourcekey] = $this->lesson_identity();
         $this->manifest = $owner + [
             'sourceid' => $sourceid,
             'sourcekey' => $sourcekey,
             'historyincluded' => $history,
+            'settingnodes' => $settingnodes,
+            'assignments' => $this->assignments,
+            'jointattempts' => $this->jointattempts,
             'lessonid' => $this->number($this->lesson['id'] ?? null, 1),
             'contentid' => $this->number($this->content['id'] ?? null, 1),
             'files' => $files,
@@ -419,7 +485,7 @@ final class restore_smoothlingua_prepare_structure_step extends restore_structur
     /** @return bool Архивный локальный признак передачи истории. */
     private function marker_history(): bool {
         $history = $this->number($this->instance['historyincluded'] ?? null, 0);
-        if ($this->number($this->instance['archiveversion'] ?? null, 1) !== 1 || $history > 1
+        if (!in_array($this->number($this->instance['archiveversion'] ?? null, 1), [1, 2], true) || $history > 1
                 || !in_array($this->instance['state'] ?? null, ['published', 'pending_add', 'delete_retry'], true)) {
             throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
         }
@@ -450,6 +516,104 @@ final class restore_smoothlingua_prepare_structure_step extends restore_structur
             throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
         }
         throw new moodle_exception('restorenonpublished', 'mod_smoothlingua');
+    }
+
+    /**
+     * Проверяет архивные связи до открытия файлов и до разрешения Moodle mappings.
+     *
+     * @param bool $history Сохранена ли история по локальному маркеру.
+     * @return array<int,true> Ноды, обязательные из-за сохранённых настроек.
+     */
+    private function validate_assignment_graph(bool $history): array {
+        $version = $this->number($this->instance['archiveversion'] ?? null, 1);
+        if (($version === 1 && $this->assignments !== []) || (!$history && (
+            isset($this->assignments['groupassignment']) || isset($this->assignments['grouprole'])
+                || isset($this->assignments['grouppass']) || $this->jointattempts !== []
+        ))) {
+            throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
+        }
+        $settings = $this->assignments['groupconfig'] ?? [];
+        $settingnodes = [];
+        foreach ($settings as $cfg) {
+            $node = $this->number($cfg['nodeid'] ?? null, 1);
+            $kind = $cfg['targetkind'] ?? null;
+            $mode = $cfg['variantmode'] ?? null;
+            if (!isset($this->nodes[$node]) || isset($settingnodes[$node]) || !in_array($kind, ['speaking', 'variants'], true)
+                    || ($kind === 'speaking' && $mode !== null)
+                    || ($kind === 'variants' && !in_array($mode, [null, 'individual', 'pair', 'group'], true))
+                    || !in_array($cfg['swaproles'] ?? null, ['0', '1'], true)) {
+                throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
+            }
+            $settingnodes[$node] = true;
+        }
+        $groups = [];
+        foreach ($this->assignments['groupbinding'] ?? [] as $binding) {
+            $cfgid = $this->number($binding['cfgid'] ?? null, 1);
+            $groupid = $this->number($binding['groupid'] ?? null, 1);
+            if (!isset($settings[$cfgid]) || isset($groups[$cfgid][$groupid])) {
+                throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
+            }
+            $groups[$cfgid][$groupid] = true;
+        }
+        $this->validate_assignment_history($settings);
+        return $settingnodes;
+    }
+
+    /**
+     * Проверяет владельцев, проходы и доказанное архивное происхождение совместных работ.
+     *
+     * @param array<int,array> $settings Архивные настройки.
+     */
+    private function validate_assignment_history(array $settings): void {
+        $assignments = $this->assignments['groupassignment'] ?? [];
+        $limits = [];
+        $roles = [];
+        $positions = [];
+        $passes = [];
+        foreach ($assignments as $id => $assignment) {
+            $cfgid = $this->number($assignment['cfgid'] ?? null, 1);
+            $current = $this->number($assignment['currentpass'] ?? null, 1);
+            $count = $this->number($assignment['passcount'] ?? null, 1);
+            $swap = $assignment['swaproles'] ?? null;
+            $mode = $assignment['mode'] ?? null;
+            if (!isset($settings[$cfgid]) || $current > $count || !in_array($swap, ['0', '1'], true)
+                    || !in_array($mode, ['pair', 'group'], true) || ($swap === '0' && $count !== 1)
+                    || ($swap === '1' && $count < 2)) {
+                throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
+            }
+            $limits[$id] = $current;
+        }
+        foreach ($this->assignments['grouprole'] ?? [] as $role) {
+            $id = $this->number($role['assignmentid'] ?? null, 1);
+            $userid = $this->number($role['userid'] ?? null, 1);
+            $index = $this->number($role['roleindex'] ?? null, 1);
+            $branch = $role['branchnodeid'] ?? null;
+            $branchid = $branch === null ? null : $this->number($branch, 1);
+            if (!isset($assignments[$id]) || isset($roles[$id][$userid]) || isset($positions[$id][$index])
+                    || ($branchid !== null && !isset($this->nodes[$branchid]))) {
+                throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
+            }
+            $roles[$id][$userid] = true;
+            $positions[$id][$index] = true;
+        }
+        foreach ($this->assignments['grouppass'] ?? [] as $pass) {
+            $id = $this->number($pass['assignmentid'] ?? null, 1);
+            $userid = $this->number($pass['userid'] ?? null, 1);
+            $number = $this->number($pass['passno'] ?? null, 1);
+            if (!isset($roles[$id][$userid]) || $number > $limits[$id] || isset($passes[$id][$number][$userid])) {
+                throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
+            }
+            $passes[$id][$number][$userid] = true;
+        }
+        foreach ($this->jointattempts as $attempt) {
+            $id = $this->number($attempt['assignmentid'] ?? null, 1);
+            $userid = $this->number($attempt['userid'] ?? null, 1);
+            $number = $this->number($attempt['passno'] ?? null, 1);
+            $nodeid = $this->number($attempt['nodeid'] ?? null, 1);
+            if (!isset($passes[$id][$number][$userid], $this->nodes[$nodeid])) {
+                throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
+            }
+        }
     }
 
     /** @return array{string,string} Точное доменное имя и вычисленный ключ урока. */
@@ -817,6 +981,10 @@ final class restore_smoothlingua_activity_structure_step extends restore_activit
     private array $historynodes = [];
     /** @var array<int, int|null> Результаты штатного сопоставления пользователей. */
     private array $users = [];
+    /** @var array<string,array<int,true>> Записи архива состава, увиденные во втором проходе. */
+    private array $seenassignments = [];
+    /** @var array<int,true> Совместные попытки, увиденные во втором проходе. */
+    private array $seenjointattempts = [];
 
     /** @return array Штатные пути восстановления опубликованной активности. */
     protected function define_structure() {
@@ -837,6 +1005,11 @@ final class restore_smoothlingua_activity_structure_step extends restore_activit
             'answerkey' => self::CONTENT . '/answerkeys/answerkey',
             'asset' => self::CONTENT . '/assets/asset',
             'speaking' => self::LESSON . '/speakings/speaking',
+            'groupconfig' => self::LESSON . '/groupconfigs/groupconfig',
+            'groupbinding' => self::LESSON . '/groupbindings/groupbinding',
+            'groupassignment' => self::LESSON . '/groupassignments/groupassignment',
+            'grouprole' => self::LESSON . '/grouproles/grouprole',
+            'grouppass' => self::LESSON . '/grouppasses/grouppass',
             'attempt' => self::LESSON . '/attempts/attempt',
             'response' => self::LESSON . '/responses/response',
             'responsevalue' => self::LESSON . '/responsevalues/responsevalue',
@@ -956,7 +1129,7 @@ final class restore_smoothlingua_activity_structure_step extends restore_activit
         }
         [$sourceid, $sourcekey] = $this->source_identity($data, true);
         $this->unique('node-source', $sourcekey);
-        if (!$this->history && !isset($this->manifest['nodes'][$oldid])) {
+        if (!$this->history && !isset($this->manifest['nodes'][$oldid]) && !isset($this->manifest['settingnodes'][$oldid])) {
             $this->mark_skipped('smoothlingua_node', $oldid, $this->lessonid);
             return;
         }
@@ -1128,12 +1301,151 @@ final class restore_smoothlingua_activity_structure_step extends restore_activit
         ], $nodeid);
     }
 
-    /** @param array $data Историческая попытка сопоставленного пользователя. */
-    protected function process_attempt(array $data): void {
+    /** @param array $data Архивная настройка цели. */
+    protected function process_groupconfig(array $data): void {
+        global $DB, $USER;
+        $oldid = $this->assignment_row('groupconfig', $data);
+        $oldnode = $this->number($data['nodeid'] ?? null, 1);
+        $nodeid = $this->require_mapping('smoothlingua_node', $oldnode);
+        $this->historynodes[$oldnode] = true;
+        $kind = $this->choice($data['targetkind'] ?? null, ['speaking', 'variants']);
+        $variantmode = ($data['variantmode'] ?? null) === null
+            ? null : $this->choice($data['variantmode'], ['individual', 'pair', 'group']);
+        $mode = $variantmode ?? ($kind === 'speaking'
+            ? $DB->get_field('smoothlingua_speaking', 'mode', ['nodeid' => $nodeid]) : 'individual');
+        $reason = ($data['reason'] ?? null) === null ? null : $this->choice(
+            $data['reason'], ['target_missing', 'target_kind_changed', 'branches_changed', 'restore_reassignment'],
+        );
+        $joint = in_array($mode, ['pair', 'group'], true);
+        $this->insert_mapped('smoothlingua_groupcfg', $oldid, [
+            'nodeid' => $nodeid, 'targetkind' => $kind, 'variantmode' => $variantmode,
+            'swaproles' => $joint ? $this->flag($data['swaproles'] ?? null) : 0,
+            'reason' => $joint ? 'restore_reassignment' : $reason,
+            'usermodified' => $this->mapped_user($this->optional_number($data['usermodified'] ?? null, 1)) ?? (int) $USER->id,
+            'timemodified' => $this->number($data['timemodified'] ?? null),
+        ], $nodeid);
+    }
+
+    /** @param array $data Исходная выбранная группа. */
+    protected function process_groupbinding(array $data): void {
+        $oldid = $this->assignment_row('groupbinding', $data);
+        $cfgid = $this->require_mapping('smoothlingua_groupcfg', $this->number($data['cfgid'] ?? null, 1));
+        $groupid = $this->mapped_group($this->number($data['groupid'] ?? null, 1));
+        if ($groupid === null) {
+            $this->mark_skipped('smoothlingua_groupbind', $oldid, $cfgid);
+            return;
+        }
+        $this->unique('binding-group', $cfgid . ':' . $groupid);
+        $this->insert_mapped('smoothlingua_groupbind', $oldid, [
+            'cfgid' => $cfgid, 'groupid' => $groupid, 'assignmentid' => null, 'reason' => 'restore_reassignment',
+        ], $cfgid);
+    }
+
+    /** @param array $data Исторический снимок, восстанавливаемый только в закрытом виде. */
+    protected function process_groupassignment(array $data): void {
+        $oldid = $this->assignment_row('groupassignment', $data);
         if (!$this->history) {
             return;
         }
+        $cfgid = $this->require_mapping('smoothlingua_groupcfg', $this->number($data['cfgid'] ?? null, 1));
+        $oldgroup = $this->number($data['groupid'] ?? null, 1);
+        $this->insert_mapped('smoothlingua_grpassign', $oldid, [
+            'cfgid' => $cfgid, 'groupid' => $this->mapped_group($oldgroup) ?? $oldgroup,
+            'groupname' => $this->plain_text($data['groupname'] ?? null, 254),
+            'mode' => $this->choice($data['mode'] ?? null, ['pair', 'group']),
+            'swaproles' => $this->flag($data['swaproles'] ?? null),
+            'passcount' => $this->number($data['passcount'] ?? null, 1),
+            'currentpass' => $this->number($data['currentpass'] ?? null, 1),
+            'confirmversion' => $this->number($data['confirmversion'] ?? null, 1),
+            'timecreated' => $this->number($data['timecreated'] ?? null),
+            'timeclosed' => $this->optional_number($data['timeclosed'] ?? null) ?? time(),
+        ], $cfgid);
+    }
+
+    /** @param array $data Исходная позиция и сопоставляемый участник. */
+    protected function process_grouprole(array $data): void {
+        $oldid = $this->assignment_row('grouprole', $data);
+        if (!$this->history) {
+            return;
+        }
+        $assignmentid = $this->require_mapping('smoothlingua_grpassign', $this->number($data['assignmentid'] ?? null, 1));
+        $oldbranch = $this->optional_number($data['branchnodeid'] ?? null, 1);
+        $branchid = $oldbranch === null ? null : $this->require_mapping('smoothlingua_node', $oldbranch);
+        if ($oldbranch !== null) {
+            $this->historynodes[$oldbranch] = true;
+        }
+        $userid = $this->mapped_user($this->number($data['userid'] ?? null, 1));
+        if ($userid === null) {
+            $this->mark_skipped('smoothlingua_grprole', $oldid, $assignmentid);
+            return;
+        }
+
+        $index = $this->number($data['roleindex'] ?? null, 1);
+        $this->unique('role-index', $assignmentid . ':' . $index);
+        $this->unique('role-user', $assignmentid . ':' . $userid);
+        $this->insert_mapped('smoothlingua_grprole', $oldid, [
+            'assignmentid' => $assignmentid, 'userid' => $userid, 'roleindex' => $index, 'branchnodeid' => $branchid,
+            'branchname' => $this->stored_text($data['branchname'] ?? null, true),
+        ], $assignmentid);
+    }
+
+    /** @param array $data Архивная отметка прохождения сопоставленного участника. */
+    protected function process_grouppass(array $data): void {
+        $oldid = $this->assignment_row('grouppass', $data);
+        if (!$this->history) {
+            return;
+        }
+        $aid = $this->require_mapping('smoothlingua_grpassign', $this->number($data['assignmentid'] ?? null, 1));
+        $userid = $this->mapped_user($this->number($data['userid'] ?? null, 1));
+        if ($userid === null) {
+            $this->mark_skipped('smoothlingua_grppass', $oldid, $aid);
+            return;
+        }
+        $passno = $this->number($data['passno'] ?? null, 1);
+        $this->unique('pass-user', $aid . ':' . $passno . ':' . $userid);
+        $this->insert_mapped('smoothlingua_grppass', $oldid, [
+            'assignmentid' => $aid, 'userid' => $userid, 'passno' => $passno,
+            'timecomplete' => $this->optional_number($data['timecomplete'] ?? null),
+            'timeswap' => $this->optional_number($data['timeswap'] ?? null),
+        ], $aid);
+    }
+
+    /**
+     * Подтверждает повторное чтение исходной строки из описи первого прохода.
+     *
+     * @param string $kind Семейство строк.
+     * @param array $data Сохраняемая строка.
+     * @return int Доказанный исходный идентификатор.
+     */
+    private function assignment_row(string $kind, array $data): int {
+        $id = $this->number($data['id'] ?? null, 1);
+        if (isset($this->seenassignments[$kind][$id]) || ($this->manifest['assignments'][$kind][$id] ?? null) !== $data) {
+            throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
+        }
+        $this->seenassignments[$kind][$id] = true;
+        return $id;
+    }
+
+    /**
+     * Разрешает только штатное сопоставление Moodle-группы восстановленного курса.
+     *
+     * @param int $oldgroup Архивная группа.
+     * @return int|null Группа этого курса с подтверждённым назначением Moodle.
+     */
+    private function mapped_group(int $oldgroup): ?int {
+        global $DB;
+        $group = (int) $this->get_mappingid('group', $oldgroup);
+        return $group > 0 && $DB->record_exists('groups', ['id' => $group, 'courseid' => $this->get_courseid()]) ? $group : null;
+    }
+
+    /** @param array $data Историческая попытка сопоставленного пользователя. */
+    protected function process_attempt(array $data): void {
+        global $DB;
         $oldid = $this->number($data['id'] ?? null, 1);
+        $joint = $this->joint_context($oldid, $data);
+        if (!$this->history) {
+            return;
+        }
         $oldnode = $this->number($data['nodeid'] ?? null, 1);
         $nodeid = $this->require_mapping('smoothlingua_node', $oldnode);
         $this->historynodes[$oldnode] = true;
@@ -1150,7 +1462,7 @@ final class restore_smoothlingua_activity_structure_step extends restore_activit
             throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
         }
         $this->unique('attempt-user-no', $nodeid . ':' . $userid . ':' . $attemptno);
-        $this->insert_mapped('smoothlingua_attempt', $oldid, [
+        $attemptid = $this->insert_mapped('smoothlingua_attempt', $oldid, [
             'nodeid' => $nodeid,
             'userid' => $userid,
             'attemptno' => $attemptno,
@@ -1163,6 +1475,39 @@ final class restore_smoothlingua_activity_structure_step extends restore_activit
             'contentversion' => $this->optional_number($data['contentversion'] ?? null, 1),
             'steps' => $steps,
         ], $nodeid);
+        if ($joint !== null) {
+            $DB->insert_record('smoothlingua_grpwork', ['attemptid' => $attemptid] + $joint, false);
+        }
+    }
+
+    /**
+     * Сверяет доказанную связь до вставки попытки, включая попытки без подходящего пользователя.
+     *
+     * @param int $id Архивная попытка.
+     * @param array $data Строка попытки второго прохода.
+     * @return array|null Совместный контекст для вставки.
+     */
+    private function joint_context(int $id, array $data): ?array {
+        $kind = $data['workkind'] ?? null;
+        $version = $this->number($this->manifest['instance']['archiveversion'], 1);
+        if ($version === 1 || $kind === 'personal') {
+            if (($version === 1 && $kind !== null) || ($data['assignmentid'] ?? null) !== null || ($data['passno'] ?? null) !== null
+                    || isset($this->manifest['jointattempts'][$id])) {
+                throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
+            }
+            return null;
+        }
+        if ($kind !== 'joint' || isset($this->seenjointattempts[$id]) || ($this->manifest['jointattempts'][$id] ?? null) !== $data) {
+            throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
+        }
+        $this->seenjointattempts[$id] = true;
+        if (!$this->history) {
+            return null;
+        }
+        return [
+            'assignmentid' => $this->require_mapping('smoothlingua_grpassign', $this->number($data['assignmentid'] ?? null, 1)),
+            'passno' => $this->number($data['passno'] ?? null, 1),
+        ];
     }
 
     /** @param array $data Исторический ответ на ноду того же урока. */
@@ -1259,7 +1604,13 @@ final class restore_smoothlingua_activity_structure_step extends restore_activit
             throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
         }
         $nodes = $this->localids['smoothlingua_node'] ?? [];
-        if ($this->history && array_diff_key($nodes, $this->currentnodes, $this->historynodes) !== []) {
+        foreach ($this->manifest['assignments'] as $kind => $expected) {
+            if (array_diff_key($expected, $this->seenassignments[$kind] ?? []) !== []) {
+                throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
+            }
+        }
+        if (array_diff_key($this->manifest['jointattempts'], $this->seenjointattempts) !== []
+                || ($this->history && array_diff_key($nodes, $this->currentnodes, $this->historynodes) !== [])) {
             throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
         }
     }

@@ -735,7 +735,7 @@ final class prepare {
         $this->require_all_lessons('timeprepared');
         $lesson = $this->selected_lesson();
         $this->content_id($lesson);
-        publisher::switch_lesson((int) $lesson->id);
+        publisher::switch_lesson((int) $lesson->id, $this->deadlinens);
         $next = $this->next_lesson($lesson);
         if ($next !== null) {
             return $this->result('done', 'stagecm', $this->lesson_position($next));

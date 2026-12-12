@@ -31,7 +31,10 @@ interface speaking_provider {
      *
      * Задачи передаются по порядку после нормализации текущей разрешённой топологии и назначений.
      * ownerpath содержит стабильные ID охватывающих variants, variant и step в порядке от предка к задаче.
-     * [null] применяется только к разрешённой самостоятельной индивидуальной практике без назначения.
+     * [null] представляет личный режим, в том числе внутри свободной ветви.
+     * Совместный браузерный ответ всегда включает положительный номер прохода.
+     * Старые ответы совместимой личной практики используют scopeid и branchid без passno.
+     * Долговременное доказательство для пересчёта цикла принадлежит локальному владельцу речевой сдачи.
      * ID назначения относится к одной действующей выдаче, сохраняется при смене личной роли в том же составе
      * и не используется повторно после отзыва или выдачи другого состава.
      *
@@ -51,14 +54,14 @@ interface speaking_provider {
      * @param list<array{
      *     nodeid:int,sourceid:string,scopeid:int,branchid:?int,ownerpath:list<int>,mode:string,
      *     assignments:list<array{
-     *         id:string,scopeid:int,branchid:?int,courseid:int,cmid:int,lessonid:int,userid:int,
-     *         mode:'individual'|'pair'|'group',groupid:?int,role:?string,members:list<array{userid:int,nickname:string}>
+     *         assignmentid:int,targetnodeid:int,branchnodeid:?int,passno:int,passcount:int,roleindex:int,
+     *         mode:'pair'|'group',groupid:int,members:list<array{userid:int,nickname:string}>
      *     }|null>
      * }> $tasks Допущенные задачи и действующие личные назначения в порядке запроса.
      * @param 'page'|'answers' $purpose Чтение страницы или подтверждение доступа к авторскому ключу ответов.
      * @return list<array{
-     *     courseid:int,cmid:int,lessonid:int,nodeid:int,sourceid:string,userid:int,scopeid:int,branchid:?int,
-     *     ownerpath:list<int>,assignmentid:?string,submitted:?bool,url:?\moodle_url
+     *     courseid:int,cmid:int,lessonid:int,nodeid:int,userid:int,targetnodeid:int,branchnodeid:?int,
+     *     ownerpath:list<int>,assignmentid:?int,passno:?int,submitted:?bool,url:?\moodle_url
      * }> Ключи личных сдач, статусы и доступные ссылки чата.
      */
     public function status(array $context, array $tasks, string $purpose): array;

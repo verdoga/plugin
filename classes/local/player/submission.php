@@ -32,7 +32,11 @@ use core\lock\lock;
 use core\lock\lock_config;
 use dml_exception;
 use mod_smoothlingua\local\autocheck\checker;
+use core\task\manager as task_manager;
+use mod_smoothlingua\completion\custom_completion;
+use mod_smoothlingua\local\assignment\cycle;
 use mod_smoothlingua\local\content\deletion_fence;
+use mod_smoothlingua\task\refresh_assignment_completion;
 use mod_smoothlingua\local\content\identity;
 use mod_smoothlingua\local\content\reader;
 use mod_smoothlingua\local\content\text_storage;
@@ -62,14 +66,15 @@ final class submission {
     public static function execute(snapshot $snapshot, array $request): array {
         $url = null;
         try {
-            $owner = $snapshot->submission_owner($request['ownerid'], $request['viewnonce']);
-            $url = $owner['refreshurl'];
-            $hash = self::intent_hash($owner, $request);
-            $stored = self::stored_attempt($owner, $request);
+            $replay = $snapshot->replay_binding($request['ownerid']);
+            $url = $replay['refreshurl'];
+            $replay['mode'] = 'learner';
+            $stored = self::stored_attempt($replay, $request);
             if ($stored !== null) {
-                return self::replay_attempt($snapshot, $owner, $request, $hash, $stored, $url);
+                return self::replay_attempt($snapshot, $replay, $request, self::intent_hash($replay, $request), $stored, $url);
             }
-
+            $owner = $snapshot->submission_owner($request['ownerid'], $request['viewnonce']);
+            $hash = self::intent_hash($owner, $request);
             $scope = $snapshot->check_scope($request, replay: true);
             $replayed = self::replay_state($scope['state'], $request, $hash, $url);
             if ($replayed !== null) {
@@ -93,6 +98,72 @@ final class submission {
     }
 
     /**
+     * Принимает разрешённый просмотр материалов точно для текущей личной роли.
+     *
+     * @param snapshot $snapshot Снимок авторизованного просмотра.
+     * @param array $request Проверенные поля POST.
+     * @return array Итог команды и текущая строка назначения.
+     */
+    public static function record_material_view(snapshot $snapshot, array $request): array {
+        $owner = $snapshot->assignment_binding($request['page'], $request['nodeid']);
+        $course = deletion_fence::lock_course($owner['courseid'], self::LOCK_TIMEOUT, 30);
+        if ($course === false) {
+            throw new moodle_exception('temporarilyunavailable', 'mod_smoothlingua');
+        }
+        $lesson = $lock = null;
+        try {
+            $lesson = self::take_lock('mod_smoothlingua_import', 'lesson:' . $owner['sourcekey']);
+            $lock = cycle::lock_assignment($request['assignmentid']);
+            if ($lock === false) {
+                $lock = null;
+                throw new moodle_exception('temporarilyunavailable', 'mod_smoothlingua');
+            }
+            $context = $snapshot->reload()->material_view_context(
+                $request['viewnonce'], $request['page'], $request['nodeid'], $request['assignmentid'],
+                $request['passno'], $request['marker'],
+            );
+            $result = self::commit_material_view($owner, $context);
+        } finally {
+            try {
+                $lock?->release();
+            } finally {
+                try {
+                    $lesson?->release();
+                } finally {
+                    $course->release();
+                }
+            }
+        }
+        if ($result['changed']) {
+            self::refresh_after_commit($owner);
+        }
+        return ['status' => $result['changed'] ? 'recorded' : 'already_recorded', 'context' => $result['context']];
+    }
+
+    /**
+     * Фиксирует изменение прохождения и необходимую задачу одной транзакцией.
+     *
+     * @param array $owner Контекст элемента и учащегося.
+     * @param array $context Повторно проверенная роль.
+     * @return array Результат записи владельца назначения.
+     */
+    private static function commit_material_view(array $owner, array $context): array {
+        global $DB;
+
+        $transaction = $DB->start_delegated_transaction();
+        try {
+            $result = cycle::record_completion($context, true, time());
+            if ($result['changed']) {
+                self::queue_completion($owner);
+            }
+            $transaction->allow_commit();
+            return $result;
+        } catch (Throwable $exception) {
+            $transaction->rollback($exception);
+        }
+    }
+
+    /**
      * Строит хеш исходного намерения без чтения действующей публикации и сессии.
      *
      * @param array $owner Допущенный стабильный владелец.
@@ -112,6 +183,9 @@ final class submission {
             'operation' => $request['operation'],
             'stepid' => $request['stepid'] ?? null,
         ];
+        if (isset($request['assignmentid'], $request['passno'])) {
+            $intent += ['assignmentid' => $request['assignmentid'], 'passno' => $request['passno']];
+        }
         foreach (['managedchoices', 'freechoices'] as $name) {
             $choices = $request[$name];
             usort($choices, static fn(array $a, array $b): int => $a['blockid'] <=> $b['blockid']);
@@ -206,11 +280,15 @@ final class submission {
         stdClass $attempt,
         string $url,
     ): array {
-        if (!hash_equals($attempt->submissionhash, $hash)) {
+        $history = $snapshot->replay_context((int) $attempt->id);
+        if ($history === null) {
+            return self::error('denied', 'accessdenied', $url);
+        }
+        if (!hash_equals($attempt->submissionhash, $hash)
+                || ($history['assignmentid'] ?? null) !== ($request['assignmentid'] ?? null)
+                || ($history['passno'] ?? null) !== ($request['passno'] ?? null)) {
             return self::error('conflict', 'requestconflict', $url);
         }
-
-        self::refresh_completion($owner);
         $response = self::success($owner, $request, null, null, (int) $attempt->id, [], 'replayed', $url);
         if ($owner['contentid'] !== $request['contentid']) {
             return $response;
@@ -925,32 +1003,20 @@ final class submission {
         array $transition,
         string $url,
     ): array {
-        $fresh = $snapshot->reload();
-        $currentowner = $fresh->submission_owner($request['ownerid'], $request['viewnonce']);
-        self::same_owner($owner, $currentowner);
-        $sourcekey = identity::lesson_key($scope['publication']['sourceid']);
-        if ($sourcekey !== $owner['sourcekey']) {
-            throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');
-        }
-        try {
-            $validated = $fresh->check_scope($request);
-            self::require_version($validated, $request);
-            self::same_scope($scope, $validated);
-            $failure = null;
-        } catch (moodle_exception $exception) {
-            $failure = $exception;
-        }
-
-        $stored = self::commit_under_lock($fresh, $owner, $scope, $request, $hash, $transition, $failure);
+        $stored = self::commit_under_lock($snapshot, $owner, $scope, $request, $hash, $transition);
         if ($stored instanceof stdClass) {
-            return self::replay_attempt($fresh, $currentowner, $request, $hash, $stored, $url);
+            return self::replay_attempt($snapshot->reload(), $owner, $request, $hash, $stored, $url);
         }
 
         $transition['state']['baselineattemptid'] = $stored;
         $transition['state']['attemptid'] = $stored;
-        $response = self::save_result($fresh, $owner, $request, $hash, $transition);
-        self::refresh_completion($owner);
-        return $response;
+        self::refresh_after_commit($owner);
+        try {
+            return self::save_result($snapshot, $owner, $request, $hash, $transition);
+        } catch (moodle_exception) {
+            // Сдача уже принята, обновление карточки повторяет серверную проверку роли.
+            return self::success($owner, $request, null, null, $stored, [], 'accepted', $url);
+        }
     }
 
     /**
@@ -963,6 +1029,11 @@ final class submission {
         foreach (['userid', 'mode', 'cmid', 'instanceid', 'courseid', 'lessonid', 'sourcekey'] as $name) {
             if ($current[$name] !== $owner[$name]) {
                 throw new moodle_exception('accessdenied', 'mod_smoothlingua');
+            }
+        }
+        foreach (['assignmentid', 'passno', 'branchnodeid'] as $field) {
+            if (($current['assignment'][$field] ?? null) !== ($owner['assignment'][$field] ?? null)) {
+                throw new moodle_exception('assignmentstale', 'mod_smoothlingua');
             }
         }
     }
@@ -990,7 +1061,6 @@ final class submission {
      * @param array $request Исходное намерение.
      * @param string $hash Хеш исходного намерения.
      * @param array $transition Подготовленная итоговая сдача.
-     * @param moodle_exception|null $failure Возможное устаревание при свежей проверке.
      * @return int|stdClass Новый ID или ранее принятая попытка.
      */
     private static function commit_under_lock(
@@ -1000,76 +1070,71 @@ final class submission {
         array $request,
         string $hash,
         array $transition,
-        ?moodle_exception $failure,
     ): int|stdClass {
         $course = deletion_fence::lock_course($owner['courseid'], self::LOCK_TIMEOUT, 30);
         if ($course === false) {
             throw new moodle_exception('temporarilyunavailable', 'mod_smoothlingua');
         }
-        $lesson = null;
-        $work = null;
+        $lesson = $assignmentlock = $worklock = null;
         try {
             $lesson = self::take_lock('mod_smoothlingua_import', 'lesson:' . $owner['sourcekey']);
-            $work = self::work_lock($owner, $request['ownerid']);
+            if (isset($owner['assignment']['assignmentid'])) {
+                $assignmentlock = cycle::lock_assignment($owner['assignment']['assignmentid']);
+                if ($assignmentlock === false) {
+                    $assignmentlock = null;
+                    throw new moodle_exception('temporarilyunavailable', 'mod_smoothlingua');
+                }
+            }
+            $worklock = self::work_lock($owner, $request['ownerid']);
             $stored = self::stored_attempt($owner, $request);
             if ($stored !== null) {
                 return $stored;
             }
-            if ($failure !== null) {
-                throw $failure;
-            }
-            $snapshot->assert_current();
-            self::require_baseline($request['ownerid'], $owner['userid'], $scope['state']['baselineattemptid']);
-            return self::insert_attempt($owner, $request, $hash, $transition);
+            $fresh = $snapshot->reload();
+            $current = $fresh->submission_owner($request['ownerid'], $request['viewnonce']);
+            self::same_owner($owner, $current);
+            $validated = $fresh->check_scope($request);
+            self::require_version($validated, $request);
+            self::same_scope($scope, $validated);
+            $assignment = $fresh->current_assignment($current);
+            $fresh->require_baseline($current, $scope['state']['baselineattemptid']);
+            return self::insert_attempt($fresh, $current, $request, $hash, $transition, $assignment);
         } finally {
             try {
-                $work?->release();
+                $worklock?->release();
             } finally {
                 try {
-                    $lesson?->release();
+                    $assignmentlock?->release();
                 } finally {
-                    $course->release();
+                    try {
+                        $lesson?->release();
+                    } finally {
+                        $course->release();
+                    }
                 }
             }
         }
     }
 
     /**
-     * Сверяет версию последней сданной попытки независимо от Moodle-сессии.
-     *
-     * @param int $ownerid Стабильный владелец.
-     * @param int $userid Субъект отправки.
-     * @param int|null $baseline ID последней сдачи в начале прохождения.
-     */
-    private static function require_baseline(int $ownerid, int $userid, ?int $baseline): void {
-        global $DB;
-
-        $select = 'nodeid = :nodeid AND userid = :userid AND timesubmitted IS NOT NULL';
-        $ids = $DB->get_records_select(
-            'smoothlingua_attempt',
-            $select,
-            ['nodeid' => $ownerid, 'userid' => $userid],
-            'timesubmitted DESC, id DESC',
-            'id',
-            0,
-            1,
-        );
-        $latest = $ids === [] ? null : (int) array_key_first($ids);
-        if ($latest !== $baseline) {
-            throw new moodle_exception('workchanged', 'mod_smoothlingua');
-        }
-    }
-
-    /**
      * Атомарно добавляет владельца попытки, ответы и значения.
      *
+     * @param snapshot $snapshot Снимок, повторно проверенный под блокировкой.
      * @param array $owner Допущённый стабильный контекст.
      * @param array $request Исходное намерение.
      * @param string $hash Хеш исходного намерения.
      * @param array $transition Подготовленные ответы и дополнительные доказательства.
+     * @param array $assignment Проверенная область совместной сдачи либо личный контекст.
      * @return int ID новой принятой попытки.
      */
-    private static function insert_attempt(array $owner, array $request, string $hash, array $transition): int {
+    private static function insert_attempt(
+        snapshot $snapshot,
+        array $owner,
+        array $request,
+        string $hash,
+        array $transition,
+        array $assignment,
+    ): int {
         global $DB;
 
         $proof = self::json($transition['proof']);
@@ -1098,6 +1163,18 @@ final class submission {
             foreach ($transition['state']['responses'] as $response) {
                 self::insert_response($id, $response, $now);
             }
+            if ($assignment !== []) {
+                $DB->insert_record('smoothlingua_grpwork', (object) [
+                    'attemptid' => $id,
+                    'assignmentid' => $assignment['assignmentid'],
+                    'passno' => $assignment['passno'],
+                ]);
+                $complete = $snapshot->accepted_pass($assignment);
+                if ($complete !== null) {
+                    cycle::record_completion($assignment, $complete, $now);
+                }
+            }
+            self::queue_completion($owner);
             $transaction->allow_commit();
             return $id;
         } catch (Throwable $exception) {
@@ -1197,28 +1274,28 @@ final class submission {
     }
 
     /**
-     * Последовательно пересчитывает настроенный Moodle completion после сохранённой учебной сдачи.
+     * Ставит обязательный пересчёт в той же транзакции, что и новое доказательство.
      *
-     * @param array $owner Подтверждённые Moodle ID и актор.
+     * @param array $owner Подтверждённые ID элемента и субъекта.
      */
-    private static function refresh_completion(array $owner): void {
-        global $CFG;
-
-        require_once($CFG->libdir . '/completionlib.php');
-        [$course, $cm] = get_course_and_cm_from_cmid($owner['cmid'], 'smoothlingua');
-        if ((int) $cm->completion !== COMPLETION_TRACKING_AUTOMATIC
-                || !is_enrolled($cm->context, $owner['userid'], '', true)) {
-            return;
+    private static function queue_completion(array $owner): void {
+        $task = new refresh_assignment_completion();
+        $task->set_custom_data(['cmid' => $owner['cmid'], 'userid' => $owner['userid']]);
+        if (task_manager::queue_adhoc_task($task, false) === false) {
+            throw new moodle_exception('temporarilyunavailable', 'mod_smoothlingua');
         }
+    }
 
-        $lock = self::take_lock('mod_smoothlingua_player', 'completion:' . $owner['cmid'] . ':' . $owner['userid']);
+    /**
+     * Обновляет видимый прогресс после снятия блокировок, оставляя повтор задаче Moodle.
+     *
+     * @param array $owner Подтверждённые ID элемента и субъекта.
+     */
+    private static function refresh_after_commit(array $owner): void {
         try {
-            $completion = new completion_info($course);
-            if ((int) $completion->is_enabled($cm) === COMPLETION_TRACKING_AUTOMATIC) {
-                $completion->update_state($cm, COMPLETION_UNKNOWN, $owner['userid']);
-            }
-        } finally {
-            $lock->release();
+            custom_completion::refresh($owner['cmid'], $owner['userid']);
+        } catch (\Exception) {
+            // Задача в очереди повторно прочитает актуальные данные.
         }
     }
 
@@ -1301,9 +1378,9 @@ final class submission {
             return self::error('busy', 'temporarilyunavailable');
         }
         return match ($exception->errorcode) {
-            'accessdenied', 'nopermissions', 'requireloginerror', 'invalidcoursemodule', 'activityisscheduledfordeletion'
+            'accessdenied', 'assignmentaccessdenied', 'nopermissions', 'requireloginerror', 'invalidcoursemodule', 'activityisscheduledfordeletion'
                 => self::error('denied', 'accessdenied'),
-            'viewexpired', 'lessonchanged', 'workchanged', 'requestconflict'
+            'viewexpired', 'lessonchanged', 'workchanged', 'assignmentstale', 'requestconflict'
                 => self::error('conflict', $exception->errorcode, $url),
             'lessonunpublished' => self::error('conflict', 'lessonchanged', $url),
             'invalidrequest' => self::error('requesterror', 'invalidrequest'),

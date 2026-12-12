@@ -22,6 +22,7 @@ use mod_smoothlingua\fixture_data;
 use context_course;
 use context_module;
 use core\exception\moodle_exception;
+use mod_smoothlingua\local\assignment\assignment_fixture;
 use mod_smoothlingua\local\content\identity;
 use mod_smoothlingua\local\content\text_storage;
 use PHPUnit\Framework\Attributes\CoversClass;
@@ -29,6 +30,7 @@ use PHPUnit\Framework\Attributes\DataProvider;
 use stdClass;
 
 require_once(__DIR__ . '/../../fixture_data.php');
+require_once(__DIR__ . '/../assignment/assignment_fixture.php');
 
 /**
  * Проверяет общую область чтения страницы, авторской карточки и размещения файла.
@@ -39,14 +41,8 @@ require_once(__DIR__ . '/../../fixture_data.php');
  */
 #[CoversClass(snapshot::class)]
 final class snapshot_test extends \advanced_testcase {
-    /** @var int Курс с реальным зачислением. */
-    private int $courseid;
-    /** @var int Элемент курса, связанный с уроком. */
-    private int $cmid;
-    /** @var int Постоянный урок. */
-    private int $lessonid;
-    /** @var int Ревизия, в которую добавляются страницы фикстуры. */
-    private int $contentid;
+    use assignment_fixture;
+
     /** @var stdClass Автор личной работы. */
     private stdClass $student;
 
@@ -67,7 +63,7 @@ final class snapshot_test extends \advanced_testcase {
             'intro' => '', 'introformat' => FORMAT_HTML, 'timecreated' => 1, 'timemodified' => 1,
         ]);
         $this->cmid = (int) add_course_module((object) [
-            'course' => $this->courseid, 'instance' => $instanceid,
+            'course' => $this->courseid, 'instance' => $instanceid, 'groupmode' => VISIBLEGROUPS,
             'module' => $DB->get_field('modules', 'id', ['name' => 'smoothlingua'], MUST_EXIST),
         ]);
         course_add_cm_to_section($this->courseid, $this->cmid, 0);
@@ -266,8 +262,8 @@ final class snapshot_test extends \advanced_testcase {
         $read->assert_current();
     }
 
-    /** Свободные ветви сохраняют авторский порядок, а общий и закрытый лист различаются при сбое назначения. */
-    public function test_free_branches_and_fresh_direct_reads_after_provider_change(): void {
+    /** Штатное ожидание закрывает материал совместной цели и сохраняет соседние свободные ветви. */
+    public function test_free_branches_and_fresh_direct_reads_after_mode_change(): void {
         $source = fixture_data::cases('phpunit/player/snapshot-texts.json', [
             'common', 'second-title', 'first-title', 'variant-contents', 'nested-contents',
         ]);
@@ -292,6 +288,11 @@ final class snapshot_test extends \advanced_testcase {
         $innerbranch = $this->node($mixed, 'inner-option', 'variant', 4, $nested);
         $innercard = $this->node($mixed, 'inner-text', 'text', 5, $innerbranch);
         $this->node_text($innercard, $source['nested-contents']);
+        $secondblock = $this->node($mixed, 'managed', 'variants', 6);
+        $privatebranch = $this->node($mixed, 'private-branch', 'variant', 7, $secondblock);
+        $privatecard = $this->node($mixed, 'private-card', 'text', 8, $privatebranch);
+        $this->node_text($privatecard, $source['variant-contents']);
+        $this->node($mixed, 'unused-branch', 'variant', 9, $secondblock);
         $this->page('empty', 2);
         $this->attempt($exercise, $this->student, 1, 100, true);
 
@@ -319,28 +320,32 @@ final class snapshot_test extends \advanced_testcase {
         $this->assertInstanceOf(\moodle_url::class, $media['downloadurl']);
         $this->assertSame($deep->placementid, $this->read()->asset($privatefile)['placementid']);
         $this->assertSame($innercard->id, $this->read()->card('inner-text')['node']['nodeid']);
+        $this->assertSame($privatecard->id, $this->read()->card('private-card')['node']['nodeid']);
         $this->assertNull($this->read()->card('first-task'));
         $this->assert_read_error('lessonvariantunavailable', fn() => $read->page('branches', choices: [$block->id => $first->id]));
         $read->assert_current();
 
-        set_config('assignmentsprovider', 'local_smoothlingua_missing', 'mod_smoothlingua');
+        $this->set_variant_mode($block->id, 'pair');
+        $this->set_variant_mode($secondblock->id, 'pair');
         $closed = $this->read();
         $this->assertSame(['mixed', 'empty'], array_column($closed->pages(), 'sourceid'));
         $this->assertSame('mixed', $closed->page()['sourceid']);
         $mixedsources = $this->sources($closed->page()['nodes']);
         $this->assertContains('public', $mixedsources);
-        $this->assertNotContains('outer-option', $mixedsources);
-        $this->assertNotContains('inner-text', $mixedsources);
+        $this->assertContains('outer-option', $mixedsources);
+        $this->assertContains('inner-text', $mixedsources);
+        $this->assertNotContains('private-branch', $mixedsources);
+        $this->assertNotContains('private-card', $mixedsources);
         $this->assertSame([], $closed->page()['viewkeys']);
         $this->assert_read_error('lessonpagenotfound', fn() => $closed->page('branches'));
         $this->assert_read_error('lessonpagenotfound', fn() => $closed->page(locator: hash('sha256', 'branches')));
         $this->assertNull($this->read()->card(locator: hash('sha256', 'deep')));
-        $this->assertNull($this->read()->card('inner-text'));
+        $this->assertNull($this->read()->card('private-card'));
         $this->assertNull($this->read()->asset($privatefile));
         $this->assertSame($publicfile, $this->read()->asset($publicfile)['assetid']);
         $closed->assert_current();
 
-        unset_config('assignmentsprovider', 'mod_smoothlingua');
+        $this->set_variant_mode($block->id, 'individual');
         $this->assertSame($deep->id, $this->read()->card('deep')['node']['nodeid']);
         $this->assertSame($privatefile, $this->read()->asset($privatefile)['assetid']);
     }
@@ -357,8 +362,9 @@ final class snapshot_test extends \advanced_testcase {
         $card = $this->node($pageid, 'card', 'note', 4, $owner);
         $file = $this->attachment($card);
         $this->node($pageid, 'answers', 'answerKey', 5, $owner);
+        $this->node($pageid, 'other-branch', 'variant', 6, $block);
         $this->attempt($owner, $this->student, 1, 100, true);
-        set_config('assignmentsprovider', 'local_smoothlingua_missing', 'mod_smoothlingua');
+        $this->set_variant_mode($block->id, 'pair');
 
         $this->setUser($teacher);
         $this->assertSame($card->id, $this->read()->card('card')['node']['nodeid']);
@@ -378,6 +384,18 @@ final class snapshot_test extends \advanced_testcase {
         }
         $this->assertSame($file, $this->read()->asset($file)['assetid']);
         $this->assertNull($this->read()->card('answers'));
+    }
+
+    /** Сохраняет ожидающий состав или свободный режим и возвращает учащегося. */
+    private function set_variant_mode(int $nodeid, string $mode): void {
+        $this->teacherid ??= (int) $this->enrolled('editingteacher')->id;
+        $this->setUser($this->teacherid);
+        $command = $this->assignment_command(
+            $nodeid, $mode, operation: $mode === 'individual' ? 'individual' : 'replace', waitconfirmed: $mode === 'pair',
+        );
+        $result = $this->apply_assignment($command);
+        self::assertSame('saved', $result['status']);
+        $this->setUser($this->student);
     }
 
     /** Контекст другого CM и идентификатор другого действительного участника не расширяют область снимка. */

@@ -30,10 +30,10 @@ use cm_info;
 use context_module;
 use core\component;
 use core\plugin_manager;
-use core_user;
-use mod_smoothlingua\integration\assignment_provider;
 use mod_smoothlingua\integration\meeting_provider;
 use mod_smoothlingua\integration\speaking_provider;
+use mod_smoothlingua\local\assignment\context as assignment_context;
+use mod_smoothlingua\local\content\work_tree;
 use moodle_url;
 use Throwable;
 
@@ -43,9 +43,6 @@ use Throwable;
  * @internal Вызывается снимком после допуска к текущему элементу курса.
  */
 final class assignments {
-    /** @var list<string> Действующие режимы речевой практики. */
-    private const array MODES = ['individual', 'pair', 'group'];
-
     /** @var string Части имени маршрута, обозначающие перенаправление или изменение. */
     private const string UNSAFE_ACTION = 'accept|add|assign|book|cancel|change|complete|confirm|create|decline|delete|edit|'
         . 'enqueue|enrol|execute|grant|invite|join|leave|login|logout|move|post|publish|redirect|remove|reset|reschedule|'
@@ -71,7 +68,7 @@ final class assignments {
         }
 
         $preview = has_capability('mod/smoothlingua:viewallvariants', $context, $userid);
-        return self::resolve_scopes($cm, $publication['placements'], $binding, $preview);
+        return self::resolve_scopes($cm, $publication, $userid, $preview);
     }
 
     /**
@@ -88,22 +85,113 @@ final class assignments {
             return ['visible' => [], 'scopes' => []];
         }
 
-        return self::resolve_scopes($cm, $publication['placements'], $binding, preview: false);
+        return self::resolve_scopes($cm, $publication, $userid, preview: false);
     }
 
     /**
-     * Применяет подтверждённые или неизвестные факты назначения к зафиксированному дереву.
+     * Проецирует допуск сервиса на дерево после проверки Moodle.
      *
      * @param cm_info $cm Элемент курса.
-     * @param list<array> $placements Топология публикации.
-     * @param array $binding Проверенный контекст пользователя и публикации.
+     * @param array $publication Топология публикации.
+     * @param int $userid Субъект просмотра или расчёта.
      * @param bool $preview Разрешить расширенный служебный просмотр.
      * @return array{visible:array<int,true>,scopes:array<int,array>} Допущенная топология и области.
      */
-    private static function resolve_scopes(cm_info $cm, array $placements, array $binding, bool $preview): array {
-        $scopes = self::authored_scopes($placements);
-        [$state, $responses] = self::read_assignments($binding, array_values($scopes));
-        return self::apply_scopes($cm, $binding, $placements, $scopes, $state, $responses, $preview);
+    private static function resolve_scopes(cm_info $cm, array $publication, int $userid, bool $preview): array {
+        $classification = work_tree::classify($publication);
+        $branches = [];
+        $targets = [];
+        $excluded = [];
+        foreach ($publication['placements'] as $node) {
+            $id = $node['placementid'];
+            $parent = $node['parentplacementid'];
+            $type = $node['nodetype'];
+            if (isset($excluded[$parent]) || ($type === 'variant' && !isset($branches[$parent]))) {
+                $excluded[$id] = true;
+                continue;
+            }
+            $entry = $classification[$node['nodeid']] ?? null;
+            if (($entry['kind'] ?? null) === 'variants') {
+                $branches[$id] = [];
+                $targets[$id] = $node['nodeid'];
+            } else if ($type === 'variant') {
+                $branches[$parent][] = $node['nodeid'];
+            } else if ($entry !== null && $type === 'task' && $node['speaking'] === true
+                    && $entry['variantancestors'] === []) {
+                $targets[$id] = $node['nodeid'];
+            }
+        }
+
+        $decisions = [];
+        $failed = false;
+        if (!$preview) {
+            try {
+                foreach (array_chunk(array_values($targets), 200) as $batch) {
+                    $decisions += assignment_context::resolve($cm, $publication, $userid, $batch);
+                }
+            } catch (\core\exception\moodle_exception) {
+                $decisions = [];
+                $failed = true;
+            }
+        }
+        return self::visible_scopes($publication['placements'], $targets, $branches, $excluded, $decisions, $preview, $failed);
+    }
+
+    /**
+     * Применяет ограничения предков и закрывает выдачу при неизвестном решении.
+     *
+     * @param array $placements Топология публикации.
+     * @param array $targets Постоянные ID областей по размещениям.
+     * @param array $branches Непосредственные ветви по размещениям областей.
+     * @param array $excluded Недопустимые размещения вариантов.
+     * @param array $decisions Решения владельца назначений по постоянным ID.
+     * @param bool $preview Действует ли служебный просмотр.
+     * @param bool $failed Произошла ли техническая ошибка чтения.
+     * @return array Проекция разрешённых нод и состояний.
+     */
+    private static function visible_scopes(
+        array $placements,
+        array $targets,
+        array $branches,
+        array $excluded,
+        array $decisions,
+        bool $preview,
+        bool $failed,
+    ): array {
+        $visible = [];
+        $scopes = [];
+        foreach ($placements as $node) {
+            $id = $node['placementid'];
+            $parent = $node['parentplacementid'];
+            if (isset($excluded[$id]) || ($parent !== null && !isset($visible[$parent]))) {
+                continue;
+            }
+            if ($node['nodetype'] === 'variant' && isset($targets[$parent])
+                    && !in_array($node['nodeid'], $scopes[$targets[$parent]]['branches'], true)) {
+                continue;
+            }
+            $visible[$id] = true;
+            if (isset($targets[$id])) {
+                $target = $targets[$id];
+                $decision = $decisions[$target] ?? [];
+                $state = $preview ? 'preview' : match ($decision['state'] ?? null) {
+                    'individual' => 'free',
+                    'assigned' => 'assigned',
+                    'waiting' => 'waiting',
+                    'denied', 'stale' => 'unavailable',
+                    default => $failed ? 'error' : 'unavailable',
+                };
+                $authored = $branches[$id] ?? [];
+                $scopes[$target] = [
+                    'state' => $state,
+                    'branches' => in_array($state, ['preview', 'free'], true)
+                        ? $authored : array_values(array_intersect($authored, $decision['branches'] ?? [])),
+                    'assignments' => $state === 'assigned' ? $decision['assignments'] : [],
+                    'reason' => $decision['reason'] ?? null,
+                ];
+            }
+        }
+        return ['visible' => $visible, 'scopes' => $scopes];
     }
 
     /**
@@ -124,10 +212,7 @@ final class assignments {
         if ($binding === null) {
             return [];
         }
-        $routes = self::current_routes($cm, $binding, $publication['placements'], $routes);
-        if ($routes === []) {
-            return [];
-        }
+        $routes = array_column($routes, null, 'nodeid');
 
         $keys = self::speaking_keys($binding, $routes);
         [$state, $statuses, $chatdir] = self::read_statuses($binding, array_values($routes), $keys, $purpose);
@@ -204,461 +289,6 @@ final class assignments {
     }
 
     /**
-     * Собирает области в порядке публикации. Материалы ключа остаются за отдельной проверкой Answers.
-     *
-     * @param list<array> $placements Топология с родителями перед потомками.
-     * @return array<int,array{nodeid:int,sourceid:string,type:string,branches:list<array>,mode:?string}> Области по ID размещения.
-     */
-    private static function authored_scopes(array $placements): array {
-        $excluded = [];
-        $insidevariants = [];
-        $scopes = [];
-        foreach ($placements as $node) {
-            $id = $node['placementid'];
-            $parent = $node['parentplacementid'];
-            $type = $node['nodetype'];
-            if ($type === 'answerKey' || isset($excluded[$parent])
-                    || ($type === 'variant' && ($scopes[$parent]['type'] ?? null) !== 'variants')) {
-                $excluded[$id] = true;
-                continue;
-            }
-            $identity = ['nodeid' => $node['nodeid'], 'sourceid' => $node['sourceid']];
-            if ($type === 'variant') {
-                $scopes[$parent]['branches'][] = $identity;
-            }
-            if ($type === 'variants' || isset($insidevariants[$parent])) {
-                $insidevariants[$id] = true;
-            }
-            if ($type === 'variants' || ($type === 'task' && $node['speaking'] === true && !isset($insidevariants[$id]))) {
-                $scopes[$id] = $identity + [
-                    'type' => $type,
-                    'branches' => [],
-                    'mode' => $type === 'task' ? ($node['speakingmode'] ?? 'individual') : null,
-                ];
-            }
-        }
-        return $scopes;
-    }
-
-    /**
-     * Один запрос назначений для зафиксированной топологии текущего урока.
-     *
-     * @param array $context Проверенный контекст провайдера.
-     * @param list<array> $scopes Области в порядке публикации.
-     * @return array{0:string,1:array} Состояние подключения и ответы областей.
-     */
-    private static function read_assignments(array $context, array $scopes): array {
-        global $USER;
-
-        if ($scopes === []) {
-            return ['unbound', []];
-        }
-        if ($context['userid'] !== (int) $USER->id || isguestuser($context['userid'])) {
-            $component = get_config('mod_smoothlingua', 'assignmentsprovider');
-            return [$component === false || $component === '' ? 'unbound' : 'unavailable', []];
-        }
-        [$state, $provider] = self::provider('assignmentsprovider', assignment_provider::class);
-        if (!$provider instanceof assignment_provider) {
-            return [$state, []];
-        }
-        try {
-            return ['ready', $provider->assignments($context, $scopes)];
-        } catch (Throwable) {
-            return ['error', []];
-        }
-    }
-
-    /**
-     * Пересекает родительские допуски. Служебный просмотр не превращает расширенную видимость в назначение.
-     *
-     * @param cm_info $cm Элемент курса.
-     * @param array $context Проверенный контекст провайдера.
-     * @param list<array> $placements Топология в порядке публикации.
-     * @param array<int,array> $scopes Авторские области по ID размещения.
-     * @param string $state Состояние подключения назначений.
-     * @param array $responses Ответы провайдера по постоянному ID области.
-     * @param bool $preview Действующее право просмотра всех вариантов.
-     * @return array{visible:array<int,true>,scopes:array<int,array>} Допущенная топология и области.
-     */
-    private static function apply_scopes(
-        cm_info $cm,
-        array $context,
-        array $placements,
-        array $scopes,
-        string $state,
-        array $responses,
-        bool $preview,
-    ): array {
-        $visible = [];
-        $personal = [];
-        $decisions = [];
-        $personalbranches = [];
-        $groups = null;
-        foreach ($placements as $node) {
-            $id = $node['placementid'];
-            $parent = $node['parentplacementid'];
-            if ($parent !== null && !isset($visible[$parent])) {
-                continue;
-            }
-            $scope = $scopes[$id] ?? null;
-            $own = $parent === null || isset($personal[$parent]);
-            if ($node['nodetype'] === 'variant') {
-                $parentbranches = $decisions[$scopes[$parent]['nodeid'] ?? 0]['branches'] ?? [];
-                if (!in_array($node['nodeid'], $parentbranches, true)) {
-                    continue;
-                }
-                $own = $own && isset($personalbranches[$parent][$node['nodeid']]);
-            }
-            $visible[$id] = true;
-            if ($own) {
-                $personal[$id] = true;
-            }
-            if ($scope === null) {
-                continue;
-            }
-
-            $authored = array_column($scope['branches'], 'nodeid');
-            $decision = $own
-                ? self::scope_decision($cm, $context, $scope, $authored, $state, $responses, $groups)
-                : self::decision('preview');
-            $personalbranches[$id] = array_fill_keys($decision['branches'], true);
-            $decisions[$scope['nodeid']] = $preview ? self::decision('preview', $authored, $decision['assignments']) : $decision;
-        }
-        return ['visible' => $visible, 'scopes' => $decisions];
-    }
-
-    /**
-     * Принимает ровно актуальный ответ своей области и сопоставляет ветви с составами.
-     *
-     * @param cm_info $cm Элемент курса.
-     * @param array $context Проверенный контекст провайдера.
-     * @param array $scope Запрошенная область.
-     * @param list<int> $authored Допустимые непосредственные варианты области.
-     * @param string $state Состояние подключения.
-     * @param array $responses Чтение областей от провайдера.
-     * @param array|null $groups Уже прочитанные применимые группы, заполняются по необходимости.
-     * @return array{state:string,branches:list<int>,assignments:list<array>} Решение по области.
-     */
-    private static function scope_decision(
-        cm_info $cm,
-        array $context,
-        array $scope,
-        array $authored,
-        string $state,
-        array $responses,
-        ?array &$groups,
-    ): array {
-        if ($state === 'unbound') {
-            return self::decision('free', $authored);
-        }
-        if ($state !== 'ready') {
-            return self::decision($state);
-        }
-        $identity = self::personal_key($context) + ['scopeid' => $scope['nodeid'], 'scopesourceid' => $scope['sourceid']];
-        $response = $responses[$scope['nodeid']] ?? null;
-        if (!is_array($response) || !self::matches($response, $identity)
-                || !self::has_fields($response, $identity + ['state' => null, 'branches' => null, 'assignments' => null])
-                || !self::valid_branches($response['branches'], $authored)
-                || !is_array($response['assignments']) || !array_is_list($response['assignments'])) {
-            return self::decision('error');
-        }
-        $branches = array_values(array_intersect($authored, $response['branches']));
-        if ($response['state'] === 'free' && $response['assignments'] === []) {
-            return self::decision('free', $branches);
-        }
-        if ($response['state'] === 'waiting' && $response['assignments'] === [] && $branches === []) {
-            return self::decision('waiting');
-        }
-        if ($response['state'] !== 'assigned' || $response['assignments'] === []) {
-            return self::decision('error');
-        }
-        return self::assigned_scope($cm, $context, $scope, $branches, $response['assignments'], $groups);
-    }
-
-    /**
-     * Проверяет все составы области до выдачи хотя бы одной назначенной ветви.
-     *
-     * @param cm_info $cm Элемент курса.
-     * @param array $context Проверенный контекст провайдера.
-     * @param array $scope Запрошенная область.
-     * @param list<int> $branches Подтверждаемые ветви в авторском порядке.
-     * @param list<mixed> $candidates Заявленные составы.
-     * @param array|null $groups Кеш групп этой операции.
-     * @return array{state:string,branches:list<int>,assignments:list<array>} Решение по области.
-     */
-    private static function assigned_scope(
-        cm_info $cm,
-        array $context,
-        array $scope,
-        array $branches,
-        array $candidates,
-        ?array &$groups,
-    ): array {
-        $identity = self::personal_key($context) + ['scopeid' => $scope['nodeid']];
-        $covered = [];
-        $assignments = [];
-        foreach ($candidates as $candidate) {
-            if (!self::valid_assignment($cm, $identity, $candidate, $branches, $scope['mode'], $groups)
-                    || isset($assignments[':' . $candidate['id']])) {
-                return self::decision('error');
-            }
-            if ($candidate['branchid'] !== null) {
-                $covered[$candidate['branchid']] = true;
-            }
-            $assignments[':' . $candidate['id']] = [
-                'id' => $candidate['id'],
-                'scopeid' => $scope['nodeid'],
-                'branchid' => $candidate['branchid'],
-            ] + self::personal_key($context) + [
-                'mode' => $candidate['mode'],
-                'groupid' => $candidate['groupid'],
-                'role' => $candidate['role'],
-                'members' => array_map(static fn(array $member): array => [
-                    'userid' => $member['userid'], 'nickname' => $member['nickname'],
-                ], $candidate['members']),
-            ];
-        }
-        if (count($covered) !== count($branches)) {
-            return self::decision('error');
-        }
-        return self::decision('assigned', $branches, array_values($assignments));
-    }
-
-    /**
-     * Сверяет уникальные ID только с непосредственными ветвями данной области.
-     *
-     * @param mixed $branches Ветви из ответа.
-     * @param list<int> $authored Ветви публикации.
-     * @return bool Список точных допустимых ID.
-     */
-    private static function valid_branches(mixed $branches, array $authored): bool {
-        if (!is_array($branches) || !array_is_list($branches)) {
-            return false;
-        }
-        $allowed = array_fill_keys($authored, true);
-        $seen = [];
-        foreach ($branches as $branch) {
-            if (!is_int($branch) || !isset($allowed[$branch]) || isset($seen[$branch])) {
-                return false;
-            }
-            $seen[$branch] = true;
-        }
-        return true;
-    }
-
-    /**
-     * Сохраняет только стабильное решение для снимка.
-     *
-     * @param string $state Состояние области.
-     * @param list<int> $branches Принятые ветви в авторском порядке.
-     * @param list<array> $assignments Принятые составы в порядке провайдера.
-     * @return array{state:string,branches:list<int>,assignments:list<array>} Решение по области.
-     */
-    private static function decision(string $state, array $branches = [], array $assignments = []): array {
-        return ['state' => $state, 'branches' => $branches, 'assignments' => $assignments];
-    }
-
-    /**
-     * Проверяет текущего получателя, область, режим, ветвь и подтверждённое членство.
-     *
-     * @param cm_info $cm Элемент курса.
-     * @param array $identity Обязательные поля области и получателя.
-     * @param mixed $candidate Запись поставщика или снимка.
-     * @param list<int> $branches Допущенные ветви области.
-     * @param string|null $mode Режим конкретной задачи, если установлен.
-     * @param array|null $groups Кеш групп этой операции.
-     * @return bool Пригодность состава для текущего маршрута.
-     */
-    private static function valid_assignment(
-        cm_info $cm,
-        array $identity,
-        mixed $candidate,
-        array $branches,
-        ?string $mode,
-        ?array &$groups,
-    ): bool {
-        if (!is_array($candidate) || !self::matches($candidate, $identity) || !self::has_fields($candidate, $identity + [
-            'id' => null, 'branchid' => null, 'mode' => null, 'groupid' => null, 'role' => null, 'members' => null,
-        ]) || !self::plain_text($candidate['id'])
-                || ($candidate['role'] !== null && !self::plain_text($candidate['role'], allowempty: true))
-                || !in_array($candidate['mode'], self::MODES, true) || ($mode !== null && $mode !== $candidate['mode'])
-                || ($candidate['branchid'] !== null && !in_array($candidate['branchid'], $branches, true))) {
-            return false;
-        }
-        $members = self::member_ids($candidate['members']);
-        if (!isset($members[$identity['userid']])) {
-            return false;
-        }
-        if ($candidate['mode'] === 'individual') {
-            return $candidate['groupid'] === null && count($members) === 1;
-        }
-        if (count($members) < 2 || ($candidate['mode'] === 'pair' && count($members) !== 2)
-                || !self::positive_int($candidate['groupid'])) {
-            return false;
-        }
-        $groups ??= groups_get_activity_allowed_groups($cm, $identity['userid']) ?: [];
-        if (!isset($groups[$candidate['groupid']])) {
-            return false;
-        }
-        $group = groups_get_group($candidate['groupid'], 'id,courseid,participation');
-        return $group !== false && (int) $group->courseid === $identity['courseid'] && (bool) $group->participation
-            && self::active_members($cm->context, $candidate['groupid'], array_keys($members));
-    }
-
-    /**
-     * Собирает множество участников из точных DTO, отклоняя весь испорченный список.
-     *
-     * @param mixed $members Кандидаты состава.
-     * @return array<int,true> Уникальные Moodle ID либо пустой список при ошибке.
-     */
-    private static function member_ids(mixed $members): array {
-        if (!is_array($members) || !array_is_list($members)) {
-            return [];
-        }
-        $ids = [];
-        foreach ($members as $member) {
-            if (!is_array($member) || !self::has_fields($member, ['userid' => null, 'nickname' => null])
-                    || !self::positive_int($member['userid']) || !self::plain_text($member['nickname'])
-                    || isset($ids[$member['userid']])) {
-                return [];
-            }
-            $ids[$member['userid']] = true;
-        }
-        return $ids;
-    }
-
-    /**
-     * Видимость состава не заменяет личное членство и активное участие в курсе.
-     *
-     * @param context_module $context Контекст элемента этого курса.
-     * @param int $groupid Доступная участвующая группа курса.
-     * @param list<int> $members Уникальные ID из состава.
-     * @return bool Каждый участник действительно состоит в группе и активен в курсе.
-     */
-    private static function active_members(context_module $context, int $groupid, array $members): bool {
-        foreach ($members as $userid) {
-            $user = core_user::get_user($userid, 'id,deleted,suspended');
-            if (!$user || $user->deleted || $user->suspended || !groups_is_member($groupid, $userid)
-                    || !is_enrolled($context, $userid, '', true)) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    /**
-     * Сверяет задачи снимка с их текущим расположением и нормализованными составами.
-     *
-     * @param cm_info $cm Элемент курса.
-     * @param array $context Проверенный контекст провайдера.
-     * @param list<array> $placements Текущая публикация.
-     * @param list<array> $routes Допущенные снимком маршруты.
-     * @return array<int,array> Допустимые маршруты по устойчивому ID задачи.
-     */
-    private static function current_routes(cm_info $cm, array $context, array $placements, array $routes): array {
-        $byplacement = array_column($placements, null, 'placementid');
-        $bynode = array_column($placements, null, 'nodeid');
-        $current = [];
-        $seen = [];
-        $groups = null;
-        foreach ($routes as $route) {
-            $nodeid = is_array($route) ? ($route['nodeid'] ?? null) : null;
-            if (!self::positive_int($nodeid) || !isset($bynode[$nodeid])) {
-                continue;
-            }
-            if (isset($seen[$nodeid])) {
-                unset($current[$nodeid]);
-                continue;
-            }
-            $seen[$nodeid] = true;
-            $topology = self::route_topology($bynode[$nodeid], $byplacement);
-            if ($topology !== null && self::matches($route, $topology)
-                    && self::has_fields($route, $topology + ['assignments' => null])
-                    && self::valid_route_assignments($cm, $context, $topology, $route['assignments'], $groups)) {
-                $current[$nodeid] = $route;
-            }
-        }
-        return $current;
-    }
-
-    /**
-     * Определяет точную область, ветвь и путь задачи по текущим размещениям.
-     *
-     * @param array $task Размещение задачи.
-     * @param array<int,array> $placements Текущие размещения, индексированные по ID.
-     * @return array|null Топология для точной сверки маршрута.
-     */
-    private static function route_topology(array $task, array $placements): ?array {
-        $mode = $task['speakingmode'] ?? 'individual';
-        if ($task['nodetype'] !== 'task' || $task['speaking'] !== true || !in_array($mode, self::MODES, true)) {
-            return null;
-        }
-        $scope = null;
-        $branch = null;
-        $path = [];
-        $seen = [];
-        $child = $task;
-        while ($child['parentplacementid'] !== null) {
-            $id = $child['parentplacementid'];
-            $parent = $placements[$id] ?? null;
-            if ($parent === null || isset($seen[$id]) || $parent['pageid'] !== $task['pageid']
-                    || $parent['nodetype'] === 'answerKey'
-                    || ($child['nodetype'] === 'variant' && $parent['nodetype'] !== 'variants')) {
-                return null;
-            }
-            $seen[$id] = true;
-            if ($scope === null && $parent['nodetype'] === 'variants') {
-                $scope = $parent['nodeid'];
-                $branch = $child['nodetype'] === 'variant' ? $child['nodeid'] : null;
-            }
-            if (in_array($parent['nodetype'], ['variants', 'variant', 'step'], true)) {
-                $path[] = $parent['nodeid'];
-            }
-            $child = $parent;
-        }
-        return [
-            'nodeid' => $task['nodeid'], 'sourceid' => $task['sourceid'], 'scopeid' => $scope ?? $task['nodeid'],
-            'branchid' => $branch, 'ownerpath' => array_reverse($path), 'mode' => $mode,
-        ];
-    }
-
-    /**
-     * Принимает действующие составы точной задачи либо самостоятельную индивидуальную практику.
-     *
-     * @param cm_info $cm Элемент курса.
-     * @param array $context Проверенный контекст провайдера.
-     * @param array $route Точный маршрут задачи.
-     * @param mixed $assignments Составы маршрута.
-     * @param array|null $groups Кеш групп этой операции.
-     * @return bool Маршрут имеет полный допустимый набор для чтения.
-     */
-    private static function valid_route_assignments(
-        cm_info $cm,
-        array $context,
-        array $route,
-        mixed $assignments,
-        ?array &$groups,
-    ): bool {
-        if ($assignments === [null]) {
-            return $route['mode'] === 'individual';
-        }
-        if (!is_array($assignments) || $assignments === [] || !array_is_list($assignments)) {
-            return false;
-        }
-        $identity = self::personal_key($context) + ['scopeid' => $route['scopeid'], 'branchid' => $route['branchid']];
-        $branches = $route['branchid'] === null ? [] : [$route['branchid']];
-        $seen = [];
-        foreach ($assignments as $assignment) {
-            if (!self::valid_assignment($cm, $identity, $assignment, $branches, $route['mode'], $groups)
-                    || isset($seen[':' . $assignment['id']])) {
-                return false;
-            }
-            $seen[':' . $assignment['id']] = true;
-        }
-        return true;
-    }
-
-    /**
      * Строит полный личный ключ каждой строки из текущей топологии и состава.
      *
      * @param array $context Проверенный контекст провайдера.
@@ -669,18 +299,18 @@ final class assignments {
         $keys = [];
         foreach ($routes as $nodeid => $route) {
             foreach ($route['assignments'] as $assignment) {
-                $assignmentid = $assignment['id'] ?? null;
+                $assignmentid = $assignment['assignmentid'] ?? null;
                 $keys[$nodeid][self::assignment_index($assignmentid)] = [
                     'courseid' => $context['courseid'],
                     'cmid' => $context['cmid'],
                     'lessonid' => $context['lessonid'],
                     'nodeid' => $nodeid,
-                    'sourceid' => $route['sourceid'],
                     'userid' => $context['userid'],
-                    'scopeid' => $route['scopeid'],
-                    'branchid' => $route['branchid'],
+                    'targetnodeid' => $route['scopeid'],
+                    'branchnodeid' => $route['branchid'],
                     'ownerpath' => $route['ownerpath'],
                     'assignmentid' => $assignmentid,
+                    'passno' => $assignment['passno'] ?? null,
                 ];
             }
         }
@@ -706,7 +336,7 @@ final class assignments {
             if (!array_is_list($reply)) {
                 return ['error', [], ''];
             }
-            return ['ready', self::match_replies($reply, $keys, $purpose === 'page'), $directory];
+            return ['ready', self::match_replies($reply, $keys, $purpose === 'page', array_column($routes, 'sourceid', 'nodeid')), $directory];
         } catch (Throwable) {
             return ['error', [], ''];
         }
@@ -751,18 +381,27 @@ final class assignments {
      * @param list<mixed> $replies Ответы владельца.
      * @param array<int,array<string,array>> $keys Ожидаемые ключи задачи и назначения.
      * @param bool $withurl Предусмотрена ли выдача цели в текущем чтении.
+     * @param array<int,string> $sources Исходные ID только для сверки личных ответов старого формата.
      * @return array<int,array<string,array|null>> Однозначные ответы либо null при повторе.
      */
-    private static function match_replies(array $replies, array $keys, bool $withurl): array {
+    private static function match_replies(array $replies, array $keys, bool $withurl, array $sources = []): array {
         $matched = [];
         foreach ($replies as $reply) {
             if (!is_array($reply) || !self::positive_int($reply['nodeid'] ?? null) || !array_key_exists('assignmentid', $reply)
-                    || ($reply['assignmentid'] !== null && !is_string($reply['assignmentid']))) {
+                    || ($reply['assignmentid'] !== null && !self::positive_int($reply['assignmentid']))) {
                 continue;
             }
             $nodeid = $reply['nodeid'];
             $index = self::assignment_index($reply['assignmentid']);
             $expected = $keys[$nodeid][$index] ?? null;
+            if ($reply['assignmentid'] === null) {
+                // Личный ответ прежнего поставщика использует имена scopeid и branchid.
+                if (!array_key_exists('targetnodeid', $reply) && array_key_exists('scopeid', $reply)
+                        && array_key_exists('branchid', $reply) && ($reply['sourceid'] ?? null) === ($sources[$nodeid] ?? null)) {
+                    $reply += ['targetnodeid' => $reply['scopeid'], 'branchnodeid' => $reply['branchid']];
+                }
+                $reply += ['passno' => null];
+            }
             if ($expected === null || !self::matches($reply, $expected)) {
                 continue;
             }
@@ -803,7 +442,7 @@ final class assignments {
         $accepted = [];
         $rows = [];
         foreach ($route['assignments'] as $assignment) {
-            $index = self::assignment_index($assignment['id'] ?? null);
+            $index = self::assignment_index($assignment['assignmentid'] ?? null);
             $status = $statuses[$index] ?? [];
             $submitted = $status['submitted'] ?? null;
             if ($submitted === true) {
@@ -857,7 +496,7 @@ final class assignments {
         }
         return [
             'label' => $names !== [] ? implode(', ', $names) : null,
-            'role' => $assignment['role'] ?? null,
+            'role' => isset($assignment['roleindex']) ? (string) $assignment['roleindex'] : null,
             'submitted' => $submitted,
             'links' => $links,
         ];
@@ -975,16 +614,6 @@ final class assignments {
     }
 
     /**
-     * Берёт идентичность курса, элемента, урока и текущего получателя.
-     *
-     * @param array $context Проверенный контекст провайдера.
-     * @return array{courseid:int,cmid:int,lessonid:int,userid:int} Родительские поля личных DTO.
-     */
-    private static function personal_key(array $context): array {
-        return array_intersect_key($context, ['courseid' => true, 'cmid' => true, 'lessonid' => true, 'userid' => true]);
-    }
-
-    /**
      * Сверяет обязательные поля, включая точные типы и явный null.
      *
      * @param array $candidate Полученный DTO.
@@ -1001,23 +630,12 @@ final class assignments {
     }
 
     /**
-     * Проверяет полный набор полей закрытой записи.
-     *
-     * @param array $candidate Полученный DTO.
-     * @param array $fields Действующие имена полей в ключах.
-     * @return bool Поля совпадают независимо от порядка ключей.
-     */
-    private static function has_fields(array $candidate, array $fields): bool {
-        return count($candidate) === count($fields) && array_diff_key($fields, $candidate) === [];
-    }
-
-    /**
      * Различает назначение и самостоятельную практику при индексировании PHP-массива.
      *
-     * @param string|null $assignmentid Непрозрачный ID либо отсутствие назначения.
+     * @param int|null $assignmentid ID назначения либо отсутствие назначения.
      * @return string Внутренний индекс строки.
      */
-    private static function assignment_index(?string $assignmentid): string {
+    private static function assignment_index(?int $assignmentid): string {
         return $assignmentid === null ? '' : ':' . $assignmentid;
     }
 
@@ -1031,14 +649,4 @@ final class assignments {
         return is_int($value) && $value > 0;
     }
 
-    /**
-     * Проверяет строку провайдера, сохраняя исходные байты идентификатора и подписи.
-     *
-     * @param mixed $value Значение DTO.
-     * @param bool $allowempty Допускается ли пустая подпись.
-     * @return bool Строка UTF-8 без управляющих символов.
-     */
-    private static function plain_text(mixed $value, bool $allowempty = false): bool {
-        return is_string($value) && ($allowempty || $value !== '') && preg_match('/\A[^\p{Cc}]*\z/uD', $value) === 1;
-    }
 }

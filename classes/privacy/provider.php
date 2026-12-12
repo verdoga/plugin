@@ -19,6 +19,7 @@ declare(strict_types=1);
 namespace mod_smoothlingua\privacy;
 
 use core\context;
+use core\context\course;
 use core\context\module;
 use core\context\system;
 use core\lock\lock_config;
@@ -33,6 +34,8 @@ use core_privacy\local\request\transform;
 use core_privacy\local\request\user_preference_provider;
 use core_privacy\local\request\userlist;
 use core_privacy\local\request\writer;
+use mod_smoothlingua\local\assignment\cycle;
+use mod_smoothlingua\local\assignment\reconcile;
 use mod_smoothlingua\local\content\deletion_fence;
 use mod_smoothlingua\local\content\text_storage;
 use mod_smoothlingua\local\import\workflow;
@@ -88,6 +91,16 @@ final class provider implements metadata_provider, request_provider, core_userli
             'draftitemid', 'lastchoice', 'errorparams',
         ],
         'smoothlingua_imp_piece' => ['importid', 'errorcode', 'errorparams'],
+        'smoothlingua_groupcfg' => ['nodeid', 'targetkind', 'variantmode', 'swaproles', 'reason', 'usermodified', 'timemodified'],
+        'smoothlingua_groupbind' => ['cfgid', 'groupid', 'assignmentid', 'reason'],
+        'smoothlingua_grpassign' => [
+            'cfgid', 'groupid', 'groupname', 'mode', 'swaproles', 'passcount', 'currentpass',
+            'confirmversion', 'timecreated', 'timeclosed',
+        ],
+        'smoothlingua_grprole' => ['assignmentid', 'roleindex', 'userid', 'branchnodeid', 'branchname'],
+        'smoothlingua_grppass' => ['assignmentid', 'passno', 'userid', 'timecomplete', 'timeswap'],
+        'smoothlingua_grpwork' => ['attemptid', 'assignmentid', 'passno'],
+        'smoothlingua_peerrule' => ['courseid', 'scopekind', 'scopeid', 'groupid', 'enabled', 'usermodified', 'timemodified'],
     ];
 
     /** @var string Связь реального контекста с постоянным уроком, независимая от ревизии содержимого. */
@@ -165,13 +178,29 @@ final class provider implements metadata_provider, request_provider, core_userli
                         OR EXISTS (SELECT 1
                                      FROM {smoothlingua_node} n
                                      JOIN {smoothlingua_speaking} sp ON sp.nodeid = n.id
-                                    WHERE n.lessonid = l.id AND sp.assignedby = :speakinguser))';
+                                    WHERE n.lessonid = l.id AND sp.assignedby = :speakinguser)
+                        OR EXISTS (SELECT 1 FROM {smoothlingua_groupcfg} cfg
+                                     JOIN {smoothlingua_node} n ON n.id = cfg.nodeid
+                                    WHERE n.lessonid = l.id AND cfg.usermodified = :assignmentauthor)
+                        OR EXISTS (SELECT 1 FROM {smoothlingua_grprole} r
+                                     JOIN {smoothlingua_grpassign} a ON a.id = r.assignmentid
+                                     JOIN {smoothlingua_groupcfg} cfg ON cfg.id = a.cfgid
+                                     JOIN {smoothlingua_node} n ON n.id = cfg.nodeid
+                                    WHERE n.lessonid = l.id AND r.userid = :rosteruser))';
         $contexts->add_from_sql($sql, [
             'contextlevel' => CONTEXT_MODULE,
             'modname' => 'smoothlingua',
             'attemptuser' => $userid,
             'speakinguser' => $userid,
+            'assignmentauthor' => $userid,
+            'rosteruser' => $userid,
         ]);
+        $contexts->add_from_sql(
+            "SELECT ctx.id FROM {context} ctx
+               JOIN {smoothlingua_peerrule} p ON p.courseid = ctx.instanceid
+              WHERE ctx.contextlevel = :level AND p.usermodified = :userid",
+            ['level' => CONTEXT_COURSE, 'userid' => $userid],
+        );
         if ($DB->record_exists('smoothlingua_import', ['userid' => $userid])) {
             $contexts->add_system_context();
         }
@@ -195,6 +224,14 @@ final class provider implements metadata_provider, request_provider, core_userli
             ]);
             return;
         }
+        if ($context instanceof course) {
+            $userlist->add_from_sql(
+                'userid',
+                'SELECT DISTINCT usermodified AS userid FROM {smoothlingua_peerrule} WHERE courseid = :courseid AND usermodified <> :guest',
+                ['courseid' => $context->instanceid, 'guest' => $guest],
+            );
+            return;
+        }
         $lesson = self::get_lesson($context);
         if ($lesson === false) {
             return;
@@ -207,12 +244,25 @@ final class provider implements metadata_provider, request_provider, core_userli
                 SELECT sp.assignedby AS userid
                   FROM {smoothlingua_speaking} sp
                   JOIN {smoothlingua_node} n ON n.id = sp.nodeid
-                 WHERE n.lessonid = :speakinglesson AND sp.assignedby <> :speakingguest';
+                 WHERE n.lessonid = :speakinglesson AND sp.assignedby <> :speakingguest
+                 UNION
+                SELECT cfg.usermodified AS userid
+                  FROM {smoothlingua_groupcfg} cfg
+                  JOIN {smoothlingua_node} n ON n.id = cfg.nodeid
+                 WHERE n.lessonid = :settingslesson AND cfg.usermodified <> :settingsguest
+                 UNION
+                SELECT r.userid FROM {smoothlingua_grprole} r
+                  JOIN {smoothlingua_grpassign} g ON g.id = r.assignmentid
+                  JOIN {smoothlingua_groupcfg} cfg ON cfg.id = g.cfgid
+                  JOIN {smoothlingua_node} n ON n.id = cfg.nodeid
+                 WHERE n.lessonid = :rosterlesson AND r.userid <> :rosterguest';
         $userlist->add_from_sql('userid', $sql, [
             'attemptlesson' => $lesson->id,
             'attemptguest' => $guest,
             'speakinglesson' => $lesson->id,
             'speakingguest' => $guest,
+            'settingslesson' => $lesson->id, 'settingsguest' => $guest,
+            'rosterlesson' => $lesson->id, 'rosterguest' => $guest,
         ]);
     }
 
@@ -231,10 +281,15 @@ final class provider implements metadata_provider, request_provider, core_userli
                 self::export_imports($context, $userid);
                 continue;
             }
+            if ($context instanceof course) {
+                self::export_peer_rules($context, $userid);
+                continue;
+            }
             $lesson = self::get_lesson($context);
             if ($lesson !== false) {
                 self::export_attempts($context, $lesson, $userid);
                 self::export_speaking($context, $lesson, $userid);
+                self::export_assignments($context, (int) $lesson->id, $userid);
             }
         }
     }
@@ -326,9 +381,10 @@ final class provider implements metadata_provider, request_provider, core_userli
     private static function export_attempts(context $context, stdClass $lesson, int $userid): void {
         global $DB;
 
-        $sql = 'SELECT a.*, n.sourceid AS nodesourceid
+        $sql = 'SELECT a.*, n.sourceid AS nodesourceid, w.assignmentid, w.passno
                   FROM {smoothlingua_attempt} a
                   JOIN {smoothlingua_node} n ON n.id = a.nodeid
+             LEFT JOIN {smoothlingua_grpwork} w ON w.attemptid = a.id
                  WHERE n.lessonid = :lessonid AND a.userid = :userid
               ORDER BY a.nodeid, a.attemptno';
         $attempts = $DB->get_recordset_sql($sql, ['lessonid' => $lesson->id, 'userid' => $userid]);
@@ -370,6 +426,8 @@ final class provider implements metadata_provider, request_provider, core_userli
             'timesubmitted' => self::optional_datetime($attempt->timesubmitted),
             'contentversion' => $attempt->contentversion === null ? null : (int) $attempt->contentversion,
             'steps' => work::decode_steps($attempt->steps),
+            'assignmentid' => $attempt->assignmentid === null ? null : (int) $attempt->assignmentid,
+            'passno' => $attempt->passno === null ? null : (int) $attempt->passno,
         ];
     }
 
@@ -546,7 +604,9 @@ final class provider implements metadata_provider, request_provider, core_userli
             }
             return;
         }
-        if ($context instanceof module) {
+        if ($context instanceof course) {
+            self::anonymise_peer_rules($context, $batches);
+        } else if ($context instanceof module) {
             self::delete_module_data($context, $batches);
         }
     }
@@ -583,6 +643,7 @@ final class provider implements metadata_provider, request_provider, core_userli
             if ($lessonlock === false) {
                 throw new moodle_exception('importdefer_lock', self::COMPONENT);
             }
+            $assignments = [];
             try {
                 if (hrtime(true) >= $deadline) {
                     throw new moodle_exception('importdefer_lock', self::COMPONENT);
@@ -591,10 +652,14 @@ final class provider implements metadata_provider, request_provider, core_userli
                 if ($current === false || get_object_vars($current) !== get_object_vars($lesson)) {
                     return;
                 }
+                self::lock_lesson_assignments($current, $deadline, $assignments);
                 foreach ($batches as $batch) {
-                    self::delete_lesson_data((int) $current->id, $batch);
+                    self::delete_lesson_data($context, $current, $batch);
                 }
             } finally {
+                foreach (array_reverse($assignments) as $assignment) {
+                    $assignment->release();
+                }
                 $lessonlock->release();
             }
         } finally {
@@ -605,11 +670,13 @@ final class provider implements metadata_provider, request_provider, core_userli
     /**
      * Удаляет личный ввод от потомков к попыткам и сбрасывает авторов назначений одной транзакцией.
      *
-     * @param int $lessonid Постоянный урок одобренного модуля.
+     * @param module $context Одобренный контекст.
+     * @param stdClass $lesson Постоянный урок одобренного модуля.
      * @param list<int>|null $userids Одобренные пользователи или NULL для всех.
      */
-    private static function delete_lesson_data(int $lessonid, ?array $userids): void {
+    private static function delete_lesson_data(module $context, stdClass $lesson, ?array $userids): void {
         global $DB;
+        $lessonid = (int) $lesson->id;
 
         $nodes = 'SELECT id FROM {smoothlingua_node} WHERE lessonid = :lessonid';
         $attempts = $speaking = "nodeid IN ($nodes)";
@@ -624,6 +691,8 @@ final class provider implements metadata_provider, request_provider, core_userli
         $responseids = "SELECT id FROM {smoothlingua_response} WHERE attemptid IN ($attemptids)";
         $transaction = $DB->start_delegated_transaction();
         try {
+            self::erase_assignment_users($context, $lesson, $userids);
+            $DB->delete_records_select('smoothlingua_grpwork', "attemptid IN ($attemptids)", $params);
             $DB->delete_records_select('smoothlingua_responsevalue', "responseid IN ($responseids)", $params);
             $DB->delete_records_select('smoothlingua_response', "attemptid IN ($attemptids)", $params);
             $DB->delete_records_select('smoothlingua_attempt', $attempts, $params);
@@ -632,6 +701,153 @@ final class provider implements metadata_provider, request_provider, core_userli
             $transaction->rollback($exception);
         }
         $transaction->allow_commit();
+    }
+
+    /**
+     * Экспортирует настройки, авторство и собственные роли и проходы учащегося.
+     *
+     * @param context $context Контекст урока.
+     * @param int $lessonid Постоянный урок.
+     * @param int $userid Субъект запроса Privacy.
+     */
+    private static function export_assignments(context $context, int $lessonid, int $userid): void {
+        global $DB;
+        $heading = get_string('privacy:assignments', self::COMPONENT);
+        $settings = $DB->get_records_sql(
+            "SELECT cfg.* FROM {smoothlingua_groupcfg} cfg
+               JOIN {smoothlingua_node} n ON n.id = cfg.nodeid
+              WHERE n.lessonid = :lessonid AND cfg.usermodified = :userid",
+            compact('lessonid', 'userid'),
+        );
+        foreach ($settings as $setting) {
+            $setting->bindings = array_values($DB->get_records('smoothlingua_groupbind', ['cfgid' => $setting->id]));
+            writer::with_context($context)->export_data([$heading, 'settings', (string) $setting->id], $setting);
+        }
+        $roles = $DB->get_records_sql(
+            "SELECT r.*, a.groupid, a.groupname, a.mode, a.swaproles, a.passcount, a.currentpass, a.timecreated, a.timeclosed, cfg.nodeid
+               FROM {smoothlingua_grprole} r
+               JOIN {smoothlingua_grpassign} a ON a.id = r.assignmentid
+               JOIN {smoothlingua_groupcfg} cfg ON cfg.id = a.cfgid
+               JOIN {smoothlingua_node} n ON n.id = cfg.nodeid
+              WHERE n.lessonid = :lessonid AND r.userid = :userid",
+            compact('lessonid', 'userid'),
+        );
+        foreach ($roles as $role) {
+            $role->passes = array_values($DB->get_records('smoothlingua_grppass', [
+                'assignmentid' => $role->assignmentid, 'userid' => $userid,
+            ], 'passno', 'id,passno,timecomplete,timeswap'));
+            writer::with_context($context)->export_data([$heading, (string) $role->assignmentid], $role);
+        }
+    }
+
+    /**
+     * Экспортирует авторство локальных правил в курсовом контексте.
+     *
+     * @param course $context Контекст курса.
+     * @param int $userid Субъект экспорта.
+     */
+    private static function export_peer_rules(course $context, int $userid): void {
+        global $DB;
+        $rules = $DB->get_records('smoothlingua_peerrule', ['courseid' => $context->instanceid, 'usermodified' => $userid]);
+        foreach ($rules as $rule) {
+            writer::with_context($context)->export_data([get_string('privacy:peerrules', self::COMPONENT), (string) $rule->id], $rule);
+        }
+    }
+
+    /**
+     * Заменяет автора правила существующим гостем, сохраняя применимое правило.
+     *
+     * @param course $context Контекст курса.
+     * @param list<list<int>|null> $batches Одобренные пользователи.
+     */
+    private static function anonymise_peer_rules(course $context, array $batches): void {
+        global $DB;
+        $courseid = (int) $context->instanceid;
+        $lock = deletion_fence::lock_course($courseid, self::MODULE_LOCK_TIMEOUT, DAYSECS);
+        if ($lock === false) {
+            throw new moodle_exception('assignmenttechnicalfailure', self::COMPONENT);
+        }
+        try {
+            foreach ($batches as $batch) {
+                $select = 'courseid = :courseid AND usermodified <> :guest';
+                $params = ['courseid' => $courseid, 'guest' => self::guest_id()];
+                if ($batch !== null) {
+                    [$in, $ids] = $DB->get_in_or_equal($batch, SQL_PARAMS_NAMED, 'author');
+                    $select .= " AND usermodified $in";
+                    $params += $ids;
+                }
+                $DB->set_field_select('smoothlingua_peerrule', 'usermodified', self::guest_id(), $select, $params);
+            }
+        } finally {
+            $lock->release();
+        }
+    }
+
+    /**
+     * Удерживает активные назначения в порядке ID до исхода последней транзакции стирания.
+     *
+     * @param stdClass $lesson Одобренный урок.
+     * @param int $deadline Срок получения ресурсов.
+     * @param array $locks Взятые блокировки.
+     */
+    private static function lock_lesson_assignments(stdClass $lesson, int $deadline, array &$locks): void {
+        $cursor = 0;
+        do {
+            $ids = reconcile::active_ids_for_lesson((int) $lesson->courseid, (int) $lesson->id, $cursor, self::BATCH_SIZE);
+            foreach ($ids as $id) {
+                if (hrtime(true) >= $deadline || ($lock = cycle::lock_assignment($id, DAYSECS)) === false) {
+                    throw new moodle_exception('assignmenttechnicalfailure', self::COMPONENT);
+                }
+                $locks[] = $lock;
+                $cursor = $id;
+            }
+        } while (count($ids) === self::BATCH_SIZE);
+    }
+
+    /**
+     * Закрывает затронутые составы и стирает только одобренные записи пользователей.
+     *
+     * @param module $context Контекст урока.
+     * @param stdClass $lesson Постоянный урок.
+     * @param list<int>|null $userids Субъекты стирания либо все пользователи.
+     */
+    private static function erase_assignment_users(module $context, stdClass $lesson, ?array $userids): void {
+        global $DB;
+        $select = "SELECT a.id
+                     FROM {smoothlingua_grpassign} a
+                     JOIN {smoothlingua_groupcfg} cfg ON cfg.id = a.cfgid
+                     JOIN {smoothlingua_node} n ON n.id = cfg.nodeid
+                    WHERE n.lessonid = :lessonid";
+        $params = ['lessonid' => $lesson->id];
+        $filter = '';
+        if ($userids !== null) {
+            [$in, $users] = $DB->get_in_or_equal($userids, SQL_PARAMS_NAMED, 'privatesubject');
+            $filter = " AND userid $in";
+            $params += $users;
+        }
+        $cm = get_fast_modinfo((int) $lesson->courseid, -1)->get_cm((int) $context->instanceid);
+        $bindings = $DB->get_records_sql(
+            "SELECT b.* FROM {smoothlingua_groupbind} b
+               JOIN {smoothlingua_grpassign} a ON a.id = b.assignmentid AND a.cfgid = b.cfgid AND a.groupid = b.groupid
+              WHERE b.assignmentid IN ($select) AND EXISTS (
+                  SELECT 1 FROM {smoothlingua_grprole} r WHERE r.assignmentid = a.id $filter
+              ) ORDER BY b.assignmentid",
+            $params,
+        );
+        foreach ($bindings as $binding) {
+            $nodeid = (int) $DB->get_field('smoothlingua_groupcfg', 'nodeid', ['id' => $binding->cfgid], MUST_EXIST);
+            foreach (reconcile::close($cm, $binding, $nodeid, 'membership_changed') as $userid) {
+                if ($userids !== null && !in_array($userid, $userids, true)) {
+                    cycle::queue_refresh((int) $cm->id, $userid);
+                }
+            }
+        }
+        $DB->delete_records_select('smoothlingua_grppass', "assignmentid IN ($select) $filter", $params);
+        $DB->delete_records_select('smoothlingua_grprole', "assignmentid IN ($select) $filter", $params);
+        $authorship = 'nodeid IN (SELECT n.id FROM {smoothlingua_node} n WHERE n.lessonid = :lessonid)';
+        $DB->set_field_select(
+            'smoothlingua_groupcfg', 'usermodified', self::guest_id(), $authorship . str_replace('userid', 'usermodified', $filter), $params,
+        );
     }
 
     /**

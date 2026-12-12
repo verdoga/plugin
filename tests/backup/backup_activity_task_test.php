@@ -399,7 +399,7 @@ final class backup_activity_task_test extends \advanced_testcase {
         $module = $this->archived_module(reset($files), $activity->cmid);
         $this->assertSame((string) $activity->instanceid, (string) $module['id']);
         $this->assertSame($state, (string) $module->state);
-        $this->assertSame('1', (string) $module->archiveversion);
+        $this->assertSame('2', (string) $module->archiveversion);
         $this->assertSame('0', (string) $module->historyincluded);
         $this->assertEqualsCanonicalizing(['state', 'archiveversion', 'historyincluded'], array_keys((array) $module->children()));
         $this->assertTrue($this->course_available());

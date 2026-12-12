@@ -78,6 +78,7 @@
 <div id="{{domid}}" class="mb-3" data-sl-entry="{{entry}}" data-sl-completed="{{completedvalue}}"
     {{#workowner}}data-sl-work-owner="{{.}}" data-sl-work-version="{{workversion}}"{{/workowner}}
     {{#interactiveowner}}data-sl-work-interactive{{/interactiveowner}}
+    {{#workassignment}}data-sl-assignment-id="{{assignmentid}}" data-sl-pass-no="{{passno}}"{{/workassignment}}
     {{#workstep}}data-sl-work-step="{{.}}"{{/workstep}}
     {{#activeworkstep}}data-sl-active-work-step{{/activeworkstep}}
     {{#hassourceid}}data-sl-node-source="{{nodeid}}"{{/hassourceid}}
@@ -87,6 +88,7 @@
         data-sl-variant data-sl-block="{{blockid}}" data-sl-mode="{{#free}}free{{/free}}{{#managed}}managed{{/managed}}"
         data-sl-keep-key="{{keepkey}}" data-sl-branch-key="{{branchkey}}" data-sl-selected-branch="{{selectedbranch}}"
         data-sl-view-key="{{viewkey}}"
+        data-sl-selected-assignment="{{selectedassignment}}" data-sl-selected-pass="{{selectedpass}}"
     {{/variant}}
     {{#filtered}}hidden{{/filtered}}>
     {{#isvariants}}
@@ -182,6 +184,7 @@
             </div>
         {{/hasdisclosure}}
         {{#exerciseowner}}
+            {{> mod_smoothlingua/lesson_assignment_rows }}
             {{#speakingmessage}}<p class="alert alert-info mt-2 mb-0">{{.}}</p>{{/speakingmessage}}
             {{#speakingrows}}
                 <div class="d-flex flex-wrap gap-2 mt-2 text-break">

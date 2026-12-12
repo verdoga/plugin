@@ -18,6 +18,7 @@ declare(strict_types=1);
 
 namespace mod_smoothlingua\output;
 
+use mod_smoothlingua\local\player\page_view;
 use context_module;
 use core\output\core_renderer;
 use core\output\url_select;
@@ -210,6 +211,8 @@ final class lesson {
             'locator' => $locator,
             'selectedchoices' => $choices,
             'selectedchoicesjson' => self::map_json($choices),
+            'assignmentchoices' => page_view::encode_choices($this->page['assignmentchoices'] ?? []),
+            'staleassignment' => $this->page['staleassignment'] ?? false,
             'navkey' => $this->page['navkey'] ?? '',
             'contentid' => $metadata['contentid'],
             'viewnonce' => $this->page['viewnonce'] ?? '',
@@ -257,10 +260,10 @@ final class lesson {
         $refresh = $outcome === 'refresh';
         $branch = $selected ? $managed['branch'] : null;
         $url = $managed['canonicalurl'] === null ? null : clone $managed['canonicalurl'];
-        if ($selected && $url !== null) {
-            $url->set_anchor($this->tab_id($managed['block'], $branch));
-        }
         $target = $refresh ? false : $this->find_target($this->page['nodes'] ?? [], $managed['block'], $selected);
+        if ($selected && $url !== null) {
+            $url->set_anchor($target['selectedassignmentlink'] ?? $this->tab_id($managed['block'], $branch));
+        }
         $navchanged = !$refresh && $managed['navchanged'];
         $navigation = $navchanged
             ? $this->navigation($courseurl, $pages, $managed['page'], $managed['selectedchoices'])
@@ -273,6 +276,9 @@ final class lesson {
             'page' => $managed['page'] ?? '',
             'block' => $managed['block'],
             'branch' => $branch ?? '',
+            'assignmentid' => $target['selectedassignment'] ?? '',
+            'assignmentchoices' => page_view::encode_choices($this->page['assignmentchoices'] ?? []),
+            'baseviewnonce' => $managed['baseviewnonce'] ?? '',
             'canonicalurl' => $url?->out(false) ?? '',
             'hascanonicalurl' => $url !== null,
             'selectedchoicesjson' => self::map_json($managed['selectedchoices']),
@@ -381,12 +387,11 @@ final class lesson {
             $params['page'] = $locator;
         }
         if ($choices !== []) {
-            ksort($choices, SORT_NUMERIC);
-            $pairs = [];
-            foreach ($choices as $block => $branch) {
-                $pairs[] = "$block.$branch";
-            }
-            $params['variant'] = implode(',', $pairs);
+            $params['variant'] = page_view::encode_choices($choices);
+        }
+        $assignments = $this->page['assignmentchoices'] ?? [];
+        if ($locator !== null && $locator === ($this->page['locator'] ?? null) && $assignments !== []) {
+            $params['assignment'] = page_view::encode_choices($assignments);
         }
         return new moodle_url('/mod/smoothlingua/view.php', $params, $anchor);
     }
@@ -401,6 +406,11 @@ final class lesson {
         foreach ($nodes as $node) {
             if ($node['nodetype'] === 'variants') {
                 if (isset($node['selectedbranch'])) {
+                    foreach ($this->assignment_rows($node) as $row) {
+                        if ($row['selected']) {
+                            return $row['linkid'];
+                        }
+                    }
                     return $this->tab_id($node['nodeid'], $node['selectedbranch']);
                 }
                 $common = array_filter($node['nodes'], static fn(array $child): bool => $child['nodetype'] !== 'variant');
@@ -552,10 +562,12 @@ final class lesson {
             },
             'speakingmessage' => $owner ? self::speaking_message($node['speakingstate'] ?? null) : '',
             'speakingrows' => $speakingrows,
+            'assignmentrows' => $owner ? $this->assignment_rows($node, $this->page['selectedchoices'] ?? []) : [],
             'variant' => false,
             'workowner' => $owner ? $node['nodeid'] : false,
             'interactiveowner' => $owner && $state !== null,
             'workversion' => $owner ? ($state['workversion'] ?? '') : '',
+            'workassignment' => $node['workassignment'] ?? [],
             'workstep' => $type === 'step' ? $node['nodeid'] : false,
             'activeworkstep' => $type === 'step' && empty($state['finalized']) && ($state['stepid'] ?? null) === $node['nodeid'],
             'nodeid' => $sourceid,
@@ -817,12 +829,28 @@ final class lesson {
         $tabs = [];
         $panels = [];
         $routes = $managed ? self::outside_choices($choices, $node['nodes']) : [];
+        $assignmentrows = $this->assignment_rows($node, $routes);
+        $selectedrow = null;
+        foreach ($assignmentrows as $row) {
+            if ($row['selected']) {
+                $selectedrow = $row;
+                break;
+            }
+        }
         foreach ($node['choices'] as $index => $choice) {
             $branch = $choice['nodeid'];
             $active = $branch === $selected;
-            $tabs[] = $this->variant_tab($block, $choice, $index, $active, $selected, $managed, $routes);
+            if ($assignmentrows === []) {
+                $tabs[] = $this->variant_tab($block, $choice, $index, $active, $selected, $managed, $routes);
+            }
             $body = $includeselection && (!$managed || $active) ? ($branches[$branch] ?? null) : null;
-            $panels[] = $this->variant_panel($block, $branch, $body, $active, $parentlevel, $intask);
+            $panel = $this->variant_panel($block, $branch, $body, $active, $parentlevel, $intask);
+            if ($active && $selectedrow !== null) {
+                $panel['tabid'] = $selectedrow['linkid'];
+                $panel['assignmentpanel'] = true;
+                $panel['materialform'] = $selectedrow['materialform'];
+            }
+            $panels[] = $panel;
         }
         $children = $this->nodes($common, $parentlevel, $intask);
         $commonscope = $this->filter_scope($children);
@@ -845,9 +873,14 @@ final class lesson {
             'branchkey' => $selected === null ? '' : ($this->page['branchkeys'][$block] ?? ''),
             'viewkey' => $selected === null ? '' : ($this->page['viewkeys'][$block] ?? ''),
             'selectedbranch' => $selected ?? '',
+            'selectedassignment' => $selectedrow['assignmentid'] ?? '',
+            'selectedpass' => $selectedrow['passno'] ?? '',
+            'selectedassignmentlink' => $selectedrow['linkid'] ?? null,
             'hasselected' => $selected !== null,
             'haschoices' => $tabs !== [],
             'assignmentmessage' => self::assignment_message($node['assignmentstate']),
+            'assignmentrows' => $assignmentrows,
+            'assignmentselectionneeded' => $assignmentrows !== [] && $selectedrow === null,
             'body' => $body,
             'children' => $children,
             'tabs' => $tabs,
@@ -1131,6 +1164,111 @@ final class lesson {
             'total' => $total,
             'percent' => format_float(100 * $correct / $total, 2),
         ]);
+    }
+
+    /**
+     * Готовит отдельную строку на каждый доступный состав одной цели.
+     *
+     * @param array $node Нода с проверенными контекстами.
+     * @param array<int,int> $routes Варианты за пределами этой цели.
+     * @return list<array> Составы, безопасные ссылки и формы.
+     */
+    private function assignment_rows(array $node, array $routes = []): array {
+        $rows = $node['assignmentrows'] ?? [];
+        if ($rows === [] || $this->page === null) {
+            return [];
+        }
+        $target = $node['nodeid'];
+        $choices = $this->page['assignmentchoices'] ?? [];
+        $selected = $node['nodetype'] === 'variants' && ($node['selectedbranch'] ?? null) === null
+            ? null : ($choices[$target] ?? (count($rows) === 1 ? $rows[0]['assignmentid'] : null));
+        $branches = array_column($node['choices'] ?? [], 'title', 'nodeid');
+        $result = [];
+        foreach ($rows as $assignment) {
+            $id = $assignment['assignmentid'];
+            $branch = $assignment['branchnodeid'];
+            if ($selected === null && $branch !== null && $branch === ($node['selectedbranch'] ?? null)) {
+                $matches = array_filter($rows, static fn(array $row): bool => $row['branchnodeid'] === $branch);
+                $selected = count($matches) === 1 ? $id : null;
+            }
+            $result[] = $this->assignment_row($node, $assignment, $routes, $branches[$branch ?? 0] ?? '', $selected === $id);
+        }
+        return $result;
+    }
+
+    /**
+     * Готовит подписи и действия для проверенного назначения.
+     *
+     * @param array $node Выданная цель.
+     * @param array $assignment Действующие роль и проход учащегося.
+     * @param array<int,int> $routes Варианты за пределами цели.
+     * @param string $branchname Название текущей ветви.
+     * @param bool $selected Этот состав отображается.
+     * @return array Строка списка назначений.
+     */
+    private function assignment_row(array $node, array $assignment, array $routes, string $branchname, bool $selected): array {
+        $target = $node['nodeid'];
+        $id = $assignment['assignmentid'];
+        $branch = $assignment['branchnodeid'];
+        $linkid = $this->node_id($target) . "-assignment-$id";
+        $choices = [$target => $id] + ($this->page['assignmentchoices'] ?? []);
+        $url = $this->view_url($this->page['locator'], $routes, $linkid);
+        $url->param('assignment', page_view::encode_choices($choices));
+        $state = match ($assignment['swapstate']) {
+            'waiting_completion' => 'assignmentwaitingcompletion',
+            'confirmed' => 'assignmentconfirmed',
+            'finished' => $assignment['cyclecomplete'] ? 'assignmentfinished' : null,
+            default => null,
+        };
+        return [
+            'assignmentid' => $id,
+            'passno' => $assignment['passno'],
+            'branchid' => $branch,
+            'panelid' => $branch === null ? null : $this->node_id($target) . "-panel-$branch",
+            'linkid' => $linkid,
+            'url' => $url->out(false),
+            'selected' => $selected,
+            'groupname' => $assignment['groupname'],
+            'branchname' => $branchname,
+            'members' => implode(', ', array_column($assignment['members'], 'nickname')),
+            'role' => get_string('assignmentrole', 'mod_smoothlingua', $assignment['roleindex']),
+            'pass' => get_string('assignmentpass', 'mod_smoothlingua', (object) [
+                'current' => $assignment['passno'], 'total' => $assignment['passcount'],
+            ]),
+            'progress' => get_string($assignment['complete'] ? 'assignmentworkcomplete' : 'assignmentworkpending', 'mod_smoothlingua'),
+            'state' => $state === null ? '' : get_string($state, 'mod_smoothlingua'),
+            'swapform' => $assignment['swapstate'] === 'available' ? $this->assignment_form($assignment, null) : null,
+            'materialform' => ($node['materialassignment'] ?? null) === $id
+                ? $this->assignment_form($assignment, $node['materialmarker']) : null,
+        ];
+    }
+
+    /**
+     * Готовит одну POST-форму для последующего повторного допуска на сервере.
+     *
+     * @param array $assignment Роль и проход.
+     * @param string|null $marker Маркер отображённой ветви для подтверждения материалов.
+     * @return array|null Поля формы или только чтение.
+     */
+    private function assignment_form(array $assignment, ?string $marker): ?array {
+        $nonce = $this->page['viewnonce'] ?? null;
+        if ($nonce === null) {
+            return null;
+        }
+        return [
+            'url' => (new moodle_url('/mod/smoothlingua/assignmentaction.php'))->out(false),
+            'cmid' => $this->cmid,
+            'sesskey' => sesskey(),
+            'page' => $this->page['locator'],
+            'nodeid' => $assignment['targetnodeid'],
+            'assignmentid' => $assignment['assignmentid'],
+            'passno' => $assignment['passno'],
+            'action' => $marker === null ? 'swap_roles' : 'material_view',
+            'confirmversion' => $marker === null ? $assignment['confirmversion'] : null,
+            'swaplabel' => $marker === null ? get_string('assignmentswaprolesfor', 'mod_smoothlingua', $assignment['groupname']) : '',
+            'viewnonce' => $marker === null ? null : $nonce,
+            'marker' => $marker,
+        ];
     }
 
     /**

@@ -33,6 +33,9 @@ use core\exception\require_login_exception;
 use core\session\manager;
 use mod_smoothlingua\local\content\reader;
 use mod_smoothlingua\local\content\revision_format;
+use mod_smoothlingua\local\content\work_tree;
+use mod_smoothlingua\local\assignment\context as assignment_context;
+use mod_smoothlingua\local\speaking\submission as speaking_submission;
 
 /**
  * Привязывает разрешённые ноды, варианты и подтверждения работы к одной выдаче.
@@ -41,15 +44,12 @@ use mod_smoothlingua\local\content\revision_format;
  */
 final class snapshot {
     /** @var list<string> Ноды с собственными полями ответа. */
-    private const array WIDGETS = ['question', 'multifill', 'singleChoice', 'multipleChoice', 'matching', 'ordering'];
+    private const array WIDGETS = work_tree::WIDGETS;
 
     /** @var list<string> Информационные карточки, допускающие отдельное открытие. */
     private const array CARDS = [
         'text', 'table', 'example', 'instruction', 'wordList', 'alt', 'script', 'note', 'hint', 'answerKey', 'media',
     ];
-
-    /** @var list<string> Управляемые состояния с неизвестной применимостью закрытой части. */
-    private const array UNCONFIRMED = ['waiting', 'unavailable', 'error'];
 
     /** @var int Срок действия выданного просмотра в секундах. */
     private const int VIEW_LIFETIME = 7200;
@@ -98,6 +98,21 @@ final class snapshot {
 
     /** @var array<int,true> Поддеревья с авторскими обязательными работами. */
     private array $authoredwork = [];
+
+    /** @var array<int,array> Структурная классификация постоянных нод. */
+    private array $classification = [];
+
+    /** @var array<int,int> Запрошенные составы по постоянному ID цели. */
+    private array $assignmentchoices = [];
+
+    /** @var array<int,true> Цели с устаревшим выбором, для которых показывается только общий материал. */
+    private array $withheldassignments = [];
+
+    /** @var array<int,?bool> Факты чтения для completion или текущего прохода. */
+    private array $completionfacts = [];
+
+    /** @var array<int,?bool> Факты текущих обязательств по ID назначения. */
+    private array $passfacts = [];
 
     /** @var array<int,array> Текущие нормализованные факты speaking по постоянному ID задачи. */
     private array $speaking = [];
@@ -149,7 +164,6 @@ final class snapshot {
      * @param int $userid Текущий пользователь Moodle.
      * @param bool $preview Эффективное право служебного просмотра вариантов.
      * @param bool $roleswitched Действует ли штатное переключение роли.
-     * @param string|null $assignmentcomponent Настроенный источник назначений.
      * @param array $publication Зафиксированная публикация reader.
      * @param array<int,true> $visible Размещения допущенных назначений.
      * @param array<int,array> $scopes Нормализованные решения об областях.
@@ -160,7 +174,6 @@ final class snapshot {
         private readonly int $userid,
         private readonly bool $preview,
         private readonly bool $roleswitched,
-        private readonly ?string $assignmentcomponent,
         private readonly array $publication,
         private readonly array $visible,
         private readonly array $scopes,
@@ -185,7 +198,6 @@ final class snapshot {
         }
         $preview = has_capability('mod/smoothlingua:viewallvariants', $context);
         $roleswitched = is_role_switched((int) $cm->course);
-        $component = get_config('mod_smoothlingua', 'assignmentsprovider');
         $overlay = assignments::resolve($cm, $context, $publication, $userid);
         return new self(
             $cm,
@@ -193,7 +205,6 @@ final class snapshot {
             $userid,
             $preview,
             $roleswitched,
-            is_string($component) && $component !== '' ? $component : null,
             $publication,
             $overlay['visible'],
             $overlay['scopes'],
@@ -219,6 +230,17 @@ final class snapshot {
      * @return bool Все обязательные работы имеют подтверждение.
      */
     public static function completion(cm_info $cm, int $userid): bool {
+        return self::completion_evidence($cm, $userid) === true;
+    }
+
+    /**
+     * Отличает отсутствие выполнения от недоступного речевого доказательства.
+     *
+     * @param cm_info $cm Элемент Moodle для субъекта проверки.
+     * @param int $userid Субъект условия выполнения.
+     * @return bool|null Подтверждённое состояние либо неизвестность.
+     */
+    public static function completion_evidence(cm_info $cm, int $userid): ?bool {
         if ($userid <= 0 || $cm->modname !== 'smoothlingua' || $cm->deletioninprogress || !$cm->uservisible
                 || (int) $cm->get_modinfo()->get_user_id() !== $userid
                 || !has_capability('mod/smoothlingua:view', $cm->context, $userid)) {
@@ -226,7 +248,21 @@ final class snapshot {
         }
         try {
             $publication = reader::read_display_publication($cm);
-            return $publication !== null && self::completion_from_publication($cm, $userid, $publication);
+            if ($publication === null) {
+                return false;
+            }
+            $overlay = assignments::resolve_progress($cm, $publication, $userid);
+            $snapshot = new self(
+                $cm, $cm->context, $userid, false, false, $publication, $overlay['visible'], $overlay['scopes'],
+            );
+            foreach ($overlay['scopes'] as $scope) {
+                if ($scope['state'] === 'error') {
+                    throw new moodle_exception('temporarilyunavailable', 'mod_smoothlingua');
+                }
+            }
+            $snapshot->read_completion_facts();
+            $result = $snapshot->children_progress(array_merge(...array_values($snapshot->roots)))['ready'];
+            return reader::is_display_publication_current($cm, $publication['contentid']) ? $result : false;
         } catch (moodle_exception $exception) {
             if ($exception->module === 'mod_smoothlingua' && in_array(
                 $exception->errorcode,
@@ -240,41 +276,140 @@ final class snapshot {
     }
 
     /**
-     * Использует личные обязательства без рабочего состояния, превью или отображения материалов.
+     * Строит тот же граф обязательств для уже определённой роли прохода.
      *
-     * @param cm_info $cm Элемент Moodle для проверяемого пользователя.
-     * @param int $userid Субъект условия выполнения.
-     * @param array $publication Зафиксированная публикация.
-     * @return bool Совпадает текущая публикация и подтверждены обязательные работы.
+     * @param cm_info $cm Элемент курса.
+     * @param array $publication Текущая публикация.
+     * @param int $userid Участник прохода.
+     * @param array $assignment ID назначения, цели и прохода.
+     * @param array $role Действующая позиция участника и подтверждение показа материала.
+     * @return bool|null Подтверждённая готовность либо неизвестность.
      */
-    private static function completion_from_publication(cm_info $cm, int $userid, array $publication): bool {
-        global $USER;
-
-        $component = get_config('mod_smoothlingua', 'assignmentsprovider');
-        $overlay = assignments::resolve_progress($cm, $publication, $userid);
-        $snapshot = new self(
-            $cm, $cm->context, $userid, false, false, is_string($component) && $component !== '' ? $component : null,
-            $publication, $overlay['visible'], $overlay['scopes'],
-        );
-        $admitted = array_diff_key($snapshot->visible, $snapshot->answerancestors);
-        if ((int) $USER->id === $userid) {
-            $snapshot->read_speaking($admitted, 'answers');
+    public static function pass_progress(cm_info $cm, array $publication, int $userid, array $assignment, array $role): ?bool {
+        $nodes = array_column($publication['placements'], null, 'nodeid');
+        $target = $nodes[$assignment['targetnodeid']] ?? null;
+        $branchid = $role['branchnodeid'];
+        $branch = $branchid === null ? $target : ($nodes[$branchid] ?? null);
+        if ($target === null || $branch === null || ($branchid !== null && (
+                $target['nodetype'] !== 'variants' || $branch['nodetype'] !== 'variant'
+                || $branch['parentplacementid'] !== $target['placementid']))) {
+            return false;
         }
-        $owners = [];
-        foreach (array_keys($admitted) as $id) {
-            if ($snapshot->is_work_owner($id)) {
-                $owners[] = $snapshot->placements[$id]['nodeid'];
+        $visible = [$branch['placementid'] => true];
+        $scopes = [];
+        foreach ($publication['placements'] as $node) {
+            $id = $node['placementid'];
+            $parent = $node['parentplacementid'];
+            if (!isset($visible[$parent]) || $node['nodetype'] === 'answerKey') {
+                continue;
+            }
+            $visible[$id] = true;
+            if ($node['nodetype'] === 'variants') {
+                $scopes[$node['nodeid']] = ['state' => 'free', 'branches' => [], 'assignments' => []];
             }
         }
-        $snapshot->work = [
-            'completed' => work::completion($cm, $publication['lessonid'], $userid, $owners, $snapshot->speaking),
+        $snapshot = new self($cm, $cm->context, $userid, false, false, $publication, $visible, $scopes);
+        if (!isset($snapshot->authoredwork[$branch['placementid']])) {
+            return $branchid !== null && $role['materialviewed'];
+        }
+        $snapshot->read_completion_facts($assignment + ['branchnodeid' => $branchid]);
+        return $snapshot->node_progress($branch['placementid'])['ready'];
+    }
+
+    /**
+     * Читает только локальные факты, пригодные для вычисления выполнения.
+     *
+     * @param array|null $role Доверенный контекст готовности открытого прохода.
+     */
+    private function read_completion_facts(?array $role = null): void {
+        $ordinary = [];
+        $contexts = [];
+        $speech = [];
+        foreach ($this->visible as $id => $unused) {
+            if (!$this->is_work_owner($id)) {
+                continue;
+            }
+            $node = $this->placements[$id];
+            if ($role === null && $this->in_joint_branch($id)) {
+                continue;
+            }
+            if ($node['speaking'] === true) {
+                if ($role === null && !self::is_free_scope($this->speaking_scope($id)['state'])) {
+                    continue;
+                }
+                [$route] = $this->speaking_route($id);
+                $speech[$node['nodeid']] = $this->speech_key($route, $role);
+            } else {
+                $ordinary[] = $node['nodeid'];
+                if ($role !== null) {
+                    $contexts[$node['nodeid']] = $role;
+                }
+            }
+        }
+        $this->completionfacts = work::completion($this->cm, $this->publication['lessonid'], $this->userid, $ordinary, $contexts);
+        $this->completionfacts += self::read_accepted_speech($speech);
+    }
+
+    /**
+     * Строит ключ факта речевого владельца по стабильной роли и маршруту.
+     *
+     * @param array $route Маршрут speaking-задачи.
+     * @param array|null $role Совместная роль для расчёта.
+     * @return array Точный ключ локального владельца речи.
+     */
+    private function speech_key(array $route, ?array $role): array {
+        return array_intersect_key($this->publication, ['courseid' => true, 'cmid' => true, 'lessonid' => true]) + [
+            'nodeid' => $route['nodeid'],
+            'userid' => $this->userid,
+            'targetnodeid' => $role['targetnodeid'] ?? $route['scopeid'],
+            'branchnodeid' => $role['branchnodeid'] ?? $route['branchid'],
+            'ownerpath' => $route['ownerpath'],
+            'assignmentid' => $role['assignmentid'] ?? null,
+            'passno' => $role['passno'] ?? null,
         ];
-        foreach ($snapshot->roots as $roots) {
-            if (!$snapshot->children_progress($roots)['ready']) {
+    }
+
+    /**
+     * Сопоставляет полные ключи с однозначными подтверждениями локального владельца.
+     *
+     * @param array<int,array> $keys Ключи по постоянной ноде.
+     * @return array<int,?bool> Сохранённые факты, отсутствие или неизвестность.
+     */
+    private static function read_accepted_speech(array $keys): array {
+        $facts = array_fill_keys(array_keys($keys), null);
+        if ($keys === [] || !is_callable([speaking_submission::class, 'read_accepted'])) {
+            return $facts;
+        }
+        $seen = [];
+        foreach (speaking_submission::read_accepted(array_values($keys)) as $reply) {
+            $nodeid = is_array($reply) ? ($reply['nodeid'] ?? null) : null;
+            if (!is_int($nodeid) || !isset($keys[$nodeid]) || !self::matches_speech_key($reply, $keys[$nodeid])) {
+                continue;
+            }
+            if (!isset($seen[$nodeid]) && is_bool($reply['submitted'] ?? null)) {
+                $facts[$nodeid] = $reply['submitted'];
+            } else {
+                $facts[$nodeid] = null;
+            }
+            $seen[$nodeid] = true;
+        }
+        return $facts;
+    }
+
+    /**
+     * Проверяет равенство всех полей речевого ключа с учётом их типов.
+     *
+     * @param array $reply Запись владельца.
+     * @param array $key Ожидаемый ключ.
+     * @return bool Совпадает весь ключ.
+     */
+    private static function matches_speech_key(array $reply, array $key): bool {
+        foreach ($key as $name => $value) {
+            if (!array_key_exists($name, $reply) || $reply[$name] !== $value) {
                 return false;
             }
         }
-        return reader::is_display_publication_current($cm, $publication['contentid']);
+        return true;
     }
 
     /**
@@ -297,6 +432,55 @@ final class snapshot {
      * @return string|null Локатор действия или только чтение.
      */
     public function open_view(string $page): ?string {
+        return $this->create_view($page);
+    }
+
+    /**
+     * Повторно разрешает состав одной управляемой цели по живым данным Moodle.
+     *
+     * @param string $nonce Локатор исходной страницы.
+     * @param string $page Ожидаемый лист.
+     * @param int $target Цель управляемого выбора.
+     * @param int $branch Запрошенная ветвь.
+     * @param array<int,int> $choices Запрошенные составы по целям.
+     * @return bool Точный состав и ветвь по-прежнему доступны.
+     */
+    public function switch_assignment_view(string $nonce, string $page, int $target, int $branch, array $choices): bool {
+        manager::restart_with_write_lock(false);
+        $view = $this->bound_view($nonce, $page);
+        $prior = $view['assignmentchoices'] ?? [];
+        $placement = $this->nodeplacements[$target] ?? 0;
+        $pageid = $this->find_page(null, $page)['pageid'] ?? null;
+        ksort($choices, SORT_NUMERIC);
+        $other = [$target => true];
+        if (!isset($choices[$target]) || array_diff_key($choices, $other) !== array_diff_key($prior, $other)
+                || $placement === 0 || $this->placements[$placement]['pageid'] !== $pageid
+                || $this->placements[$placement]['nodetype'] !== 'variants') {
+            throw new moodle_exception('assignmentstale', 'mod_smoothlingua');
+        }
+
+        $allowed = $this->named_assignment($target, $choices[$target], $branch) !== null;
+        if (!$allowed) {
+            unset($choices[$target]);
+            $this->withheldassignments[$target] = true;
+        }
+        $this->select_assignments($choices);
+        if ($allowed && $prior === $choices && ($view['assignmentkey'] ?? null) === $this->page_assignment_key($page)) {
+            $this->use_view($nonce, $page);
+        } else {
+            $this->create_view($page, $view);
+        }
+        return $allowed;
+    }
+
+    /**
+     * Закрепляет работу этого листа и переносит только слоты точных рабочих ключей.
+     *
+     * @param string $page Канонический локатор листа.
+     * @param array $prior Исходный просмотр при переключении одного состава.
+     * @return string|null Локатор действия или только чтение.
+     */
+    private function create_view(string $page, array $prior = []): ?string {
         global $SESSION;
 
         $mode = $this->action_mode();
@@ -312,21 +496,54 @@ final class snapshot {
         revision_format::require_supported($this->publication['renderformat']);
 
         $this->read_page_work();
-        $baselines = [];
-        foreach ($this->placements as $id => $node) {
-            if ($node['pageid'] === $pageentry['pageid'] && $this->is_action_owner($id)) {
-                $baselines[$node['nodeid']] = $mode === 'learner' ? ($this->work['accepted'][$node['nodeid']] ?? null) : null;
-            }
-        }
+        $slots = $this->view_work_slots($pageentry['pageid'], $mode, $prior);
         $now = time();
         $views = array_filter(self::session_views(), static fn(array $view): bool => $view['created'] > $now - self::VIEW_LIFETIME);
         $views = array_slice($views, -(self::VIEW_LIMIT - 1), null, true);
         $nonce = bin2hex(random_bytes(16));
-        $views[$nonce] = $this->view_binding($page, $mode) + ['created' => $now, 'baselines' => $baselines, 'states' => []];
+        $views[$nonce] = $this->view_binding($page, $mode) + [
+            'created' => $now,
+            'assignmentchoices' => $this->assignmentchoices,
+            'assignmentkey' => $this->page_assignment_key($page),
+            'materialsecret' => $prior['materialsecret'] ?? random_bytes(32),
+        ] + $slots;
         $SESSION->smoothlinguaviews = $views;
         $this->viewnonce = $nonce;
         $this->answeraccess = [];
         return $nonce;
+    }
+
+    /**
+     * Разворачивает сохранённые черновики только в их точном назначении, проходе и ветви.
+     *
+     * @param int $pageid Размещение текущего листа.
+     * @param string $mode Режим плеера.
+     * @param array $prior Исходный просмотр или пустой набор.
+     * @return array Слоты последней сдачи и временных этапов.
+     */
+    private function view_work_slots(int $pageid, string $mode, array $prior): array {
+        $saved = $prior['assignmentstates'] ?? [];
+        foreach ($prior['workkeys'] ?? [] as $owner => $key) {
+            $saved[$owner][$key] = ['baseline' => $prior['baselines'][$owner], 'states' => $prior['states'][$owner] ?? []];
+        }
+        $baselines = $states = $keys = [];
+        foreach ($this->placements as $id => $node) {
+            if ($node['pageid'] !== $pageid || !$this->is_action_owner($id)) {
+                continue;
+            }
+            $owner = $node['nodeid'];
+            $context = $this->work_context($id);
+            $key = implode(':', [$context['assignmentid'] ?? 0, $context['passno'] ?? 0, $context['branchnodeid'] ?? 0]);
+            $keys[$owner] = $key;
+            if (isset($saved[$owner][$key])) {
+                $slot = $saved[$owner][$key];
+                $baselines[$owner] = $slot['baseline'];
+                $states[$owner] = $slot['states'];
+            } else {
+                $baselines[$owner] = $mode === 'learner' ? ($this->work['accepted'][$owner] ?? null) : null;
+            }
+        }
+        return ['baselines' => $baselines, 'states' => $states, 'workkeys' => $keys, 'assignmentstates' => $saved];
     }
 
     /**
@@ -336,6 +553,27 @@ final class snapshot {
      * @param string|null $page Ожидаемый лист при действии или подготовке фрагмента.
      */
     public function use_view(string $nonce, ?string $page = null): void {
+        $view = $this->bound_view($nonce, $page);
+        $choices = $view['assignmentchoices'] ?? [];
+        if ($this->assignmentchoices !== [] && $this->assignmentchoices !== $choices) {
+            throw new moodle_exception('assignmentstale', 'mod_smoothlingua');
+        }
+        $this->select_assignments($choices);
+        if (($view['assignmentkey'] ?? null) !== $this->page_assignment_key($view['page'])) {
+            throw new moodle_exception('lessonchanged', 'mod_smoothlingua');
+        }
+        $this->viewnonce = $nonce;
+        $this->answeraccess = [];
+    }
+
+    /**
+     * Проверяет только происхождение локатора, без разрешения сохранённых ролей и действий.
+     *
+     * @param string $nonce Локатор Moodle-просмотра.
+     * @param string|null $page Ожидаемый лист, если он предъявлен явно.
+     * @return array Сохранённая привязка страницы для последующей проверки роли.
+     */
+    private function bound_view(string $nonce, ?string $page): array {
         if (preg_match('/\A[0-9a-f]{32}\z/', $nonce) !== 1) {
             throw new moodle_exception('viewexpired', 'mod_smoothlingua');
         }
@@ -348,8 +586,7 @@ final class snapshot {
         if (array_diff_assoc($expected, array_intersect_key($view, $expected)) !== []) {
             throw new moodle_exception('lessonchanged', 'mod_smoothlingua');
         }
-        $this->viewnonce = $nonce;
-        $this->answeraccess = [];
+        return $view;
     }
 
     /**
@@ -427,6 +664,11 @@ final class snapshot {
      * @return array Проекция страницы с единственным корнем запрошенного владельца.
      */
     public function work_variant_page(array $request): array {
+        $this->use_view($request['viewnonce'], $request['page']);
+        if (isset($request['assignment'])
+                && page_view::parse_request(['assignment' => $request['assignment']])['assignments'] !== $this->assignmentchoices) {
+            throw new moodle_exception('assignmentstale', 'mod_smoothlingua');
+        }
         $scope = $this->owner_binding($request['ownerid']);
         [$owner, $page, $view] = $this->confirmed_work_page($request, $scope);
         [$choices, $guards] = $this->action_choices($owner, $request);
@@ -457,7 +699,7 @@ final class snapshot {
         return $page + [
             'nodes' => $nodes, 'selectedchoices' => $managed + ($view['managedchoices'] ?? []),
             'viewkeys' => $selection['viewkeys'] + array_column($request['managedchoices'], 'viewkey', 'blockid'),
-            'viewnonce' => $this->viewnonce, 'required' => true, 'completed' => $nodes[0]['completed'] ?? false,
+            'viewnonce' => $this->viewnonce, 'assignmentchoices' => $this->assignmentchoices, 'required' => true, 'completed' => $nodes[0]['completed'] ?? false,
             'ownerancestors' => array_reverse($ancestors),
         ];
     }
@@ -513,6 +755,23 @@ final class snapshot {
     }
 
     /**
+     * Фиксирует применимые строки назначения для конкретного листа.
+     *
+     * @param string $page Локатор листа.
+     * @return string Хеш действующих рабочих ключей.
+     */
+    private function page_assignment_key(string $page): string {
+        $pageid = $this->find_page(null, $page)['pageid'] ?? null;
+        $identity = [];
+        foreach ($this->scopes as $nodeid => $scope) {
+            if ($this->placements[$this->nodeplacements[$nodeid]]['pageid'] === $pageid && $scope['state'] === 'assigned') {
+                $identity[$nodeid] = self::assignment_identity($scope, null);
+            }
+        }
+        return hash('sha256', serialize([$this->assignmentchoices, $identity]));
+    }
+
+    /**
      * Подтверждает допуск к стабильному владельцу до поиска принятого повтора.
      *
      * @param int $ownerid Постоянный ID владельца из команды.
@@ -520,6 +779,9 @@ final class snapshot {
      * @return array Серверная привязка без эталонов или данных просмотра.
      */
     public function submission_owner(int $ownerid, ?string $viewnonce = null): array {
+        if ($viewnonce !== null) {
+            $this->use_view($viewnonce);
+        }
         $binding = $this->owner_binding($ownerid);
         $owner = $this->nodeplacements[$ownerid];
         if ($this->controlled_step_ancestors($owner) !== [] && !$this->can_resume_owner($owner, $viewnonce)) {
@@ -541,14 +803,158 @@ final class snapshot {
             throw new moodle_exception('accessdenied', 'mod_smoothlingua');
         }
         $this->assert_current();
+        return $this->replay_binding($ownerid) + ['assignment' => $this->work_context($owner)];
+    }
+
+    /**
+     * Связывает повтор с текущим уроком и автором до проверки сохранённого результата.
+     *
+     * @param int $ownerid Владелец запрошенной попытки.
+     * @return array Текущая область доступа без права записи в прежнюю роль.
+     */
+    public function replay_binding(int $ownerid): array {
         return array_intersect_key($this->publication, array_flip([
             'courseid', 'cmid', 'instanceid', 'contextid', 'lessonid', 'contentid', 'contentversion', 'sourcekey',
         ])) + [
             'ownerid' => $ownerid,
             'userid' => $this->userid,
-            'mode' => $mode,
+            'mode' => $this->action_mode(),
             'refreshurl' => (new \moodle_url('/mod/smoothlingua/view.php', ['id' => $this->cm->id]))->out(false),
         ];
+    }
+
+    /**
+     * Читает исходную связку уже принятой работы после разрешения истории.
+     *
+     * @param int $attemptid ID попытки.
+     * @return array|null Историческая связка, личный контекст или отказ.
+     */
+    public function replay_context(int $attemptid): ?array {
+        return work::read_history_attempt($this->cm, $this->userid, $attemptid, details: false)['context'] ?? null;
+    }
+
+    /**
+     * Сверяет последнюю принятую попытку точного ключа с baseline формы.
+     *
+     * @param array $owner Серверный контекст работы.
+     * @param int|null $expected ID последней сдачи на момент подготовки формы.
+     */
+    public function require_baseline(array $owner, ?int $expected): void {
+        $latest = work::latest_id($this->cm, $owner['lessonid'], $this->userid, $owner['ownerid'], $owner['assignment']);
+        if ($latest !== $expected) {
+            throw new moodle_exception('workchanged', 'mod_smoothlingua');
+        }
+    }
+
+    /**
+     * Проверяет нужный лист и учебный режим перед операцией над учебной целью.
+     *
+     * @param string $page Канонический локатор листа.
+     * @param int $nodeid Постоянная цель назначения.
+     * @return array Координаты урока и субъекта операции.
+     */
+    public function assignment_binding(string $page, int $nodeid): array {
+        $id = $this->nodeplacements[$nodeid] ?? 0;
+        $pageid = $this->find_page(null, self::selector(null, $page, true))['pageid'] ?? 0;
+        if ($this->action_mode() !== 'learner' || !isset($this->visible[$id], $this->scopes[$nodeid])
+                || isset($this->answerancestors[$id]) || $this->placements[$id]['pageid'] !== $pageid
+                || !$this->can_read_placement($id) || !is_enrolled($this->context, $this->userid, 'mod/smoothlingua:submit', true)) {
+            throw new moodle_exception('assignmentaccessdenied', 'mod_smoothlingua');
+        }
+        $this->assert_current();
+        return $this->replay_binding($nodeid);
+    }
+
+    /**
+     * Подтверждает предъявленное доказательство показа ветви под блокировками записи.
+     *
+     * @param string $viewnonce Локатор выданного Moodle-просмотра.
+     * @param string $page Локатор листа, на котором ветвь выдана.
+     * @param int $nodeid Постоянный ID цели.
+     * @param int $assignmentid Ожидаемый ID назначения.
+     * @param int $passno Ожидаемый проход.
+     * @param string $marker Маркер показанной ветви.
+     * @return array Серверный контекст обновления.
+     */
+    public function material_view_context(
+        string $viewnonce,
+        string $page,
+        int $nodeid,
+        int $assignmentid,
+        int $passno,
+        string $marker,
+    ): array {
+        $this->use_view($viewnonce, $page);
+        $this->assignment_binding($page, $nodeid);
+        $assignment = assignment_context::require_current(
+            $this->cm, $this->publication, $nodeid, $this->userid, $assignmentid, $passno,
+        );
+        $selected = $this->selected_assignment($nodeid, $assignment['branchnodeid']);
+        $branch = $this->nodeplacements[$assignment['branchnodeid'] ?? 0] ?? 0;
+        if ($selected === null || $selected['assignmentid'] !== $assignmentid || !$this->can_mark_material($branch)
+                || !hash_equals($this->material_marker($assignment), $marker)) {
+            throw new moodle_exception('assignmentstale', 'mod_smoothlingua');
+        }
+        return $assignment;
+    }
+
+    /**
+     * Проверяет, что выбранная ветвь содержит только материалы и действительно допущена.
+     *
+     * @param int $branch Размещение ветви.
+     * @return bool Просмотр может быть самостоятельным доказательством.
+     */
+    private function can_mark_material(int $branch): bool {
+        return isset($this->placements[$branch]) && $this->placements[$branch]['nodetype'] === 'variant'
+            && !isset($this->authoredwork[$branch]) && $this->can_read_placement($branch);
+    }
+
+    /**
+     * Подписывает выдачу данными Moodle-просмотра и конкретного рабочего контекста.
+     *
+     * @param array $assignment Контекст показанного текущего прохода.
+     * @return string Маркер для POST той же ветви.
+     */
+    private function material_marker(array $assignment): string {
+        $view = self::session_views()[$this->viewnonce];
+        $proof = [
+            $this->userid, $this->publication['cmid'], $this->publication['contentid'], $view['page'],
+            $assignment['targetnodeid'], $assignment['assignmentid'], $assignment['passno'], $assignment['branchnodeid'],
+        ];
+        return substr(hash_hmac('sha256', serialize($proof), $view['materialsecret']), 0, 32);
+    }
+
+    /**
+     * Возвращает серверные данные действующего контекста для записи принятой работы.
+     *
+     * @param array $owner Рабочая область формы, повторно проверенная под блокировками.
+     * @return array Контекст совместного доказательства или пустой ключ личной работы.
+     */
+    public function current_assignment(array $owner): array {
+        if ($owner['assignment'] === []) {
+            return [];
+        }
+        return assignment_context::require_current(
+            $this->cm,
+            $this->publication,
+            $owner['ownerid'],
+            $this->userid,
+            $owner['assignment']['assignmentid'],
+            $owner['assignment']['passno'],
+        );
+    }
+
+    /**
+     * Пересчитывает готовность личного прохода по уже принятым результатам в текущей транзакции.
+     *
+     * @param array $assignment Проверенный рабочий контекст прохода.
+     * @return bool|null Подтверждённая готовность.
+     */
+    public function accepted_pass(array $assignment): ?bool {
+        return self::pass_progress(
+            $this->cm, $this->publication, $this->userid, $assignment,
+            ['branchnodeid' => $assignment['branchnodeid'], 'materialviewed' => false],
+        );
     }
 
     /**
@@ -590,7 +996,13 @@ final class snapshot {
      * @return array Допущенные виджеты и шаги, состояние владельца и зафиксированный источник.
      */
     public function check_scope(array $request, bool $replay = false): array {
+        $this->use_view($request['viewnonce'], $request['page']);
         $scope = $this->owner_binding($request['ownerid']);
+        foreach (['assignmentid', 'passno'] as $field) {
+            if (($request[$field] ?? null) !== ($scope['assignment'][$field] ?? null)) {
+                throw new moodle_exception('assignmentstale', 'mod_smoothlingua');
+            }
+        }
         [$owner, $page, $view] = $this->confirmed_work_page($request, $scope);
         $scope += $this->action_topology($owner, $request);
         [$statekey, $state] = $this->find_work_state($view, $owner, $scope['route'], $scope['steps']);
@@ -858,7 +1270,10 @@ final class snapshot {
         }
         if ($mode === 'learner') {
             $ownerid = $request['ownerid'];
-            $proof = work::answer_proofs($this->cm, $this->publication['lessonid'], $this->userid, [$ownerid], []);
+            $context = $this->work_context($this->nodeplacements[$ownerid]);
+            $proof = work::answer_proofs(
+                $this->cm, $this->publication['lessonid'], $this->userid, [$ownerid], [], contexts: [$ownerid => $context],
+            );
             if (($proof['accepted'][$ownerid] ?? null) !== $state['baselineattemptid']) {
                 throw new moodle_exception('workchanged', 'mod_smoothlingua');
             }
@@ -1068,6 +1483,8 @@ final class snapshot {
         return $summary + [
             'nodes' => $this->project_roots($roots, $projection),
             'selectedchoices' => $selection['selected'],
+            'assignmentchoices' => $this->assignmentchoices,
+            'staleassignment' => $this->withheldassignments !== [],
             'viewkeys' => $selection['viewkeys'],
             'viewnonce' => $this->viewnonce,
         ];
@@ -1184,6 +1601,7 @@ final class snapshot {
      * Индексирует родство в исходном порядке, отдельно от выборов текущего экрана.
      */
     private function index_placements(): void {
+        $this->classification = work_tree::classify($this->publication);
         foreach ($this->publication['placements'] as $node) {
             $id = $node['placementid'];
             $parent = $node['parentplacementid'];
@@ -1199,6 +1617,10 @@ final class snapshot {
         }
         foreach (array_reverse(array_keys($this->placements)) as $id) {
             $parent = $this->placements[$id]['parentplacementid'];
+            if ($this->placements[$id]['nodetype'] === 'variants' && !self::is_free_scope($this->scope($id)['state'])
+                    && isset($this->scopes[$this->placements[$id]['nodeid']])) {
+                $this->authoredwork[$id] = true;
+            }
             if (isset($this->authoredwork[$id]) && $parent !== null) {
                 $this->authoredwork[$parent] = true;
             }
@@ -1296,14 +1718,14 @@ final class snapshot {
         }
         $progress = $this->children_progress($roots);
         unset($page['pageid']);
-        return $page + ['required' => $progress['required'], 'completed' => $progress['required'] && $progress['ready']];
+        return $page + ['required' => $progress['required'], 'completed' => $progress['required'] && $progress['ready'] === true];
     }
 
     /**
-     * Объединяет общие или одновременно применимые обязательства.
+     * Объединяет одновременно применимые обязательства.
      *
      * @param list<int> $ids Исходные дочерние размещения.
-     * @return array{required:bool,ready:bool} Применимость и подтверждённое выполнение.
+     * @return array{required:bool,ready:?bool} Применимость и выполнение.
      */
     private function children_progress(array $ids): array {
         $required = false;
@@ -1311,64 +1733,114 @@ final class snapshot {
         foreach ($ids as $id) {
             $child = $this->node_progress($id);
             $required = $required || $child['required'];
-            $ready = $ready && $child['ready'];
+            $ready = self::require_both($ready, $child['ready']);
         }
         return ['required' => $required, 'ready' => $ready];
     }
 
     /**
-     * Читает обязательность ноды из структуры и завершение из сохранённого источника.
+     * Для совместной необходимости установленное невыполнение важнее неизвестности.
+     *
+     * @param bool|null $left Первый факт.
+     * @param bool|null $right Второй факт.
+     * @return bool|null Общий результат.
+     */
+    private static function require_both(?bool $left, ?bool $right): ?bool {
+        if ($left === false || $right === false) {
+            return false;
+        }
+        return $left === null || $right === null ? null : true;
+    }
+
+    /**
+     * Читает обязательность и завершение ноды.
      *
      * @param int $id Размещение ноды.
-     * @return array{required:bool,ready:bool} Применимость и подтверждённое выполнение.
+     * @return array{required:bool,ready:?bool} Применимость и выполнение.
      */
     private function node_progress(int $id): array {
         if (!isset($this->authoredwork[$id], $this->visible[$id]) || isset($this->answerancestors[$id])) {
             return ['required' => false, 'ready' => true];
         }
-        if ($this->placements[$id]['nodetype'] === 'variants') {
+        $node = $this->placements[$id];
+        if ($node['nodetype'] === 'variants') {
             return $this->variants_progress($id);
         }
         $progress = $this->children_progress($this->children[$id] ?? []);
-        if ($this->is_work_owner($id)) {
-            $progress['required'] = true;
-            $progress['ready'] = $progress['ready'] && $this->is_completed($id);
+        if (!$this->is_work_owner($id)) {
+            return $progress;
         }
-        return $progress;
+        $status = $this->work !== null ? $this->is_completed($id) : false;
+        if (array_key_exists($node['nodeid'], $this->completionfacts)) {
+            $status = $this->completionfacts[$node['nodeid']];
+        }
+        if ($node['speaking'] === true && isset($this->scopes[$node['nodeid']])) {
+            $scope = $this->scope($id);
+            if (!self::is_free_scope($scope['state'])) {
+                $status = $this->assigned_progress($scope);
+            }
+        }
+        return ['required' => true, 'ready' => self::require_both($progress['ready'], $status)];
     }
 
     /**
-     * Учитывает все управляемые и альтернативные самостоятельные ветви.
+     * Читает личное выполнение по каждому действующему составу, независимо от показанной строки.
+     *
+     * @param array $scope Решение назначения для цели.
+     * @return bool|null Итог выполнения всех составов.
+     */
+    private function assigned_progress(array $scope): ?bool {
+        if ($scope['state'] !== 'assigned' || $scope['assignments'] === []) {
+            return false;
+        }
+        $result = true;
+        foreach ($scope['assignments'] as $assignment) {
+            $id = $assignment['assignmentid'];
+            if (!array_key_exists($id, $this->passfacts)) {
+                // Совершившийся сдвиг доказывает прошлые проходы, текущий факт читаем заново.
+                $this->passfacts[$id] = $assignment['passno'] < $assignment['passcount'] ? false : self::pass_progress(
+                    $this->cm,
+                    $this->publication,
+                    $this->userid,
+                    $assignment,
+                    ['branchnodeid' => $assignment['branchnodeid'], 'materialviewed' => $assignment['complete']],
+                );
+            }
+            $result = self::require_both($result, $this->passfacts[$id]);
+        }
+        return $result;
+    }
+
+    /**
+     * В свободном блоке достаточно одной завершённой обязательной альтернативы.
      *
      * @param int $id Размещение блока вариантов.
-     * @return array{required:bool,ready:bool} Применимость и подтверждённое выполнение.
+     * @return array{required:bool,ready:?bool} Применимость и выполнение.
      */
     private function variants_progress(int $id): array {
         $scope = $this->scope($id);
         $free = self::is_free_scope($scope['state']);
         $common = [];
-        $hasalternative = false;
-        $alternativeunknown = false;
-        $alternativecomplete = false;
-        $unknown = false;
+        $alternatives = [];
         foreach ($this->children[$id] ?? [] as $child) {
             if ($this->placements[$child]['nodetype'] !== 'variant') {
                 $common[] = $child;
             } else if ($free) {
                 $progress = $this->node_progress($child);
-                $hasalternative = $hasalternative || $progress['required'];
-                $alternativecomplete = $alternativecomplete || ($progress['required'] && $progress['ready']);
-                $alternativeunknown = $alternativeunknown || (!$progress['required'] && !$progress['ready']);
-            } else if (isset($this->visible[$child])) {
-                $common[] = $child;
-            } else if (in_array($scope['state'], self::UNCONFIRMED, true) && isset($this->authoredwork[$child])) {
-                $unknown = true;
+                if ($progress['required']) {
+                    $alternatives[] = $progress['ready'];
+                }
             }
         }
         $progress = $this->children_progress($common);
+        if (!$free) {
+            return ['required' => true, 'ready' => self::require_both($progress['ready'], $this->assigned_progress($scope))];
+        }
+        $alternative = $alternatives === [] || in_array(true, $alternatives, true)
+            ? true : (in_array(null, $alternatives, true) ? null : false);
         return [
-            'required' => $progress['required'] || $hasalternative,
-            'ready' => $progress['ready'] && !$unknown && ($alternativecomplete || (!$hasalternative && !$alternativeunknown)),
+            'required' => $progress['required'] || $alternatives !== [],
+            'ready' => self::require_both($progress['ready'], $alternative),
         ];
     }
 
@@ -1459,9 +1931,14 @@ final class snapshot {
         $block = $this->placements[$id]['nodeid'];
         $scope = $this->scope($id);
         $free = self::is_free_scope($scope['state']);
-        $branches = $this->allowed_branches($children, $scope['branches']);
-        $implicit = !$singlepath && count($branches) === 1 ? array_key_first($branches) : null;
-        $selected = $free ? null : ($choices[$block] ?? $implicit);
+        $withheld = isset($this->withheldassignments[$block]);
+        $branches = $free && $withheld ? [] : $this->allowed_branches($children, $scope['branches']);
+        $assignment = $withheld ? null : $this->selected_assignment($block, $choices[$block] ?? null);
+        $implicit = !$singlepath ? ($assignment['branchnodeid'] ?? null) : null;
+        $selected = $free || $assignment === null ? null : ($choices[$block] ?? $implicit);
+        if ($selected !== ($assignment['branchnodeid'] ?? null)) {
+            $selected = null;
+        }
         if ($selected !== null && isset($branches[$selected])) {
             $selection['selected'][$block] = $selected;
         } else {
@@ -1473,12 +1950,13 @@ final class snapshot {
             'choices' => $branches,
             'selectedbranch' => $free ? $selectedfree : $selected,
             'assignmentstate' => $scope['state'],
+            'assignmentrows' => $scope['assignments'],
         ];
         if ($answers && $scope['state'] === 'assigned' && $branches !== [] && $scope['assignments'] !== []) {
             $selection['viewkeys'][$block] = $this->variant_viewkey($id, $scope, $selected);
         }
         $bodybranch = $free ? $selectedfree : $selected;
-        $allbranches = $free && !$singlepath;
+        $allbranches = $free && !$withheld && !$singlepath;
         return array_values(array_filter($children, function (int $child) use ($branches, $allbranches, $bodybranch): bool {
             $node = $this->placements[$child];
             return $node['nodetype'] !== 'variant'
@@ -1506,6 +1984,132 @@ final class snapshot {
     }
 
     /**
+     * Восстанавливает безопасный полноэкранный просмотр по сохранённой ссылке.
+     *
+     * @param array<int,int> $choices Составы из GET по постоянным ID целей.
+     * @param array<int,int> $branches Ветви, ожидаемые в том же GET.
+     * @return array<int,int> Ветви за пределами снятых устаревших выборов.
+     */
+    public function select_page_assignments(array $choices, array $branches): array {
+        $this->withheldassignments = [];
+        foreach ($choices as $nodeid => $assignmentid) {
+            if ($this->named_assignment($nodeid, $assignmentid, $branches[$nodeid] ?? null) === null) {
+                $this->withheldassignments[$nodeid] = true;
+                unset($choices[$nodeid], $branches[$nodeid]);
+            }
+        }
+        $this->select_assignments($choices);
+        return $branches;
+    }
+
+    /**
+     * Запоминает явно выбранные составы, разрешённые текущему субъекту.
+     *
+     * @param array<int,int> $choices Составы по постоянным ID целей.
+     */
+    public function select_assignments(array $choices): void {
+        foreach ($choices as $nodeid => $assignmentid) {
+            if ($this->named_assignment($nodeid, $assignmentid) === null) {
+                throw new moodle_exception('assignmentstale', 'mod_smoothlingua');
+            }
+        }
+        ksort($choices, SORT_NUMERIC);
+        if ($this->assignmentchoices !== $choices) {
+            $this->work = null;
+            $this->speaking = [];
+            $this->speakingrows = [];
+            $this->answeraccess = [];
+        }
+        $this->assignmentchoices = $choices;
+    }
+
+    /**
+     * Ищет конкретный состав в актуальной области субъекта.
+     *
+     * @param int $target Постоянная цель.
+     * @param int $assignmentid Ожидаемый состав.
+     * @param int|null $branch Ожидаемая ветвь, когда она указана.
+     * @return array|null Допущенный текущий рабочий контекст.
+     */
+    private function named_assignment(int $target, int $assignmentid, ?int $branch = null): ?array {
+        foreach ($this->scopes[$target]['assignments'] ?? [] as $row) {
+            if ($row['assignmentid'] === $assignmentid && ($branch === null || $row['branchnodeid'] === $branch)) {
+                return $row;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Разрешает выбранное или единственное текущее назначение для цели.
+     *
+     * @param int $target Постоянный ID цели.
+     * @param int|null $branch Ограничение на ветвь при прямом входе.
+     * @return array|null Точный рабочий контекст пользователя.
+     */
+    private function selected_assignment(int $target, ?int $branch = null): ?array {
+        $rows = $this->scopes[$target]['assignments'] ?? [];
+        $requested = $this->assignmentchoices[$target] ?? null;
+        if ($requested !== null || $branch !== null) {
+            $rows = array_values(array_filter($rows, static fn(array $row): bool =>
+                ($requested === null || $row['assignmentid'] === $requested)
+                && ($branch === null || $row['branchnodeid'] === $branch)));
+        }
+        return count($rows) === 1 ? $rows[0] : null;
+    }
+
+    /**
+     * Определяет, относится ли размещение к ветви совместных работ.
+     *
+     * @param int $id Проверяемое размещение.
+     * @return bool Ветвь управляется назначением.
+     */
+    private function in_joint_branch(int $id): bool {
+        foreach ($this->branchpaths[$id] as $target => $branch) {
+            if (!self::is_free_scope($this->scope($target)['state'])) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Читает точную область текущей ноды или личный ключ вне совместной ветви.
+     *
+     * @param int $id Проверяемое размещение.
+     * @return array|null Совместный ключ, пустой личный ключ или неоднозначный допуск.
+     */
+    private function work_context(int $id): ?array {
+        $context = [];
+        foreach ($this->branchpaths[$id] as $target => $branch) {
+            if (self::is_free_scope($this->scope($target)['state'])) {
+                continue;
+            }
+            if ($context !== []) {
+                return null;
+            }
+            $targetid = $this->placements[$target]['nodeid'];
+            $branchid = $this->placements[$branch]['nodeid'];
+            $context = $this->selected_assignment($targetid, $branchid);
+            if ($context === null) {
+                return null;
+            }
+        }
+        return $context;
+    }
+
+    /**
+     * Определяет, какая цель управляет речевой задачей.
+     *
+     * @param int $id Размещение speaking.
+     * @return array Решение самостоятельной или родительской цели.
+     */
+    private function speaking_scope(int $id): array {
+        $target = array_key_last($this->branchpaths[$id]);
+        return $this->scope($target ?? $id);
+    }
+
+    /**
      * Читает нормализованное решение о текущей области.
      *
      * @param int $id Размещение блока variants или самостоятельного speaking.
@@ -1513,7 +2117,7 @@ final class snapshot {
      */
     private function scope(int $id): array {
         return $this->scopes[$this->placements[$id]['nodeid']] ?? [
-            'state' => $this->assignmentcomponent === null ? 'free' : 'unavailable',
+            'state' => 'unavailable',
             'branches' => [],
             'assignments' => [],
         ];
@@ -1561,13 +2165,14 @@ final class snapshot {
             'view' => true,
             'preview' => $this->preview,
             'roleswitched' => $this->roleswitched,
-            'component' => $this->assignmentcomponent,
+            'contentid' => $this->publication['contentid'],
             'path' => array_reverse($path),
             'ancestry' => array_reverse($ancestry),
             'state' => $scope['state'],
             'branches' => $scope['branches'],
             'selected' => $selected,
             'assignments' => self::assignment_identity($scope, $selected),
+            'assignment' => $this->selected_assignment($this->placements[$id]['nodeid'], $selected)['assignmentid'] ?? null,
         ]));
     }
 
@@ -1581,19 +2186,15 @@ final class snapshot {
     private static function assignment_identity(array $scope, ?int $branch): array {
         $result = [];
         foreach ($scope['assignments'] as $assignment) {
-            if ($branch !== null && $assignment['branchid'] !== $branch) {
+            if ($branch !== null && $assignment['branchnodeid'] !== $branch) {
                 continue;
             }
-            $members = array_column($assignment['members'], 'userid');
-            sort($members, SORT_NUMERIC);
-            $result[] = [
-                $assignment['id'], $assignment['courseid'], $assignment['cmid'], $assignment['lessonid'], $assignment['userid'],
-                $assignment['scopeid'], $assignment['branchid'], $assignment['mode'], $assignment['groupid'],
-                $assignment['role'], $members,
+            $result[$assignment['assignmentid']] = [
+                $assignment['assignmentid'], $assignment['passno'], $assignment['branchnodeid'], $assignment['roleindex'],
             ];
         }
-        usort($result, static fn(array $left, array $right): int => strcmp($left[0], $right[0]));
-        return $result;
+        ksort($result, SORT_NUMERIC);
+        return array_values($result);
     }
 
     /**
@@ -1608,14 +2209,20 @@ final class snapshot {
         $admitted = array_diff_key($placements ?? $this->visible, $this->answerancestors);
         $this->read_speaking($admitted, 'answers');
         $owners = [];
+        $contexts = [];
         $responses = [];
         foreach (array_keys($admitted) as $id) {
             $node = $this->placements[$id];
             if ($node['nodetype'] === 'variants') {
                 $this->provider_failure('assignment', $this->scope($id)['state'], $node['nodeid']);
             }
+            $context = $this->work_context($id);
+            if ($context === null) {
+                continue;
+            }
             if ($this->is_work_owner($id)) {
                 $owners[] = $node['nodeid'];
+                $contexts[$node['nodeid']] = $context;
             }
             if (in_array($node['nodetype'], self::WIDGETS, true)) {
                 $responses[$node['nodeid']] = $this->response_scope($id);
@@ -1629,6 +2236,7 @@ final class snapshot {
             $responses,
             $this->speaking,
             $this->publication['contentversion'],
+            $contexts,
         );
         $this->answeraccess = [];
     }
@@ -1640,8 +2248,7 @@ final class snapshot {
      * @return bool Это целое задание или самостоятельный виджет.
      */
     private function is_work_owner(int $id): bool {
-        $type = $this->placements[$id]['nodetype'];
-        return $type === 'task' || (!isset($this->tasks[$id]) && in_array($type, self::WIDGETS, true));
+        return ($this->classification[$this->placements[$id]['nodeid']]['kind'] ?? null) === 'task';
     }
 
     /**
@@ -1652,7 +2259,7 @@ final class snapshot {
      */
     private function is_action_owner(int $id): bool {
         return isset($this->visible[$id]) && !isset($this->answerancestors[$id]) && $this->is_work_owner($id)
-            && $this->placements[$id]['speaking'] !== true;
+            && $this->placements[$id]['speaking'] !== true && $this->work_context($id) !== null;
     }
 
     /**
@@ -1751,12 +2358,10 @@ final class snapshot {
 
         $scopeid ??= $id;
         $scope = $this->scope($scopeid);
-        $mode = $task['speakingmode'] ?? 'individual';
-        $assigned = array_values(array_filter(
-            $scope['assignments'],
-            static fn(array $assignment): bool => $assignment['branchid'] === $branch && $assignment['mode'] === $mode,
-        ));
-        if ($assigned === [] && $scope['state'] === 'free' && $mode === 'individual') {
+        $assignment = $this->selected_assignment($this->placements[$scopeid]['nodeid'], $branch);
+        $mode = $assignment['mode'] ?? 'individual';
+        $assigned = $assignment === null ? [] : [$assignment];
+        if ($scope['state'] === 'free') {
             $assigned = [null];
         }
         $state = match ($scope['state']) {
@@ -1798,10 +2403,17 @@ final class snapshot {
             'cmid' => $this->publication['cmid'],
             'lessonid' => $this->publication['lessonid'],
             'userid' => $this->userid,
-        ] + array_intersect_key($route, array_flip(['nodeid', 'sourceid', 'scopeid', 'branchid', 'ownerpath']));
+            'nodeid' => $route['nodeid'],
+            'targetnodeid' => $route['scopeid'],
+            'branchnodeid' => $route['branchid'],
+            'ownerpath' => $route['ownerpath'],
+        ];
         foreach ($route['assignments'] as $assignment) {
-            $assignmentid = $assignment['id'] ?? null;
+            $assignmentid = $assignment['assignmentid'] ?? null;
             $key = $keys[serialize($assignmentid)] ?? [];
+            if (!array_key_exists('passno', $key) || $key['passno'] !== ($assignment['passno'] ?? null)) {
+                return false;
+            }
             foreach ($binding as $field => $expected) {
                 if (!array_key_exists($field, $key) || $key[$field] !== $expected) {
                     return false;
@@ -1833,7 +2445,8 @@ final class snapshot {
      * @return bool Нода и её данные доступны текущему пользователю.
      */
     private function can_read_placement(int $id, ?array $choices = null): bool {
-        if (!isset($this->visible[$id]) || isset($this->interactiveanswers[$id]) || !$this->inside_view_page($id)) {
+        if (!isset($this->visible[$id]) || isset($this->interactiveanswers[$id]) || !$this->inside_view_page($id)
+                || $this->work_context($id) === null) {
             return false;
         }
         $path = $this->branchpaths[$id] + ($choices ?? $this->displaychoices);
@@ -2149,7 +2762,10 @@ final class snapshot {
             return;
         }
         $nodes = $nodeid === null ? [] : [$nodeid => $ownerid];
-        $proof = work::answer_proofs($this->cm, $this->publication['lessonid'], $this->userid, [$ownerid], $nodes, withsteps: true);
+        $context = $this->work_context($this->nodeplacements[$ownerid]);
+        $proof = work::answer_proofs(
+            $this->cm, $this->publication['lessonid'], $this->userid, [$ownerid], $nodes, true, [$ownerid => $context],
+        );
         if (!$hasattempt) {
             $this->directattempts[$ownerid] = $proof['accepted'][$ownerid] ?? null;
             $this->directroutes[$ownerid] = $proof['steps'][$ownerid] ?? null;
@@ -2220,7 +2836,7 @@ final class snapshot {
                 self::locate_files($data[$id]['data'], $this->viewnonce);
             }
         }
-        return $selection + ['data' => $data, 'titles' => $titles];
+        return $selection + ['data' => $data, 'titles' => $titles, 'action' => $action];
     }
 
     /**
@@ -2277,17 +2893,29 @@ final class snapshot {
                 ]);
             }
             $display['workstepped'] = $node['stepped'] === true;
+            $assignment = $this->work_context($id);
+            $display['workassignment'] = array_intersect_key($assignment, ['assignmentid' => true, 'passno' => true]);
             if ($this->preview) {
                 $display['completed'] = $display['workstate']['completed'] ?? false;
             }
         }
         if (isset($projection['variants'][$id])) {
             $display += $this->project_variant($projection['variants'][$id], $projection);
+            $branchid = $display['selectedbranch'];
+            $branch = $this->nodeplacements[$branchid ?? 0] ?? 0;
+            $selected = $this->selected_assignment($node['nodeid'], $branchid);
+            if ($projection['action'] === 'page' && $branchid !== null && $selected !== null
+                    && !$selected['complete'] && $this->viewnonce !== null && $this->action_mode() === 'learner'
+                    && isset($projection['placements'][$branch]) && $this->can_mark_material($branch)) {
+                $display['materialmarker'] = $this->material_marker($selected);
+                $display['materialassignment'] = $selected['assignmentid'];
+            }
         }
         if ($node['nodetype'] === 'task' && $node['speaking'] === true) {
             $speaking = $this->speaking[$node['nodeid']] ?? [];
             $display['speakingstate'] = $speaking['state'] ?? null;
             $display['speakingrows'] = $speaking['rows'] ?? [];
+            $display['assignmentrows'] = $this->scopes[$node['nodeid']]['assignments'] ?? [];
             if (isset($display['work']['status'])) {
                 $display['work']['status']['completed'] = $display['completed'];
             }
@@ -2348,7 +2976,8 @@ final class snapshot {
     private function can_read_history_owner(int $nodeid): bool {
         $formerid = $this->work['historicalowners'][$nodeid] ?? 0;
         $former = $this->nodeplacements[$formerid] ?? 0;
-        if (!isset($this->visible[$former]) || isset($this->answerancestors[$former]) || !$this->is_work_owner($former)) {
+        if (!isset($this->visible[$former]) || isset($this->answerancestors[$former]) || !$this->is_work_owner($former)
+                || $this->work_context($former) !== $this->work_context($this->nodeplacements[$nodeid])) {
             return false;
         }
         if ($this->inside_view_page($former)) {
@@ -2380,6 +3009,9 @@ final class snapshot {
     private function uses_view_proof(int $id): bool {
         if ($this->viewnonce === null) {
             return false;
+        }
+        if ($this->in_joint_branch($id)) {
+            return true;
         }
         $owners = $this->controlled_step_ancestors($id);
         if (isset($this->answerancestors[$id])) {

@@ -21,7 +21,7 @@ namespace mod_smoothlingua\local\player;
 use advanced_testcase;
 use context_module;
 use core\exception\moodle_exception;
-use mod_smoothlingua\integration\assignment_provider;
+use mod_smoothlingua\local\assignment\assignment_fixture;
 use mod_smoothlingua\local\content\asset_file;
 use mod_smoothlingua\local\content\identity;
 use mod_smoothlingua\local\content\multifill_markup;
@@ -30,6 +30,8 @@ use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\TestWith;
 use stdClass;
 use stored_file;
+
+require_once(__DIR__ . '/../assignment/assignment_fixture.php');
 
 /**
  * Проверяет привязку действий и прямого чтения к допущенной работе и просмотру.
@@ -42,14 +44,8 @@ use stored_file;
 #[CoversClass(submission::class)]
 #[CoversClass(asset_file::class)]
 final class check_scope_test extends advanced_testcase {
-    /** @var int Курс с действующими зачислениями. */
-    private int $courseid;
-    /** @var int Постоянный ID элемента курса. */
-    private int $cmid;
-    /** @var int ID опубликованного урока. */
-    private int $lessonid;
-    /** @var int Ревизия, в которую добавляются данные теста. */
-    private int $contentid;
+    use assignment_fixture;
+
     /** @var stdClass Участник с учебными правами. */
     private stdClass $student;
     /** @var int Порядок размещения внутри страницы. */
@@ -60,8 +56,10 @@ final class check_scope_test extends advanced_testcase {
         global $CFG, $DB;
         parent::setUp();
         $this->resetAfterTest();
+        set_config('sendcoursewelcomemessage', ENROL_DO_NOT_SEND_EMAIL, 'enrol_manual');
         $this->setAdminUser();
         require_once($CFG->dirroot . '/course/lib.php');
+        require_once($CFG->dirroot . '/group/lib.php');
         require_once($CFG->dirroot . '/mod/smoothlingua/lib.php');
         $this->courseid = (int) $this->getDataGenerator()->create_course()->id;
         $this->student = $this->enrolled('student');
@@ -75,7 +73,7 @@ final class check_scope_test extends advanced_testcase {
             'intro' => '', 'introformat' => FORMAT_HTML, 'timecreated' => 1, 'timemodified' => 1,
         ]);
         $this->cmid = (int) add_course_module((object) [
-            'course' => $this->courseid, 'instance' => $instanceid,
+            'course' => $this->courseid, 'instance' => $instanceid, 'groupmode' => VISIBLEGROUPS,
             'module' => $DB->get_field('modules', 'id', ['name' => 'smoothlingua'], MUST_EXIST),
         ]);
         course_add_cm_to_section($this->courseid, $this->cmid, 0);
@@ -404,11 +402,8 @@ final class check_scope_test extends advanced_testcase {
         $field = $this->question($pageid, $nested);
         $card = $this->node($pageid, 'note', $nested);
         $this->data($card, 0, 'text', 'body', $card->sourceid);
-        $this->managed_provider();
-
-        $firstrequest = $this->request($outer, $first);
-        $viewkey = $this->view($firstrequest)->page('page')['viewkeys'][$block->id];
-        $firstrequest['managedchoices'] = [['blockid' => $block->id, 'branchid' => $branch->id, 'viewkey' => $viewkey]];
+        [$assignment] = $this->managed_assignment($block->id, $branch->id);
+        $firstrequest = $this->managed_request($outer, $block->id, $branch->id, $assignment, $first);
         $nestedrequest = array_replace($firstrequest, [
             'operation' => 'submit', 'ownerid' => $nested->id, 'requestid' => $this->nonce(), 'input' => [$this->answer($field)],
         ]);
@@ -430,7 +425,7 @@ final class check_scope_test extends advanced_testcase {
         $this->assert_nested_receipt_requires_open_ancestor($nestedrequest, $outer->id);
     }
 
-    /** Повтор подтверждает сохранённую сдачу, пока доступен её охватывающий шаг. */
+    /** После закрытия охватывающего шага остаётся квитанция о ранее принятой сдаче. */
     private function assert_nested_receipt_requires_open_ancestor(array $request, int $outerid): void {
         global $DB;
         $accepted = submission::execute($this->read(foraction: true), $request);
@@ -444,10 +439,15 @@ final class check_scope_test extends advanced_testcase {
         $this->setUser($this->student);
         $fresh = $this->display_page();
         self::assertNotSame($request['viewnonce'], $fresh['viewnonce']);
-        $denied = submission::execute($this->read(foraction: true), $request);
-        self::assertSame('denied', $denied['kind']);
-        self::assertSame('accessdenied', $denied['reason']);
-        self::assertArrayNotHasKey('attemptid', $denied);
+        $this->assert_refused(
+            fn() => $this->read(foraction: true)->submission_owner($request['ownerid'], $fresh['viewnonce']),
+            'accessdenied',
+        );
+        $receipt = submission::execute($this->read(foraction: true), $request);
+        self::assertSame('replayed', $receipt['state']);
+        self::assertSame($accepted['attemptid'], $receipt['attemptid']);
+        self::assertNull($receipt['outcome']);
+        self::assertNull($receipt['cardhtml']);
         self::assertSame(1, $DB->count_records('smoothlingua_attempt', ['nodeid' => $request['ownerid']]));
     }
 
@@ -456,32 +456,34 @@ final class check_scope_test extends advanced_testcase {
     #[TestWith([true])]
     public function test_moved_widget_history_guards_former_owner_in_ancestor_step(bool $formeropen): void {
         $oldpage = $this->page();
-        $former = $this->node($oldpage, 'task');
+        $oldblock = $this->node($oldpage, 'variants');
+        $oldbranch = $this->variant($oldpage, $oldblock);
+        $oldother = $this->variant($oldpage, $oldblock);
+        $former = $this->node($oldpage, 'task', $oldbranch);
         $filed = $this->node($oldpage, 'question', $former, ['checkable' => 1]);
         $text = $filed->sourceid . '-answer';
         $this->key($this->data($filed, 0, 'text', 'body', $filed->sourceid), $text);
         $submitted = time() - DAYSECS;
-        $this->save_question_history($former->id, $filed->id, $text, $submitted);
+        [$assignment] = $this->managed_assignment($oldblock->id, $oldbranch->id);
+        $this->save_question_history($former->id, $filed->id, $text, $submitted, $assignment);
 
         $this->publish(2);
         $pageid = $this->page();
-        $block = $this->node($pageid, 'variants');
-        $branch = $this->variant($pageid, $block);
-        $this->variant($pageid, $block);
+        $block = $this->node($pageid, 'variants', sourceid: $oldblock->sourceid);
+        $branch = $this->node($pageid, 'variant', $block, sourceid: $oldbranch->sourceid);
+        $this->node($pageid, 'variant', $block, sourceid: $oldother->sourceid);
         $outer = $this->node($pageid, 'task', $branch, ['stepped' => 1]);
         $first = $this->node($pageid, 'step', $outer);
         $later = $this->node($pageid, 'step', $outer);
         $formerplace = $this->node($pageid, 'task', $formeropen ? $first : $later, sourceid: $former->sourceid);
         $this->question($pageid, $formerplace);
-        $owner = $this->node($pageid, 'task');
+        $owner = $this->node($pageid, 'task', $branch);
         $moved = $this->question($pageid, $owner, $filed->sourceid);
         self::assertSame($filed->id, $moved->id);
         self::assertNotSame($filed->placementid, $moved->placementid);
-        $this->managed_provider();
-
         $page = $this->display_page();
         self::assertSame([$block->id => $branch->id], $page['selectedchoices']);
-        $owners = array_column($page['nodes'], null, 'nodeid');
+        $owners = array_column($page['nodes'][0]['nodes'][0]['nodes'], null, 'nodeid');
         $widget = $owners[$owner->id]['nodes'][0];
         self::assertSame($moved->id, $widget['nodeid']);
         $history = $widget['work'];
@@ -493,12 +495,13 @@ final class check_scope_test extends advanced_testcase {
     }
 
     /** Сохраняет итог прежней ревизии для одного проверенного ответа. */
-    private function save_question_history(int $ownerid, int $nodeid, string $text, int $submitted): void {
+    private function save_question_history(int $ownerid, int $nodeid, string $text, int $submitted, int $assignmentid): void {
         global $DB;
         $attemptid = $DB->insert_record('smoothlingua_attempt', [
             'nodeid' => $ownerid, 'userid' => $this->student->id, 'attemptno' => 1, 'contentversion' => 1,
             'iscomplete' => 1, 'timecreated' => $submitted, 'timemodified' => $submitted, 'timesubmitted' => $submitted,
         ]);
+        $DB->insert_record('smoothlingua_grpwork', ['attemptid' => $attemptid, 'assignmentid' => $assignmentid, 'passno' => 1]);
         $responseid = $DB->insert_record('smoothlingua_response', [
             'attemptid' => $attemptid, 'nodeid' => $nodeid, 'inputkind' => 'question', 'correctunits' => 1, 'totalunits' => 1,
             'timechecked' => $submitted, 'timecreated' => $submitted, 'timemodified' => $submitted,
@@ -518,6 +521,7 @@ final class check_scope_test extends advanced_testcase {
 
     /** Повторное чтение с иным назначением не принимает ключ выдачи старой ветви. */
     public function test_managed_choice_uses_current_assignment_and_issued_view_key(): void {
+        global $SESSION;
         $pageid = $this->page();
         $block = $this->node($pageid, 'variants');
         $assigned = $this->variant($pageid, $block);
@@ -525,55 +529,65 @@ final class check_scope_test extends advanced_testcase {
         $other = $this->variant($pageid, $block);
         $closed = $this->question($pageid, $other);
 
-        $provider = $this->managed_provider();
+        [$assignment, $group] = $this->managed_assignment($block->id, $assigned->id);
         $page = $this->read()->page('page');
         self::assertSame([$block->id => $assigned->id], $page['selectedchoices']);
         $viewkey = $page['viewkeys'][$block->id];
-        $request = $this->request($owner);
+        $request = $this->managed_request($owner, $block->id, $assigned->id, $assignment);
         $request['input'] = [$this->answer($owner)];
-        $request['managedchoices'] = [['blockid' => $block->id, 'branchid' => $assigned->id, 'viewkey' => $viewkey]];
         $scope = $this->read(foraction: true)->check_scope($request);
         self::assertSame([$owner->id], array_column($scope['widgets'], 'nodeid'));
         $this->assert_refused(fn() => $this->read(foraction: true)->submission_owner($closed->id), 'accessdenied');
 
-        $provider::$generation++;
-        self::assertNotSame($viewkey, $this->read()->page('page')['viewkeys'][$block->id]);
+        $views = $SESSION->smoothlinguaviews;
+        [$replacement] = $this->managed_assignment($block->id, $assigned->id, $group, swaproles: true);
+        $SESSION->smoothlinguaviews = $views;
+        self::assertNotSame($assignment, $replacement);
         $this->assert_refused(fn() => $this->read(foraction: true)->check_scope($request), 'lessonchanged');
+        $fresh = $this->managed_request($owner, $block->id, $assigned->id, $replacement);
+        self::assertNotSame($viewkey, $fresh['managedchoices'][0]['viewkey']);
+        $fresh['managedchoices'][0]['viewkey'] = $viewkey;
+        $this->assert_refused(fn() => $this->read(foraction: true)->check_scope($fresh), 'lessonchanged');
     }
 
-    /** Синтетический провайдер меняет идентичность назначения, сохраняя ту же разрешённую ветвь. */
-    private function managed_provider(): assignment_provider {
-        $provider = new class implements assignment_provider {
-            /** @var int Текущая версия индивидуального назначения. */
-            public static int $generation = 0;
+    /** @return array{int,int} Штатное назначение с заданной тестовой ролью и ID группы. */
+    private function managed_assignment(int $target, int $branch, ?int $group = null, bool $swaproles = false): array {
+        $this->teacherid ??= (int) $this->enrolled('editingteacher')->id;
+        $this->setUser($this->teacherid);
+        $group ??= $this->assignment_group([(int) $this->student->id, ...$this->assignment_users(1)]);
+        $result = $this->apply_assignment($this->assignment_command($target, 'pair', [$group], $swaproles));
+        self::assertSame('saved', $result['status']);
+        $assignment = $result['bindings'][0]['assignmentid'];
+        $this->choose_pair_role($assignment, $branch);
+        $this->setUser($this->student);
+        return [$assignment, $group];
+    }
 
-            /** Выдаёт первому авторскому варианту одно личное назначение. */
-            public function assignments(array $context, array $scopes): array {
-                $identity = array_intersect_key($context, array_flip(['courseid', 'cmid', 'lessonid', 'userid']));
-                $answers = [];
-                foreach ($scopes as $scope) {
-                    $branchid = $scope['branches'][0]['nodeid'];
-                    $assignment = $identity + [
-                        'id' => 'assignment-' . self::$generation, 'scopeid' => $scope['nodeid'], 'branchid' => $branchid,
-                        'mode' => 'individual', 'role' => null, 'groupid' => null,
-                        'members' => [['userid' => $context['userid'], 'nickname' => (string) $context['userid']]],
-                    ];
-                    $answers[$scope['nodeid']] = $identity + [
-                        'scopeid' => $scope['nodeid'], 'scopesourceid' => $scope['sourceid'], 'state' => 'assigned',
-                        'branches' => [$branchid], 'assignments' => [$assignment],
-                    ];
-                }
-                return $answers;
+    /** Выбирает допустимую перестановку ролей независимо от случайного распределения. */
+    private function choose_pair_role(int $assignment, int $branch): void {
+        global $DB;
+        $roles = $DB->get_records('smoothlingua_grprole', ['assignmentid' => $assignment], 'roleindex');
+        self::assertCount(2, $roles);
+        $users = array_reverse(array_column($roles, 'userid'));
+        foreach ($roles as $role) {
+            if ((int) $role->userid === (int) $this->student->id && (int) $role->branchnodeid === $branch) {
+                return;
             }
-        };
-        $class = 'mod_url\\smoothlingua\\assignment_provider';
-        if (!class_exists($class)) {
-            class_alias($provider::class, $class);
         }
-        self::assertInstanceOf($provider::class, new $class());
-        $provider::$generation = 0;
-        set_config('assignmentsprovider', 'mod_url', 'mod_smoothlingua');
-        return $provider;
+        $DB->delete_records('smoothlingua_grprole', ['assignmentid' => $assignment]);
+        foreach ($roles as $role) {
+            unset($role->id);
+            $role->userid = array_shift($users);
+            $DB->insert_record('smoothlingua_grprole', $role);
+        }
+    }
+
+    /** Возвращает рабочую команду с точной ветвью и канонической связкой назначения. */
+    private function managed_request(stdClass $owner, int $block, int $branch, int $assignment, ?stdClass $step = null): array {
+        $request = $this->request($owner, $step);
+        $viewkey = $this->view($request)->page('page')['viewkeys'][$block];
+        $request['managedchoices'] = [['blockid' => $block, 'branchid' => $branch, 'viewkey' => $viewkey]];
+        return $request + ['assignmentid' => $assignment, 'passno' => 1];
     }
 
     /** Проверяет версию работы, локатор просмотра и текущую ревизию отдельно. */
@@ -637,8 +651,13 @@ final class check_scope_test extends advanced_testcase {
         $owner = $this->question($pageid);
         $block = $this->node($pageid, 'variants');
         $branch = $this->variant($pageid, $block);
+        $this->variant($pageid, $block);
         $staffonly = $this->question($pageid, $branch, '1');
-        set_config('assignmentsprovider', 'local_smoothlingua_missing', 'mod_smoothlingua');
+        $this->teacherid = (int) $this->enrolled('editingteacher')->id;
+        $this->setUser($this->teacherid);
+        $waiting = $this->apply_assignment($this->assignment_command($block->id, 'pair', waitconfirmed: true));
+        self::assertSame('saved', $waiting['status']);
+        $this->setUser($this->student);
         $this->assert_refused(fn() => $this->read(foraction: true)->submission_owner($staffonly->id), 'accessdenied');
         $learner = $this->request($owner);
         $context = context_module::instance($this->cmid);

@@ -21,7 +21,10 @@ namespace mod_smoothlingua\local\player;
 use mod_smoothlingua\fixture_data;
 use core\context\module;
 use core\exception\moodle_exception;
-use mod_smoothlingua\integration\assignment_provider;
+use core\exception\require_login_exception;
+use core\exception\required_capability_exception;
+use mod_smoothlingua\integration\speaking_provider;
+use mod_smoothlingua\local\assignment\assignment_fixture;
 use mod_smoothlingua\local\content\identity;
 use mod_smoothlingua\local\content\staging;
 use mod_smoothlingua\local\import\deadline;
@@ -34,6 +37,7 @@ use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
 
 require_once(__DIR__ . '/../../fixture_data.php');
+require_once(__DIR__ . '/../assignment/assignment_fixture.php');
 
 /**
  * Проверяет точность маршрута, согласованность принятого листа и свежий допуск фрагмента.
@@ -45,6 +49,8 @@ require_once(__DIR__ . '/../../fixture_data.php');
  */
 #[CoversClass(page_view::class)]
 final class page_view_test extends \advanced_testcase {
+    use assignment_fixture;
+
     /** @var string ID сохраняется как точная последовательность декодированных байтов. */
     private const string PAGEID = " +/%2F &\0Лист\u{fffe}\u{ffff} ";
 
@@ -57,28 +63,19 @@ final class page_view_test extends \advanced_testcase {
     /** @var \stdClass Зачисленный учащийся. */
     private \stdClass $student;
 
-    /** @var int ID текущего элемента курса. */
-    private int $cmid;
-
-    /** @var int Стабильный ID урока во всех ревизиях. */
-    private int $lessonid;
-
-    /** @var list<string> Действующие назначения тестового пользователя по исходным ID ветвей. */
-    private array $allowed = ['alpha', 'beta'];
-
-    /** @var string Текущая персональная роль в том же назначении. */
-    private string $role = 'reader';
+    /** @var array<string,int> Группы Moodle по исходному ID ветви, которую получает учащийся. */
+    private array $groups;
 
     /** @var list<int> Следующие указатели для контролируемой смены во время чтения. */
     private array $replacements = [];
 
-    /** @var list<int> Указатели при фактических вызовах тестового поставщика. */
+    /** @var list<int> Указатели при чтении доступной речевой практики. */
     private array $observed = [];
 
     /** @var array<string,int> Стабильные ID нод опубликованного урока. */
     private array $ids;
 
-    /** @return \Generator<string,array{array,?string,?string,array}> Уже разобранные значения GET. */
+    /** @return \Generator<string,array{array,?string,?string,array,4?:array}> Уже разобранные значения GET. */
     public static function valid_routes(): \Generator {
         $hash = hash('sha256', 'other page');
         yield 'нет параметров' => [[], null, null, []];
@@ -94,24 +91,35 @@ final class page_view_test extends \advanced_testcase {
         yield 'две пары в обратном порядке' => [
             ['variant' => '10.7,2.1', 'page' => $hash], null, $hash, [2 => 1, 10 => 7],
         ];
+        yield 'независимый выбор ветвей и составов' => [
+            ['variant' => '10.7,2.1', 'assignment' => '10.17,2.21', 'page' => $hash],
+            null, $hash, [2 => 1, 10 => 7], [2 => 21, 10 => 17],
+        ];
         yield 'максимальные числа' => [
             ['variant' => PHP_INT_MAX . '.' . PHP_INT_MAX], null, null, [PHP_INT_MAX => PHP_INT_MAX],
         ];
         yield 'лишние поля не устанавливают контекст' => [[
-            'id' => '1', 'cmid' => '2', 'userid' => '3', 'role' => 'manager', 'assignment' => '4',
+            'id' => '1', 'cmid' => '2', 'userid' => '3', 'role' => 'manager',
             'choices' => [3 => 4], 'block' => '3', 'branch' => '4', 'sourceid' => 'forged', 'locator' => $hash,
         ], null, null, []];
     }
 
     /** Проверяет имена и типы значений маршрута независимо от порядка ключей PHP-массива. */
     #[DataProvider('valid_routes')]
-    public function test_parse_valid_route(array $query, ?string $id, ?string $locator, array $choices): void {
+    public function test_parse_valid_route(
+        array $query,
+        ?string $id,
+        ?string $locator,
+        array $choices,
+        array $assignments = [],
+    ): void {
         $actual = page_view::parse_request($query);
-        self::assertCount(3, $actual);
+        self::assertCount($assignments === [] ? 3 : 4, $actual);
         self::assertSame($id, $actual['sourceid']);
         self::assertSame($locator, $actual['locator']);
         ksort($actual['choices'], SORT_NUMERIC);
         self::assertSame($choices, $actual['choices']);
+        self::assertSame($assignments, $actual['assignments'] ?? []);
     }
 
     /** @return \Generator<string,array{array}> Форма, длина, границы целого и недопустимые разделители. */
@@ -119,7 +127,7 @@ final class page_view_test extends \advanced_testcase {
         $hash = str_repeat('a', 64);
         yield 'конкурирующие адреса' => [['pageid' => '', 'page' => $hash]];
         yield 'даже null означает наличие' => [['pageid' => null, 'page' => $hash]];
-        foreach (['pageid', 'page', 'variant'] as $name) {
+        foreach (['pageid', 'page', 'variant', 'assignment'] as $name) {
             foreach ([null, false, 1, ['secret'], (object) []] as $i => $value) {
                 yield "$name не строка $i" => [[$name => $value]];
             }
@@ -134,6 +142,7 @@ final class page_view_test extends \advanced_testcase {
         array_push($invalid, "$overflow.1", "1.$overflow", str_repeat('9', 90) . '.1');
         foreach ($invalid as $i => $bad) {
             yield "выбор $i" => [['variant' => $bad]];
+            yield "состав $i" => [['assignment' => $bad]];
         }
     }
 
@@ -151,12 +160,18 @@ final class page_view_test extends \advanced_testcase {
 
     /** Готовит пользователя и курс только для интеграционных проверок. */
     private function create_course_fixture(): void {
+        global $CFG;
         $this->resetAfterTest();
+        require_once($CFG->dirroot . '/group/lib.php');
+        set_config('sendcoursewelcomemessage', ENROL_DO_NOT_SEND_EMAIL, 'enrol_manual');
         $this->setAdminUser();
         $generator = $this->getDataGenerator();
-        $this->course = $generator->create_course(['format' => 'topics']);
+        $this->course = $generator->create_course(['format' => 'topics', 'groupmode' => VISIBLEGROUPS, 'groupmodeforce' => 1]);
+        $this->courseid = (int) $this->course->id;
         $this->student = $generator->create_user();
         $generator->enrol_user($this->student->id, $this->course->id, 'student');
+        $this->teacherid = (int) $generator->create_user()->id;
+        $generator->enrol_user($this->teacherid, $this->courseid, 'editingteacher');
     }
 
     /** @return array Сверенный план одного источника и материальная привязка раздела Moodle. */
@@ -230,7 +245,7 @@ final class page_view_test extends \advanced_testcase {
         $DB->update_record('smoothlingua_imp_lesson', ['id' => $plan['id'], 'timeprepared' => 1, 'status' => 'ready']);
         $transaction = $DB->start_delegated_transaction();
         $this->cmid = publisher::stage_module($plan['id']);
-        publisher::switch_lesson($plan['id']);
+        publisher::switch_lesson($plan['id'], PHP_INT_MAX);
         $transaction->allow_commit();
         $this->lessonid = (int) $DB->get_field('smoothlingua_content', 'lessonid', ['id' => $contentid], MUST_EXIST);
         $records = $DB->get_records_menu('smoothlingua_node', ['lessonid' => $this->lessonid], '', 'sourceid,id');
@@ -253,66 +268,100 @@ final class page_view_test extends \advanced_testcase {
         self::assertTrue(has_capability('mod/smoothlingua:view', module::instance($this->cmid)));
     }
 
-    /** Привязывает двойник внешнего контракта только в процессе PHPUnit и только для этого теста. */
-    private function use_provider(): void {
-        $provider = new class implements assignment_provider {
-            /** @var ?\Closure Поставщик данных текущего теста. */
-            public static ?\Closure $answer = null;
+    /** Сохраняет выбранные составы через форму штатной настройки Moodle. */
+    private function assign_branches(array $branches = ['alpha', 'beta'], bool $swaproles = false): void {
+        $this->setUser($this->teacherid);
+        if (!isset($this->groups)) {
+            $this->groups = [];
+            foreach (['alpha', 'beta'] as $branch) {
+                $this->groups[$branch] = $this->assignment_group([(int) $this->student->id, ...$this->assignment_users(1)]);
+            }
+        }
+        $groups = array_intersect_key($this->groups, array_fill_keys($branches, true));
+        $command = $this->assignment_command($this->ids['scope'], 'pair', array_values($groups), $swaproles);
+        $result = $this->apply_assignment($command);
+        self::assertSame('saved', $result['status']);
+        $bindings = array_column($result['bindings'], 'assignmentid', 'groupid');
+        foreach ($groups as $branch => $group) {
+            $this->choose_pair_role($bindings[$group], $this->ids[$branch]);
+        }
+        $this->setUser($this->student);
+    }
 
-            /** Передаёт фактические аргументы запроса границе теста. */
-            public function assignments(array $context, array $scopes): array {
-                return (self::$answer)($context, $scopes);
+    /** Привязывает ученика к нужной ветви, сохраняя двух участников и авторские позиции. */
+    private function choose_pair_role(int $assignment, int $branch): void {
+        global $DB;
+        $roles = $DB->get_records('smoothlingua_grprole', ['assignmentid' => $assignment], 'roleindex');
+        self::assertCount(2, $roles);
+        $users = array_reverse(array_column($roles, 'userid'));
+        foreach ($roles as $role) {
+            if ((int) $role->userid === (int) $this->student->id && (int) $role->branchnodeid === $branch) {
+                return;
+            }
+        }
+        $DB->delete_records('smoothlingua_grprole', ['assignmentid' => $assignment]);
+        foreach ($roles as $role) {
+            unset($role->id);
+            $role->userid = array_shift($users);
+            $DB->insert_record('smoothlingua_grprole', $role);
+        }
+    }
+
+    /** Размещает речевое задание для контролируемой смены указателя при чтении страницы. */
+    private function add_pointer_probe(array $revisions): void {
+        global $DB;
+        $source = 'pointer-probe';
+        $nodeid = (int) $DB->insert_record('smoothlingua_node', [
+            'lessonid' => $this->lessonid, 'sourceid' => $source, 'sourcekey' => hash('sha256', $source),
+        ]);
+        $DB->insert_record('smoothlingua_speaking', ['nodeid' => $nodeid]);
+        foreach ($revisions as $contentid) {
+            $pageid = $DB->get_field('smoothlingua_page', 'id', ['contentid' => $contentid, 'sortindex' => 0], MUST_EXIST);
+            $DB->insert_record('smoothlingua_nodecontent', [
+                'nodeid' => $nodeid, 'contentid' => $contentid, 'pageid' => $pageid,
+                'nodetype' => 'task', 'speaking' => 1, 'sortindex' => 100,
+            ]);
+        }
+    }
+
+    /** Использует поддерживаемый речевой стык для контролируемого изменения между чтением и сверкой. */
+    private function use_pointer_probe(): void {
+        $provider = new class implements speaking_provider {
+            /** Действие текущего сценария при чтении речи. */
+            public static ?\Closure $probe = null;
+
+            /** Возвращает отсутствие подтверждённой сдачи после действия сценария. */
+            public function status(array $context, array $tasks, string $purpose): array {
+                if ($purpose === 'page') {
+                    (self::$probe)();
+                }
+                return [];
             }
         };
-        $classname = 'mod_page\\smoothlingua\\assignment_provider';
+        $classname = 'mod_lesson\\smoothlingua\\speaking_provider';
         if (!class_exists($classname, false)) {
             class_alias($provider::class, $classname);
         }
-        self::assertInstanceOf($classname, $provider);
-        $provider::$answer = $this->assignment_answer(...);
-        set_config('assignmentsprovider', 'mod_page', 'mod_smoothlingua');
+        $provider::$probe = $this->switch_pointer_during_read(...);
+        set_config('speakingprovider', 'mod_lesson', 'mod_smoothlingua');
     }
 
-    /** Освобождает данные теста, пока Moodle сбрасывает конфигурацию между сценариями. */
+    /** Освобождает callback, привязанный к тестовому экземпляру. */
     protected function tearDown(): void {
-        if (class_exists('mod_page\\smoothlingua\\assignment_provider', false)) {
-            \mod_page\smoothlingua\assignment_provider::$answer = null;
+        if (class_exists('mod_lesson\\smoothlingua\\speaking_provider', false)) {
+            \mod_lesson\smoothlingua\speaking_provider::$probe = null;
         }
         parent::tearDown();
     }
 
-    /** Возвращает текущие назначения зачисленного пользователя в его опубликованной области. */
-    private function assignment_answer(array $context, array $scopes): array {
+    /** Запоминает исходную публикацию и эмулирует запись другой транзакции. */
+    private function switch_pointer_during_read(): void {
         global $DB;
         $condition = ['id' => $this->lessonid];
         $this->observed[] = (int) $DB->get_field('smoothlingua_lesson', 'currentcontentid', $condition, MUST_EXIST);
         if ($this->replacements !== []) {
             $DB->set_field('smoothlingua_lesson', 'currentcontentid', array_shift($this->replacements), $condition);
         }
-        self::assertSame((int) $this->student->id, $context['userid']);
-        self::assertSame((int) $this->course->id, $context['courseid']);
-        self::assertSame($this->cmid, $context['cmid']);
-        self::assertSame($this->lessonid, $context['lessonid']);
-        $tuples = array_intersect_key($context, array_flip(['courseid', 'cmid', 'lessonid', 'userid']));
-        $decisions = [];
-        foreach ($scopes as $scope) {
-            $assignments = [];
-            foreach ($scope['branches'] as $branch) {
-                if (in_array($branch['sourceid'], $this->allowed, true)) {
-                    $assignments[] = $tuples + [
-                        'id' => 'grant-' . $branch['sourceid'], 'scopeid' => $scope['nodeid'], 'branchid' => $branch['nodeid'],
-                        'groupid' => null, 'mode' => 'individual', 'role' => $this->role,
-                        'members' => [['userid' => $context['userid'], 'nickname' => 'Private provider nickname']],
-                    ];
-                }
-            }
-            $decisions[$scope['nodeid']] = $tuples + [
-                'scopeid' => $scope['nodeid'], 'scopesourceid' => $scope['sourceid'],
-                'state' => $assignments === [] ? 'waiting' : 'assigned',
-                'branches' => array_column($assignments, 'branchid'), 'assignments' => $assignments,
-            ];
-        }
-        return $decisions;
     }
 
     /** Читает публичный контракт P с текущим реальным Moodle CM и пользователем. */
@@ -386,7 +435,7 @@ final class page_view_test extends \advanced_testcase {
     public function test_prepare_keys_track_selection_role_and_navigation_independently(): void {
         $this->create_course_fixture();
         $this->publish(1);
-        $this->use_provider();
+        $this->assign_branches();
         $scope = $this->ids['scope'];
         $a = $this->prepare($this->route('alpha'))['page'];
         $pick = $this->pick($a, 'beta');
@@ -410,7 +459,7 @@ final class page_view_test extends \advanced_testcase {
         $this->assert_canonical($m, 'beta');
         self::assertEquals($rows, $this->learning_rows());
 
-        $this->role = 'speaker';
+        $this->assign_branches(swaproles: true);
         $afterrole = $this->prepare($this->route('beta'), $pick)['managed'];
         self::assertSame('selected', $afterrole['outcome']);
         self::assertSame($m['keepkeys'][$scope], $afterrole['keepkeys'][$scope]);
@@ -448,7 +497,7 @@ final class page_view_test extends \advanced_testcase {
     public function test_prepare_changed_common_work_invalidates_only_keep(): void {
         $this->create_course_fixture();
         $this->publish(1);
-        $this->use_provider();
+        $this->assign_branches();
         $this->submit_question('common-question', 1, 'First recorded answer');
         $route = $this->route('beta');
         $before = $this->prepare($route)['page'];
@@ -469,10 +518,10 @@ final class page_view_test extends \advanced_testcase {
     public function test_prepare_denied_and_refresh_do_not_echo_requested_branch(): void {
         $this->create_course_fixture();
         $this->publish(1);
-        $this->use_provider();
+        $this->assign_branches();
         $b = $this->prepare($this->route('beta'))['page'];
         $pick = $this->pick($b, 'beta');
-        $this->allowed = ['alpha'];
+        $this->assign_branches(['alpha']);
         $denied = $this->prepare($this->route('beta'), $pick);
         $managed = $denied['managed'];
         self::assertSame('denied', $managed['outcome']);
@@ -491,14 +540,14 @@ final class page_view_test extends \advanced_testcase {
         self::assertSame([$this->ids['alpha']], array_column($target['choices'], 'nodeid'));
         self::assertSame(['Label alpha'], array_column($target['choices'], 'title'));
 
-        $this->allowed = ['alpha', 'beta'];
+        $this->assign_branches();
         $pick['keepkey'] = str_repeat('0', 64);
         $refresh = $this->prepare($this->route('beta'), $pick)['managed'];
         self::assertSame('refresh', $refresh['outcome']);
         self::assertNull($refresh['branch']);
         self::assertNull($refresh['branchkey']);
         try {
-            $this->allowed = ['alpha'];
+            $this->assign_branches(['alpha']);
             $this->prepare($this->route('beta'));
             self::fail('Обычный GET выдал отозванную ветвь.');
         } catch (moodle_exception $exception) {
@@ -520,7 +569,9 @@ final class page_view_test extends \advanced_testcase {
         $first = $this->publish(1);
         $second = $this->publish(2);
         $third = $secondconflict ? $this->publish(3) : null;
-        $this->use_provider();
+        $this->assign_branches();
+        $this->add_pointer_probe($third === null ? [$first, $second] : [$first, $second, $third]);
+        $this->use_pointer_probe();
         $condition = ['id' => $this->lessonid];
         $DB->set_field('smoothlingua_lesson', 'currentcontentid', $second, $condition);
         $query = $this->route('beta');
@@ -578,12 +629,12 @@ final class page_view_test extends \advanced_testcase {
         require_once($CFG->dirroot . '/lib/external/externallib.php');
         $this->create_course_fixture();
         $this->publish(1);
-        $this->use_provider();
+        $this->assign_branches();
         $previous = $this->prepare($this->route('beta'))['page'];
         $args = $this->fragment_args($this->pick($previous, 'beta'));
-        $args += ['userid' => (string) get_admin()->id, 'role' => 'manager', 'assignment' => 'forged-grant', 'cmid' => '1'];
+        $args += ['userid' => (string) get_admin()->id, 'role' => 'manager', 'cmid' => '1'];
         if ($outcome === 'denied') {
-            $this->allowed = ['alpha'];
+            $this->assign_branches(['alpha']);
         } else if ($outcome === 'refresh') {
             $args['keepkey'] = str_repeat('0', 64);
         } else if ($outcome === 'navigation') {
@@ -593,17 +644,15 @@ final class page_view_test extends \advanced_testcase {
         foreach ($args as $name => $value) {
             $arguments[] = ['name' => $name, 'value' => $value];
         }
-        $before = count($this->observed);
         $rows = $this->learning_rows();
         $events = $this->redirectEvents();
         $result = \core_external::get_fragment('mod_smoothlingua', 'managed_variant', module::instance($this->cmid)->id, $arguments);
-        self::assertGreaterThan($before, count($this->observed));
         self::assertIsString($result['javascript']);
         $html = $result['html'];
         self::assertIsString($html);
         self::assertNotSame('', trim($html));
         $response = $html . $result['javascript'];
-        foreach (['Shared v1', 'Body alpha v1', 'grant-beta', 'forged-grant', 'Private provider nickname'] as $hidden) {
+        foreach (['Shared v1', 'Body alpha v1'] as $hidden) {
             self::assertStringNotContainsString($hidden, $response);
         }
         if ($outcome === 'selected' || $outcome === 'navigation') {
@@ -632,7 +681,7 @@ final class page_view_test extends \advanced_testcase {
         require_once($CFG->dirroot . '/mod/smoothlingua/lib.php');
         $this->create_course_fixture();
         $this->publish(1);
-        $this->use_provider();
+        $this->assign_branches();
         $b = $this->prepare($this->route('beta'))['page'];
         $ctx = module::instance($this->cmid);
         $args = ['context' => $ctx, 'userid' => (string) get_admin()->id, 'role' => 'manager']
@@ -640,35 +689,38 @@ final class page_view_test extends \advanced_testcase {
         $role = $DB->get_field('role', 'id', ['shortname' => 'student'], MUST_EXIST);
         assign_capability('mod/smoothlingua:view', CAP_PROHIBIT, $role, $ctx->id);
         $this->setUser($this->student);
-        $before = count($this->observed);
+        self::assertFalse(has_capability('mod/smoothlingua:view', $ctx));
+        $this->expectOutputString('');
         try {
             \mod_smoothlingua_output_fragment_managed_variant($args);
             self::fail('После запрета права фрагмент вернул содержимое.');
-        } catch (\core\exception\required_capability_exception $exception) {
+        } catch (require_login_exception | required_capability_exception $exception) {
+            if ($exception instanceof require_login_exception) {
+                self::assertSame('Activity is hidden', $exception->debuginfo);
+            }
             self::assertStringNotContainsString('Body beta', $exception->getMessage());
         }
-        self::assertSame($before, count($this->observed));
     }
 
-    /** Ошибка аргумента, подменённый модуль или другая область останавливают чтение до обращения к поставщику. */
+    /** Ошибка аргумента, подменённый модуль или другая область останавливают выдачу фрагмента. */
     public function test_fragment_validates_context_route_and_target_before_read(): void {
         global $CFG;
         require_once($CFG->dirroot . '/mod/smoothlingua/lib.php');
         $this->create_course_fixture();
         $this->publish(1);
-        $this->use_provider();
+        $this->assign_branches();
         $page = $this->prepare($this->route('beta'))['page'];
         $args = ['context' => module::instance($this->cmid)] + $this->fragment_args($this->pick($page, 'beta'));
         $this->setAdminUser();
         $other = $this->getDataGenerator()->create_module('page', ['course' => $this->course->id]);
         $this->setUser($this->student);
-        $before = count($this->observed);
         $missing = $args;
         unset($missing['page']);
         $invalid = [$missing + ['pageid' => self::PAGEID]];
         foreach ([
             ['branch' => (string) $this->ids['alpha']], ['block' => '01'], ['branch' => (int) $args['branch']],
             ['keepkey' => strtoupper($args['keepkey'])], ['navkey' => ''], ['variant' => [$args['variant']]],
+            ['assignment' => 'forged-grant'],
             ['context' => \core\context\course::instance($this->course->id)], ['context' => module::instance($other->cmid)],
         ] as $changes) {
             $invalid[] = $changes + $args;
@@ -681,6 +733,5 @@ final class page_view_test extends \advanced_testcase {
                 self::assertStringNotContainsString('Body beta', $exception->getMessage());
             }
         }
-        self::assertSame($before, count($this->observed));
     }
 }

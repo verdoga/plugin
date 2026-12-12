@@ -103,7 +103,7 @@ final class backup_smoothlingua_activity_structure_step extends backup_activity_
         $snapshot = $this->task->get_snapshot();
         $root = [
             'id' => $snapshot->instanceid,
-            'archiveversion' => 1,
+            'archiveversion' => 2,
             'state' => $snapshot->state,
             'historyincluded' => 0,
         ];
@@ -231,6 +231,10 @@ final class backup_smoothlingua_activity_structure_step extends backup_activity_
         $nodes = $this->read_nodes((int) $lesson->id, (int) $content->id, $placements, $userinfo);
         $nodexml->set_source_array($nodes);
         $this->add_speaking($lessonxml, $nodes, $userinfo);
+        $this->add_assignment_settings($lessonxml, $userinfo);
+        if ($userinfo) {
+            $this->add_assignment_history($lessonxml);
+        }
         if ($userinfo) {
             $this->add_history($lessonxml, (int) $lesson->id);
         }
@@ -346,12 +350,19 @@ final class backup_smoothlingua_activity_structure_step extends backup_activity_
         global $DB;
 
         $withhistory = $userinfo ? "OR EXISTS (SELECT 1 FROM {smoothlingua_attempt} a WHERE a.nodeid = n.id)
-                                    OR EXISTS (SELECT 1 FROM {smoothlingua_response} r WHERE r.nodeid = n.id)" : '';
+                                    OR EXISTS (SELECT 1 FROM {smoothlingua_response} r WHERE r.nodeid = n.id)
+                                    OR EXISTS (SELECT 1 FROM {smoothlingua_grprole} r
+                                                 JOIN {smoothlingua_grpassign} a ON a.id = r.assignmentid
+                                                 JOIN {smoothlingua_groupcfg} cfg ON cfg.id = a.cfgid
+                                                 JOIN {smoothlingua_node} t ON t.id = cfg.nodeid AND t.lessonid = n.lessonid
+                                                WHERE r.branchnodeid = n.id)" : '';
         $nodes = $DB->get_records_sql("SELECT n.id,n.sourceid,n.sourcekey
                                        FROM {smoothlingua_node} n
                                       WHERE n.lessonid = ? AND (
                                             EXISTS (SELECT 1 FROM {smoothlingua_nodecontent} p
-                                                     WHERE p.nodeid = n.id AND p.contentid = ?) {$withhistory})
+                                                     WHERE p.nodeid = n.id AND p.contentid = ?)
+                                            OR EXISTS (SELECT 1 FROM {smoothlingua_groupcfg} cfg WHERE cfg.nodeid = n.id)
+                                            {$withhistory})
                                    ORDER BY n.id", [$lessonid, $contentid]);
         foreach ($placements as $record) {
             if (!isset($nodes[$record->nodeid])) {
@@ -404,6 +415,68 @@ final class backup_smoothlingua_activity_structure_step extends backup_activity_
     }
 
     /**
+     * Добавляет настройки и выбранные обычные группы без признака действующего назначения.
+     *
+     * @param backup_nested_element $lesson Элемент урока.
+     * @param bool $userinfo Включено ли штатное авторство.
+     */
+    private function add_assignment_settings(backup_nested_element $lesson, bool $userinfo): void {
+        $fields = ['nodeid', 'targetkind', 'variantmode', 'swaproles', 'reason', 'timemodified'];
+        if ($userinfo) {
+            $fields[] = 'usermodified';
+        }
+        $cfg = $this->add_collection($lesson, 'groupconfigs', 'groupconfig', $fields);
+        $cfg->set_source_sql(
+            'SELECT cfg.* FROM {smoothlingua_groupcfg} cfg
+               JOIN {smoothlingua_node} n ON n.id = cfg.nodeid
+              WHERE n.lessonid = ? ORDER BY cfg.id',
+            [backup::VAR_PARENTID],
+        );
+        if ($userinfo) {
+            $cfg->annotate_ids('user', 'usermodified');
+        }
+        $bind = $this->add_collection($lesson, 'groupbindings', 'groupbinding', ['cfgid', 'groupid']);
+        $bind->set_source_sql(
+            'SELECT b.id,b.cfgid,b.groupid FROM {smoothlingua_groupbind} b
+               JOIN {smoothlingua_groupcfg} cfg ON cfg.id = b.cfgid
+               JOIN {smoothlingua_node} n ON n.id = cfg.nodeid
+              WHERE n.lessonid = ? ORDER BY b.id',
+            [backup::VAR_PARENTID],
+        );
+        $bind->annotate_ids('group', 'groupid');
+    }
+
+    /**
+     * Добавляет снимки позиций и прохождений, принадлежавшие этому уроку.
+     *
+     * @param backup_nested_element $lesson Элемент урока.
+     */
+    private function add_assignment_history(backup_nested_element $lesson): void {
+        $owner = 'JOIN {smoothlingua_groupcfg} cfg ON cfg.id = a.cfgid
+                  JOIN {smoothlingua_node} n ON n.id = cfg.nodeid WHERE n.lessonid = ?';
+        $assignment = $this->add_collection($lesson, 'groupassignments', 'groupassignment', [
+            'cfgid', 'groupid', 'groupname', 'mode', 'swaproles', 'passcount', 'currentpass', 'confirmversion',
+            'timecreated', 'timeclosed',
+        ]);
+        $assignment->set_source_sql("SELECT a.* FROM {smoothlingua_grpassign} a $owner ORDER BY a.id", [backup::VAR_PARENTID]);
+        $assignment->annotate_ids('group', 'groupid');
+        $role = $this->add_collection(
+            $lesson, 'grouproles', 'grouprole', ['assignmentid', 'roleindex', 'userid', 'branchnodeid', 'branchname'], ['branchname'],
+        );
+        $role->set_source_sql(
+            "SELECT r.* FROM {smoothlingua_grprole} r JOIN {smoothlingua_grpassign} a ON a.id = r.assignmentid $owner ORDER BY r.id",
+            [backup::VAR_PARENTID],
+        );
+        $role->annotate_ids('user', 'userid');
+        $pass = $this->add_collection($lesson, 'grouppasses', 'grouppass', ['assignmentid', 'passno', 'userid', 'timecomplete', 'timeswap']);
+        $pass->set_source_sql(
+            "SELECT p.* FROM {smoothlingua_grppass} p JOIN {smoothlingua_grpassign} a ON a.id = p.assignmentid $owner ORDER BY p.id",
+            [backup::VAR_PARENTID],
+        );
+        $pass->annotate_ids('user', 'userid');
+    }
+
+    /**
      * Ограничивает историю владельцем урока и передаёт Moodle поток строк.
      *
      * @param backup_nested_element $lesson Элемент урока.
@@ -413,12 +486,15 @@ final class backup_smoothlingua_activity_structure_step extends backup_activity_
         $this->require_history_owners($lessonid);
         $attempt = $this->add_collection($lesson, 'attempts', 'attempt', [
             'nodeid', 'userid', 'attemptno', 'iscomplete', 'ispeerreviewed', 'isteacherreviewed',
-            'timecreated', 'timemodified', 'timesubmitted', 'contentversion', 'steps',
+            'timecreated', 'timemodified', 'timesubmitted', 'contentversion', 'steps', 'workkind', 'assignmentid', 'passno',
         ], ['steps']);
         $attempt->set_source_sql("SELECT a.id,a.nodeid,a.userid,a.attemptno,a.iscomplete,a.ispeerreviewed,
-                                         a.isteacherreviewed,a.timecreated,a.timemodified,a.timesubmitted,a.contentversion,a.steps
+                                         a.isteacherreviewed,a.timecreated,a.timemodified,a.timesubmitted,a.contentversion,a.steps,
+                                         CASE WHEN w.id IS NULL THEN 'personal' ELSE 'joint' END AS workkind,
+                                         w.assignmentid,w.passno
                                     FROM {smoothlingua_attempt} a
                                     JOIN {smoothlingua_node} n ON n.id = a.nodeid
+                               LEFT JOIN {smoothlingua_grpwork} w ON w.attemptid = a.id
                                    WHERE n.lessonid = ?
                                 ORDER BY a.id", [backup::VAR_PARENTID]);
         $attempt->annotate_ids('user', 'userid');

@@ -383,7 +383,7 @@ final class backup_structure_test extends \advanced_testcase {
         $this->assertSame('smoothlingua', (string) $activity['modulename']);
         $module = $activity->smoothlingua;
         $this->assertCount(1, $module);
-        $this->assert_fields($module, ['archiveversion' => 1, 'state' => 'published', 'historyincluded' => (int) $history]);
+        $this->assert_fields($module, ['archiveversion' => 2, 'state' => 'published', 'historyincluded' => (int) $history]);
         foreach ($this->rows as $path => $expectedrows) {
             $rows = $module->xpath($path);
             $this->assertCount(count($expectedrows), $rows, $path);
@@ -393,6 +393,9 @@ final class backup_structure_test extends \advanced_testcase {
                 $this->assert_fields($row, $expectedrows[$id]);
                 unset($expectedrows[$id]);
             }
+        }
+        foreach ($module->xpath('lesson/attempts/attempt') as $attempt) {
+            $this->assert_fields($attempt, ['workkind' => 'personal']);
         }
         foreach (['pages/page', 'answerkeys/answerkey'] as $path) {
             $order = $module->xpath('lesson/content/' . $path . '/sortindex');

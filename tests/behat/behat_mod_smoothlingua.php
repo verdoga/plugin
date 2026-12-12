@@ -20,6 +20,7 @@ use Behat\Gherkin\Node\PyStringNode;
 use Behat\Gherkin\Node\TableNode;
 use Facebook\WebDriver\Chrome\ChromeDevToolsDriver;
 use mod_smoothlingua\fixture_data;
+use mod_smoothlingua\local\content\identity;
 use mod_smoothlingua\local\import\choices;
 use mod_smoothlingua\local\import\deadline;
 use mod_smoothlingua\local\import\submissions;
@@ -170,6 +171,141 @@ final class behat_mod_smoothlingua extends behat_base {
     }
 
     /**
+     * Публикует текстовое дерево сценария штатным импортом. Повтор сохраняет исходный ID урока.
+     *
+     * @param string $name Имя элемента курса.
+     * @param string $course Краткое имя курса Moodle.
+     * @param TableNode $table Ноды в авторском порядке с родителями перед дочерними нодами.
+     * @Given /^the following SmoothLingua lesson "([^"]+)" is published in "([^"]+)":$/
+     */
+    public function publish_assignment_lesson(string $name, string $course, TableNode $table): void {
+        $this->fixture_site();
+        $pages = [];
+        $positions = [];
+        foreach ($table->getHash() as $row) {
+            $pageid = ($row['page'] ?? '') ?: 'field';
+            $count = $row['count'] ?? '';
+            if ($count === '') {
+                $this->add_assignment_node($pages, $positions, $pageid, $row);
+                continue;
+            }
+            $this->check(
+                ctype_digit($count) && (int) $count > 0 && (int) $count <= 100 && $row['type'] === 'speaking',
+                'Expected a series of one to one hundred speaking tasks.',
+            );
+            for ($index = 1; $index <= (int) $count; $index++) {
+                $item = $row;
+                $item['id'] .= '-' . $index;
+                $item['title'] .= ' ' . str_pad((string) $index, 2, '0', STR_PAD_LEFT);
+                $this->add_assignment_node($pages, $positions, $pageid, $item);
+            }
+        }
+        $document = [];
+        foreach ($pages as $pageid => $children) {
+            $document[] = $this->page($pageid, ucfirst($pageid), $this->assignment_nodes($children));
+        }
+        $source = 'assignment-' . substr(hash('sha256', $course . ':' . $name), 0, 20);
+        $this->publish($name, $course, $source, $name, $document, version: $this->next_assignment_revision($course, $source));
+    }
+
+    /**
+     * Читает фактическую редакцию урока при публикации из другого Behat-контекста.
+     *
+     * @param string $course Краткое имя курса Moodle.
+     * @param string $source Исходный ID урока.
+     * @return int Версия входного документа для штатного импортёра.
+     */
+    private function next_assignment_revision(string $course, string $source): int {
+        global $DB;
+        $sql = "SELECT content.version
+                  FROM {smoothlingua_lesson} lesson
+                  JOIN {course} course ON course.id = lesson.courseid
+                  JOIN {smoothlingua_content} content ON content.id = lesson.currentcontentid
+                 WHERE course.shortname = :course AND lesson.sourcekey = :sourcekey";
+        $published = $DB->get_field_sql($sql, ['course' => $course, 'sourcekey' => identity::lesson_key($source)]);
+        return (int) $published + 1;
+    }
+
+    /**
+     * Индексирует строку дерева и проверяет единственность ID и принадлежность родителя странице.
+     *
+     * @param array $pages Ноды по странице и родителю.
+     * @param array $positions Страницы уже описанных ID.
+     * @param string $pageid Исходный ID страницы.
+     * @param array $row Входные данные ноды.
+     */
+    private function add_assignment_node(array &$pages, array &$positions, string $pageid, array $row): void {
+        $id = $row['id'];
+        $parent = $row['parent'];
+        $this->check($id !== '' && !isset($positions[$id]), "Repeated or empty node ID: $id.");
+        $this->check($parent === '' || ($positions[$parent] ?? null) === $pageid, "Unknown parent $parent on $pageid.");
+        $positions[$id] = $pageid;
+        $pages[$pageid][$parent][] = $row;
+    }
+
+    /**
+     * Собирает дочерние ноды в авторском порядке.
+     *
+     * @param array $children Ноды, сгруппированные по исходному ID родителя.
+     * @param string $parent Исходный ID родителя или пустая строка для корней страницы.
+     * @return list<array> Ноды схемы Lesson.
+     */
+    private function assignment_nodes(array $children, string $parent = ''): array {
+        $nodes = [];
+        foreach ($children[$parent] ?? [] as $row) {
+            $id = $row['id'];
+            $title = $row['title'];
+            $nested = $this->assignment_nodes($children, $id);
+            $nodes[] = match ($row['type']) {
+                'variants', 'variant', 'step' => $this->titled($id, $row['type'], $title, $nested),
+                'task', 'speaking' => $this->assignment_task($id, $title, $nested, $row['type'] === 'speaking'),
+                'text', 'answerKey' => $this->node($id, $row['type'], [$this->datum('body', $title)], $nested),
+                'question' => $this->assignment_question($id, $title, $row['answer'] ?? ''),
+                'file' => $this->node($id, 'media', [[
+                    'type' => 'media',
+                    'role' => 'body',
+                    'value' => ['fileName' => "$id.txt", 'mimeType' => 'text/plain', 'content' => base64_encode($title)],
+                    'answers' => [],
+                    'hint' => '',
+                ]]),
+                default => throw new RuntimeException('Unknown authored test node type: ' . $row['type']),
+            };
+        }
+        return $nodes;
+    }
+
+    /**
+     * Выводит свойство пошаговой работы из явно описанных дочерних шагов.
+     *
+     * @param string $id Исходный ID упражнения.
+     * @param string $title Заголовок упражнения.
+     * @param list<array> Дочерние ноды.
+     * @param bool $speaking Принадлежность упражнения к речевой практике.
+     * @return array Нода схемы Lesson.
+     */
+    private function assignment_task(string $id, string $title, array $nested, bool $speaking): array {
+        $flags = $speaking ? ['speaking' => true] : [];
+        if (in_array('step', array_column($nested, 'type'), true)) {
+            $flags['stepped'] = true;
+        }
+        return $this->titled($id, 'task', $title, $nested, $flags);
+    }
+
+    /**
+     * Формирует текстовый вопрос, которому можно задать автоматически проверяемый ответ.
+     *
+     * @param string $id Исходный ID вопроса.
+     * @param string $title Текст вопроса.
+     * @param string $answer Проверяемый ответ или пустая строка.
+     * @return array Нода схемы Lesson.
+     */
+    private function assignment_question(string $id, string $title, string $answer): array {
+        $data = $this->datum('body', $title);
+        $data['answers'] = $answer === '' ? [] : [$answer];
+        return $this->node($id, 'question', [$data], [], ['checkable' => $answer !== '']);
+    }
+
+    /**
      * @Given /^the SmoothLingua submission fixture "([a-z0-9-]+)" is published as "([^"]+)" in course "([^"]+)"$/
      */
     public function submission_fixture(string $key, string $name, string $course): void {
@@ -214,13 +350,21 @@ final class behat_mod_smoothlingua extends behat_base {
     }
 
     /** Публикует новую версию. Формат singleactivity включается после импорта, который принимает только topics. */
-    private function publish(string $name, string $shortcourse, string $id, string $title, array $pages, ?string $subtitle = null): void {
+    private function publish(
+        string $name,
+        string $shortcourse,
+        string $id,
+        string $title,
+        array $pages,
+        ?string $subtitle = null,
+        ?int $version = null,
+    ): void {
         global $CFG, $DB, $USER;
         $this->fixture_site();
         require_once($CFG->dirroot . '/course/lib.php');
         require_once($CFG->libdir . '/filelib.php');
         $course = $DB->get_record('course', ['shortname' => $shortcourse], '*', MUST_EXIST);
-        $version = ($this->lessons[$name]->version ?? 0) + 1;
+        $version ??= ($this->lessons[$name]->version ?? 0) + 1;
         $doc = ['id' => $id, 'version' => $version, 'title' => $title, 'subtitle' => $subtitle, 'lineCount' => 1,
             'createdAt' => '2026-01-01T00:00:00Z', 'pages' => $pages];
         $original = $USER;

@@ -32,6 +32,7 @@ const component = 'mod_smoothlingua';
 const variant = '[data-sl-variant]';
 const managed = `${variant}[data-sl-mode="managed"]`;
 const tab = '[data-sl-tab]';
+const assignmentLink = 'a[data-sl-assignment-link]';
 const tablist = '[data-sl-tablist]';
 const panel = '[data-sl-variant-panel]';
 const entry = '[data-sl-entry]';
@@ -48,7 +49,7 @@ const workOperations = ['check', 'submit', 'nextstep', 'redostep', 'redo'];
 const stepOperations = ['check', 'nextstep', 'redostep'];
 const workReasons = ['accessdenied', 'viewexpired', 'lessonchanged', 'workchanged', 'requestconflict',
     'temporarilyunavailable', 'lessonreimportrequired', 'invalidwidgetdata', 'invalidcontentlink', 'emptyinput',
-    'invalidrequest', 'invalidsesskey', 'playerchoosevariant'];
+    'invalidrequest', 'invalidsesskey', 'playerchoosevariant', 'assignmentstale'];
 const initialised = new WeakSet();
 const maxPhpInt = '9223372036854775807';
 
@@ -91,6 +92,24 @@ const encodeChoices = choices => [...choices].sort(([left], [right]) => compareI
     .map(([block, branch]) => `${block}.${branch}`).join(',');
 
 /**
+ * Разбирает канонический список десятичных пар без числового округления.
+ *
+ * @param {string} value Строка маршрута Moodle.
+ * @returns {Map<string, string>}
+ */
+const decodeChoices = value => {
+    const choices = new Map();
+    for (const pair of value ? value.split(',') : []) {
+        const [block, branch, extra] = pair.split('.');
+        if (extra !== undefined || !isId(block) || !isId(branch) || choices.has(block)) {
+            throw new Error('Invalid lesson selection');
+        }
+        choices.set(block, branch);
+    }
+    return choices;
+};
+
+/**
  * Возвращает URL этого экземпляра Moodle, не принимая параметры другого маршрута.
  *
  * @param {string} href Ссылка из проверяемой разметки.
@@ -106,7 +125,7 @@ const lessonUrl = (href, view, cmid) => {
     const keys = [...url.searchParams.keys()];
     if (url.origin !== view.origin || url.pathname !== view.pathname || url.username || url.password
             || url.searchParams.get('id') !== cmid || keys.length !== new Set(keys).size
-            || keys.some(key => !['id', 'page', 'variant'].includes(key))) {
+            || keys.some(key => !['id', 'page', 'variant', 'assignment'].includes(key))) {
         return null;
     }
     return url;
@@ -413,10 +432,11 @@ const readFragment = (html, request, view) => {
         throw new Error('Invalid lesson fragment');
     }
     const {slOutcome: outcome, slPage: page, slBlock: block, slBranch: branch, slNavKey: navKey,
-        slBranchKey: branchKey, slReason: reason} = fragment.dataset;
+        slBranchKey: branchKey, slReason: reason, slAssignmentId: assignment = ''} = fragment.dataset;
     const url = lessonUrl(fragment.dataset.slCanonicalUrl, view, request.cmid);
     if (block !== request.block || !['selected', 'denied', 'refresh'].includes(outcome) || page && !isKey(page)
-            || (outcome === 'selected' ? branch !== request.branch : !!branch)) {
+            || (outcome === 'selected' ? branch !== request.branch : !!branch)
+            || (outcome === 'selected' && request.assignment && assignment !== request.assignment)) {
         throw new Error('Invalid lesson fragment route');
     }
     if (outcome === 'refresh') {
@@ -425,7 +445,7 @@ const readFragment = (html, request, view) => {
         }
         return {outcome, url};
     }
-    return readReplacement(fragment, request, {outcome, branchKey, navKey, url, page, reason});
+    return readReplacement(fragment, request, {outcome, branchKey, navKey, url, page, reason, assignment});
 };
 
 /**
@@ -442,14 +462,22 @@ const readReplacement = (fragment, request, metadata) => {
     const keepKeys = readMap(fragment.dataset.slKeepKeys, isKey);
     const viewKeys = readMap(fragment.dataset.slViewKeys, isKey);
     const target = fragment.querySelector(':scope > [data-sl-fragment-target]');
-    if (page !== request.page || fragment.dataset.slViewNonce !== request.viewnonce
+    const {slViewNonce: viewnonce, slBaseViewNonce: baseviewnonce,
+        slAssignmentChoices: assignments = ''} = fragment.dataset;
+    const expectedAssignments = decodeChoices(request.assignments);
+    if (outcome === 'denied' && request.assignment) {
+        expectedAssignments.delete(request.block);
+    }
+    if (page !== request.page || baseviewnonce !== request.viewnonce
+            || (request.assignment ? !isNonce(viewnonce) : viewnonce !== request.viewnonce)
+            || assignments !== encodeChoices(expectedAssignments) || (url?.searchParams.get('assignment') ?? '') !== assignments
             || !target || !isKey(navKey) || (branchKey && !isKey(branchKey))
             || keepKeys.get(request.block) !== request.keepKey || !isCanonical(url, page, choices)
             || (outcome === 'selected' ? choices.get(request.block) !== request.branch : choices.has(request.block))) {
         throw new Error('Invalid lesson fragment scope');
     }
     fragment.querySelectorAll('script').forEach(script => script.remove());
-    return {...metadata, choices, keepKeys, viewKeys, target,
+    return {...metadata, choices, keepKeys, viewKeys, target, assignments, viewnonce,
         select: fragment.querySelector(':scope > [data-sl-fragment-select]'),
         navigation: fragment.querySelector(':scope > [data-sl-fragment-nav]')};
 };
@@ -466,6 +494,8 @@ class Lesson {
         this.cmid = root.dataset.slCmid;
         this.page = root.dataset.slLocator;
         this.choices = readMap(root.dataset.slChoices, isId);
+        this.assignments = root.dataset.slAssignmentChoices ?? '';
+        this.materialRequests = new WeakSet();
         this.navKey = root.dataset.slNavKey;
         this.protected = root.querySelector('[data-sl-protected]');
         this.scope = this.protected.querySelector(':scope > [data-sl-scope]');
@@ -506,6 +536,12 @@ class Lesson {
         Ordering.bind(this.root, announce);
         this.promoteTabs(this.root);
         this.enableWork(this.root);
+        this.materialObserver = new MutationObserver(() => this.confirmMaterialViews());
+        this.materialObserver.observe(this.root, {attributes: true, attributeFilter: ['hidden'], childList: true, subtree: true});
+        window.requestAnimationFrame(() => {
+            this.restoreAssignmentFocus();
+            this.confirmMaterialViews();
+        });
         this.root.addEventListener('input', event => this.editWork(event.target));
         this.root.addEventListener('smoothlingua:orderingchange', event => this.editWork(event.target));
         this.root.addEventListener('focusin', event => this.focusTab(event));
@@ -528,6 +564,122 @@ class Lesson {
                 this.visit(this.canonical);
             }
         });
+    }
+
+    /** Восстанавливает фокус и объявляет состояние по точному якорю текущего состава. */
+    restoreAssignmentFocus() {
+        const current = lessonUrl(window.location.href, this.view, this.cmid);
+        if (!this.live() || this.exited || !current?.hash || !this.assignments
+                || current.searchParams.get('page') !== this.page || current.searchParams.get('assignment') !== this.assignments) {
+            return;
+        }
+        const link = document.getElementById(current.hash.slice(1));
+        const row = link?.closest('[data-sl-assignment-row]');
+        if (!row || !this.root.contains(row) || !link.matches('a[aria-current="true"]') || !isVisible(link)) {
+            return;
+        }
+        const target = lessonUrl(link.href, this.view, this.cmid);
+        if (target?.hash !== current.hash || target.searchParams.get('assignment') !== this.assignments) {
+            return;
+        }
+        const active = document.activeElement;
+        if (!active || active === document.body || active === document.documentElement || active === link) {
+            this.focus(link);
+            this.keepAssignmentFocus(link);
+        }
+        this.announce(row.querySelector(':scope > [role="status"]')?.textContent.trim());
+    }
+
+    /**
+     * Возвращает фокус, если Boost после закрытия индекса курса переводит его на кнопку открытия.
+     *
+     * @param {HTMLElement} link Уже проверенная ссылка текущего состава.
+     */
+    keepAssignmentFocus(link) {
+        const indexToggle = document.querySelector('[data-toggler="drawers"][data-target="theme_boost-drawers-courseindex"]'
+            + '[data-action="toggle"]');
+        if (!indexToggle || document.activeElement !== link) {
+            return;
+        }
+        const href = window.location.href;
+        const controller = new AbortController();
+        const {signal} = controller;
+        const stop = () => controller.abort();
+        const timer = window.setTimeout(stop, 1000);
+        signal.addEventListener('abort', () => window.clearTimeout(timer), {once: true});
+        const options = {capture: true, passive: true, signal};
+        ['pointerdown', 'keydown', 'click', 'wheel'].forEach(event => document.addEventListener(event, stop, options));
+        document.addEventListener('focusin', event => {
+            if (event.target === link) {
+                return;
+            }
+            if (event.target !== indexToggle) {
+                stop();
+                return;
+            }
+            window.requestAnimationFrame(() => {
+                const restore = !signal.aborted && this.live() && !this.exited && window.location.href === href
+                    && document.activeElement === indexToggle && this.root.contains(link) && link.matches('a[aria-current="true"]');
+                stop();
+                if (restore) {
+                    this.focus(link);
+                }
+            });
+        }, options);
+    }
+
+    /** Подтверждает только форму действительно показанной панели. */
+    confirmMaterialViews() {
+        if (!this.live() || this.exited) {
+            return;
+        }
+        this.root.querySelectorAll('form[data-sl-material-view]').forEach(form => {
+            if (!this.materialRequests.has(form) && isVisible(form)) {
+                this.materialRequests.add(form);
+                this.confirmMaterialView(form);
+            }
+        });
+    }
+
+    /**
+     * Отправляет штатные поля той же POST-формы, не меняя открытый ввод упражнений.
+     *
+     * @param {HTMLFormElement} form Форма показанного материала.
+     */
+    async confirmMaterialView(form) {
+        const button = form.querySelector('button[type="submit"]');
+        const status = form.querySelector('[data-sl-material-status]');
+        const refresh = form.querySelector('[data-sl-material-refresh]');
+        const target = form.getAttribute('action');
+        const action = new URL('assignmentaction.php', this.view);
+        if (!target || new URL(target, this.view).href !== action.href || !button || !status || !refresh) {
+            return;
+        }
+        const body = new URLSearchParams(new FormData(form));
+        body.set('response', 'json');
+        try {
+            const response = await fetch(action, {method: 'POST', credentials: 'same-origin', body});
+            const result = await response.json();
+            if (!this.live() || !form.isConnected) {
+                return;
+            }
+            const url = lessonUrl(result.url, this.view, this.cmid);
+            if (url) {
+                refresh.href = url.href;
+                refresh.hidden = false;
+            }
+            if (response.ok && ['recorded', 'already_recorded'].includes(result.status)) {
+                status.textContent = await getString('assignmentmaterialviewed', component);
+                button.hidden = true;
+                return;
+            }
+            const reason = result.status === 'stale' ? 'assignmentstale' : 'temporarilyunavailable';
+            status.textContent = await getString(reason, component);
+        } catch {
+            if (this.live() && form.isConnected) {
+                status.textContent = await getString('temporarilyunavailable', component);
+            }
+        }
     }
 
     /** Проверяет, что виджету всё ещё принадлежит живой корень. */
@@ -686,7 +838,11 @@ class Lesson {
     promoteTabs(scope) {
         const blocks = scope.matches(managed) ? [scope, ...scope.querySelectorAll(managed)] : [...scope.querySelectorAll(managed)];
         for (const block of blocks) {
-            getOwned(block, tablist).forEach(list => list.setAttribute('role', 'tablist'));
+            const lists = getOwned(block, tablist);
+            if (lists.length === 0) {
+                continue;
+            }
+            lists.forEach(list => list.setAttribute('role', 'tablist'));
             getOwned(block, tab).forEach(link => {
                 link.setAttribute('role', 'tab');
                 link.setAttribute('aria-selected', link.dataset.slSelected);
@@ -820,6 +976,15 @@ class Lesson {
             if (toggle) {
                 this.setDisclosure(toggle, toggle.getAttribute('aria-expanded') !== 'true');
                 return;
+            }
+            const composition = event.target.closest(assignmentLink);
+            if (composition && sameTab(composition) && this.workEnabled) {
+                const block = composition.closest(managed);
+                if (block && controlled(block, composition)) {
+                    event.preventDefault();
+                    this.selectManaged(block, composition);
+                    return;
+                }
             }
             const link = event.target.closest(tab);
             if (link && (!link.matches('a') || sameTab(link))) {
@@ -995,6 +1160,7 @@ class Lesson {
         Fragment.loadFragment(component, 'work_variant', this.root.dataset.slContextid, {
             page: this.page, contentid: this.contentid, ownerid, viewnonce: this.viewnonce,
             managedchoices: JSON.stringify(managedchoices), freechoices: JSON.stringify(freechoices),
+            ...(this.assignments ? {assignment: this.assignments} : {}),
         }).done((html, fragmentJavascript) => this.receiveWorkVariant(request, html, fragmentJavascript))
             .fail(() => this.workVariantFailure(request));
     }
@@ -1206,6 +1372,13 @@ class Lesson {
             const input = button.hasAttribute('data-sl-work-collect') ? workInput(owner, step, this.dirty) : [];
             const payload = {operation, page: this.page, contentid: this.contentid, ownerid,
                 ...(stepid ? {stepid} : {}), managedchoices, freechoices, viewnonce: this.viewnonce, workversion, requestid, input};
+            const {slAssignmentId: assignmentid, slPassNo: passno} = owner.dataset;
+            if (assignmentid || passno) {
+                if (!isId(assignmentid) || !isId(passno)) {
+                    throw new Error('Invalid assignment work envelope');
+                }
+                Object.assign(payload, {assignmentid, passno});
+            }
             request.payload = payload;
             request.body = new URLSearchParams({
                 id: this.cmid,
@@ -1504,9 +1677,15 @@ class Lesson {
 
     /** @param {HTMLElement} region Область сброшенной работы. */
     clearWorkMemory(region) {
+        const owner = region.closest(workOwner);
+        const assignment = owner?.dataset.slAssignmentId ?? '';
+        const pass = owner?.dataset.slPassNo ?? '';
         const ids = new Set([...region.querySelectorAll('[id]')].map(element => element.id));
         const prefixes = [...region.querySelectorAll(variant)].map(block => `${block.id}-panel-`);
         for (const [id, record] of this.memory) {
+            if (record.assignment !== assignment || record.pass !== pass) {
+                continue;
+            }
             if (record.path.some(branch => prefixes.some(prefix => branch.startsWith(prefix)))) {
                 this.memory.delete(id);
                 continue;
@@ -1717,14 +1896,21 @@ class Lesson {
         }
         const {slBlock: blockId, slKeepKey: keepKey} = block.dataset;
         const branch = link.dataset.slBranch;
-        if (![blockId, branch].every(isId) || ![keepKey, this.navKey, this.page].every(isKey)) {
+        const assignment = link.dataset.slAssignmentId ?? '';
+        if (![blockId, branch].every(isId) || assignment && !isId(assignment)
+                || ![keepKey, this.navKey, this.page].every(isKey)) {
             this.failRead();
             return;
         }
         this.invalidateWork(block);
         this.navigation = null;
+        const choices = decodeChoices(this.assignments);
+        if (assignment) {
+            choices.set(blockId, assignment);
+        }
+        const assignments = encodeChoices(choices);
         const request = {intent: ++this.intent, cmid: this.cmid, page: this.page, block: blockId,
-            branch, keepKey, blockElement: block, link, viewnonce: this.viewnonce};
+            branch, assignment, assignments, keepKey, blockElement: block, link, viewnonce: this.viewnonce};
         this.request = request;
         this.focus(link);
         this.waiting(block);
@@ -1732,6 +1918,7 @@ class Lesson {
         Fragment.loadFragment(component, 'managed_variant', this.root.dataset.slContextid, {
             page: request.page, variant: encodeChoices(this.targetChoices(block, link)), block: blockId,
             branch, keepkey: keepKey, navkey: this.navKey, ...(this.viewnonce ? {viewnonce: this.viewnonce} : {}),
+            ...(assignments ? {assignment: assignments} : {}),
         }).done((html, fragmentJavascript) => this.receive(request, html, fragmentJavascript)).fail(() => {
             if (this.accepts(request)) {
                 this.failRead();
@@ -1761,7 +1948,9 @@ class Lesson {
         return this.live() && !this.exited && this.intent === request.intent && this.request === request
             && request.cmid === this.root.dataset.slCmid && request.page === this.root.dataset.slLocator
             && this.root.contains(request.blockElement) && request.blockElement.dataset.slBlock === request.block
-            && request.blockElement.contains(request.link) && request.link.dataset.slBranch === request.branch;
+            && request.viewnonce === this.viewnonce && request.blockElement.contains(request.link)
+            && request.link.dataset.slBranch === request.branch
+            && (request.link.dataset.slAssignmentId ?? '') === request.assignment;
     }
 
     /**
@@ -1845,7 +2034,8 @@ class Lesson {
         const block = request.blockElement;
         const scope = getOwned(block, '[data-sl-variant-content]')[0];
         const navigation = this.newNavigation(response);
-        const oldFocus = scope.contains(document.activeElement);
+        const active = document.activeElement;
+        const oldFocus = scope.contains(active);
         const {paused} = this.pendingBlocks.get(block);
         const selected = response.outcome === 'selected';
         this.checkVariant(scope, request, response);
@@ -1853,24 +2043,79 @@ class Lesson {
         if (oldFocus) {
             this.focus(this.heading);
         }
-        const replacementPaused = this.pause(scope);
-        Media.dispose(scope);
-        Templates.replaceNodeContents(scope, response.target.innerHTML, '');
+        const replacementPaused = this.replaceVariantContent(scope, block, request, response);
+        const selector = request.assignment ? assignmentLink : tab;
+        const newLink = selected ? getOwned(block, selector).find(link => link.id === request.link.id) : null;
         block.dataset.slSelectedBranch = selected ? request.branch : '';
+        block.dataset.slSelectedAssignment = selected ? response.assignment : '';
+        block.dataset.slSelectedPass = newLink?.dataset.slPassNo ?? '';
         block.dataset.slBranchKey = response.branchKey ?? '';
+        this.confirmReplacement(block, response);
         this.promoteTabs(block);
         this.enableWork(block);
-        this.restoreBranch(block, request.branch);
-        this.confirmReplacement(block, response);
+        if (selected) {
+            this.restoreBranch(block, request.branch);
+        }
         const navFocus = navigation ? this.replaceNavigation(navigation) : null;
         this.updateLinks();
         const filterPaused = this.refreshFilter();
-        const newLink = selected && getOwned(block, tab).find(link => link.dataset.slBranch === request.branch);
         if (oldFocus || navFocus) {
-            this.focus(navFocus ?? (newLink || this.blockFocus(block)));
+            this.focus(navFocus ?? (active?.isConnected ? active : (newLink || this.blockFocus(block))));
         }
         window.history.replaceState(null, '', response.url.href);
         this.reportVariant(response, request, paused || replacementPaused || filterPaused, newLink);
+    }
+
+    /**
+     * Заменяет панели и управление, сохраняя подтверждённый общий материал на месте.
+     *
+     * @param {HTMLElement} scope Пределы заменяемого блока.
+     * @param {HTMLElement} block Блок вариантов.
+     * @param {object} request Проверенное намерение.
+     * @param {object} response Проверенная выдача.
+     * @returns {boolean}
+     */
+    replaceVariantContent(scope, block, request, response) {
+        if (!request.assignment) {
+            const paused = this.pause(scope);
+            Media.dispose(scope);
+            Templates.replaceNodeContents(scope, response.target.innerHTML, '');
+            return paused;
+        }
+        const previous = this.sharedVariantNodes(scope);
+        const incoming = this.sharedVariantNodes(response.target);
+        if (JSON.stringify([...previous.keys()]) !== JSON.stringify([...incoming.keys()])) {
+            throw new Error('Invalid shared lesson material');
+        }
+        let paused = false;
+        getOwned(block, panel).forEach(element => {
+            paused = this.pause(element) || paused;
+            Media.dispose(element);
+        });
+        Templates.replaceNodeContents(scope, response.target.innerHTML, '');
+        this.sharedVariantNodes(scope).forEach((node, id) => node.replaceWith(previous.get(id)));
+        return paused;
+    }
+
+    /**
+     * Индексирует общий материал вне панели ветви.
+     *
+     * @param {HTMLElement} scope Контейнер блока.
+     * @returns {Map<string, HTMLElement>}
+     */
+    sharedVariantNodes(scope) {
+        const nodes = new Map();
+        const body = scope.querySelector(':scope > [data-sl-variant-body]');
+        if (body) {
+            nodes.set('body', body);
+        }
+        const items = scope.querySelector(':scope > [data-sl-variant-items]');
+        for (const node of items?.children ?? []) {
+            if (!node.matches(panel) && node.id) {
+                nodes.set(node.id, node);
+            }
+        }
+        return nodes;
     }
 
     /**
@@ -1887,10 +2132,13 @@ class Lesson {
         }
         const panels = [...response.target.querySelectorAll(panel)].filter(element => !element.closest(variant));
         if (response.outcome === 'selected') {
-            const id = `${request.blockElement.id}-tab-${request.branch}`;
-            const selected = response.target.querySelector(`#${id}[data-sl-selected="true"]`);
-            if (!selected || !panels.some(element => element.id === selected.getAttribute('aria-controls') && !element.hidden)
-                    || response.url.hash !== `#${id}`) {
+            const selector = request.assignment ? `${assignmentLink}[aria-current="true"]` : `${tab}[data-sl-selected="true"]`;
+            const selected = [...response.target.querySelectorAll(selector)].find(link => !link.closest(variant));
+            const correctAssignment = !request.assignment
+                || selected?.dataset.slAssignmentId === request.assignment && isId(selected.dataset.slPassNo);
+            if (!selected || selected.id !== request.link.id || selected.dataset.slBranch !== request.branch || !correctAssignment
+                    || !panels.some(element => element.id === selected.getAttribute('aria-controls') && !element.hidden)
+                    || response.url.hash !== `#${selected.id}`) {
                 throw new Error('Invalid selected lesson panel');
             }
         } else if (panels.some(element => !element.hidden || element.children.length || element.textContent.trim())) {
@@ -1903,14 +2151,14 @@ class Lesson {
      * @returns {HTMLElement} Доступная точка входа блока или страницы.
      */
     blockFocus(block) {
-        return getOwned(block, `${tab}[tabindex="0"], [data-sl-title]`).find(isVisible) ?? this.heading;
+        return getOwned(block, `${tab}[tabindex="0"], ${assignmentLink}, [data-sl-title]`).find(isVisible) ?? this.heading;
     }
 
     /**
      * @param {object} response Результат чтения.
      * @param {object} request Намерение выбора.
      * @param {boolean} paused Была фактическая автопауза.
-     * @param {HTMLElement|false|undefined} link Вновь принятая вкладка.
+     * @param {HTMLElement|null|undefined} link Вновь принятая вкладка.
      */
     reportVariant(response, request, paused, link) {
         if (link) {
@@ -1934,19 +2182,24 @@ class Lesson {
      */
     remember(block, request, response) {
         const {previous} = this.pendingBlocks.get(block);
-        const ownTabs = [...response.target.querySelectorAll(tab)].filter(link => !link.closest(variant));
+        const ownTabs = [...response.target.querySelectorAll(`${tab}, ${assignmentLink}`)].filter(link => !link.closest(variant));
         const allowed = new Set(ownTabs.map(link => link.getAttribute('aria-controls')));
-        const allowedPrevious = response.outcome === 'selected' && previous && allowed.has(previous.id);
+        const available = new Set(ownTabs.map(link => link.dataset.slAssignmentId ?? ''));
+        const assignment = block.dataset.slSelectedAssignment ?? '';
+        const denied = response.outcome === 'denied';
+        const allowedPrevious = previous && allowed.has(previous.id) && available.has(assignment)
+            && (!denied || request.assignment && assignment !== request.assignment);
         if (allowedPrevious && isKey(block.dataset.slBranchKey)) {
             this.captureBranch(block, previous);
         }
-        if (response.outcome === 'denied') {
+        if (denied && !request.assignment) {
             allowed.delete(previous?.id);
             allowed.delete(`${block.id}-panel-${request.branch}`);
         }
         for (const [id, record] of this.memory) {
             const branch = record.path.find(item => item.startsWith(`${block.id}-panel-`));
-            if (branch && !allowed.has(branch)) {
+            const refused = denied && record.assignment === request.assignment;
+            if (branch && (refused || !allowed.has(branch) || !available.has(record.assignment))) {
                 this.memory.delete(id);
             }
         }
@@ -1972,8 +2225,10 @@ class Lesson {
         for (let element = previous; element; element = element.parentElement.closest(panel)) {
             path.push(element.id);
         }
-        this.memory.set(previous.id, {path, key: block.dataset.slBranchKey, values, disclosures,
-            ordering: Ordering.capture(previous)});
+        const assignment = block.dataset.slSelectedAssignment ?? '';
+        const pass = block.dataset.slSelectedPass ?? '';
+        this.memory.set(`${previous.id}:${assignment}:${pass}`, {path, assignment, pass, key: block.dataset.slBranchKey,
+            values, disclosures, ordering: Ordering.capture(previous)});
     }
 
     /**
@@ -1982,11 +2237,12 @@ class Lesson {
      */
     restoreBranch(block, branch) {
         const id = `${block.id}-panel-${branch}`;
-        const previous = this.memory.get(id);
+        const address = `${id}:${block.dataset.slSelectedAssignment ?? ''}:${block.dataset.slSelectedPass ?? ''}`;
+        const previous = this.memory.get(address);
         if (!previous) {
             return;
         }
-        this.memory.delete(id);
+        this.memory.delete(address);
         if (block.dataset.slSelectedBranch !== branch || block.dataset.slBranchKey !== previous.key) {
             return;
         }
@@ -2021,8 +2277,8 @@ class Lesson {
         for (let ancestor = block.parentElement.closest(managed); ancestor; ancestor = ancestor.parentElement.closest(managed)) {
             // Новый ключ ветви получен только для цели. Внешняя ветвь теперь содержит другую проекцию.
             ancestor.dataset.slBranchKey = '';
-            const selected = ancestor.dataset.slSelectedBranch;
-            this.memory.delete(`${ancestor.id}-panel-${selected}`);
+            const {slSelectedBranch: branch, slSelectedAssignment: assignment = '', slSelectedPass: pass = ''} = ancestor.dataset;
+            this.memory.delete(`${ancestor.id}-panel-${branch}:${assignment}:${pass}`);
         }
         this.root.querySelectorAll(managed).forEach(element => {
             element.dataset.slKeepKey = response.keepKeys.get(element.dataset.slBlock) ?? '';
@@ -2038,11 +2294,39 @@ class Lesson {
         }
         this.pendingBlocks.clear();
         this.choices = response.choices;
+        this.assignments = response.assignments;
+        if (this.viewnonce !== response.viewnonce) {
+            this.renewViewNonce(response.viewnonce);
+        }
         this.navKey = response.navKey;
         this.root.dataset.slChoices = JSON.stringify(Object.fromEntries(response.choices));
+        this.root.dataset.slAssignmentChoices = this.assignments;
         this.root.dataset.slNavKey = response.navKey;
         this.canonical = response.url;
         this.root.dataset.slCanonicalUrl = response.url.href;
+    }
+
+    /**
+     * Переводит сохранённые формы и ссылки на локатор принятой проекции.
+     *
+     * @param {string} nonce Локатор из ответа проверенного фрагмента.
+     */
+    renewViewNonce(nonce) {
+        const previous = this.viewnonce;
+        this.viewnonce = nonce;
+        this.root.dataset.slViewNonce = nonce;
+        this.root.querySelectorAll('form[data-sl-material-view] input[name="viewnonce"]').forEach(input => {
+            if (input.value === previous) {
+                input.value = nonce;
+            }
+        });
+        this.root.querySelectorAll('a[href*="viewnonce="]').forEach(link => {
+            const url = new URL(link.href, this.view);
+            if (url.origin === this.view.origin && url.searchParams.get('viewnonce') === previous) {
+                url.searchParams.set('viewnonce', nonce);
+                link.href = url.href;
+            }
+        });
     }
 
     /**
@@ -2056,6 +2340,9 @@ class Lesson {
         if (choices.size) {
             url.searchParams.set('variant', encodeChoices(choices));
         }
+        if (this.assignments) {
+            url.searchParams.set('assignment', this.assignments);
+        }
         url.hash = hash;
         return url.href;
     }
@@ -2065,6 +2352,13 @@ class Lesson {
         this.root.querySelectorAll(managed).forEach(block => {
             getOwned(block, tab).forEach(link => {
                 link.href = this.route(this.targetChoices(block, link), link.id);
+            });
+            getOwned(block, assignmentLink).forEach(link => {
+                const url = new URL(this.route(this.targetChoices(block, link), link.id));
+                const assignments = decodeChoices(this.assignments);
+                assignments.set(block.dataset.slBlock, link.dataset.slAssignmentId);
+                url.searchParams.set('assignment', encodeChoices(assignments));
+                link.href = url.href;
             });
         });
         const current = this.route(this.choices);
@@ -2128,6 +2422,7 @@ class Lesson {
 
     /** Защищает документ, даже если браузер сохраняет его как bfcache entry. */
     pagehide() {
+        this.materialObserver.disconnect();
         if (!this.exited) {
             this.protect();
         }

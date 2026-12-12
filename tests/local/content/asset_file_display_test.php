@@ -21,10 +21,14 @@ namespace mod_smoothlingua\local\content;
 use context_module;
 use mod_smoothlingua\event\course_module_viewed;
 use mod_smoothlingua\event\lesson_read_failed;
+use mod_smoothlingua\local\assignment\config;
+use mod_smoothlingua\local\assignment\context;
 use mod_smoothlingua\local\player\snapshot;
 use moodle_url;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\PreserveGlobalState;
+use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 use stdClass;
 use stored_file;
 
@@ -69,6 +73,7 @@ final class asset_file_display_test extends \advanced_testcase {
         $this->setAdminUser();
         require_once($CFG->dirroot . '/course/lib.php');
         require_once($CFG->dirroot . '/mod/smoothlingua/lib.php');
+        set_config('sendcoursewelcomemessage', ENROL_DO_NOT_SEND_EMAIL, 'enrol_manual');
         $generator = $this->getDataGenerator();
         $this->course = $generator->create_course();
         $this->student = $generator->create_user();
@@ -413,17 +418,68 @@ final class asset_file_display_test extends \advanced_testcase {
         $this->denied($id);
     }
 
-    /** Недоступный настроенный источник закрывает вложенный файл ветви при сохранённом общем материале. */
+    /** После смены состава старый URL закрывается, а общий материал остаётся доступным. */
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
     public function test_callback_rechecks_branch_for_old_url(): void {
+        global $CFG;
+        require_once($CFG->dirroot . '/group/lib.php');
+        $this->preventResetByRollback();
         $this->publish();
         $common = $this->asset($this->place('media', 0));
         $block = $this->place('variants', 1);
-        $branch = $this->place('variant', 2, $block);
-        $id = $this->asset($this->place('media', 3, $branch), nested: true);
+        $left = $this->place('variant', 2, $block);
+        $leftasset = $this->asset($this->place('media', 3, $left), nested: true);
+        $right = $this->place('variant', 4, $block);
+        $rightasset = $this->asset($this->place('media', 5, $right), nested: true);
+        [$group, $partner] = $this->assign_file_branches();
+        $cm = get_fast_modinfo($this->course)->get_cm($this->context->instanceid);
+        $publication = reader::read_display_publication($cm);
+        $this->assertNotNull($publication);
+        $nodes = array_column($publication['placements'], 'nodeid', 'placementid');
+        $decision = context::resolve($cm, $publication, (int) $this->student->id, [$nodes[$block]])[$nodes[$block]];
+        $this->assertSame('assigned', $decision['state']);
+        $this->assertCount(1, $decision['assignments']);
+        $this->assertCount(1, $decision['branches']);
+        [$branch] = $decision['branches'];
+        $files = [$nodes[$left] => $leftasset, $nodes[$right] => $rightasset];
+        $this->assertArrayHasKey($branch, $files);
+        $id = $files[$branch];
         $this->admitted($id);
-        set_config('assignmentsprovider', 'local_missingassignment', 'mod_smoothlingua');
+
+        $this->assertTrue(groups_remove_member($group, $partner));
         $this->admitted($common);
         $this->denied($id);
+        $file = get_file_storage()->get_file($this->context->id, 'mod_smoothlingua', 'lessonasset', $id, '/', 'asset.txt');
+        $this->assertInstanceOf(stored_file::class, $file);
+        $this->assertSame(self::BYTES, $file->get_content());
+    }
+
+    /** Назначает пару на опубликованный блок через штатный API формы. */
+    private function assign_file_branches(): array {
+        global $USER;
+        $this->setAdminUser();
+        $courseid = (int) $this->course->id;
+        \core_courseformat\formatactions::cm($courseid)->set_groupmode((int) $this->context->instanceid, VISIBLEGROUPS);
+        $generator = $this->getDataGenerator();
+        $partner = (int) $generator->create_user()->id;
+        $this->assertTrue($generator->enrol_user($partner, $courseid, 'student'));
+        $group = (int) $generator->create_group(['courseid' => $courseid])->id;
+        $this->assertTrue(groups_add_member($group, (int) $this->student->id));
+        $this->assertTrue(groups_add_member($group, $partner));
+        $userid = (int) $USER->id;
+        [$row] = config::list_targets($courseid, $userid, [], 0, 1)['rows'];
+        [$preview] = config::preview($courseid, $userid, [[
+            'nodeid' => $row['nodeid'], 'mode' => 'pair', 'operation' => 'replace', 'groupids' => [$group],
+            'expected' => $row['expected'],
+        ]]);
+        $this->assertSame('ready', $preview['status']);
+        [$result] = config::apply($courseid, $userid, [[
+            'nodeid' => $row['nodeid'], 'confirmtoken' => $preview['confirmtoken'],
+        ]]);
+        $this->assertSame('saved', $result['status']);
+        $this->setUser($this->student);
+        return [$group, $partner];
     }
 
     /** Неоткрытый Answers закрывает и дочерний материал с вложенными данными. */

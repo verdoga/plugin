@@ -27,6 +27,8 @@ use core\lock\lock_factory;
 use core_course\modinfo;
 use core_courseformat\base as course_format;
 use core_user;
+use mod_smoothlingua\local\assignment\cycle;
+use mod_smoothlingua\local\assignment\reconcile;
 use mod_smoothlingua\local\content\deletion_fence;
 use moodle_exception;
 use required_capability_exception;
@@ -184,6 +186,7 @@ final class worker {
         $authorised = !$cleanup || ($phase === 'finish' && $job->terminaltarget === 'done');
         $courselock = null;
         $lessonlock = null;
+        $assignmentlocks = [];
         try {
             if ($courseid > 0 && ($authorised || in_array($phase, self::LESSON_CLEANUP, true))) {
                 $handle = deletion_fence::lock_course($courseid, 0, 15);
@@ -199,16 +202,73 @@ final class worker {
                 $lessonlock = self::take_lock($factory, 'lesson:' . $sourcekey);
             }
 
+            if ($phase === 'switchlesson') {
+                self::lock_publication_assignments($job, $piece, $sourcekey, $deadlinens, $assignmentlocks);
+            }
+
             $actor = $authorised ? self::author((int) $job->userid) : null;
             $course = $actor === null ? null : self::course($job, $phase, (int) $actor->id);
             self::run_step($job, $piece, $actor, $course, $deadlinens);
         } finally {
             try {
-                $lessonlock?->release();
+                foreach (array_reverse($assignmentlocks) as $assignmentlock) {
+                    $assignmentlock->release();
+                }
             } finally {
-                $courselock?->release();
+                try {
+                    $lessonlock?->release();
+                } finally {
+                    $courselock?->release();
+                }
             }
         }
+    }
+
+    /**
+     * Захватывает назначения урока порциями и передаёт владение внешней транзакции.
+     *
+     * @param stdClass $job Активный импорт.
+     * @param stdClass $piece Допущенная порция публикации.
+     * @param string $sourcekey Проверенный ключ урока.
+     * @param int $deadlinens Рабочий дедлайн.
+     * @param list<\core\lock\lock> $locks Уже полученные блокировки.
+     */
+    private static function lock_publication_assignments(
+        stdClass $job,
+        stdClass $piece,
+        string $sourcekey,
+        int $deadlinens,
+        array &$locks,
+    ): void {
+        global $DB;
+        self::admit($piece->phase, $deadlinens);
+        $sql = "SELECT l.id
+                  FROM {smoothlingua_imp_lesson} p
+                  JOIN {smoothlingua_lesson} l ON l.id = p.lessonid AND l.sourcekey = p.sourcekey
+                 WHERE p.id = :planid AND p.importid = :importid AND p.sourcekey = :sourcekey AND l.courseid = :courseid";
+        $params = [
+            'planid' => $piece->importlessonid, 'importid' => $job->id, 'sourcekey' => $sourcekey, 'courseid' => $job->courseid,
+        ];
+        $lessonid = $DB->get_field_sql($sql, $params);
+        if ($lessonid === false) {
+            throw new moodle_exception('importworkspacemissing', 'mod_smoothlingua');
+        }
+
+        $limit = (int) deadline::profile()['maxslicerecords'];
+        $cursor = 0;
+        do {
+            self::admit($piece->phase, $deadlinens);
+            $ids = reconcile::active_ids_for_lesson((int) $job->courseid, (int) $lessonid, $cursor, $limit);
+            foreach ($ids as $id) {
+                self::admit($piece->phase, $deadlinens);
+                $lock = cycle::lock_assignment($id, 15);
+                if ($lock === false) {
+                    throw new moodle_exception('importdefer_lock', 'mod_smoothlingua');
+                }
+                $locks[] = $lock;
+                $cursor = $id;
+            }
+        } while (count($ids) === $limit);
     }
 
     /**

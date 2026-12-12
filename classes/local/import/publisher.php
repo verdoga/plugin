@@ -26,7 +26,9 @@ use core_completion\manager as completion_manager;
 use core_courseformat\formatactions;
 use dml_missing_record_exception;
 use dml_multiple_records_exception;
+use mod_smoothlingua\local\assignment\reconcile;
 use mod_smoothlingua\local\content\publication;
+use mod_smoothlingua\local\content\reader;
 use moodle_exception;
 use stdClass;
 
@@ -71,8 +73,9 @@ final class publisher {
      * Переключает готовый урок, применяет видимость нового элемента и подтверждает результат в транзакции порции.
      *
      * @param int $importlessonid Идентификатор записи плана урока.
+     * @param int $deadlinens Абсолютный дедлайн рабочей порции.
      */
-    public static function switch_lesson(int $importlessonid): void {
+    public static function switch_lesson(int $importlessonid, int $deadlinens): void {
         global $DB;
 
         [$plan, $course] = self::load_target($importlessonid, 'switchlesson');
@@ -92,7 +95,16 @@ final class publisher {
             self::require_module_capability('moodle/course:manageactivities', $cmid, $userid);
         }
 
+        $withassignments = $DB->record_exists_sql(
+            'SELECT 1 FROM {smoothlingua_groupcfg} c JOIN {smoothlingua_node} n ON n.id = c.nodeid WHERE n.lessonid = ?',
+            [$plan->lessonid],
+        );
+        $displaycm = $withassignments ? get_fast_modinfo($course, $userid)->get_cm($cmid) : null;
+        $before = $displaycm === null ? null : reader::read_display_publication($displaycm, true);
         $previousid = publication::switch_current($importlessonid, $cmid);
+        if ($displaycm !== null) {
+            self::reconcile_assignments($displaycm, $plan, $before, $previousid, $deadlinens);
+        }
         if ($section !== null) {
             self::apply_visibility($course, $cm, (int) $section->visible);
         }
@@ -102,6 +114,37 @@ final class publisher {
             'timepublished' => time(),
             'status' => 'published',
         ]);
+    }
+
+    /**
+     * Сверяет обе стороны переключения и активные проходы под блокировками worker.
+     *
+     * @param \cm_info $cm Элемент урока.
+     * @param stdClass $plan Подтверждённый план.
+     * @param array|null $before Прежняя публикация.
+     * @param int|null $previousid Вытесненная публикация.
+     * @param int $deadlinens Дедлайн порции.
+     */
+    private static function reconcile_assignments(
+        \cm_info $cm,
+        stdClass $plan,
+        ?array $before,
+        ?int $previousid,
+        int $deadlinens,
+    ): void {
+        $after = reader::read_display_publication($cm, true);
+        if ($after === null || $after['lessonid'] !== (int) $plan->lessonid || $after['courseid'] !== (int) $plan->courseid
+                || $after['cmid'] !== (int) $cm->id || $after['contentversion'] !== (int) $plan->version
+                || $after['sourcekey'] !== $plan->sourcekey) {
+            throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');
+        }
+        if (($before['contentid'] ?? null) === $after['contentid']) {
+            return;
+        }
+        if (($before['contentid'] ?? null) !== $previousid) {
+            throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');
+        }
+        reconcile::publication($cm, $before, $after, $deadlinens);
     }
 
     /**
