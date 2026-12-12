@@ -55,18 +55,7 @@
             </a>
         {{/latesturl}}
     </div>
-    <section data-speaking-history aria-label="{{#str}} speakinghistory, mod_smoothlingua {{/str}}">
-        <p data-speaking-empty {{^empty}}hidden{{/empty}}>{{#str}} speakingemptychat, mod_smoothlingua {{/str}}</p>
-        {{#days}}
-            <div class="mb-3" data-speaking-day="{{day}}">
-                <h2 class="h5">{{label}}</h2>
-                {{#messages}}
-                    {{! HTML уже экранирован в speaking_message. }}
-                    {{{html}}}
-                {{/messages}}
-            </div>
-        {{/days}}
-    </section>
+    {{> mod_smoothlingua/speaking_history }}
     <form action="{{chaturl}}" method="post" data-speaking-form="send" class="mb-3" {{^state.send}}hidden{{/state.send}}>
         <input type="hidden" name="sesskey" value="{{sesskey}}">
         <input type="hidden" name="speakingaction" value="send">

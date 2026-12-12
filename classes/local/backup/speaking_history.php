@@ -40,8 +40,6 @@ final class speaking_history {
     private array $passes = [];
     /** @var array<int,array> Проверенные чаты. */
     private array $chats = [];
-    /** @var array<int,int> Указатели на родительские цели в текущем дереве. */
-    private array $parents = [];
 
     /** @param string $error Языковой ключ для стороны архива. */
     private function __construct(private readonly string $error) {
@@ -50,13 +48,12 @@ final class speaking_history {
     /**
      * Проверяет полный граф с подтвержденными владельцами урока.
      *
-     * @param array $graph Индексы нод, размещений, составов, проходов, чатов, сообщений, аудио и работ.
+     * @param array $graph Индексы нод, составов, проходов, чатов, сообщений, аудио и работ.
      * @param string $error Языковой ключ для вызывающей стороны.
      */
     public static function validate(array $graph, string $error): void {
         $validator = new self($error);
         $validator->index_assignments($graph['roles'], $graph['passes']);
-        $validator->index_placements($graph['placements']);
         $validator->validate_chats($graph);
         $validator->validate_messages($graph);
         $validator->validate_voices($graph['voices'], $graph['messages']);
@@ -152,24 +149,6 @@ final class speaking_history {
         }
     }
 
-    /** Вычисляет родительскую цель по текущим размещениям, включая вложенные ветви. */
-    private function index_placements(array $placements): void {
-        $targets = [];
-        foreach ($placements as $id => $row) {
-            $node = $this->number($row['nodeid'] ?? null, 1);
-            $parent = $this->optionalid($row['parentid'] ?? null);
-            if ($parent !== null && !array_key_exists($parent, $targets)) {
-                $this->invalid();
-            }
-            $target = $parent === null ? 0 : $targets[$parent];
-            if ($target === 0 && ($row['nodetype'] ?? null) === 'variants') {
-                $target = $node;
-            }
-            $targets[$id] = $target;
-            $this->parents[$node] = $target;
-        }
-    }
-
     /** Проверяет тип, владельца, единственность чата и источник общего среза. */
     private function validate_chats(array $graph): void {
         $seen = [];
@@ -200,19 +179,19 @@ final class speaking_history {
         }
     }
 
-    /** Подтверждает цель назначения, владеющую совместным чатом. */
+    /** Подтверждает сохранённое назначение и его цель в том же уроке. */
     private function validate_joint_chat(int $node, int $owner, array $graph): void {
         $assignment = $graph['assignments'][$owner] ?? [];
         $cfgid = $this->number($assignment['cfgid'] ?? null, 1);
         $setting = $graph['settings'][$cfgid] ?? [];
         $target = $this->number($setting['nodeid'] ?? null, 1);
         $kind = $setting['targetkind'] ?? null;
+        // Прежняя цель чата сохраняется в назначении, когда публикация перемещает постоянную ноду.
         if (!isset($graph['nodes'][$target]) || !in_array($kind, ['speaking', 'variants'], true)
                 || !in_array($assignment['mode'] ?? null, ['pair', 'group'], true)
                 || $this->number($assignment['currentpass'] ?? null, 1) > $this->number($assignment['passcount'] ?? null, 1)
                 || ($kind === 'speaking' && $target !== $node)
-                || ($kind === 'variants' && ($target === $node
-                    || (isset($this->parents[$node]) && $this->parents[$node] !== $target)))) {
+                || ($kind === 'variants' && $target === $node)) {
             $this->invalid();
         }
     }

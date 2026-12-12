@@ -33,6 +33,7 @@ use JsonException;
 use mod_smoothlingua\integration\review_provider;
 use mod_smoothlingua\local\assignment\context as assignment_context;
 use mod_smoothlingua\local\content\text_storage;
+use mod_smoothlingua\local\speaking\access as speaking_access;
 use moodle_url;
 use stdClass;
 use Throwable;
@@ -367,31 +368,78 @@ final class work {
      * @param cm_info $cm Элемент курса.
      * @param int $userid Автор из текущей Moodle-сессии.
      * @param int $attemptid Точный ID принятой попытки.
-     * @param bool $details Читать сохранённые ответы и факты владельца проверки.
-     * @return array|null Сохранённая работа и ответы либо отсутствие доступа.
+     * @param bool $details Читать сохранённые ответы и факты проверки обычной работы.
+     * @return array|null Сохранённая работа с ответами или ограниченной историей speaking.
      */
     public static function read_history_attempt(cm_info $cm, int $userid, int $attemptid, bool $details = true): ?array {
         global $DB;
 
+        // Реплика может отставать от удаления работы или назначения между проверками.
+        $transaction = $DB->want_read_replica() && !$DB->is_transaction_started() ? $DB->start_delegated_transaction() : null;
+        try {
+            $stored = self::resolve_history_attempt($cm, $userid, $attemptid);
+            $transaction?->allow_commit();
+        } catch (Throwable $exception) {
+            $transaction?->rollback($exception);
+            throw $exception;
+        }
+        if ($stored === null) {
+            return null;
+        }
+        ['attempt' => $attempt, 'summary' => $summary] = $stored;
+        if (!$details || isset($summary['speaking'])) {
+            return $summary;
+        }
+        return $summary + self::ordinary_history_details($cm, $userid, $attempt);
+    }
+
+    /**
+     * Проверяет автора и сохранённый источник работы до чтения данных отображения.
+     *
+     * @param cm_info $cm Элемент курса.
+     * @param int $userid Автор текущей Moodle-сессии.
+     * @param int $attemptid Точный ID принятой попытки.
+     * @return array{attempt:stdClass,summary:array}|null Допущенная попытка и её описание.
+     */
+    private static function resolve_history_attempt(cm_info $cm, int $userid, int $attemptid): ?array {
         $rows = self::history_rows($cm, $userid, $attemptid, null, 1);
         if ($rows === []) {
             return null;
         }
-        $row = reset($rows);
-        $history = self::history_context($cm, $userid, $row);
+        $attempt = reset($rows);
+        $history = self::history_context($cm, $userid, $attempt);
         if ($history === null) {
             return null;
         }
-        $summary = self::history_summary($row, $history);
-        if (!$details) {
-            return $summary;
+        $summary = self::history_summary($attempt, $history);
+        if ($attempt->speakingchatid !== null) {
+            $scope = self::accepted_speaking_scope($cm, $userid, $attempt);
+            if ($scope === null) {
+                return null;
+            }
+            $summary += ['speaking' => $scope, 'answers' => [], 'reviews' => []];
         }
+        return compact('attempt', 'summary');
+    }
+
+    /**
+     * Читает сохранённые ответы и факты проверки обычной попытки.
+     *
+     * @param cm_info $cm Элемент курса.
+     * @param int $userid Автор из текущей Moodle-сессии.
+     * @param stdClass $attempt Допущенная обычная попытка.
+     * @return array Сохранённые ответы и сведения проверки.
+     */
+    private static function ordinary_history_details(cm_info $cm, int $userid, stdClass $attempt): array {
+        global $DB;
+        $attemptid = (int) $attempt->id;
+        $lessonid = (int) $attempt->lessonid;
         $sql = "SELECT r.id, r.nodeid, r.inputkind, r.correctunits, r.totalunits, r.feedback, r.timechecked, n.sourceid
                   FROM {smoothlingua_response} r
                   JOIN {smoothlingua_node} n ON n.id = r.nodeid AND n.lessonid = :lessonid
                  WHERE r.attemptid = :attemptid
               ORDER BY r.id";
-        $responses = $DB->get_records_sql($sql, ['lessonid' => (int) $row->lessonid, 'attemptid' => $attemptid]);
+        $responses = $DB->get_records_sql($sql, ['lessonid' => $lessonid, 'attemptid' => $attemptid]);
         $values = self::read_values($responses);
         $answers = [];
         foreach ($responses as $response) {
@@ -404,15 +452,99 @@ final class work {
             ];
         }
         $reviewcontext = [
-            'courseid' => (int) $cm->course, 'cmid' => (int) $cm->id, 'lessonid' => (int) $row->lessonid, 'userid' => $userid,
+            'courseid' => (int) $cm->course, 'cmid' => (int) $cm->id, 'lessonid' => $lessonid, 'userid' => $userid,
         ];
-        $ownerid = (int) $row->nodeid;
+        $ownerid = (int) $attempt->nodeid;
         $requests = array_map(
             static fn(string $kind): array => ['ownerid' => $ownerid, 'attemptid' => $attemptid, 'kind' => $kind],
             array_keys(self::REVIEW_FLAGS),
         );
         $reviews = self::provider_reviews($reviewcontext, $requests)[$ownerid] ?? [];
-        return $summary + ['answers' => $answers, 'reviews' => $reviews];
+        return ['answers' => $answers, 'reviews' => $reviews];
+    }
+
+    /**
+     * Разрешает читать голосовые записи в границе собственной принятой речевой работы.
+     *
+     * @param cm_info $cm Элемент курса после штатного входа.
+     * @param int $userid Автор из текущей Moodle-сессии.
+     * @param int $attemptid Точный ID сохранённой попытки.
+     * @return array|null AccessScope с неизменяемым верхним пределом и без права записи.
+     */
+    public static function speaking_history_scope(cm_info $cm, int $userid, int $attemptid): ?array {
+        return self::read_history_attempt($cm, $userid, $attemptid, details: false)['speaking'] ?? null;
+    }
+
+    /**
+     * Привязывает речевую сдачу к доступной истории с точной границей.
+     *
+     * @param cm_info $cm Элемент курса.
+     * @param int $userid Действующий автор принятой попытки.
+     * @param stdClass $attempt Попытка с сохранённой связью чата и назначения.
+     * @return array|null Ограниченный AccessScope при подтверждённой связи.
+     */
+    private static function accepted_speaking_scope(cm_info $cm, int $userid, stdClass $attempt): ?array {
+        if ((int) $attempt->iscomplete !== 1 || ($attempt->assignmentid === null) !== ($attempt->passno === null)
+                || ($attempt->passno !== null && (int) $attempt->passno < 1)) {
+            return null;
+        }
+        $assignmentid = $attempt->assignmentid === null ? null : (int) $attempt->assignmentid;
+        try {
+            $scope = speaking_access::resolve($cm, (int) $attempt->nodeid, $userid, $assignmentid, (int) $attempt->speakingchatid);
+        } catch (moodle_exception $exception) {
+            if ($exception->module === 'mod_smoothlingua' && $exception->errorcode === 'assignmentaccessdenied') {
+                return null;
+            }
+            throw $exception;
+        }
+        if ($scope['readtier'] !== ($assignmentid === null ? 'individual' : 'assignment')) {
+            return null;
+        }
+        $through = self::accepted_speaking_boundary($attempt, $userid);
+        return $through === null ? null : array_replace($scope, [
+            'through' => $through, 'role' => null, 'canwrite' => false, 'cansubmit' => false,
+        ]);
+    }
+
+    /**
+     * Проверяет сохранённое собственное сообщение, проход и обе границы той же переписки.
+     *
+     * @param stdClass $attempt Допущенная попытка с исходным контекстом.
+     * @param int $userid Автор попытки и сообщения-доказательства.
+     * @return int|null Положительный включительный предел принятой версии.
+     */
+    private static function accepted_speaking_boundary(stdClass $attempt, int $userid): ?int {
+        global $DB;
+        $joint = $attempt->assignmentid !== null;
+        $params = [
+            'attemptid' => $attempt->id, 'nodeid' => $attempt->nodeid, 'userid' => $userid,
+            'chatid' => $attempt->speakingchatid, 'ownertype' => $joint ? 'joint' : 'individual',
+            'ownerid' => $joint ? $attempt->assignmentid : $userid,
+        ];
+        $passcondition = 'g.id IS NULL AND proof.passno IS NULL';
+        if ($joint) {
+            $params['passno'] = $attempt->passno;
+            $passcondition = 'g.assignmentid = c.ownerid AND g.passno = :passno AND proof.passno = g.passno AND EXISTS (
+                SELECT 1 FROM {smoothlingua_grppass} p
+                 WHERE p.assignmentid = g.assignmentid AND p.passno = g.passno AND p.userid = a.userid)';
+        }
+        $sql = "SELECT boundary.id
+                  FROM {smoothlingua_attempt} a
+                  JOIN {smoothlingua_spwork} w ON w.attemptid = a.id
+                  JOIN {smoothlingua_spchat} c ON c.id = w.chatid AND c.nodeid = a.nodeid
+                  JOIN {smoothlingua_spmsg} boundary ON boundary.id = w.throughmessageid AND boundary.chatid = c.id
+                  JOIN {smoothlingua_spmsg} proof ON proof.id = w.proofmessageid AND proof.chatid = c.id AND proof.userid = a.userid
+             LEFT JOIN {smoothlingua_spmsg} baseline ON baseline.id = w.aftermessageid AND baseline.chatid = c.id
+             LEFT JOIN {smoothlingua_spvoice} v ON v.messageid = proof.id
+             LEFT JOIN {smoothlingua_grpwork} g ON g.attemptid = a.id
+                 WHERE a.id = :attemptid AND a.nodeid = :nodeid AND a.userid = :userid
+                   AND a.iscomplete = 1 AND a.timesubmitted IS NOT NULL
+                   AND c.id = :chatid AND c.ownertype = :ownertype AND c.ownerid = :ownerid
+                   AND (proof.kind = 'text' OR (proof.kind = 'voice' AND v.id IS NOT NULL))
+                   AND proof.id <= boundary.id AND (w.aftermessageid IS NULL OR proof.id > baseline.id)
+                   AND $passcondition";
+        $through = (int) $DB->get_field_sql($sql, $params);
+        return $through > 0 ? $through : null;
     }
 
     /**
@@ -433,11 +565,13 @@ final class work {
                 || !has_capability('mod/smoothlingua:view', $cm->context, $userid)) {
             return [];
         }
-        $sql = "SELECT a.id, a.nodeid, a.timesubmitted, a.iscomplete, n.lessonid, n.sourceid, g.assignmentid, g.passno
+        $sql = "SELECT a.id, a.nodeid, a.timesubmitted, a.iscomplete, n.lessonid, n.sourceid, g.assignmentid, g.passno,
+                       w.chatid AS speakingchatid
                   FROM {smoothlingua_attempt} a
                   JOIN {smoothlingua_node} n ON n.id = a.nodeid
                   JOIN {smoothlingua} s ON s.lessonid = n.lessonid
              LEFT JOIN {smoothlingua_grpwork} g ON g.attemptid = a.id
+             LEFT JOIN {smoothlingua_spwork} w ON w.attemptid = a.id
                  WHERE s.id = :instanceid AND s.course = :courseid
                    AND a.userid = :userid AND a.timesubmitted IS NOT NULL";
         $params = ['instanceid' => $cm->instance, 'courseid' => $cm->course, 'userid' => $userid];

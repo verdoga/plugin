@@ -18,6 +18,7 @@ declare(strict_types=1);
 
 namespace mod_smoothlingua\output;
 
+use core\exception\coding_exception;
 use core\output\renderer_base;
 use core_user\fields;
 use mod_smoothlingua\local\assignment\targets;
@@ -60,17 +61,55 @@ final class speaking_chat {
      */
     public static function browser(renderer_base $output, array $scope, ?int $after, ?int $before): array {
         $chaturl = access::chat_url($scope);
-        $history = conversation::history($scope, $after, $before);
-        $history['messages'] = array_map(
-            static fn(stdClass $message): array => self::message($output, $scope, $chaturl, $message),
-            $history['messages'],
-        );
+        $history = self::history_page($output, $scope, $chaturl->params(), $after, $before);
         return [
             'chaturl' => $chaturl->out(false),
             'workurl' => access::work_url($scope)->out(false),
             'state' => self::state($scope),
             'history' => $history,
         ];
+    }
+
+    /**
+     * Формирует переписку в границах уже проверенной принятой попытки.
+     *
+     * @param renderer_base $output Рендерер Moodle.
+     * @param array $scope Разрешённый контекст с включительной границей принятой работы.
+     * @param int|null $before Исключающий курсор предыдущей страницы.
+     * @param int $attemptid ID проверенной попытки для выдачи аудио.
+     * @return array{messages:list<array>,hasmore:bool,oldest:?int,newest:?int} Оформленная порция.
+     */
+    public static function history(renderer_base $output, array $scope, ?int $before, int $attemptid): array {
+        if (!is_int($scope['through'] ?? null) || $scope['through'] < 0 || $attemptid < 1) {
+            throw new coding_exception('Accepted speaking history requires a verified attempt and boundary.');
+        }
+        $voiceparams = access::chat_url($scope)->params() + ['attemptid' => $attemptid];
+        return self::history_page($output, $scope, $voiceparams, null, $before);
+    }
+
+    /**
+     * Оформляет записи чата одинаково для страницы, обновлений и принятой работы.
+     *
+     * @param renderer_base $output Рендерер Moodle.
+     * @param array $scope Разрешённый контекст чтения.
+     * @param array<string,int|string> $voiceparams Проверенные параметры выдачи аудио.
+     * @param int|null $after Исключающий курсор новых записей.
+     * @param int|null $before Исключающий курсор старых записей.
+     * @return array{messages:list<array>,hasmore:bool,oldest:?int,newest:?int} Оформленная порция.
+     */
+    private static function history_page(
+        renderer_base $output,
+        array $scope,
+        array $voiceparams,
+        ?int $after,
+        ?int $before,
+    ): array {
+        $history = conversation::history($scope, $after, $before);
+        $history['messages'] = array_map(
+            static fn(stdClass $message): array => self::message($output, $scope['userid'], $voiceparams, $message),
+            $history['messages'],
+        );
+        return $history;
     }
 
     /**
@@ -192,15 +231,15 @@ final class speaking_chat {
     }
 
     /**
-     * Формирует безопасную неизменяемую запись для обоих представлений.
+     * Формирует экранированную запись для полной страницы и обновлений.
      *
      * @param renderer_base $output Рендерер Moodle.
-     * @param array $scope Разрешённый контекст.
-     * @param moodle_url $chaturl Канонический адрес чата.
+     * @param int $userid Пользователь, для которого оформляется запись.
+     * @param array<string,int|string> $voiceparams Проверенные параметры выдачи аудио.
      * @param stdClass $message Метаданные сообщения.
      * @return array Поля записи и HTML из общего шаблона.
      */
-    private static function message(renderer_base $output, array $scope, moodle_url $chaturl, stdClass $message): array {
+    private static function message(renderer_base $output, int $userid, array $voiceparams, stdClass $message): array {
         $id = (int) $message->id;
         $created = (int) $message->timecreated;
         $date = usergetdate($created);
@@ -212,15 +251,15 @@ final class speaking_chat {
         $content = match ($message->kind) {
             'system' => self::system_message($message),
             'voice' => ['audio' => (new moodle_url('/mod/smoothlingua/speakingvoice.php',
-                $chaturl->params() + ['messageid' => $id]))->out(false)],
-            default => ['text' => $message->body],
+                $voiceparams + ['messageid' => $id]))->out(false)],
+            'text' => ['istext' => true, 'text' => $message->body],
         };
         return [
             'id' => $id,
             'day' => sprintf('%04d-%02d-%02d', $date['year'], $date['mon'], $date['mday']),
             'daylabel' => userdate($created, get_string('strftimedate', 'langconfig')),
             'kind' => $message->kind,
-            'own' => $message->userid !== null && (int) $message->userid === $scope['userid'],
+            'own' => $message->userid !== null && (int) $message->userid === $userid,
             'html' => $output->render_from_template('mod_smoothlingua/speaking_message', ['id' => $id] + $heading + $content),
         ];
     }

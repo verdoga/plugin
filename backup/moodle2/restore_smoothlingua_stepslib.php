@@ -944,7 +944,7 @@ final class restore_smoothlingua_prepare_structure_step extends restore_structur
         }
         unset($role);
         speaking_history::validate($this->speaking + [
-            'nodes' => $this->nodes, 'placements' => $this->placements, 'roles' => $roles,
+            'nodes' => $this->nodes, 'roles' => $roles,
             'settings' => $this->assignments['groupconfig'] ?? [],
             'assignments' => $this->assignments['groupassignment'] ?? [],
             'passes' => $this->assignments['grouppass'] ?? [],

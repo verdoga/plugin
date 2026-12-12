@@ -216,12 +216,16 @@ Feature: Assigned SmoothLingua speaking chats belong to the appropriate learners
     And I am on the "Introductions" "smoothlingua activity" page
     And I open the player speaking chat for "intro"
     And I send the speaking text "first live message"
+    And I enter "0" in the speaking message field
+    And I press speaking "Send"
+    And the speaking history should contain the exact message "0" from "Robin Finch" once
     And I send the speaking text "second live message"
     And I remember the speaking address as "live pair"
     And I remember the speaking document
     And I switch to speaking session "original" for "Wren Finch"
     Then the speaking history should show these texts once in order "first live message|second live message"
-    And the speaking history should have "1" day headings and timed messages by "SmoothLingua|Robin Finch|Robin Finch"
+    And the speaking history should contain the exact message "0" from "Robin Finch" once
+    And the speaking history should have "1" day headings and timed messages by "SmoothLingua|Robin Finch|Robin Finch|Robin Finch"
     And the speaking status should announce new messages
     And the speaking draft should still be "draft from Wren"
     And the speaking message field should keep focus

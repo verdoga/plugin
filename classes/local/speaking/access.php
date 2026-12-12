@@ -105,7 +105,9 @@ final class access {
             return new moodle_url('/mod/smoothlingua/view.php', $params);
         }
 
-        [$placement, $role] = self::work_destination($scope);
+        [$placement, $role] = $scope['cansubmit']
+            ? [$scope['placement'], $scope['role']]
+            : self::read_primary(static fn(): array => self::work_destination($scope));
         if ($placement !== null) {
             foreach ($scope['publication']['pages'] as $page) {
                 if ($page['pageid'] === $placement['pageid']) {
@@ -122,12 +124,22 @@ final class access {
 
     /** Проверяет ключ, сохранённое владение, текущую роль и предел чтения. */
     private static function inspect(cm_info $cm, int $nodeid, int $userid, ?int $assignmentid, ?int $chatid): array {
-        global $DB;
         if ($nodeid < 1 || ($assignmentid !== null && $assignmentid < 1) || ($chatid !== null && $chatid < 1)) {
             self::deny();
         }
+        return self::read_primary(static fn(): array => self::inspect_current($cm, $nodeid, $userid, $assignmentid, $chatid));
+    }
+
+    /** Читает связанные данные допуска с одного актуального подключения. */
+    private static function inspect_current(cm_info $cm, int $nodeid, int $userid, ?int $assignmentid, ?int $chatid): array {
+        global $DB;
         $cm = context::visible_cm((int) $cm->id, (int) $cm->course, $userid);
         if ($cm === null || !is_enrolled($cm->context, $userid, 'mod/smoothlingua:submit', true)) {
+            self::deny();
+        }
+        // Вход Moodle может уже сохранить положительное зачисление, прочитанное с реплики.
+        if ($DB->want_read_replica() && (int) $cm->course !== SITEID
+                && enrol_get_enrolment_end((int) $cm->course, $userid) === false) {
             self::deny();
         }
 
@@ -251,9 +263,6 @@ final class access {
     /** Выбирает допущенный лист и состав, сохраняя текущую роль при переходе из соседней ветви. */
     private static function work_destination(array $scope): array {
         $role = $scope['role'];
-        if ($scope['cansubmit']) {
-            return [$scope['placement'], $role];
-        }
         $cm = $scope['cm'];
         $publication = $scope['publication'];
         $nodeid = $scope['identity']['nodeid'];
@@ -285,6 +294,27 @@ final class access {
         }
         $matching = array_values(array_filter($roles, static fn(array $role): bool => $role['branchnodeid'] === $branchid));
         return count($matching) === 1 ? $matching[0] : null;
+    }
+
+    /**
+     * Удерживает основное подключение на время проверки допуска или маршрута.
+     *
+     * @param callable():array $read Чтение допуска или маршрута без мутаций.
+     * @return array Проверенный допуск или маршрут.
+     */
+    private static function read_primary(callable $read): array {
+        global $DB;
+        if (!$DB->want_read_replica() || $DB->is_transaction_started()) {
+            return $read();
+        }
+        $transaction = $DB->start_delegated_transaction();
+        try {
+            $result = $read();
+        } catch (\Throwable $failure) {
+            $transaction->rollback($failure);
+        }
+        $transaction->allow_commit();
+        return $result;
     }
 
     /** Возвращает одинаковый отказ для отсутствующей и недоступной записи. */

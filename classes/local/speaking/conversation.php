@@ -71,7 +71,9 @@ final class conversation {
              LEFT JOIN {smoothlingua_spvoice} v ON v.messageid = m.id
                  WHERE $where
               ORDER BY m.id $order";
-        $messages = array_values($DB->get_records_sql($sql, $params, 0, self::PAGE_SIZE + 1));
+        $messages = self::read_primary(
+            static fn(): array => array_values($DB->get_records_sql($sql, $params, 0, self::PAGE_SIZE + 1)),
+        );
         $hasmore = count($messages) > self::PAGE_SIZE;
         if ($hasmore) {
             array_pop($messages);
@@ -150,8 +152,10 @@ final class conversation {
         $lesson = false;
         $assignment = false;
         try {
-            [$scope] = access::for_action($cm, $nodeid, $userid, $assignmentid, $chatid);
-            $sourcekey = $DB->get_field('smoothlingua_lesson', 'sourcekey', ['id' => $scope['lessonid']], MUST_EXIST);
+            $sourcekey = self::read_primary(static function () use ($DB, $cm, $nodeid, $userid, $assignmentid, $chatid): string {
+                [$scope] = access::for_action($cm, $nodeid, $userid, $assignmentid, $chatid);
+                return $DB->get_field('smoothlingua_lesson', 'sourcekey', ['id' => $scope['lessonid']], MUST_EXIST);
+            });
             $lesson = lock_config::get_lock_factory('mod_smoothlingua_import')->get_lock('lesson:' . $sourcekey, 3, 30);
             if ($lesson === false) {
                 self::busy();
@@ -238,7 +242,7 @@ final class conversation {
         }
     }
 
-    /** Повторно проверяет владение, отделяет сетевой повтор и применяет новую команду в транзакции. */
+    /** Повторно проверяет право и применяет команду на основном подключении под общими блокировками. */
     private static function act_locked(
         cm_info $cm,
         int $nodeid,
@@ -247,30 +251,48 @@ final class conversation {
         ?int $chatid,
         array $command,
     ): array {
-        [$scope, $readable] = access::for_action($cm, $nodeid, $userid, $assignmentid, $chatid);
+        global $DB;
+        $transaction = $DB->is_transaction_started() ? null : $DB->start_delegated_transaction();
+        try {
+            [$scope, $readable] = access::for_action($cm, $nodeid, $userid, $assignmentid, $chatid);
+            $outcome = self::previous_outcome($scope, $readable, $command);
+            if ($outcome === null) {
+                $transaction ??= $DB->start_delegated_transaction();
+                $id = $command['action'] === 'send' ? self::send($scope, $command) : self::submit($scope, $command);
+                $outcome = $id === null ? ['stale', 'attempt', null] : ['applied', null, $id];
+            }
+        } catch (\Throwable $failure) {
+            $transaction?->rollback($failure);
+            throw $failure;
+        }
+        $transaction?->allow_commit();
+        [$status, $reason, $id] = $outcome;
+        if ($status === 'applied') {
+            $scope = access::resolve($cm, $nodeid, $userid, $assignmentid, $chatid);
+        }
+        return self::result($scope, $readable, $status, $reason, $id, $command['action'] === 'send');
+    }
+
+    /** Распознаёт повтор или устаревание до применения новой команды. */
+    private static function previous_outcome(array $scope, bool $readable, array $command): ?array {
         $prior = self::replay($scope, $command);
         if ($prior !== null) {
-            return self::result($scope, true, 'replayed', null, $prior, $command['action'] === 'send');
+            return ['replayed', null, $prior];
         }
         if (!$readable || !$scope['canwrite']) {
-            return self::result($scope, $readable, 'stale', 'context');
+            return ['stale', 'context', null];
         }
         if (($scope['role']['passno'] ?? null) !== $command['passno']) {
-            return self::result($scope, true, 'stale', 'pass');
+            return ['stale', 'pass', null];
         }
         if ($command['action'] !== 'send' && !$scope['cansubmit']) {
             if (!self::owns_work($scope)) {
                 self::deny();
             }
-            return self::result($scope, true, 'stale', 'context');
+            return ['stale', 'context', null];
         }
 
-        $id = self::apply($scope, $command);
-        if ($id === null) {
-            return self::result($scope, true, 'stale', 'attempt');
-        }
-        $fresh = access::resolve($cm, $nodeid, $userid, $assignmentid, $chatid);
-        return self::result($fresh, true, 'applied', null, $id, $command['action'] === 'send');
+        return null;
     }
 
     /** Ищет исходную команду независимо от действующего прохода и закрытия ввода. */
@@ -312,24 +334,14 @@ final class conversation {
         if ($scope['chat'] === null || $scope['readtier'] === 'common') {
             return null;
         }
-        $message = $DB->get_record('smoothlingua_spmsg', [
+        $conditions = [
             'chatid' => $scope['chat']->id, 'userid' => $scope['userid'],
             'operationkey' => self::message_key($scope['userid'], $operation),
-        ], 'id, kind, body, passno');
+        ];
+        $message = self::read_primary(
+            static fn(): stdClass|false => $DB->get_record('smoothlingua_spmsg', $conditions, 'id, kind, body, passno'),
+        );
         return $message === false ? null : $message;
-    }
-
-    /** Фиксирует DML, события и постановку задач как одну операцию. */
-    private static function apply(array $scope, array $command): ?int {
-        global $DB;
-        $tx = $DB->start_delegated_transaction();
-        try {
-            $id = $command['action'] === 'send' ? self::send($scope, $command) : self::submit($scope, $command);
-            $tx->allow_commit();
-            return $id;
-        } catch (\Throwable $failure) {
-            $tx->rollback($failure);
-        }
     }
 
     /** Сохраняет новое сообщение, связанные голосовые данные и квитанции доставки. */
@@ -469,14 +481,39 @@ final class conversation {
     /** Выдаёт сводку только автору пользовательского сообщения допущенной совместной истории. */
     private static function delivery(array $scope, int $messageid): array {
         global $DB;
-        if ($scope['readtier'] !== 'assignment' || $scope['chat'] === null || !$DB->record_exists_select(
-            'smoothlingua_spmsg',
-            "id = :id AND chatid = :chatid AND userid = :userid AND kind IN ('text', 'voice')",
-            ['id' => $messageid, 'chatid' => $scope['chat']->id, 'userid' => $scope['userid']],
-        )) {
+        if ($scope['readtier'] !== 'assignment' || $scope['chat'] === null) {
             return [];
         }
-        return notification::outcome($messageid);
+        return self::read_primary(static function () use ($DB, $scope, $messageid): array {
+            $authored = $DB->record_exists_select(
+                'smoothlingua_spmsg',
+                "id = :id AND chatid = :chatid AND userid = :userid AND kind IN ('text', 'voice')",
+                ['id' => $messageid, 'chatid' => $scope['chat']->id, 'userid' => $scope['userid']],
+            );
+            return $authored ? notification::outcome($messageid) : [];
+        });
+    }
+
+    /**
+     * Читает данные ответа с основного подключения, сохраняя транзакцию вызывающего, если она уже есть.
+     *
+     * @template T
+     * @param callable():T $read Чтение истории, ключа блокировки, повтора или результата доставки.
+     * @return T Актуальный результат чтения.
+     */
+    private static function read_primary(callable $read): mixed {
+        global $DB;
+        if (!$DB->want_read_replica() || $DB->is_transaction_started()) {
+            return $read();
+        }
+        $transaction = $DB->start_delegated_transaction();
+        try {
+            $result = $read();
+        } catch (\Throwable $failure) {
+            $transaction->rollback($failure);
+        }
+        $transaction->allow_commit();
+        return $result;
     }
 
     /** Определяет, относится ли разговор к собственной ветви действующей роли. */

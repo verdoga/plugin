@@ -58,6 +58,9 @@ Feature: Personal text speaking practice in SmoothLingua
     Given the SmoothLingua lesson "Introductions" tracks completion of all work
     And I am on the "Introductions" "smoothlingua activity" page logged in as "robin"
     And I open the player speaking chat for "intro"
+    When I enter "0" in the speaking message field
+    And I press speaking "Send"
+    Then the speaking history should contain the exact message "0" from "Robin Finch" once
     When I send the speaking text "first personal proof"
     And I remember the speaking address as "personal history"
     And I open the speaking list in course "SPEECH"
@@ -71,6 +74,7 @@ Feature: Personal text speaking practice in SmoothLingua
     And speaking "Send" should be unavailable
     And I am on the "Introductions" "smoothlingua activity" page
     And the player speaking row for "intro" should show "Submitted"
+    And I remember the only listed accepted speaking work as "first accepted work"
     When I open the speaking list in course "SPEECH"
     Then the speaking list should omit "Introduce me"
     When I select the speaking list tab "Chat history"
@@ -87,9 +91,19 @@ Feature: Personal text speaking practice in SmoothLingua
     And I send the speaking text "second personal proof"
     And I press speaking "Done"
     Then the speaking history should show these texts once in order "first personal proof|second personal proof"
+    And the speaking history should contain the exact message "0" from "Robin Finch" once
     And the speaking address should match "personal history"
     When I open the speaking list in course "SPEECH"
     Then the speaking list should omit "Introduce me"
+    When I am on the "Introductions" "smoothlingua activity" page
+    And I open the listed accepted speaking work "first accepted work"
+    Then I should see "Accepted work" in the "[role='main']" "css_element"
+    And the speaking history should contain the exact message "0" from "Robin Finch" once
+    And the speaking history should contain "first personal proof" once
+    And the speaking history should omit "second personal proof"
+    And "[data-speaking-chat], [data-speaking-form]" "css_element" should not exist in the "[role='main']" "css_element"
+    And "Send" "button" should not exist in the "[role='main']" "css_element"
+    And "Redo" "button" should not exist in the "[role='main']" "css_element"
 
   @javascript
   Scenario: S07 An already open empty tab receives the canonical address and new actions

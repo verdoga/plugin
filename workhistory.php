@@ -27,6 +27,7 @@ declare(strict_types=1);
 use core\exception\moodle_exception;
 use mod_smoothlingua\local\player\work;
 use mod_smoothlingua\output\exercise_fields;
+use mod_smoothlingua\output\speaking_chat;
 
 require_once(__DIR__ . '/../../config.php');
 
@@ -45,7 +46,15 @@ if ($history === null) {
 }
 
 $title = get_string('acceptedwork', 'mod_smoothlingua');
-$PAGE->set_url(new moodle_url('/mod/smoothlingua/workhistory.php', ['id' => $cmid, 'attemptid' => $attemptid]));
+$historyurl = new moodle_url('/mod/smoothlingua/workhistory.php', ['id' => $cmid, 'attemptid' => $attemptid]);
+$before = null;
+if (isset($history['speaking']) && array_key_exists('before', $_GET)) {
+    $before = validate_param($_GET['before'], PARAM_INT);
+    if ($before <= 0) {
+        throw new moodle_exception('invalidrequest');
+    }
+}
+$PAGE->set_url($before === null ? $historyurl : new moodle_url($historyurl, ['before' => $before]));
 $PAGE->set_pagelayout('incourse');
 $PAGE->set_title($title);
 $PAGE->set_heading($course->fullname);
@@ -64,6 +73,18 @@ if ($history['context'] !== []) {
     if ($saved['branchname'] !== null) {
         echo html_writer::tag('p', s($saved['branchname']));
     }
+}
+if (isset($history['speaking'])) {
+    $page = speaking_chat::history($OUTPUT, $history['speaking'], $before, $attemptid);
+    echo $OUTPUT->render_from_template('mod_smoothlingua/speaking_history', [
+        'days' => speaking_chat::days($page['messages']), 'empty' => $page['messages'] === [],
+    ]);
+    if ($page['hasmore']) {
+        $earlier = new moodle_url($historyurl, ['before' => $page['oldest']]);
+        echo html_writer::link($earlier, get_string('speakingearlier', 'mod_smoothlingua'));
+    }
+    echo $OUTPUT->footer();
+    return;
 }
 foreach ($history['answers'] as $answer) {
     if ($answer['label'] !== null && $answer['label'] !== '') {

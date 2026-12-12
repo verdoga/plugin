@@ -440,6 +440,23 @@ final class behat_mod_smoothlingua_speaking extends behat_base {
     }
 
     /**
+     * @Then /^the speaking history should contain the exact message "([^"]+)" from "([^"]+)" once$/
+     * @param string $text Точное содержимое текстовой записи.
+     * @param string $author Имя автора в заголовке записи.
+     */
+    public function see_exact_message(string $text, string $author): void {
+        $this->spin(function () use ($text, $author): bool {
+            $matches = array_filter($this->messages(), function (NodeElement $message) use ($text, $author): bool {
+                $heading = $message->find('css', 'h3');
+                $body = $message->find('css', 'p');
+                return $heading !== null && str_starts_with($heading->getText(), $author)
+                    && $body !== null && $this->visible([$body]) !== [] && $body->getText() === $text;
+            });
+            return count($matches) === 1;
+        }, timeout: 12, exception: new RuntimeException("Expected one visible speaking message exactly '$text' from '$author'."));
+    }
+
+    /**
      * Ищет текст только в видимой переписке.
      *
      * @param string $text Контрольный текст.
@@ -602,6 +619,35 @@ final class behat_mod_smoothlingua_speaking extends behat_base {
         $this->check(count($links) === 1, "Expected the saved chat link for '$title'.");
         $links[0]->click();
         $this->one(self::CHAT);
+    }
+
+    /**
+     * @When /^I remember the only listed accepted speaking work as "([^"]+)"$/
+     * @param string $name Название видимой ссылки на принятую попытку.
+     */
+    public function remember_accepted_work(string $name): void {
+        $links = $this->accepted_work_links();
+        $this->check(count($links) === 1, 'Expected exactly one link under My accepted work.');
+        $this->urls[$name] = $links[0]->getAttribute('href');
+    }
+
+    /**
+     * @When /^I open the listed accepted speaking work "([^"]+)"$/
+     * @param string $name Название ранее увиденной ссылки.
+     */
+    public function open_accepted_work(string $name): void {
+        $links = array_filter($this->accepted_work_links(), fn(NodeElement $link): bool =>
+            $link->getAttribute('href') === $this->urls[$name]);
+        $this->check(count($links) === 1, 'Expected the original accepted attempt to retain its history link.');
+        reset($links)->click();
+    }
+
+    /**
+     * @return list<NodeElement> Видимые ссылки личного списка принятых попыток на уроке.
+     */
+    private function accepted_work_links(): array {
+        $history = $this->one('section[aria-labelledby$="-history"]');
+        return $this->visible($history->findAll('css', 'a[href*="/workhistory.php?"]'));
     }
 
     /**
@@ -1015,66 +1061,101 @@ final class behat_mod_smoothlingua_speaking extends behat_base {
         $wren = $this->getSession();
         $this->check($this->address($robin->getCurrentUrl()) === $this->address($wren->getCurrentUrl())
             && !isset($this->address($wren->getCurrentUrl())['chatid']), 'Both speakers must start at the same empty URL.');
-        $deadline = (int) $wren->evaluateScript('return Date.now() + 3000;');
-        $this->arm_send($robin, $deadline);
-        $this->arm_send($wren, $deadline);
-        $one = $this->observed_send($robin);
-        $two = $this->observed_send($wren);
-        $this->check(max($one['start'], $two['start']) < min($one['end'], $two['end']),
-            'The two speaking POSTs did not overlap in the browser request timeline.');
+        $this->assert_concurrent_posts($robin, $wren, 'send');
         $this->switch_session('original', 'Robin Finch');
     }
 
     /**
-     * Назначает обычное нажатие Send и наблюдает результат исходного fetch.
+     * @When /^Robin and Wren confirm the role swap concurrently from different speaking chats$/
+     */
+    public function concurrent_swap(): void {
+        $this->cycle_label('Pass 1 of 2', 'pass');
+        $this->await_action('Swap roles', true);
+        $robin = $this->getSession();
+        $this->switch_session('wren', 'Wren Finch');
+        $this->cycle_label('Pass 1 of 2', 'pass');
+        $this->await_action('Swap roles', true);
+        $wren = $this->getSession();
+        $left = $this->address($robin->getCurrentUrl());
+        $right = $this->address($wren->getCurrentUrl());
+        $this->check(isset($left['assignmentid'], $right['assignmentid'], $left['chatid'], $right['chatid'])
+            && $left['assignmentid'] === $right['assignmentid'] && $left['chatid'] !== $right['chatid'],
+            'Both learners must start in different saved chats of the same assignment.');
+        $this->assert_concurrent_posts($robin, $wren, 'swap');
+        $this->switch_session('original', 'Robin Finch');
+    }
+
+    /**
+     * Требует пересечения двух запросов и проверяет первые ответы каждого браузера.
+     *
+     * @param Session $first Первый отдельный сеанс.
+     * @param Session $second Второй отдельный сеанс.
+     * @param string $action Запрашиваемое действие speaking.
+     */
+    private function assert_concurrent_posts(Session $first, Session $second, string $action): void {
+        $deadline = (int) $second->evaluateScript('return Date.now() + 3000;');
+        $this->arm_post($first, $action, $deadline);
+        $this->arm_post($second, $action, $deadline);
+        $one = $this->observed_post($first, $action);
+        $two = $this->observed_post($second, $action);
+        $firststatus = $one['status'];
+        $secondstatus = $two['status'];
+        $this->check($firststatus >= 200 && $firststatus < 300 && $secondstatus >= 200 && $secondstatus < 300,
+            "The first speaking $action POST in each browser must succeed. Received $firststatus and $secondstatus.");
+        $overlap = min($one['end'], $two['end']) - max($one['start'], $two['start']);
+        $this->check($overlap > 0, "The speaking $action POSTs did not overlap in the browser request timeline.");
+    }
+
+    /**
+     * Назначает обычное нажатие кнопки и наблюдает результат исходного fetch.
      *
      * @param Session $session Отдельный авторизованный браузер.
+     * @param string $action Запрашиваемое действие speaking.
      * @param int $deadline Начало действия по часам браузеров на одном стенде.
      */
-    private function arm_send(Session $session, int $deadline): void {
+    private function arm_post(Session $session, string $action, int $deadline): void {
         $browser = $session->getDriver()->getWebDriver();
         $armed = $browser->executeScript(<<<'JS'
-            const [deadline] = arguments;
-            const form = document.querySelector('[data-speaking-form="send"]');
-            const send = form?.querySelector('button[type="submit"], input[type="submit"], button:not([type])');
-            if (!send || send.disabled || Date.now() >= deadline) {
+            const [action, deadline] = arguments;
+            const form = document.querySelector('[data-speaking-chat] [data-speaking-form="' + action + '"]');
+            const submit = form?.querySelector('button[type="submit"], input[type="submit"], button:not([type])');
+            if (!submit || submit.disabled || !submit.getClientRects().length || Date.now() >= deadline) {
                 return false;
             }
             const original = window.fetch;
-            window.smoothLinguaBehatSend = null;
+            window.smoothLinguaBehatPost = null;
             window.fetch = function(input, init) {
                 const endpoint = new URL(input instanceof Request ? input.url : input, window.location.href);
                 if (init?.method?.toUpperCase() !== 'POST' || !endpoint.pathname.endsWith('/speaking.php')
-                        || init.body?.get?.('speakingaction') !== 'send') {
+                        || init.body?.get?.('speakingaction') !== action) {
                     return original.apply(this, arguments);
                 }
                 window.fetch = original;
                 const start = performance.timeOrigin + performance.now();
                 const request = original.apply(this, arguments);
                 const record = status => {
-                    window.smoothLinguaBehatSend = {start, end: performance.timeOrigin + performance.now(), status};
+                    window.smoothLinguaBehatPost = {start, end: performance.timeOrigin + performance.now(), status};
                 };
                 request.then(response => record(response.status), () => record(0));
                 return request;
             };
-            setTimeout(() => send.click(), deadline - Date.now());
+            setTimeout(() => submit.click(), deadline - Date.now());
             return true;
-            JS, [$deadline]);
-        $this->check($armed === true, 'The speaking Send control was not ready for the shared browser deadline.');
+            JS, [$action, $deadline]);
+        $this->check($armed === true, "The speaking $action control was not ready for the shared browser deadline.");
     }
 
     /**
      * @param Session $session Отдельный авторизованный браузер.
+     * @param string $action Запрашиваемое действие speaking.
      * @return array{start:float,end:float,status:int} Наблюдаемое время запроса.
      */
-    private function observed_send(Session $session): array {
-        $result = $this->spin(
-            fn(): mixed => $session->evaluateScript('return window.smoothLinguaBehatSend;'),
+    private function observed_post(Session $session, string $action): array {
+        return $this->spin(
+            fn(): mixed => $session->evaluateScript('return window.smoothLinguaBehatPost;'),
             timeout: 12,
-            exception: new RuntimeException('No genuine speaking send POST completed in the browser.'),
+            exception: new RuntimeException("No genuine speaking $action POST completed in the browser."),
         );
-        $this->check($result['status'] >= 200 && $result['status'] < 300, 'A simultaneous speaking send failed.');
-        return $result;
     }
 
     /**

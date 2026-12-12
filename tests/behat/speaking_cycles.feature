@@ -31,6 +31,7 @@ Feature: Role changes and obsolete speaking forms in SmoothLingua
       | wren  | abc   |
       | jay   | abc   |
 
+  @javascript
   Scenario: S10 Each speaking node has a separate chat and only its own branch can submit
     Given the following SmoothLingua lesson "Field routes" is published in "SPEECH":
       | id     | parent | type     | title                  |
@@ -80,6 +81,7 @@ Feature: Role changes and obsolete speaking forms in SmoothLingua
     Then speaking "Done" should be unavailable
     When I visit the remembered speaking address "south"
     And I press speaking "Done"
+    And speaking "Redo" should be available
     And I log out
     And I log in as the remembered speaking learner "north learner"
     And I open the speaking list in course "SPEECH"
@@ -88,7 +90,8 @@ Feature: Role changes and obsolete speaking forms in SmoothLingua
     And the speaking list should include "South talk" for "Pair Alder"
     When I open the speaking list chat for "North first talk" in "Pair Alder"
     And I press speaking "Done"
-    Then speaking "Swap roles" should be unavailable
+    Then speaking "Redo" should be available
+    And speaking "Swap roles" should be unavailable
     When I visit the remembered speaking address "north second"
     Then the speaking history should have "1" role entries for "Pass 1"
     When I press speaking "Done"
@@ -97,6 +100,28 @@ Feature: Role changes and obsolete speaking forms in SmoothLingua
     And I log in as the remembered speaking learner "south learner"
     And I visit the remembered speaking address "south"
     Then speaking "Swap roles" should be available
+    When I log out
+    And I log in as "robin"
+    And I visit the remembered speaking address "north first"
+    And I remember the speaking document
+    And I start a separate speaking session "wren" as "wren" for "Wren Finch"
+    And I visit the remembered speaking address "south"
+    And I remember the speaking document
+    And I switch to speaking session "original" for "Robin Finch"
+    And Robin and Wren confirm the role swap concurrently from different speaking chats
+    Then the speaking chat should show "Pass 2 of 2" as its "pass"
+    And the speaking history should have "1" role entries for "Pass 2"
+    And the speaking address should match "north first"
+    And the speaking document should still be mounted
+    When I switch to speaking session "wren" for "Wren Finch"
+    Then the speaking chat should show "Pass 2 of 2" as its "pass"
+    And the speaking history should have "1" role entries for "Pass 2"
+    And the speaking address should match "south"
+    And the speaking document should still be mounted
+    When I visit the remembered speaking address "north second"
+    Then the speaking chat should show "Pass 2 of 2" as its "pass"
+    And the speaking history should have "1" role entries for "Pass 2"
+    And the speaking address should match "north second"
 
   @javascript
   Scenario: S11 A rotating pair shifts once across two existing branch chats

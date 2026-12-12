@@ -428,7 +428,9 @@ final class cycle {
             return self::confirmation('denied', 'assignmentaccessdenied');
         }
 
-        $courselock = deletion_fence::lock_course((int) $courseid, 0, 30);
+        // Подтверждения из разных чатов одного состава дожидаются общей транзакции прохода.
+        $locktimeout = $speakingnodeid === null ? 0 : 3;
+        $courselock = deletion_fence::lock_course((int) $courseid, $locktimeout, 30);
         if ($courselock === false) {
             return self::confirmation('technical_failure', 'technical_failure');
         }
@@ -440,7 +442,7 @@ final class cycle {
                 return self::confirmation('stale', 'stale_settings');
             }
             $lessonlock = lock_config::get_lock_factory('mod_smoothlingua_import')
-                ->get_lock('lesson:' . $publication['sourcekey'], 0, 30);
+                ->get_lock('lesson:' . $publication['sourcekey'], $locktimeout, 30);
             if ($lessonlock === false || ($assignmentlock = self::lock_assignment($assignmentid)) === false) {
                 return self::confirmation('technical_failure', 'technical_failure');
             }

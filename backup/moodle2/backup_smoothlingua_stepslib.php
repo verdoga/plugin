@@ -294,7 +294,7 @@ final class backup_smoothlingua_activity_structure_step extends backup_activity_
         $lessonid = (int) $lesson->id;
         $nodes = $this->read_nodes($lessonid, (int) $content->id, $placements, $userinfo);
         if ($userinfo) {
-            $this->validate_speaking_source($lessonid, $nodes, $placements);
+            $this->validate_speaking_source($lessonid, $nodes);
         }
         $nodexml->set_source_array($nodes);
         $this->add_speaking($lessonxml, $nodes, $userinfo);
@@ -611,9 +611,7 @@ final class backup_smoothlingua_activity_structure_step extends backup_activity_
     }
 
     /** Проверяет исходный граф урока без загрузки голосовых байтов. */
-    private function validate_speaking_source(int $lessonid, array &$nodes, array $placements): void {
-        global $DB;
-
+    private function validate_speaking_source(int $lessonid, array &$nodes): void {
         $graph = ['chats' => $this->source_rows(self::CHATS_SQL, $lessonid)];
         $this->require_speaking_work_owners($lessonid);
         if ($graph['chats'] === []) {
@@ -637,9 +635,10 @@ final class backup_smoothlingua_activity_structure_step extends backup_activity_
             'SELECT cfg.id,cfg.nodeid,cfg.targetkind FROM {smoothlingua_groupcfg} cfg
                JOIN {smoothlingua_node} n ON n.id = cfg.nodeid WHERE n.lessonid = ?', $lessonid,
         );
-        speaking_history::validate($graph + $this->source_assignments($lessonid) + [
-            'nodes' => $nodes, 'placements' => array_map(static fn(stdClass $row): array => (array) $row, $placements),
-        ], 'backupinvalidsnapshot');
+        speaking_history::validate(
+            $graph + $this->source_assignments($lessonid) + ['nodes' => $nodes],
+            'backupinvalidsnapshot',
+        );
     }
 
     /** Читает метаданные назначений, аннотируемых в архиве. */

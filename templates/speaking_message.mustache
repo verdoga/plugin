@@ -21,7 +21,7 @@
 }}
 <article class="border rounded p-3 mb-2" data-speaking-message="{{id}}" tabindex="-1">
     <h3 class="h6 text-break">{{author}} · <time datetime="{{datetime}}">{{time}}</time></h3>
-    {{#text}}<p class="smoothlingua-inline-text mb-0">{{.}}</p>{{/text}}
+    {{#istext}}<p class="smoothlingua-inline-text mb-0">{{text}}</p>{{/istext}}
     {{#system}}<p class="mb-0">{{.}}</p>{{/system}}
     {{#private}}<p class="mb-0">{{.}}</p>{{/private}}
     {{#roles}}
