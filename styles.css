@@ -1,0 +1,15 @@
+.smoothlingua-inline-text,
+.smoothlingua-saved-response,
+.smoothlingua-review-comment {
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+}
+
+.form-control.smoothlingua-inline-gap {
+    width: 12ch;
+    max-width: 100%;
+}
+
+.smoothlingua-speaking-chat-page #page-header .page-context-header {
+    display: none;
+}
