@@ -645,9 +645,9 @@ final class install_schema_test extends advanced_testcase {
     public function test_installed_release(): void {
         $plugin = \core\plugin_manager::instance()->get_present_plugins('mod')['smoothlingua'];
         self::assertSame('mod_smoothlingua', $plugin->component);
-        self::assertSame('0.4', $plugin->release);
+        self::assertSame('0.5', $plugin->release);
         self::assertSame(2026100500, $plugin->requires);
-        self::assertSame(2026121300, $plugin->version);
+        self::assertSame(2026121301, $plugin->version);
         self::assertSame(MATURITY_BETA, $plugin->maturity);
         self::assertSame((string) $plugin->version, get_config('mod_smoothlingua', 'version'));
     }

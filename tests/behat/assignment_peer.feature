@@ -208,16 +208,23 @@ Feature: Manage and inspect inherited peer review rules in SmoothLingua
     Then I should see "There are no rules for this scope."
 
   @q5
-  Scenario: The peer review flag and work-list availability are independent of the teacher review flag
+  Scenario: Peer rules and review queues respect independent review settings and reviewer permissions
     Given SmoothLingua course "PEER" has teacher review "1" and peer review "0"
     And I open the SmoothLingua "peer" assignments page for "PEER"
     Then I should see "Peer review is off. Saved rules remain editable and do not apply to new work."
-    And I should see "The review work list is unavailable."
+    And the SmoothLingua course navigation should include "reviewsettings.php,reviewqueue.php?stage=teacher"
+    And the SmoothLingua course navigation should omit "reviewqueue.php?stage=peer"
     When I use "Add" for SmoothLingua peer group "Pair Alder"
     Then I should see "Rule saved."
     And "#smoothlingua-peer-rules" "css_element" should exist
     And "[role='switch']" "css_element" should not exist in the "[role='main']" "css_element"
     And "a[href*='workhistory.php']" "css_element" should not exist in the "[role='main']" "css_element"
+    When I open the SmoothLingua teacher queue for "PEER"
+    Then I should see "Teacher review queue" in the "[role='main'] h2" "css_element"
+    And the SmoothLingua queued reviews are ""
+    When I open SmoothLingua review settings for "PEER"
+    Then the field "Enable peer review" matches value "0"
+    And the field "Enable teacher review" matches value "1"
     Given the following "courses" exist:
       | shortname | fullname             | format |
       | ACTIVE    | Active peer workshop | topics |
@@ -242,10 +249,21 @@ Feature: Manage and inspect inherited peer review rules in SmoothLingua
     And I follow "Lesson: Active review lesson"
     And I use "Add" for SmoothLingua peer group "Active pair"
     Then I should see "Peer review is on."
-    And I should see "The review work list is unavailable."
     And the following should exist in the "smoothlingua-peer-rules" table:
       | Pair        | Local rule | Applicability |
       | Active pair | Add        | Applicable    |
+    When I open SmoothLingua review settings for "ACTIVE"
+    Then the field "Enable peer review" matches value "1"
+    And the field "Enable teacher review" matches value "0"
+    When I log out
+    And I am on the "ACTIVE" "course" page logged in as "robin"
+    Then the SmoothLingua course navigation should include "reviewqueue.php?stage=peer"
+    And the SmoothLingua course navigation should omit "reviewsettings.php,reviewqueue.php?stage=teacher"
+    When I open the SmoothLingua peer queue for "ACTIVE"
+    Then I should see "Peer review queue" in the "[role='main'] h2" "css_element"
+    And the SmoothLingua queued reviews are ""
+    And the SmoothLingua review settings for "ACTIVE" should deny access
+    And the SmoothLingua teacher queue for "ACTIVE" should deny access
 
   @q6
   Scenario: Repeat publication preserves stable rules and reports the previous work separately

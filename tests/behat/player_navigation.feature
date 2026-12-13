@@ -146,16 +146,55 @@ Feature: Read and navigate a published SmoothLingua lesson
     And I should see "Look at the leaf margins."
 
   @javascript
-  Scenario: Filter practice using the learner's confirmed exercise and review flags
+  Scenario: Filter completed practice independently of manual review progress
     Given the SmoothLingua navigation lesson with title "Lesson Pine" is published as "Activity Maple" in course "CEDAR"
-    And the following SmoothLingua exercise attempts exist in "Activity Maple" using "practice-filters"
+    And the following "users" exist:
+      | username | firstname | lastname |
+      | teacher  | Terry     | Teacher  |
+    And the following "course enrolments" exist:
+      | user    | course | role    |
+      | teacher | CEDAR  | teacher |
+    And the following "groups" exist:
+      | course | name | idnumber |
+      | CEDAR  | Pair | pair     |
+    And the following "group members" exist:
+      | group | user  |
+      | pair  | robin |
+      | pair  | wren  |
+    And I log in as "admin"
+    And I open the SmoothLingua "peer" assignments page for "CEDAR"
+    And I use "Add" for SmoothLingua peer group "Pair"
+    And I log out
+    And I am on the "maple" "activity" page logged in as "robin"
+    And I open SmoothLingua work "oak"
+    And I place original SmoothLingua items "1:1,2:2" in "positions"
+    And I activate "Done step" in SmoothLingua work "step-one"
+    And I activate "Done step" in SmoothLingua work "step-two"
+    And I activate "Done exercise" in SmoothLingua work "oak"
+    And SmoothLingua work "oak" should be completed
+    And I set the field "Lesson pages" to "Page 2"
+    And I press "Go"
+    And I open SmoothLingua work "elm"
+    And I enter "Elm" in input "1" of SmoothLingua node "elm-question"
+    And I activate "Done" in SmoothLingua work "elm"
+    And SmoothLingua work "elm" should be completed
+    And I run all adhoc tasks
+    And I log out
+    And I log in as "wren"
+    And I open the SmoothLingua peer queue for "CEDAR"
+    And I follow "Open review for Exercise Elm"
+    And I press "Confirm review"
+    And I should see "Review confirmed."
+    And I log out
     And I record the SmoothLingua learning state in "Activity Maple"
     And I am on the "maple" "activity" page logged in as "robin"
     Then I should see "1 of 2 practice pages completed" in the "[role='main']" "css_element"
     And the "Lesson pages" select box should contain "Page 2 (Completed)"
     And "//*[contains(@class,'block_smoothlingua_toc')]//li[.//a[contains(.,'Page 2')] and contains(.,'Completed')]" "xpath_element" should exist
     And I should see "Peer review pending" in the "//*[@data-sl-entry='exercise'][.//button[contains(normalize-space(.),'Exercise Oak')]]" "xpath_element"
-    And I should see "Teacher review completed" in the "//*[@data-sl-entry='exercise'][.//button[contains(normalize-space(.),'Exercise Oak')]]" "xpath_element"
+    And I open SmoothLingua work "oak"
+    And I open SmoothLingua information for "oak"
+    And SmoothLingua review stage "Teacher review" shows "Waiting"
     And I should not see "Peer review" in the "//*[@data-sl-entry='exercise'][.//button[contains(normalize-space(.),'Exercise Ash')]]" "xpath_element"
     And I should not see "Teacher review" in the "//*[@data-sl-entry='exercise'][.//button[contains(normalize-space(.),'Exercise Ash')]]" "xpath_element"
     When I set the field "Hide completed" to "1"
@@ -178,7 +217,8 @@ Feature: Read and navigate a published SmoothLingua lesson
     And I am on the "maple" "activity" page logged in as "wren"
     And I should see "0 of 2 practice pages completed" in the "[role='main']" "css_element"
     And the "Lesson pages" select box should not contain "Page 2 (Completed)"
-    And I should not see "Teacher review completed"
+    And I should not see "Peer review pending"
+    And I should not see "Teacher review pending"
     And the SmoothLingua learning state in "Activity Maple" should match the recorded state
 
   @javascript
@@ -254,8 +294,8 @@ Feature: Read and navigate a published SmoothLingua lesson
     Given the SmoothLingua navigation lesson with title "Lesson Pine" is published as "Activity Maple" in course "CEDAR"
     And the following SmoothLingua exercise attempts exist in "Activity Maple" using "complete-later-exercise"
     And I am on the "maple" "activity" page logged in as "robin"
-    And I should see "Peer review pending" in the "//*[@data-sl-entry='exercise'][.//button[contains(normalize-space(.),'Exercise Oak')]]" "xpath_element"
-    And I should see "Teacher review pending" in the "//*[@data-sl-entry='exercise'][.//button[contains(normalize-space(.),'Exercise Oak')]]" "xpath_element"
+    And SmoothLingua work "oak" should be not completed
+    And SmoothLingua work "ash" should be completed
     When I set the field "Hide completed" to "1"
     Then I should see "A note before practice."
     And "Exercise Oak" "button" should be visible

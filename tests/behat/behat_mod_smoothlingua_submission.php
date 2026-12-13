@@ -16,6 +16,7 @@
 
 declare(strict_types=1);
 
+use Behat\Gherkin\Node\PyStringNode;
 use Behat\Gherkin\Node\TableNode;
 use Behat\Mink\Element\NodeElement;
 use mod_smoothlingua\fixture_data;
@@ -173,6 +174,22 @@ final class behat_mod_smoothlingua_submission extends behat_base {
     }
 
     /**
+     * @Then /^the SmoothLingua textarea in "([a-z0-9-]+)" should be (editable|read-only) with exact text:$/
+     */
+    public function exact_textarea(string $source, string $mode, PyStringNode $text): void {
+        $this->input_value('1', $source, $mode, (string) $text);
+        $this->ensure_node_is_visible($this->element($source, 'textarea[data-sl-input-index="1"]'));
+    }
+
+    /**
+     * @Then /^SmoothLingua node "([a-z0-9-]+)" should have no feedback marks$/
+     */
+    public function no_marks(string $source): void {
+        $this->check($this->observe($source, "return visible(root) && owned('[data-sl-work-mark]').length === 0;"),
+            "Unexpected feedback marks in $source.");
+    }
+
+    /**
      * @Then /^SmoothLingua saved input "([1-9][0-9]*)" of "([a-z0-9-]+)" should show "([^"]*)" with mark "([^"]+)"$/
      */
     public function saved_input(string $index, string $source, string $value, string $mark): void {
@@ -241,10 +258,9 @@ final class behat_mod_smoothlingua_submission extends behat_base {
         $this->spin(fn(): bool => $this->observe($source, <<<'JS'
             const input = owned(args[0])[0];
             const ids = (input?.getAttribute('aria-describedby') ?? '').split(/\s+/);
-            return visible(input) && ids.some(id => {
-                const mark = document.getElementById(id);
-                return visible(mark) && mark.hasAttribute('data-sl-work-mark') && mark.textContent.trim() === args[1];
-            });
+            const marks = owned('[data-sl-work-mark]').filter(mark => ids.includes(mark.id));
+            return visible(input) && marks.length === 1 && marks[0].id === input.id + '-mark'
+                && visible(marks[0]) && marks[0].textContent.trim() === args[1];
         JS, [$this->input_selector($index), $mark]),
             exception: new RuntimeException("No $mark mark for $source input $index."),
         );
@@ -256,6 +272,9 @@ final class behat_mod_smoothlingua_submission extends behat_base {
     public function text_feedback(TableNode $table): void {
         foreach ($table->getHash() as $row) {
             $this->text_mark($row['node'], $row['input'], $row['mark']);
+            if (array_key_exists('value', $row)) {
+                $this->input_value($row['input'], $row['node'], 'read-only', $row['value']);
+            }
         }
     }
 
@@ -352,6 +371,42 @@ final class behat_mod_smoothlingua_submission extends behat_base {
     }
 
     /**
+     * @Then /^the read-only SmoothLingua choices in "([a-z0-9-]+)" should match:$/
+     */
+    public function readonly_choices(string $source, TableNode $table): void {
+        $actual = $this->observe($source, <<<'JS'
+            const marks = owned('[data-sl-work-mark]');
+            const readMarks = control => {
+                const ids = (control.getAttribute('aria-describedby') ?? '').split(/\s+/);
+                return marks.filter(mark => visible(mark) && ids.includes(mark.id)).map(mark => mark.textContent.trim());
+            };
+            const groups = owned('fieldset[data-sl-input-index]');
+            if (!visible(root) || groups.length === 0 || groups.some(group => !visible(group))) return null;
+            let marksRead = 0;
+            const rows = [];
+            for (const group of groups) {
+                const options = [...group.querySelectorAll('input[data-sl-choice-index]')]
+                    .sort((a, b) => Number(a.dataset.slChoiceIndex) - Number(b.dataset.slChoiceIndex));
+                if (options.length === 0 || options.some(option => !visible(option) || !option.disabled)) return null;
+                const groupMarks = readMarks(group);
+                const optionMarks = options.flatMap(option => readMarks(option).map(mark => `${option.dataset.slChoiceIndex} ${mark}`));
+                const selected = options.filter(option => option.checked);
+                marksRead += groupMarks.length + optionMarks.length;
+                rows.push([
+                    group.dataset.slInputIndex,
+                    selected.map(option => option.dataset.slChoiceIndex).join(','),
+                    selected.map(option => option.labels[0]?.textContent.trim()).join('/'),
+                    groupMarks.join('/'),
+                    optionMarks.join('/'),
+                ]);
+            }
+            return marksRead === marks.length ? rows : null;
+        JS);
+        $expected = array_slice($table->getRows(), 1);
+        $this->check($actual === $expected, "Unexpected read-only choices or feedback in $source: " . json_encode($actual));
+    }
+
+    /**
      * @Then /^the SmoothLingua multiple choice "([a-z0-9-]+)" should show "(complete|missing|excess)"$/
      */
     public function multiple_feedback(string $source, string $kind): void {
@@ -403,6 +458,36 @@ final class behat_mod_smoothlingua_submission extends behat_base {
                     .join(',') || '-').join('/');
         JS);
         $this->check($actual === $layout, "Unexpected ordering layout in $source.");
+    }
+
+    /**
+     * @Then /^the read-only SmoothLingua ordering in "([a-z0-9-]+)" should have these addresses:$/
+     */
+    public function readonly_ordering(string $source, TableNode $table): void {
+        $actual = $this->observe($source, <<<'JS'
+            const widget = owned('[data-sl-ordering][data-sl-ordering-editable="false"]')[0];
+            if (!visible(widget) || widget.querySelector('button')) return null;
+            const byNumber = property => (a, b) => Number(a.dataset[property]) - Number(b.dataset[property]);
+            const itemRows = owned('[data-sl-ordering-item]').sort(byNumber('slOrderingItem')).map(item => [
+                `item ${item.dataset.slOrderingItem}`,
+                item.querySelector(':scope > span')?.textContent.trim() ?? '',
+                item.closest('[data-sl-ordering-destination]')?.dataset.slOrderingDestination ?? 'bank',
+                [...item.querySelectorAll(':scope > [data-sl-work-mark]')].filter(visible)
+                    .map(mark => mark.textContent.trim()).join('/'),
+            ]);
+            const placeRows = owned('[data-sl-ordering-destination]').sort(byNumber('slOrderingDestination')).map(place => [
+                `position ${place.dataset.slOrderingDestination}`,
+                place.dataset.slOrderingName,
+                '',
+                [...place.querySelectorAll(':scope > [data-sl-work-mark]')].filter(visible)
+                    .map(mark => mark.textContent.trim()).join('/'),
+            ]);
+            const rows = [...itemRows, ...placeRows];
+            const marksRead = rows.reduce((total, row) => total + (row[3] ? row[3].split('/').length : 0), 0);
+            return marksRead === owned('[data-sl-work-mark]').length ? rows : null;
+        JS);
+        $expected = array_slice($table->getRows(), 1);
+        $this->check($actual === $expected, "Unexpected read-only ordering or feedback in $source: " . json_encode($actual));
     }
 
     /**
@@ -561,7 +646,7 @@ final class behat_mod_smoothlingua_submission extends behat_base {
     }
 
     /**
-     * @Then /^SmoothLingua has "(\d+)" submitted attempts for "([^"]+)" in activity "([A-Z0-9]+)"$/
+     * @Then /^SmoothLingua has "(\d+)" submitted attempts for "([^"]+)" in activity "([^"]+)"$/
      */
     public function submitted_attempts(string $count, string $user, string $activity): void {
         global $DB;
@@ -577,7 +662,7 @@ final class behat_mod_smoothlingua_submission extends behat_base {
     }
 
     /**
-     * @Then /^SmoothLingua activity "([A-Z0-9]+)" should have these saved scores for "([^"]+)":$/
+     * @Then /^SmoothLingua activity "([^"]+)" should have these saved scores for "([^"]+)":$/
      */
     public function saved_scores(string $activity, string $user, TableNode $table): void {
         global $DB;
@@ -916,13 +1001,32 @@ final class behat_mod_smoothlingua_submission extends behat_base {
             $this->enter($this->mapped($case), '1', $source);
             return;
         }
-        $inputs = $this->production['cases'][$case] ?? null;
-        $this->check(is_array($inputs) && array_is_list($inputs) && count($inputs) === 7, "Missing original gap case $case.");
-        foreach ($inputs as $index => $value) {
+        foreach ($this->mapped_gap_inputs($case) as $index => $value) {
             if ($value !== null) {
-                $this->check(is_string($value), "Invalid original gap input for case $case.");
                 $this->enter($value, (string) ($index + 1), $source);
             }
+        }
+    }
+
+    /** Возвращает семь исходных ответов, включая явно пропущенную позицию. */
+    private function mapped_gap_inputs(string $case): array {
+        $inputs = $this->production['cases'][$case] ?? null;
+        $this->check(is_array($inputs) && array_is_list($inputs) && count($inputs) === 7, "Missing original gap case $case.");
+        foreach ($inputs as $value) {
+            $this->check($value === null || is_string($value), "Invalid original gap input for case $case.");
+        }
+        return $inputs;
+    }
+
+    /**
+     * @Then /^the mapped SmoothLingua production gaps should retain "([a-z]+)" with mark "(Correct|Incorrect|Missing)" at gap 4$/
+     */
+    public function mapped_saved_gaps(string $case, string $fourthmark): void {
+        $source = $this->mapped('node');
+        foreach ($this->mapped_gap_inputs($case) as $index => $value) {
+            $position = (string) ($index + 1);
+            $this->input_value($position, $source, 'read-only', $value ?? '');
+            $this->text_mark($source, $position, $position === '4' ? $fourthmark : 'Correct');
         }
     }
 
@@ -969,6 +1073,15 @@ final class behat_mod_smoothlingua_submission extends behat_base {
     }
 
     /**
+     * @Then /^the mapped SmoothLingua production textarea should be (editable|read-only) without marks and contain "(original|submitted)"$/
+     */
+    public function mapped_textarea_state(string $mode, string $value): void {
+        $source = $this->mapped('node');
+        $this->input_value('1', $source, $mode, $this->mapped($value));
+        $this->no_marks($source);
+    }
+
+    /**
      * @Then /^the mapped SmoothLingua production node should have saved "(\d+)" of "(\d+)" checked units for "([^"]+)"$/
      */
     public function mapped_units(string $correct, string $total, string $user): void {
@@ -1006,7 +1119,18 @@ final class behat_mod_smoothlingua_submission extends behat_base {
      * @Then /^the mapped SmoothLingua production ordering should show its saved group order$/
      */
     public function mapped_layout(): void {
-        $this->ordering_layout($this->mapped('node'), $this->mapped('layout'));
+        $source = $this->mapped('node');
+        $this->ordering_layout($source, $this->mapped('layout'));
+        $this->check($this->observe($source, <<<'JS'
+            const widget = owned('[data-sl-ordering][data-sl-ordering-editable="false"]')[0];
+            const items = owned('[data-sl-ordering-item]');
+            const marks = owned('[data-sl-work-mark]');
+            return visible(widget) && !widget.querySelector('button') && items.length === 11 && marks.length === 11
+                && items.every(item => {
+                    const mark = item.querySelector(':scope > [data-sl-work-mark]');
+                    return visible(mark) && mark.textContent.trim() === 'Correct';
+                });
+        JS), 'The original named ordering did not preserve eleven correct read-only placements.');
     }
 
     /**

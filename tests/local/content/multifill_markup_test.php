@@ -253,4 +253,44 @@ final class multifill_markup_test extends \basic_testcase {
             'inside longer escaped run' => ['\__________', [5]],
         ];
     }
+
+    /** Публичные сегменты хранят индексы исходных частей и режут UTF-8 только по байтовым позициям. */
+    public function test_display_segments_keeps_public_literals_and_original_addresses(): void {
+        $data = [
+            ['sortindex' => 2, 'datatype' => 'text', 'datarole' => 'instruction', 'value' => 'PRIVATE-INSTRUCTION'],
+            ['sortindex' => 11, 'datatype' => 'text', 'datarole' => 'body', 'value' => "Я_____ &amp;\r\n _____"],
+            ['sortindex' => 13, 'datatype' => 'media', 'datarole' => 'body', 'value' => ['PRIVATE-ASSET']],
+            ['sortindex' => 18, 'datatype' => 'text', 'datarole' => 'body', 'value' => '🙂__________ <em>'],
+        ];
+        $gaps = [
+            ['sortindex' => 11, 'inputindex' => 1, 'byteoffset' => strlen("Я_____ &amp;\r\n ")],
+            ['sortindex' => 18, 'inputindex' => 2, 'byteoffset' => 4],
+            ['sortindex' => 18, 'inputindex' => 3, 'byteoffset' => 9],
+        ];
+
+        $display = multifill_markup::display_segments($data, $gaps);
+        self::assertSame([1, 3], array_column($display, 'sourceindex'));
+        self::assertSame([11, 18], array_column($display, 'sortindex'));
+        self::assertSame([
+            [['text' => "Я_____ &amp;\r\n "], ['inputindex' => 1]],
+            [['text' => '🙂'], ['inputindex' => 2], ['inputindex' => 3], ['text' => ' <em>']],
+        ], array_column($display, 'segments'));
+    }
+
+    /** Совпадение части подчёркиваний само по себе не разрешает адрес с неверным номером поля. */
+    public function test_display_segments_rejects_discontinuous_input_address(): void {
+        $data = [['sortindex' => 8, 'datatype' => 'text', 'datarole' => 'body', 'value' => 'é_____']];
+        $gaps = [['sortindex' => 8, 'inputindex' => 2, 'byteoffset' => 2]];
+        $this->expectException(\UnexpectedValueException::class);
+        multifill_markup::display_segments($data, $gaps);
+    }
+
+    /** Номер символа UTF-8 не может подменить байтовое смещение публичного поля. */
+    public function test_display_segments_rejects_character_offset_instead_of_byte_offset(): void {
+        $data = [['sortindex' => 8, 'datatype' => 'text', 'datarole' => 'body', 'value' => 'é_____']];
+        $gaps = [['sortindex' => 8, 'inputindex' => 1, 'byteoffset' => 1]];
+        $this->expectException(\UnexpectedValueException::class);
+        multifill_markup::display_segments($data, $gaps);
+    }
+
 }

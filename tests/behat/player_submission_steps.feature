@@ -28,6 +28,14 @@ Feature: Step transitions preserve the current work until a final Moodle submiss
     And I enter "cedar" in input "1" of SmoothLingua node "middle-2"
     And I activate "Done step" in SmoothLingua work "intermediate-first"
     Then SmoothLingua work "intermediate-first" should show the score "2 of 4 correct (50.00%)"
+    And "Redo step" should be available in SmoothLingua work "intermediate-first"
+    And SmoothLingua has "0" submitted attempts for "robin" in activity "SLS1"
+    And the SmoothLingua text feedback should match:
+      | node     | input | value | mark    |
+      | middle-1 | 1     | cedar | Correct |
+      | middle-2 | 1     | cedar | Correct |
+      | middle-3 | 1     |       | Missing |
+      | middle-4 | 1     |       | Missing |
     And "Next step" should be unavailable in SmoothLingua work "intermediate-first"
     And SmoothLingua node "intermediate-second" should be hidden
     And I open the SmoothLingua Answers "intermediate-key"
@@ -35,6 +43,8 @@ Feature: Step transitions preserve the current work until a final Moodle submiss
     And I should not see "Whole exercise author key"
     When I activate "Redo step" in SmoothLingua work "intermediate-first"
     Then SmoothLingua input "1" of "middle-1" should be editable with value ""
+    And SmoothLingua node "middle-1" should have no feedback marks
+    And SmoothLingua node "middle-3" should have no feedback marks
     And SmoothLingua node "intermediate-key" should be hidden
     And SmoothLingua work "intermediate-first" should have no score
     When I enter "cedar" in input "1" of SmoothLingua node "middle-1"
@@ -66,17 +76,27 @@ Feature: Step transitions preserve the current work until a final Moodle submiss
     When I enter "cedar" in input "1" of SmoothLingua node "final-left"
     And I activate "Done step" in SmoothLingua work "final-last"
     Then SmoothLingua work "final-last" should show the score "1 of 2 correct (50.00%)"
+    And "Redo step" should be available in SmoothLingua work "final-last"
+    And the SmoothLingua text feedback should match:
+      | node        | input | value | mark    |
+      | final-left  | 1     | cedar | Correct |
+      | final-right | 1     |       | Missing |
     And "Done exercise" should be unavailable in SmoothLingua work "final-owner"
     And I open the SmoothLingua Answers "final-step-key"
     And I should see "Last step author key"
     And I should not see "Final exercise author key"
     And SmoothLingua has "0" submitted attempts for "robin" in activity "SLS1"
     When I activate "Redo step" in SmoothLingua work "final-last"
-    And I enter "cedar" in input "1" of SmoothLingua node "final-left"
+    Then SmoothLingua input "1" of "final-left" should be editable with value ""
+    And SmoothLingua node "final-left" should have no feedback marks
+    And SmoothLingua node "final-right" should have no feedback marks
+    And SmoothLingua node "final-step-key" should be hidden
+    When I enter "cedar" in input "1" of SmoothLingua node "final-left"
     And I enter "cedar" in input "1" of SmoothLingua node "final-right"
     And I observe SmoothLingua submission requests
     And I activate "Done step" in SmoothLingua work "final-last"
     Then SmoothLingua work "final-owner" should be completed
+    And SmoothLingua work "final-owner" should show the score "3 of 3 correct (100.00%)"
     And "Redo exercise" should be available in SmoothLingua work "final-owner"
     And "Done exercise" should be unavailable in SmoothLingua work "final-owner"
     And I open the SmoothLingua Answers "final-exercise-key"
@@ -86,10 +106,16 @@ Feature: Step transitions preserve the current work until a final Moodle submiss
     When I reload the page
     And I open SmoothLingua work "final-owner"
     Then SmoothLingua input "1" of "final-start" should be read-only with value "cedar"
+    And SmoothLingua work "final-owner" should show the score "3 of 3 correct (100.00%)"
+    And SmoothLingua work "final-owner" should be completed
     And SmoothLingua node "final-left" should be hidden
     When I open SmoothLingua work "final-last"
     Then SmoothLingua input "1" of "final-left" should be read-only with value "cedar"
     And SmoothLingua input "1" of "final-right" should be read-only with value "cedar"
+    And the SmoothLingua text feedback should match:
+      | node        | input | value | mark    |
+      | final-left  | 1     | cedar | Correct |
+      | final-right | 1     | cedar | Correct |
     And I open the SmoothLingua Answers "final-step-key"
     And I should see "Last step author key"
     When I activate "Redo exercise" in SmoothLingua work "final-owner"
@@ -113,6 +139,8 @@ Feature: Step transitions preserve the current work until a final Moodle submiss
     And I open the SmoothLingua Answers "free-step-key"
     And I should see "Free step author key"
     And SmoothLingua work "free-last" should have no score
+    And SmoothLingua input "1" of "free-last-input" should be read-only with value "The free response"
+    And SmoothLingua node "free-last-input" should have no feedback marks
     And SmoothLingua has "0" submitted attempts for "robin" in activity "SLS1"
     When I activate "Redo step" in SmoothLingua work "free-last"
     Then SmoothLingua input "1" of "free-prior" should be read-only with value "cedar"
@@ -140,16 +168,21 @@ Feature: Step transitions preserve the current work until a final Moodle submiss
     And I should see "Free step author key"
     And I activate "Done exercise" in SmoothLingua work "free-owner"
     Then SmoothLingua work "free-owner" should be completed
+    And SmoothLingua work "free-owner" should show the score "1 of 1 correct (100.00%)"
     And SmoothLingua has "1" submitted attempts for "robin" in activity "SLS1"
     When I reload the page
     And I open SmoothLingua work "free-owner"
     Then SmoothLingua input "1" of "free-prior" should be read-only with value "cedar"
+    And SmoothLingua work "free-owner" should show the score "1 of 1 correct (100.00%)"
+    And SmoothLingua work "free-owner" should be completed
     And SmoothLingua node "free-last-input" should be hidden
     When I open SmoothLingua work "free-last"
     Then SmoothLingua input "1" of "free-last-input" should be read-only with value "The free response"
+    And SmoothLingua node "free-last-input" should have no feedback marks
     When I open SmoothLingua work "empty-owner"
     And I activate "Done" in SmoothLingua work "empty-owner"
     Then SmoothLingua work "empty-owner" should be completed
+    And SmoothLingua work "empty-owner" should have no score
     And SmoothLingua has "2" submitted attempts for "robin" in activity "SLS1"
 
   @b20 @work_variant

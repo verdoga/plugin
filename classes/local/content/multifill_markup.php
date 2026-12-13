@@ -147,6 +147,107 @@ final class multifill_markup {
     }
 
     /**
+     * Делит публичные тела на литеральный текст и адреса полей до экранирования или нормализации строк.
+     *
+     * @param list<array{sortindex:int,datatype:string,datarole:?string,value:string|array|null}> $data Публичные части.
+     * @param list<array{sortindex:int,inputindex:int,byteoffset:int}> $gaps Публичные координаты в байтах.
+     * @return list<array{sourceindex:int,sortindex:int,segments:list<array{text:string}|array{inputindex:int}>}>
+     * @throws \UnexpectedValueException При отсутствующих или несогласованных телах и координатах.
+     */
+    public static function display_segments(array $data, array $gaps): array {
+        $bodies = self::display_bodies($data);
+        $bybody = self::gap_positions($bodies, $gaps);
+        $parts = [];
+        foreach ($bodies as $position => [$index, $body]) {
+            $parts[] = [
+                'sourceindex' => $index,
+                'sortindex' => $position,
+                'segments' => self::body_segments($body, $bybody[$position] ?? []),
+            ];
+        }
+        return $parts;
+    }
+
+    /**
+     * Индексирует только прямые текстовые тела по авторской позиции.
+     *
+     * @param list<array{sortindex:int,datatype:string,datarole:?string,value:string|array|null}> $data Публичные части.
+     * @return array<int, array{int,string}> Исходные индексы и тексты в авторском порядке.
+     */
+    private static function display_bodies(array $data): array {
+        $bodies = [];
+        foreach ($data as $index => $entry) {
+            if ($entry['datatype'] !== 'text' || $entry['datarole'] !== 'body') {
+                continue;
+            }
+            $position = $entry['sortindex'];
+            if (!is_string($entry['value']) || isset($bodies[$position])) {
+                throw new \UnexpectedValueException('Invalid SmoothLingua multifill display body.');
+            }
+            $bodies[$position] = [$index, $entry['value']];
+        }
+        return $bodies;
+    }
+
+    /**
+     * Проверяет непрерывность адресов, порядок и точные байты всех пропусков.
+     *
+     * @param array<int, array{int,string}> $bodies Текстовые части по sortindex.
+     * @param list<array{sortindex:int,inputindex:int,byteoffset:int}> $gaps Публичные координаты.
+     * @return array<int, list<array{sortindex:int,inputindex:int,byteoffset:int}>> Координаты по телу.
+     */
+    private static function gap_positions(array $bodies, array $gaps): array {
+        if ($gaps === [] || !array_is_list($gaps)) {
+            throw new \UnexpectedValueException('Invalid SmoothLingua multifill display gaps.');
+        }
+        $bybody = [];
+        $lastposition = null;
+        $end = 0;
+        $width = strlen(self::PLACEHOLDER);
+        foreach ($gaps as $index => $gap) {
+            $position = $gap['sortindex'] ?? null;
+            $offset = $gap['byteoffset'] ?? null;
+            if (!is_int($position) || !is_int($offset) || ($gap['inputindex'] ?? null) !== $index + 1
+                    || !isset($bodies[$position])
+                    || ($lastposition !== null && $position < $lastposition)) {
+                throw new \UnexpectedValueException('Invalid SmoothLingua multifill display gap address.');
+            }
+            if ($offset < ($position === $lastposition ? $end : 0)
+                    || substr($bodies[$position][1], $offset, $width) !== self::PLACEHOLDER) {
+                throw new \UnexpectedValueException('Invalid SmoothLingua multifill display gap offset.');
+            }
+            $bybody[$position][] = $gap;
+            $lastposition = $position;
+            $end = $offset + $width;
+        }
+        return $bybody;
+    }
+
+    /**
+     * Выделяет поля только по проверенным координатам, оставляя прочие подчёркивания в тексте.
+     *
+     * @param string $body Публичное тело без повторного разбора разметки.
+     * @param list<array{sortindex:int,inputindex:int,byteoffset:int}> $gaps Координаты в этом теле.
+     * @return list<array{text:string}|array{inputindex:int}> Сегменты одного тела.
+     */
+    private static function body_segments(string $body, array $gaps): array {
+        $segments = [];
+        $cursor = 0;
+        foreach ($gaps as $gap) {
+            $offset = $gap['byteoffset'];
+            if ($cursor < $offset) {
+                $segments[] = ['text' => substr($body, $cursor, $offset - $cursor)];
+            }
+            $segments[] = ['inputindex' => $gap['inputindex']];
+            $cursor = $offset + strlen(self::PLACEHOLDER);
+        }
+        if ($cursor < strlen($body)) {
+            $segments[] = ['text' => substr($body, $cursor)];
+        }
+        return $segments;
+    }
+
+    /**
      * Сохраняет авторские позиции видимых частей и собирает координаты подготовленных полей.
      *
      * @param bool $inline В ноде есть встроенные поля.

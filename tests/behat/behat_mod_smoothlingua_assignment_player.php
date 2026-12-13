@@ -438,6 +438,45 @@ final class behat_mod_smoothlingua_assignment_player extends behat_base {
     }
 
     /**
+     * @Then /^the SmoothLingua speaking link in the assigned branch for "([^"]+)" should open its chat in "([^"]+)"$/
+     * @param string $name Имя состава, определяющего текущую речевую ветвь.
+     * @param string $activity Имя элемента курса с опубликованными речевыми ветвями.
+     */
+    public function assigned_speaking_chat(string $name, string $activity): void {
+        $composition = $this->read_row($this->row($name));
+        $branch = $composition['branch'];
+        $source = match ($branch) {
+            'East' => 'easttalk',
+            'West' => 'westtalk',
+            'Coast' => 'coasttalk',
+            default => throw new RuntimeException("Unexpected speaking branch $branch."),
+        };
+        $panel = $this->find('css', self::PANEL);
+        $speaker = $this->find('css', '[data-sl-node-source="' . $source . '"]', false, $panel);
+        $links = $speaker->findAll('css', 'a[href*="/mod/smoothlingua/speaking.php?"]');
+        self::check(count($links) === 1 && $links[0]->isVisible() && str_starts_with($links[0]->getText(), 'Show in chat:'),
+            'Expected one visible chat link in the assigned speaking card.');
+
+        $cm = $this->get_cm_by_activity_name('smoothlingua', $activity);
+        $expected = new moodle_url('/mod/smoothlingua/speaking.php', [
+            'cmid' => $cm->id,
+            'nodeid' => $speaker->getAttribute('data-sl-work-owner'),
+            'assignmentid' => $composition['id'],
+        ]);
+        $chat = new moodle_url($links[0]->getAttribute('href'));
+        self::check(count($chat->params()) === 3 && $expected->compare($chat),
+            'The assigned speaking link did not name its own module, node and composition.');
+
+        $response = $this->browser_read($chat->out(false));
+        self::check($response['status'] === 200, 'The learner could not open their assigned chat.');
+        $document = \Dom\HTMLDocument::createFromString($response['text'], LIBXML_NOERROR);
+        $heading = $document->querySelector('[data-speaking-chat] h1');
+        $group = $document->querySelector('[data-speaking-chat] [data-speaking-state="group"]');
+        self::check(trim($heading?->textContent ?? '') === "$branch discussion" && trim($group?->textContent ?? '') === $name,
+            'The speaking route did not open the assigned discussion and composition.');
+    }
+
+    /**
      * @When /^I open my SmoothLingua work history$/
      */
     public function work_history(): void {
@@ -478,13 +517,20 @@ final class behat_mod_smoothlingua_assignment_player extends behat_base {
      * @Then /^my remembered SmoothLingua work history should be denied like a missing work$/
      */
     public function deny_history(): void {
-        $other = $this->browser_read($this->history);
-        $missing = new moodle_url($this->history, ['attemptid' => 0]);
-        $absent = $this->browser_read($missing->out(false));
-        $reason = get_string('acceptedworkmissing', 'mod_smoothlingua');
-        self::check($other['status'] === $absent['status'] && str_contains($other['text'], $reason)
-            && str_contains($absent['text'], $reason) && !str_contains($other['text'], 'Pair A'),
-            'Foreign work exposes details or differs from the missing-work denial.');
+        global $DB;
+        $missingid = (int) $DB->get_field_sql('SELECT MAX(id) FROM {smoothlingua_attempt}') + 1;
+        self::check($missingid > 0 && !$DB->record_exists('smoothlingua_attempt', ['id' => $missingid]),
+            'The missing work request must identify a valid unused attempt number.');
+        $missing = new moodle_url($this->history, ['attemptid' => $missingid]);
+        $reason = get_string('reviewsourceunavailable', 'mod_smoothlingua');
+        foreach ([$this->history, $missing->out(false)] as $url) {
+            $response = $this->browser_read($url);
+            self::check($response['status'] === 404 && str_contains($response['text'], $reason),
+                'Foreign and missing work must use the same saved submission denial.');
+            foreach (['Pair A', 'North practice', 'Enter the field colour', ' · blue'] as $detail) {
+                self::check(!str_contains($response['text'], $detail), 'The denied response disclosed saved work details.');
+            }
+        }
     }
 
     /**

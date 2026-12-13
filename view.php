@@ -155,13 +155,7 @@ if (count($history) > 20) {
         ->out(false);
 }
 
-$lessontitle = $prepared['metadata']['title'];
-if ($lessontitle === '') {
-    $lessontitle = $prepared['metadata']['instancename'];
-}
-if ($lessontitle === '') {
-    $lessontitle = get_string('modulename', 'mod_smoothlingua');
-}
+$lessontitle = lesson::lesson_title($prepared['metadata']);
 $titlehtml = htmlspecialchars($lessontitle, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8', true);
 $lessonheadingid = 'smoothlingua-lesson-title-' . $cmid;
 if ($PAGE->activityheader->is_title_allowed()) {

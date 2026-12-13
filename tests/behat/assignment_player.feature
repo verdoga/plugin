@@ -223,6 +223,7 @@ Feature: SmoothLingua learners work in their own assignment and pass
     And my remembered SmoothLingua work history should show "red"
     And I should see "Pair A"
     And I remember the SmoothLingua work history link for "Pair A"
+    And my remembered SmoothLingua work history should show "blue"
     And I log out
     And I am on the "Fieldwork" "smoothlingua activity" page logged in as "outsider"
     Then my remembered SmoothLingua work history should be denied like a missing work
@@ -260,7 +261,7 @@ Feature: SmoothLingua learners work in their own assignment and pass
     And the SmoothLingua composition "Trio" should show pass "1" as "incomplete"
     And "Swap roles" "button" should not exist
     And "Done" "button" should not exist
-    And "Show in chat" "link" should not exist
+    And the SmoothLingua speaking link in the assigned branch for "Trio" should open its chat in "Speech routes"
     And "Open meeting" "link" should not exist
     And I log out
     And I am on the "Speech routes" "smoothlingua activity" page logged in as "wren"
@@ -277,6 +278,7 @@ Feature: SmoothLingua learners work in their own assignment and pass
     And I should not see "West discussion"
     And I should not see "Coast discussion"
     And "Swap roles" "button" should not exist
+    And "a[href*='/mod/smoothlingua/speaking.php?']" "css_element" should not exist in the "[role='main']" "css_element"
 
   @javascript @sl_assignment_p5
   Scenario Outline: A stale submission is denied before background reconciliation
@@ -361,3 +363,110 @@ Feature: SmoothLingua learners work in their own assignment and pass
     Then the SmoothLingua composition "Pair A" should match "before hiding"
     And I should see "Common field instructions"
     And the bookmarked SmoothLingua branch resources should be available
+
+  @javascript @sl_score_a11 @sl_score_r2
+  Scenario: A teacher preview shows its own score while the same user's accepted learner work survives
+    Given the following "users" exist:
+      | username | firstname | lastname |
+      | reviewer | Riley     | Finch    |
+    And the following "course enrolments" exist:
+      | user     | course | role    |
+      | reviewer | FIELD  | teacher |
+    And the following SmoothLingua lesson "Role preview" is published in "FIELD":
+      | id               | parent        | type      | title               | answer |
+      | preview-owner    |               | task      | Role practice       |        |
+      | preview-left     | preview-owner | question  | First checked item  | cedar  |
+      | preview-right    | preview-owner | question  | Second checked item | birch  |
+      | preview-note     | preview-owner | question  | Field notes         |        |
+      | preview-key      | preview-owner | answerKey | Answers             |        |
+      | preview-key-text | preview-key   | text      | Role practice key   |        |
+    And I log in as "teacher"
+    And I open SmoothLingua review settings for "FIELD"
+    And I save SmoothLingua review settings with peer "0" and teacher "1"
+    And I am on the "Fieldwork course" course page
+    When I follow "Switch role to..." in the user menu
+    And I press "Student"
+    And I follow "Role preview"
+    And I open SmoothLingua work "preview-owner"
+    And I enter "cedar" in input "1" of SmoothLingua node "preview-left"
+    And I enter "birch" in input "1" of SmoothLingua node "preview-right"
+    And I enter "My accepted field notes" in input "1" of SmoothLingua node "preview-note"
+    And I activate "Done" in SmoothLingua work "preview-owner"
+    And I run all adhoc tasks
+    And I reload the page
+    And I open SmoothLingua work "preview-owner"
+    Then SmoothLingua work "preview-owner" should show the score "2 of 2 correct (100.00%)"
+    And SmoothLingua work "preview-owner" should be completed
+    And the SmoothLingua text feedback should match:
+      | node          | input | value | mark    |
+      | preview-left  | 1     | cedar | Correct |
+      | preview-right | 1     | birch | Correct |
+    And SmoothLingua input "1" of "preview-note" should be read-only with value "My accepted field notes"
+    And I should see "Teacher review pending" in the "[data-sl-node-source='preview-owner']" "css_element"
+    And SmoothLingua has "1" submitted attempts for "teacher" in activity "Role preview"
+    When I follow "Return to my normal role" in the user menu
+    And I am on the "Role preview" "smoothlingua activity" page
+    And I open SmoothLingua work "preview-owner"
+    Then SmoothLingua work "preview-owner" should have no score
+    And SmoothLingua input "1" of "preview-left" should be editable with value ""
+    And SmoothLingua input "1" of "preview-right" should be editable with value ""
+    And SmoothLingua input "1" of "preview-note" should be editable with value ""
+    And SmoothLingua node "preview-left" should have no feedback marks
+    And SmoothLingua node "preview-right" should have no feedback marks
+    And SmoothLingua node "preview-key" should be hidden
+    And I should not see "Teacher review pending" in the "[data-sl-node-source='preview-owner']" "css_element"
+    And "a[href*='/mod/smoothlingua/export.php']" "css_element" should not exist
+    When I enter "granite" in input "1" of SmoothLingua node "preview-left"
+    And I enter "quartz" in input "1" of SmoothLingua node "preview-right"
+    And I activate "Done" in SmoothLingua work "preview-owner"
+    Then SmoothLingua work "preview-owner" should show the score "0 of 2 correct (0.00%)"
+    And the SmoothLingua text feedback should match:
+      | node          | input | value   | mark      |
+      | preview-left  | 1     | granite | Incorrect |
+      | preview-right | 1     | quartz  | Incorrect |
+    And SmoothLingua input "1" of "preview-note" should be read-only with value ""
+    And I should not see "Teacher review pending" in the "[data-sl-node-source='preview-owner']" "css_element"
+    And "a[href*='/mod/smoothlingua/export.php']" "css_element" should not exist
+    And I open the SmoothLingua Answers "preview-key"
+    And I should see "Role practice key" in the "[data-sl-node-source='preview-key']" "css_element"
+    When I activate "Redo" in SmoothLingua work "preview-owner"
+    Then "Done" should be available in SmoothLingua work "preview-owner"
+    And SmoothLingua work "preview-owner" should have no score
+    And SmoothLingua input "1" of "preview-left" should be editable with value ""
+    And SmoothLingua input "1" of "preview-right" should be editable with value ""
+    And SmoothLingua node "preview-left" should have no feedback marks
+    And SmoothLingua node "preview-right" should have no feedback marks
+    And SmoothLingua node "preview-key" should be hidden
+    When I enter "slate" in input "1" of SmoothLingua node "preview-left"
+    And I enter "basalt" in input "1" of SmoothLingua node "preview-right"
+    And I activate "Done" in SmoothLingua work "preview-owner"
+    Then SmoothLingua work "preview-owner" should show the score "0 of 2 correct (0.00%)"
+    When I reload the page
+    And I open SmoothLingua work "preview-owner"
+    Then SmoothLingua work "preview-owner" should have no score
+    And SmoothLingua input "1" of "preview-left" should be editable with value ""
+    And SmoothLingua input "1" of "preview-right" should be editable with value ""
+    And SmoothLingua node "preview-left" should have no feedback marks
+    And SmoothLingua node "preview-right" should have no feedback marks
+    And SmoothLingua node "preview-key" should be hidden
+    And SmoothLingua has "1" submitted attempts for "teacher" in activity "Role preview"
+    And SmoothLingua activity "Role preview" should have these saved scores for "teacher":
+      | correct | total |
+      | 2       | 2     |
+    When I follow "Switch role to..." in the user menu
+    And I press "Student"
+    And I am on the "Role preview" "smoothlingua activity" page
+    And I open SmoothLingua work "preview-owner"
+    Then SmoothLingua work "preview-owner" should show the score "2 of 2 correct (100.00%)"
+    And the SmoothLingua text feedback should match:
+      | node          | input | value | mark    |
+      | preview-left  | 1     | cedar | Correct |
+      | preview-right | 1     | birch | Correct |
+    And SmoothLingua input "1" of "preview-note" should be read-only with value "My accepted field notes"
+    And I should see "Teacher review pending" in the "[data-sl-node-source='preview-owner']" "css_element"
+    When I click on "section[aria-labelledby$='-history'] a[href*='workhistory.php']" "css_element"
+    Then the SmoothLingua page shows a score of "100" percent
+    And I should see "My accepted field notes"
+    And I should see "cedar"
+    And I should see "birch"
+    And SmoothLingua review stage "Teacher review" shows "Pending"

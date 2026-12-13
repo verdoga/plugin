@@ -38,7 +38,7 @@
     * reviewresult — разрешённый результат ручной проверки для раскрываемой карточки.
       У строки есть haslabel, labelhtml, hasrole, rolehtml, submissionlabel и список links
       с labelhtml, url и newtab.
-    * body — собственные parts для материала; menuhtml — готовое штатное меню от экспорта M.
+    * body — собственные parts для материала; menuhtml — готовое штатное меню карточки.
     * hasfields, fields — наличие и контекст собственных полей для exercise_fields.
     * children — авторский список контекстов дочерних нод.
     * isvariants, variant — блок вариантов и контекст lesson_variant.
@@ -117,9 +117,7 @@
                     {{/hasdisclosure}}
                     {{^hasdisclosure}}{{{titlehtml}}}{{/hasdisclosure}}
                 {{#h4}}</h4>{{/h4}}{{#h5}}</h5>{{/h5}}{{#h6}}</h6>{{/h6}}
-                {{^exerciseowner}}
-                    {{{menuhtml}}}
-                {{/exerciseowner}}
+                {{{menuhtml}}}
                 {{#exerciseowner}}
                     {{#completed}}
                         <span class="badge text-bg-success">{{#str}}playercompleted, mod_smoothlingua{{/str}}</span>

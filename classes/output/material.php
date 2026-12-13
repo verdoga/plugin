@@ -19,7 +19,6 @@ declare(strict_types=1);
 namespace mod_smoothlingua\output;
 
 use context_module;
-use core\output\action_menu;
 use core\output\action_menu\link_secondary;
 use core_media_manager;
 use file_exception;
@@ -904,41 +903,9 @@ REGEX;
         if ($actions === []) {
             return '';
         }
-        $output = $PAGE->get_renderer('core');
-        $menu = new action_menu($actions);
         $label = $headingid === '' ? self::string('materialactions', $name) : get_string('actions');
-        $menu->set_kebab_trigger(self::literal($label), $output);
-        unset($menu->triggerattributes['title']);
-        if ($headingid !== '') {
-            $menu->triggerattributes['aria-describedby'] = $headingid;
-        }
-        $export = $menu->export_for_template($output);
-        $token = "$domid-actions";
-        $export->instance = $token;
-        // Имя уже находится в литеральном visually-hidden span от set_kebab_trigger().
-        $export->primary->title = '';
-        self::replace_menu_attributes($export->attributes, ['id' => "action-menu-$token"]);
-        self::replace_menu_attributes($export->primary->attributes, ['id' => "action-menu-$token-menubar"]);
-        self::replace_menu_attributes($export->secondary->attributes, [
-            'id' => "action-menu-$token-menu",
-            'aria-labelledby' => "action-menu-toggle-$token",
-        ]);
-        $html = $output->render_from_template('core/action_menu', $export);
+        $html = card_menu::render($PAGE->get_renderer('core'), $actions, $domid, $label, $headingid);
         return '<div data-sl-material-menu data-sl-menu-name="' . self::literal($name) . '">' . $html . '</div>';
-    }
-
-    /**
-     * Заменяет только идентификаторы в списке атрибутов штатного экспорта.
-     *
-     * @param list<array{name:string,value:mixed}> $attributes Список атрибутов Core.
-     * @param array<string,string> $values Значения доверенных идентификаторов.
-     */
-    private static function replace_menu_attributes(array &$attributes, array $values): void {
-        foreach ($attributes as &$attribute) {
-            if (isset($values[$attribute['name']])) {
-                $attribute['value'] = $values[$attribute['name']];
-            }
-        }
     }
 
     /**

@@ -184,7 +184,11 @@ Feature: Personal text speaking practice in SmoothLingua
     When I send the speaking text "ready with reviews enabled"
     And I press speaking "Done"
     Then the speaking status should show "Speaking work submitted."
-    And the speaking chat should omit manual review controls
+    And I should see "Open" in the "[data-speaking-review] .smoothlingua-review-result > p:first-of-type" "css_element"
+    And SmoothLingua review stage "Peer review" shows "Unavailable"
+    And SmoothLingua review stage "Teacher review" shows "Pending"
+    And "Confirm review" "button" should not exist in the "[data-speaking-chat]" "css_element"
+    And "textarea[name='comment']" "css_element" should not exist in the "[data-speaking-chat]" "css_element"
     And I am on the "Introductions" "smoothlingua activity" page
     And the player speaking row for "intro" should show "Submitted"
     When I open the speaking list in course "SPEECH"
@@ -193,7 +197,10 @@ Feature: Personal text speaking practice in SmoothLingua
     When I select the speaking list tab "Chat history"
     And I open the speaking list chat for "Introduce me"
     Then the speaking history should contain "ready with reviews enabled" once
-    And the speaking chat should omit manual review controls
+    And SmoothLingua review stage "Peer review" shows "Unavailable"
+    And SmoothLingua review stage "Teacher review" shows "Pending"
+    And "Confirm review" "button" should not exist in the "[data-speaking-chat]" "css_element"
+    And "textarea[name='comment']" "css_element" should not exist in the "[data-speaking-chat]" "css_element"
     And speaking "Redo" should be available
 
   @javascript

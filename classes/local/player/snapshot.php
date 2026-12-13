@@ -32,12 +32,14 @@ use core\exception\moodle_exception;
 use core\exception\require_login_exception;
 use core\session\manager;
 use mod_smoothlingua\local\content\asset_file;
+use mod_smoothlingua\local\content\multifill_markup;
 use mod_smoothlingua\local\content\reader;
 use mod_smoothlingua\local\content\revision_format;
 use mod_smoothlingua\local\content\work_tree;
 use mod_smoothlingua\local\assignment\context as assignment_context;
 use mod_smoothlingua\local\speaking\submission as speaking_submission;
 use mod_smoothlingua\local\review\result as review_result;
+use moodle_url;
 use UnexpectedValueException;
 
 /**
@@ -128,6 +130,9 @@ final class snapshot {
      *     Работы страницы и внутренние доказательства.
      */
     private ?array $work = null;
+
+    /** @var array<int,array> Точные контексты владельцев, для которых прочитан результат страницы. */
+    private array $workcontexts = [];
 
     /** @var array<int,?int> Попытки обычных владельцев, закреплённые прямым чтением. */
     private array $directattempts = [];
@@ -480,6 +485,16 @@ final class snapshot {
     }
 
     /**
+     * Проверяет право действующего учащегося на собственные ответы.
+     *
+     * @return bool Учащийся может сдавать работы и активно зачислен.
+     */
+    private function can_export(): bool {
+        return $this->action_mode() === 'learner'
+            && is_enrolled($this->context, $this->userid, 'mod/smoothlingua:submit', true);
+    }
+
+    /**
      * Выдаёт новый локатор и закрепляет исходную историю допущенных владельцев листа.
      *
      * @param string $page Канонический локатор листа.
@@ -731,7 +746,11 @@ final class snapshot {
         $this->displaychoices = $choices;
         $this->actiondisplaychoices = array_diff_key($choices, $guards);
 
-        $managed = array_column($request['managedchoices'], 'branchid', 'blockid');
+        $requested = array_column($request['managedchoices'], 'branchid', 'blockid');
+        $managed = $view['managedchoices'] ?? $requested;
+        if (array_diff_assoc($requested, $managed) !== []) {
+            throw new moodle_exception('assignmentstale', 'mod_smoothlingua');
+        }
         $initial = self::empty_page_selection();
         $this->select_subtree($owner, $managed, false, $initial, singlepath: true);
         $this->read_speaking($initial['placements'], 'page');
@@ -742,7 +761,13 @@ final class snapshot {
 
         $selection = self::empty_page_selection();
         $this->select_subtree($owner, $managed, true, $selection, singlepath: true);
-        $nodes = $this->project_roots([$owner], $this->project($selection, 'page'));
+        $projection = $this->project($selection, 'page');
+        $exportlesson = array_key_exists('managedchoices', $view) && $this->can_export();
+        if ($exportlesson) {
+            $topology = $this->page_selection($this->roots[$page['pageid']] ?? [], $managed, false, exactmanaged: true);
+            $projection['exportmenus'] = $this->export_menu_flags($topology, $projection);
+        }
+        $nodes = $this->project_roots([$owner], $projection);
         $this->assert_current();
         $ancestors = [];
         for ($parent = $this->placements[$owner]['parentplacementid']; $parent !== null; $parent = $node['parentplacementid']) {
@@ -751,10 +776,11 @@ final class snapshot {
         }
         unset($page['pageid']);
         return $page + [
-            'nodes' => $nodes, 'selectedchoices' => $managed + ($view['managedchoices'] ?? []),
+            'nodes' => $nodes, 'selectedchoices' => $managed,
             'viewkeys' => $selection['viewkeys'] + array_column($request['managedchoices'], 'viewkey', 'blockid'),
             'viewnonce' => $this->viewnonce, 'assignmentchoices' => $this->assignmentchoices, 'required' => true, 'completed' => $nodes[0]['completed'] ?? false,
             'ownerancestors' => array_reverse($ancestors),
+            'exportlesson' => $exportlesson,
         ];
     }
 
@@ -1188,17 +1214,11 @@ final class snapshot {
     private function action_choices(int $owner, array $request): array {
         $choices = [];
         $guards = [];
-        $ownerpath = $this->branchpaths[$owner];
         foreach (array_merge($request['managedchoices'], $request['freechoices']) as $choice) {
-            $block = $this->nodeplacements[$choice['blockid']] ?? 0;
-            $branch = $this->nodeplacements[$choice['branchid']] ?? 0;
-            if (!isset($this->visible[$block], $this->visible[$branch]) || isset($choices[$block]) || isset($this->answerancestors[$block])
-                    || $this->placements[$block]['nodetype'] !== 'variants' || $this->placements[$branch]['nodetype'] !== 'variant'
-                    || $this->placements[$branch]['parentplacementid'] !== $block
-                    || (!isset($ownerpath[$block]) && ($this->tasks[$block] ?? null) !== $owner)) {
+            [$block, $branch] = $this->branch_choice_placements($owner, $choice);
+            if (isset($choices[$block])) {
                 throw new moodle_exception('accessdenied', 'mod_smoothlingua');
             }
-            $this->require_branch_choice($block, $choice);
             $choices[$block] = $branch;
             if (isset($choice['viewkey'])) {
                 $guards[$block] = [$choice['branchid'], $choice['viewkey']];
@@ -1210,6 +1230,26 @@ final class snapshot {
             }
         }
         return [$choices, $guards];
+    }
+
+    /**
+     * Разрешает видимую пару вариантов из предков или собственной области владельца.
+     *
+     * @param int $owner Размещение владельца.
+     * @param array $choice Пара постоянных ID и управляемый ключ при его наличии.
+     * @return array{int,int} Размещения блока и его ветви.
+     */
+    private function branch_choice_placements(int $owner, array $choice): array {
+        $block = $this->nodeplacements[$choice['blockid']] ?? 0;
+        $branch = $this->nodeplacements[$choice['branchid']] ?? 0;
+        if (!isset($this->visible[$block], $this->visible[$branch]) || isset($this->answerancestors[$block])
+                || $this->placements[$block]['nodetype'] !== 'variants' || $this->placements[$branch]['nodetype'] !== 'variant'
+                || $this->placements[$branch]['parentplacementid'] !== $block
+                || (!isset($this->branchpaths[$owner][$block]) && ($this->tasks[$block] ?? null) !== $owner)) {
+            throw new moodle_exception('accessdenied', 'mod_smoothlingua');
+        }
+        $this->require_branch_choice($block, $choice);
+        return [$block, $branch];
     }
 
     /**
@@ -1528,12 +1568,15 @@ final class snapshot {
         if ($summary === null) {
             throw new moodle_exception('lessonpagenotfound', 'mod_smoothlingua');
         }
-        $this->displaychoices = $this->actiondisplaychoices;
-        foreach ($initial['selected'] as $block => $branch) {
-            $this->displaychoices[$this->nodeplacements[$block]] = $this->nodeplacements[$branch];
-        }
+        $this->displaychoices = array_replace($this->actiondisplaychoices, $this->placement_choices($initial['selected']));
         $selection = $this->page_selection($roots, $choices, true);
         $projection = $this->project($selection, 'page');
+        $exportlesson = $this->viewnonce !== null && $this->can_export();
+        if ($exportlesson) {
+            $topology = $selection['selected'] === $initial['selected'] ? $initial
+                : $this->page_selection($roots, $selection['selected'], false, exactmanaged: true);
+            $projection['exportmenus'] = $this->export_menu_flags($topology, $projection);
+        }
         return $summary + [
             'nodes' => $this->project_roots($roots, $projection),
             'selectedchoices' => $selection['selected'],
@@ -1541,7 +1584,612 @@ final class snapshot {
             'staleassignment' => $this->withheldassignments !== [],
             'viewkeys' => $selection['viewkeys'],
             'viewnonce' => $this->viewnonce,
+            'exportlesson' => $exportlesson,
         ];
+    }
+
+    /**
+     * Читает собственные ответы из точных итоговых сдач текущей публикации.
+     *
+     * @param string $page Канонический локатор принятого листа.
+     * @param string $viewnonce Ключ просмотра без открытия нового сеанса.
+     * @param int|null $ownerid Постоянный ID одной карточки или null для урока.
+     * @param array<int,int> $free Проверяемый локальный выбор свободных вариантов.
+     * @return list<array> Минимальные данные карточек для подписей и текстовой выдачи.
+     */
+    public function export_cards(string $page, string $viewnonce, ?int $ownerid, array $free): array {
+        if (!$this->can_export()) {
+            throw new moodle_exception('accessdenied', 'mod_smoothlingua');
+        }
+        if ($ownerid === null && $free !== []) {
+            throw new moodle_exception('invalidrequest', 'mod_smoothlingua');
+        }
+        $source = $this->find_page(null, self::selector(null, $page, true));
+        if ($source === null) {
+            throw new moodle_exception('lessonpagenotfound', 'mod_smoothlingua');
+        }
+        $owner = $this->nodeplacements[$ownerid ?? 0] ?? null;
+        try {
+            $this->use_view($viewnonce, $page);
+            $plans = $this->export_plans($source, $ownerid === null);
+            if ($ownerid !== null && $owner === null) {
+                throw new moodle_exception('accessdenied', 'mod_smoothlingua');
+            }
+            $cards = $this->read_export_cards($plans, $owner, $free);
+            $this->assert_export_current($ownerid === null ? null : $source['pageid']);
+            return $cards;
+        } catch (moodle_exception $exception) {
+            if (in_array($exception->errorcode, ['viewexpired', 'assignmentstale', 'lessonchanged'], true)
+                    && reader::is_display_publication_current($this->cm, $this->publication['contentid'])) {
+                $exception->link = (new moodle_url('/mod/smoothlingua/view.php', [
+                    'id' => $this->cm->id, 'page' => $source['locator'],
+                ]))->out(false);
+            }
+            throw $exception;
+        }
+    }
+
+    /**
+     * Выбирает листы с закреплённым исходным маршрутом и обычным выбором на соседних листах.
+     *
+     * @param array $source Исходный допущенный лист.
+     * @param bool $lesson Включить все допущенные листы публикации.
+     * @return list<array> Листы с допущенными размещениями, путём и признаком текущего просмотра.
+     */
+    private function export_plans(array $source, bool $lesson): array {
+        $view = self::session_views()[$this->viewnonce];
+        if (!array_key_exists('managedchoices', $view)) {
+            throw new moodle_exception('viewexpired', 'mod_smoothlingua');
+        }
+        $sourceid = $source['pageid'];
+        $choices = array_filter($this->assignmentchoices, fn(int $target): bool =>
+            $this->placements[$this->nodeplacements[$target]]['pageid'] === $sourceid, ARRAY_FILTER_USE_KEY);
+        $this->select_assignments($choices);
+        try {
+            $selected = $this->page_selection($this->roots[$sourceid] ?? [], $view['managedchoices'], false, exactmanaged: true);
+        } catch (moodle_exception $exception) {
+            if ($exception->errorcode !== 'lessonvariantunavailable') {
+                throw $exception;
+            }
+            throw new moodle_exception('assignmentstale', 'mod_smoothlingua');
+        }
+        $plans = [];
+        foreach ($lesson ? $this->publication['pages'] : [$source] as $page) {
+            $useview = $page['pageid'] === $sourceid;
+            if (!$useview && !$this->page_is_visible($page['pageid'])) {
+                continue;
+            }
+            $topology = $useview ? $selected : $this->page_selection($this->roots[$page['pageid']] ?? [], [], false);
+            $plans[] = [
+                'page' => array_intersect_key($page, ['title' => true, 'sortindex' => true]),
+                'placements' => $topology['placements'],
+                'path' => $this->placement_choices($topology['selected']),
+                'useview' => $useview,
+            ];
+        }
+        return $plans;
+    }
+
+    /**
+     * Привязывает постоянные пары проверенного выбора к размещениям текущей публикации.
+     *
+     * @param array<int,int> $choices Подтверждённые постоянные ID.
+     * @return array<int,int> Пары размещений.
+     */
+    private function placement_choices(array $choices): array {
+        $path = [];
+        foreach ($choices as $block => $branch) {
+            $path[$this->nodeplacements[$block]] = $this->nodeplacements[$branch];
+        }
+        return $path;
+    }
+
+    /**
+     * Дополняет путь карточки проверенными локальными свободными парами.
+     *
+     * @param int $owner Размещение владельца.
+     * @param array<int,int> $path Закреплённый управляемый путь.
+     * @param array<int,int> $free Запрошенные постоянные пары.
+     * @return array<int,int> Истинные внешние пары и подтверждённые внутренние выборы.
+     */
+    private function export_task_path(int $owner, array $path, array $free): array {
+        $path = $this->branchpaths[$owner] + $path;
+        $local = [];
+        foreach ($free as $blockid => $branchid) {
+            [$block, $branch] = $this->branch_choice_placements($owner, ['blockid' => $blockid, 'branchid' => $branchid]);
+            if (isset($path[$block]) && $path[$block] !== $branch) {
+                throw new moodle_exception('accessdenied', 'mod_smoothlingua');
+            }
+            $local[$block] = $branch;
+        }
+        $path += $local;
+        foreach (array_keys($local) as $block) {
+            if (array_diff_assoc($this->branchpaths[$block], $path) !== []) {
+                throw new moodle_exception('accessdenied', 'mod_smoothlingua');
+            }
+        }
+        return $path;
+    }
+
+    /**
+     * Перечитывает допуск назначений и Moodle после чтения окончательных ответов.
+     *
+     * @param int|null $pageid Ограничение отпечатка текущим листом для одной карточки.
+     */
+    private function assert_export_current(?int $pageid): void {
+        $live = assignments::resolve($this->cm, $this->context, $this->publication, $this->userid);
+        if ($this->export_assignment_identity($live['visible'], $live['scopes'], $pageid)
+                !== $this->export_assignment_identity($this->visible, $this->scopes, $pageid)) {
+            throw new moodle_exception('assignmentstale', 'mod_smoothlingua');
+        }
+        $this->assert_current();
+        if (!$this->can_export()) {
+            throw new moodle_exception('accessdenied', 'mod_smoothlingua');
+        }
+    }
+
+    /**
+     * Фиксирует допустимость всех размещений и точные составы без учебного прогресса.
+     *
+     * @param array<int,true> $visible Видимость размещений проверяемого решения.
+     * @param array<int,array> $scopes Решения назначений по постоянным ID.
+     * @param int|null $pageid Ограничение листом для одной карточки.
+     * @return array Сопоставимый отпечаток области.
+     */
+    private function export_assignment_identity(array $visible, array $scopes, ?int $pageid): array {
+        $identity = [];
+        foreach ($this->placements as $id => $node) {
+            if ($pageid !== null && $pageid !== $node['pageid']) {
+                continue;
+            }
+            $entry = [isset($visible[$id])];
+            $scope = $scopes[$node['nodeid']] ?? null;
+            if ($scope !== null) {
+                $entry[] = [$scope['state'], $scope['branches'], self::assignment_identity($scope, null)];
+            }
+            $identity[$id] = $entry;
+        }
+        return $identity;
+    }
+
+    /**
+     * Выбирает все поля перед одним пакетным чтением ответов принятых попыток.
+     *
+     * @param list<array> $plans Допущенные листы в авторском порядке.
+     * @param int|null $owner Единственный запрошенный владелец или null для урока.
+     * @param array<int,int> $free Запрошенные свободные пары владельца.
+     * @return list<array> Карточки с фактическими значениями допущенных полей.
+     */
+    private function read_export_cards(array $plans, ?int $owner, array $free): array {
+        $owners = [];
+        foreach ($plans as &$plan) {
+            $plan['owners'] = $this->export_owners($plan['placements'], $owner);
+            $owners += $plan['owners'];
+        }
+        unset($plan);
+        if ($owner !== null && !isset($owners[$owner])) {
+            throw new moodle_exception('accessdenied', 'mod_smoothlingua');
+        }
+        $proof = $this->export_proofs($owners, false);
+        $cards = $this->export_card_placements($plans, $owner, $free, $proof['steps']);
+        $ids = [];
+        foreach ($cards as $id => $card) {
+            $ids[$id] = true;
+            $ids += $card['widgets'] + $card['instructions'];
+        }
+        $data = reader::read_display_data($this->publication, array_keys($ids), $this->publication['contextid']);
+        return $this->export_card_data($cards, $data, $proof['accepted']);
+    }
+
+    /**
+     * Выбирает авторские размещения карточек и отсеивает владельцев вне охватывающего шага.
+     *
+     * @param list<array> $plans Допущенные листы, содержащие кандидатов владельцев.
+     * @param int|null $single Ограничение одним запрошенным владельцем.
+     * @param array<int,int> $free Запрошенные свободные пары владельца.
+     * @param array<int,?array> $steps Маршруты выбранных итоговых попыток.
+     * @return array<int,array> Страницы, виджеты и инструкции по размещению владельца.
+     */
+    private function export_card_placements(array $plans, ?int $single, array $free, array $steps): array {
+        $cards = [];
+        foreach ($plans as $plan) {
+            foreach (array_keys($plan['owners']) as $owner) {
+                $path = $single === null ? $plan['path'] : $this->export_task_path($owner, $plan['path'], $free);
+                $widgets = $this->export_widgets($owner, $plan['placements'], $path, $steps, $plan['useview']);
+                if ($widgets === null && $single !== null) {
+                    throw new moodle_exception('accessdenied', 'mod_smoothlingua');
+                }
+                if ($widgets === null || $widgets === []) {
+                    continue;
+                }
+                $instructions = $this->export_instructions(
+                    $owner, $plan['placements'], $this->branchpaths[$owner] + $path, $steps, $plan['useview'],
+                );
+                $cards[$owner] = ['page' => $plan['page'], 'widgets' => $widgets, 'instructions' => $instructions];
+            }
+        }
+        return $cards;
+    }
+
+    /**
+     * Определяет кандидатов обычных владельцев в авторском порядке маршрута.
+     *
+     * @param array<int,true> $admitted Размещения допущенной топологии.
+     * @param int|null $owner Размещение единственного запрошенного владельца.
+     * @return array<int,true> Допущенные кандидаты.
+     */
+    private function export_owners(array $admitted, ?int $owner = null): array {
+        if ($owner !== null) {
+            $admitted = array_intersect_key($admitted, [$owner => true]);
+        }
+        return array_filter($admitted, $this->is_action_owner(...), ARRAY_FILTER_USE_KEY);
+    }
+
+    /**
+     * Закрепляет одну итоговую сдачу и её точное доказательство маршрута по каждому владельцу.
+     *
+     * @param array<int,true> $owners Кандидаты владельцев.
+     * @param bool $usepagework Можно ли использовать точные данные, уже полученные для страницы.
+     * @return array{accepted:array<int,int>,steps:array<int,?array>} Идентификаторы и доказанные шаги.
+     */
+    private function export_proofs(array $owners, bool $usepagework): array {
+        $contexts = $this->export_proof_contexts($owners);
+        $accepted = $steps = [];
+        foreach ($contexts as $ownerid => $context) {
+            if (!$usepagework || ($this->workcontexts[$ownerid] ?? null) !== $context) {
+                continue;
+            }
+            unset($contexts[$ownerid]);
+            $known = $this->work['accepted'][$ownerid] ?? null;
+            if ($known !== null) {
+                $accepted[$ownerid] = $known['attemptid'];
+                $steps[$ownerid] = $known['steps'];
+            }
+        }
+        $fresh = work::answer_proofs(
+            $this->cm, $this->publication['lessonid'], $this->userid, array_keys($contexts), [], true, $contexts,
+        );
+        return ['accepted' => $accepted + $fresh['accepted'], 'steps' => $steps + $fresh['steps']];
+    }
+
+    /**
+     * Включает обычных владельцев охватывающих шагов в общий батч доказательств.
+     *
+     * @param array<int,true> $owners Размещения владельцев карточек.
+     * @return array<int,array> Контексты по постоянному ID.
+     */
+    private function export_proof_contexts(array $owners): array {
+        foreach (array_keys($owners) as $owner) {
+            foreach ($this->controlled_step_ancestors($owner) as $ancestor) {
+                $owners[$ancestor] = true;
+            }
+        }
+        $contexts = [];
+        foreach (array_keys($owners) as $owner) {
+            if ($this->is_action_owner($owner)) {
+                $contexts[$this->placements[$owner]['nodeid']] = $this->work_context($owner);
+            }
+        }
+        return $contexts;
+    }
+
+    /**
+     * Возвращает свои разрешённые поля либо null для недопущенного владельца.
+     *
+     * @param int $owner Размещение карточки.
+     * @param array<int,true> $admitted Топология подтверждённого листа.
+     * @param array<int,int> $path Подтверждённые пары маршрута.
+     * @param array<int,?array> $steps Доказательства итоговой сдачи.
+     * @param bool $useview Учитывать живые шаги исходного листа.
+     * @return array<int,true>|null Разрешённые виджеты в авторском порядке.
+     */
+    private function export_widgets(int $owner, array $admitted, array $path, array $steps, bool $useview): ?array {
+        $path = $this->branchpaths[$owner] + $path;
+        if (!$this->export_readable($owner, $admitted, $path, $steps, $useview)) {
+            return null;
+        }
+        $widgets = [];
+        foreach ($this->ownerwidgets[$owner] ?? [] as $id) {
+            if ($this->export_readable($id, $admitted, $path, $steps, $useview)) {
+                $widgets[$id] = true;
+            }
+        }
+        return $widgets;
+    }
+
+    /**
+     * Проверяет ветвь, назначение и все охватывающие шаги по текущему маршруту.
+     *
+     * @param int $id Размещение материала.
+     * @param array<int,true> $admitted Топология подтверждённого листа.
+     * @param array<int,int> $path Подтверждённые пары маршрута.
+     * @param array<int,?array> $steps Доказательства итоговой сдачи.
+     * @param bool $useview Учитывать живые шаги исходного листа.
+     * @return bool Материал входит в разрешённую выдачу.
+     */
+    private function export_readable(int $id, array $admitted, array $path, array $steps, bool $useview): bool {
+        if (!isset($admitted[$id]) || !self::compatible_paths($this->branchpaths[$id], $path)
+                || $this->work_context($id) === null) {
+            return false;
+        }
+        $path = $this->branchpaths[$id] + $path;
+        foreach ($this->controlled_step_ancestors($id) as $step => $owner) {
+            $saved = $steps[$this->placements[$owner]['nodeid']] ?? null;
+            if (!$this->export_step($step, $owner, $path, $saved, $admitted, $useview)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Собирает только инструкции собственной области и непосредственного соседа виджета.
+     *
+     * @param int $owner Размещение карточки.
+     * @param array<int,true> $admitted Топология подтверждённого листа.
+     * @param array<int,int> $path Подтверждённый путь этой карточки.
+     * @param array<int,?array> $steps Доказательства итоговой сдачи.
+     * @param bool $useview Учитывать живые шаги исходного листа.
+     * @return array<int,true> Разрешённые размещения инструкций.
+     */
+    private function export_instructions(int $owner, array $admitted, array $path, array $steps, bool $useview): array {
+        $ids = [];
+        if ($this->placements[$owner]['nodetype'] !== 'task') {
+            $prev = $this->previous_sibling($owner);
+            if ($prev !== null && $this->placements[$prev]['nodetype'] === 'instruction'
+                    && $this->export_readable($prev, $admitted, $path, $steps, $useview)) {
+                $ids[$prev] = true;
+            }
+        }
+        foreach ($this->own_instruction_ids($owner, $admitted) as $id) {
+            if ($this->export_readable($id, $admitted, $path, $steps, $useview)) {
+                $ids[$id] = true;
+            }
+        }
+        return $ids;
+    }
+
+    /**
+     * Находит ровно предыдущего автора-соседа до применения любых фильтров.
+     *
+     * @param int $id Размещение карточки.
+     * @return int|null Непосредственный предыдущий сосед.
+     */
+    private function previous_sibling(int $id): ?int {
+        $node = $this->placements[$id];
+        $siblings = $node['parentplacementid'] === null
+            ? $this->roots[$node['pageid']] : $this->children[$node['parentplacementid']];
+        $index = array_search($id, $siblings, true);
+        return $index === false ? null : ($siblings[$index - 1] ?? null);
+    }
+
+    /**
+     * Обходит инструкции авторского поддерева до границы вложенного владельца.
+     *
+     * @param int $id Размещение внутри текущего владельца.
+     * @param array<int,true> $admitted Топология подтверждённого листа.
+     * @return iterable<int> Размещения инструкций в авторском порядке.
+     */
+    private function own_instruction_ids(int $id, array $admitted): iterable {
+        foreach ($this->children[$id] ?? [] as $child) {
+            if (!isset($admitted[$child]) || $this->is_work_owner($child)) {
+                continue;
+            }
+            if ($this->placements[$child]['nodetype'] === 'instruction') {
+                yield $child;
+            }
+            yield from $this->own_instruction_ids($child, $admitted);
+        }
+    }
+
+    /**
+     * Оставляет только заголовки, текст инструкций, пригодную геометрию и точные значения.
+     *
+     * @param array<int,array> $cards Допущённые размещения карточек, полей и инструкций.
+     * @param array<int,array> $data Публичные данные разрешённых размещений.
+     * @param array<int,int> $attempts ID принятых попыток по постоянным ID владельцев.
+     * @return list<array> Карточки со строками ответа.
+     */
+    private function export_card_data(array $cards, array $data, array $attempts): array {
+        $result = $fields = [];
+        foreach ($cards as $owner => $card) {
+            $projected = [];
+            foreach (array_keys($card['widgets']) as $id) {
+                $field = $this->export_field($id, $data[$id] ?? null);
+                if ($field !== null) {
+                    $nodeid = $this->placements[$id]['nodeid'];
+                    $fields[$nodeid] = $this->response_scope($id);
+                    unset($fields[$nodeid]['stepid']);
+                    $projected[$nodeid] = $field;
+                }
+            }
+            if ($projected !== []) {
+                $result[] = [
+                    'page' => $card['page'],
+                    'owner' => $this->export_owner_title($owner, $data[$owner]['data'] ?? []),
+                    'instructions' => $this->export_instruction_text($card['instructions'], $data),
+                    'fields' => $projected,
+                ];
+            }
+        }
+        $responses = work::export_values($this->publication['lessonid'], $fields, $attempts);
+        foreach ($result as &$card) {
+            foreach ($card['fields'] as $nodeid => &$field) {
+                $field['values'] = $responses[$nodeid]['values'] ?? [];
+            }
+            unset($field);
+            $card['fields'] = array_values($card['fields']);
+        }
+        unset($card);
+        return $result;
+    }
+
+    /**
+     * Выбирает только минимальные данные заголовка принятого владельца.
+     *
+     * @param int $owner Размещение владельца.
+     * @param list<array> $data Прямые данные отображения владельца.
+     * @return array Метаданные для общего заголовка карточки.
+     */
+    private function export_owner_title(int $owner, array $data): array {
+        $title = self::export_text($data, 'title')[0] ?? null;
+        return array_intersect_key($this->placements[$owner], ['nodetype' => true, 'sortindex' => true]) + [
+            'data' => $title === null ? [] : [['datatype' => 'text', 'datarole' => 'title', 'value' => $title]],
+        ];
+    }
+
+    /**
+     * Читает подходящие прямые тела инструкций в исходном порядке.
+     *
+     * @param array<int,true> $ids Допущенные инструкции.
+     * @param array<int,array> $data Публичные данные разрешённых размещений.
+     * @return list<string> Авторские тексты инструкций.
+     */
+    private function export_instruction_text(array $ids, array $data): array {
+        $result = [];
+        foreach (array_keys($ids) as $id) {
+            array_push($result, ...self::export_text($data[$id]['data'] ?? [], 'body'));
+        }
+        return $result;
+    }
+
+    /**
+     * Отбирает только непустой текст прямых элементов указанной роли.
+     *
+     * @param list<array> $data Публичные данные одной ноды.
+     * @param string $role Допущенная текстовая роль.
+     * @return list<string> Значения в авторском порядке.
+     */
+    private static function export_text(array $data, string $role): array {
+        $text = [];
+        foreach ($data as $entry) {
+            if ($entry['datatype'] === 'text' && $entry['datarole'] === $role
+                    && is_string($entry['value']) && $entry['value'] !== '') {
+                $text[] = $entry['value'];
+            }
+        }
+        return $text;
+    }
+
+    /**
+     * Проверяет форму и строит минимальную публичную геометрию пригодного виджета.
+     *
+     * @param int $id Допущенное размещение виджета.
+     * @param array|null $display Публичные данные допущенного размещения.
+     * @return array|null Поле выгрузки либо отсутствие пригодной формы.
+     */
+    private function export_field(int $id, ?array $display): ?array {
+        if ($display === null) {
+            return null;
+        }
+        $node = $this->placements[$id];
+        $type = $node['nodetype'] === 'multifill' ? ($node['checkable'] === true ? 'inline' : 'textarea') : $node['nodetype'];
+        try {
+            $form = submission::widget_form(['displaydata' => $display] + $node);
+            $segments = $type === 'inline'
+                ? array_column(multifill_markup::display_segments($display['data'], $display['gaps']), 'segments') : [];
+        } catch (UnexpectedValueException) {
+            return null;
+        }
+        $key = match ($type) {
+            'question' => $form['items'][1],
+            'singleChoice', 'multipleChoice' => self::export_text($display['data'], 'instruction')[0] ?? null,
+            default => null,
+        };
+        if ($key === null && in_array($type, ['question', 'singleChoice', 'multipleChoice', 'textarea'], true)) {
+            $key = self::export_text($display['data'], 'title')[0] ?? null;
+        }
+        return [
+            'type' => $type, 'key' => $key,
+            'items' => $type === 'matching' ? $form['items'] : [],
+            'positions' => $type === 'ordering' ? $form['options'] : [],
+            'segments' => $segments, 'values' => [],
+        ];
+    }
+
+    /**
+     * Готовит меню из тех же полей, что и выдача, с одной пакетной дочиткой скрытого шага.
+     *
+     * @param array $topology Принятые места страницы без закрытых управляемых ветвей.
+     * @param array $projection Показанные места и уже прочитанные данные карточек.
+     * @return array<int,array<int,int>> Свободные пары владельцев с пригодными полями.
+     */
+    private function export_menu_flags(array $topology, array $projection): array {
+        $admitted = $topology['placements'];
+        $owners = $this->export_owners(array_intersect_key($projection['placements'], $admitted));
+        $path = $this->placement_choices($topology['selected']);
+        $steps = $this->export_proofs($owners, true)['steps'];
+        $menus = $pending = [];
+        foreach (array_keys($owners) as $owner) {
+            $free = $this->export_menu_free($owner);
+            $route = $this->export_task_path($owner, $path, $free);
+            $widgets = $this->export_widgets($owner, $admitted, $route, $steps, true);
+            if ($widgets === null || $widgets === []) {
+                continue;
+            }
+            if ($this->has_export_field($widgets, $projection['data'])) {
+                $menus[$owner] = $free;
+                continue;
+            }
+            $missing = array_diff_key($widgets, $projection['data']);
+            if ($missing !== []) {
+                $pending[$owner] = ['widgets' => $missing, 'free' => $free];
+            }
+        }
+        return $menus + $this->export_menus_for_missing_data($pending);
+    }
+
+    /**
+     * Применяет подготовку формы для определения наличия хотя бы одного поля.
+     *
+     * @param array<int,true> $widgets Допущенные размещения виджетов.
+     * @param array<int,array> $data Публичные данные по размещениям.
+     * @return bool Доступна хотя бы одна форма выгрузки.
+     */
+    private function has_export_field(array $widgets, array $data): bool {
+        foreach (array_keys($widgets) as $id) {
+            if ($this->export_field($id, $data[$id] ?? null) !== null) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Читает только недостающую геометрию карточек, пока не имеющих видимого пригодного виджета.
+     *
+     * @param array<int,array> $pending Недостающие виджеты и свободные пары по владельцам.
+     * @return array<int,array<int,int>> Дополнительно допущенные меню.
+     */
+    private function export_menus_for_missing_data(array $pending): array {
+        $ids = [];
+        foreach ($pending as $candidate) {
+            $ids += $candidate['widgets'];
+        }
+        $data = reader::read_display_data($this->publication, array_keys($ids), $this->publication['contextid']);
+        $menus = [];
+        foreach ($pending as $owner => $candidate) {
+            if ($this->has_export_field($candidate['widgets'], $data)) {
+                $menus[$owner] = $candidate['free'];
+            }
+        }
+        return $menus;
+    }
+
+    /**
+     * Сохраняет в ссылке только уже проверенные локальные свободные пары этого владельца.
+     *
+     * @param int $owner Размещение карточки.
+     * @return array<int,int> Собственные постоянные ID свободных пар.
+     */
+    private function export_menu_free(int $owner): array {
+        $free = [];
+        foreach ($this->actiondisplaychoices as $block => $branch) {
+            if (($this->tasks[$block] ?? null) === $owner) {
+                $free[$this->placements[$block]['nodeid']] = $this->placements[$branch]['nodeid'];
+            }
+        }
+        return $free;
     }
 
     /**
@@ -1928,12 +2576,22 @@ final class snapshot {
             if ($locator !== null && ($page['locator'] !== $locator || ($sourceid !== null && $page['sourceid'] !== $sourceid))) {
                 continue;
             }
-            $roots = $this->roots[$page['pageid']] ?? [];
-            if ($roots === [] || array_any($roots, $this->has_page_material(...))) {
+            if ($this->page_is_visible($page['pageid'])) {
                 return $page;
             }
         }
         return null;
+    }
+
+    /**
+     * Проверяет общий допуск опубликованного листа.
+     *
+     * @param int $pageid Размещение страницы.
+     * @return bool Лист пуст или содержит видимый материал.
+     */
+    private function page_is_visible(int $pageid): bool {
+        $roots = $this->roots[$pageid] ?? [];
+        return $roots === [] || array_any($roots, $this->has_page_material(...));
     }
 
     /**
@@ -1958,7 +2616,7 @@ final class snapshot {
      */
     private function page_summary(array $page): ?array {
         $roots = $this->roots[$page['pageid']] ?? [];
-        if ($roots !== [] && !array_any($roots, $this->has_page_material(...))) {
+        if (!$this->page_is_visible($page['pageid'])) {
             return null;
         }
         $progress = $this->children_progress($roots);
@@ -2095,9 +2753,10 @@ final class snapshot {
      * @param list<int> $roots Допустимые корни выбранного листа.
      * @param array<int,int> $choices Запрошенные пары управляемых ветвей.
      * @param bool $answers При завершающем обходе разрешать подтверждённые Answers.
+     * @param bool $exactmanaged Применять только явно принятые управляемые ветви.
      * @return array{placements:array<int,true>,variants:array<int,array>,selected:array<int,int>,viewkeys:array<int,string>}
      */
-    private function page_selection(array $roots, array $choices, bool $answers): array {
+    private function page_selection(array $roots, array $choices, bool $answers, bool $exactmanaged = false): array {
         foreach ($choices as $block => $branch) {
             if (!is_int($block) || $block <= 0 || !is_int($branch) || $branch <= 0) {
                 throw new moodle_exception('lessonvariantunavailable', 'mod_smoothlingua');
@@ -2105,7 +2764,7 @@ final class snapshot {
         }
         $selection = self::empty_page_selection();
         foreach ($roots as $id) {
-            $this->select_subtree($id, $choices, $answers, $selection);
+            $this->select_subtree($id, $choices, $answers, $selection, exactmanaged: $exactmanaged);
         }
         foreach ($choices as $block => $branch) {
             if (($selection['selected'][$block] ?? null) === $branch) {
@@ -2138,8 +2797,16 @@ final class snapshot {
      * @param bool $answers При завершающем обходе разрешать подтверждённые Answers.
      * @param array $selection Выдаваемые ноды, заголовки и выборы.
      * @param bool $singlepath Выдавать только проверенную ветвь на каждом уровне.
+     * @param bool $exactmanaged Применять только закреплённые управляемые ветви.
      */
-    private function select_subtree(int $id, array $choices, bool $answers, array &$selection, bool $singlepath = false): void {
+    private function select_subtree(
+        int $id,
+        array $choices,
+        bool $answers,
+        array &$selection,
+        bool $singlepath = false,
+        bool $exactmanaged = false,
+    ): void {
         if (!isset($this->visible[$id]) || (isset($this->answerancestors[$id]) && !$answers)
                 || ($answers && !$this->can_read_placement($id))) {
             return;
@@ -2147,10 +2814,10 @@ final class snapshot {
         $selection['placements'][$id] = true;
         $children = $this->children[$id] ?? [];
         if ($this->placements[$id]['nodetype'] === 'variants') {
-            $children = $this->select_variants($id, $children, $choices, $answers, $selection, $singlepath);
+            $children = $this->select_variants($id, $children, $choices, $answers, $selection, $singlepath, $exactmanaged);
         }
         foreach ($children as $child) {
-            $this->select_subtree($child, $choices, $answers, $selection, $singlepath);
+            $this->select_subtree($child, $choices, $answers, $selection, $singlepath, $exactmanaged);
         }
     }
 
@@ -2163,6 +2830,7 @@ final class snapshot {
      * @param bool $answers Применяется завершающий проход с проверкой ключей.
      * @param array $selection Выдаваемые ноды, заголовки и выборы.
      * @param bool $singlepath Выдаются только явно подтверждённые дочерние ветви.
+     * @param bool $exactmanaged Для управляемых ветвей запрещён подразумеваемый выбор.
      * @return list<int> Дочерние панели и общий материал в исходном порядке.
      */
     private function select_variants(
@@ -2172,6 +2840,7 @@ final class snapshot {
         bool $answers,
         array &$selection,
         bool $singlepath,
+        bool $exactmanaged,
     ): array {
         $block = $this->placements[$id]['nodeid'];
         $scope = $this->scope($id);
@@ -2179,7 +2848,7 @@ final class snapshot {
         $withheld = isset($this->withheldassignments[$block]);
         $branches = $free && $withheld ? [] : $this->allowed_branches($children, $scope['branches']);
         $assignment = $withheld ? null : $this->selected_assignment($block, $choices[$block] ?? null);
-        $implicit = !$singlepath ? ($assignment['branchnodeid'] ?? null) : null;
+        $implicit = !$singlepath && !$exactmanaged ? ($assignment['branchnodeid'] ?? null) : null;
         $selected = $free || $assignment === null ? null : ($choices[$block] ?? $implicit);
         if ($selected !== ($assignment['branchnodeid'] ?? null)) {
             $selected = null;
@@ -2261,6 +2930,7 @@ final class snapshot {
         ksort($choices, SORT_NUMERIC);
         if ($this->assignmentchoices !== $choices) {
             $this->work = null;
+            $this->workcontexts = [];
             $this->speaking = [];
             $this->speakingrows = [];
             $this->answeraccess = [];
@@ -2483,6 +3153,7 @@ final class snapshot {
             $this->publication['contentversion'],
             $contexts,
         );
+        $this->workcontexts = $contexts;
         $this->answeraccess = [];
     }
 
@@ -2784,26 +3455,96 @@ final class snapshot {
      * @return bool Доступ к материалам шага в текущем чтении.
      */
     private function can_read_step(int $id, int $owner, array $path, bool $useview): bool {
-        $node = $this->placements[$id];
         $state = $useview ? $this->display_work_state($owner, $path) : null;
         if ($state !== null) {
             if ($owner === $this->incompleteworkowner && $state['stepid'] !== null) {
-                return $state['stepid'] === $node['nodeid'];
+                return $state['stepid'] === $this->placements[$id]['nodeid'];
             }
-            $accepted = $state['steps'][$node['nodeid']] ?? null;
             if ($owner !== $this->incompleteworkowner) {
-                return $state['stepid'] === $node['nodeid'] || ($accepted !== null && $this->route_covers($accepted['route'], $id));
+                return $this->step_in_view_state($id, $state);
             }
         }
         if ($state === null) {
             $saved = $this->accepted_route($this->placements[$owner]['nodeid']);
-            $route = $this->historical_step_route($saved, $id);
-            if ($route !== null && self::compatible_paths(self::route_map($route), self::route_map($this->source_route($path)))) {
+            if ($this->saved_step_matches($id, $saved, $path)) {
                 return true;
             }
         }
+        return $this->is_first_step($id, $owner, $path, $this->visible);
+    }
+
+    /**
+     * Подтверждает шаг из последней итоговой сдачи, живого просмотра или начальной структуры.
+     *
+     * @param int $id Размещение шага.
+     * @param int $owner Размещение его владельца.
+     * @param array<int,int> $path Допущённый путь потомка.
+     * @param array|null $saved Доказательство последней итоговой сдачи этого владельца.
+     * @param array<int,true> $admitted Размещения выбранной топологии листа.
+     * @param bool $useview Учитывать временное состояние исходной страницы.
+     * @return bool Шаг доступен для выбора полей выгрузки.
+     */
+    private function export_step(int $id, int $owner, array $path, ?array $saved, array $admitted, bool $useview): bool {
+        if ($this->saved_step_matches($id, $saved, $path)) {
+            return true;
+        }
+        $state = $useview ? $this->display_work_state($owner, $path) : null;
+        if ($state !== null && $state['workversion'] === 0) {
+            // Принятые шаги уже проверены по свежей сдаче, стартовый просмотр подтверждает только активный шаг.
+            return $state['stepid'] === $this->placements[$id]['nodeid'];
+        }
+        if ($state !== null && $state['workversion'] > 0) {
+            $route = self::route_map($this->source_route($path));
+            if (self::compatible_paths(self::route_map($state['routing']), $route)) {
+                return $this->step_in_view_state($id, $state, $route);
+            }
+        }
+        return $this->is_first_step($id, $owner, $path, $admitted);
+    }
+
+    /**
+     * Проверяет сохранённый итоговый маршрут охватывающего шага.
+     *
+     * @param int $id Размещение шага.
+     * @param array|null $saved Доказательство итоговой сдачи.
+     * @param array<int,int> $path Допущённый путь текущего потомка.
+     * @return bool Итоговая сдача подтверждает этот шаг на текущем пути.
+     */
+    private function saved_step_matches(int $id, ?array $saved, array $path): bool {
+        $route = $this->historical_step_route($saved, $id);
+        return $route !== null && self::compatible_paths(self::route_map($route), self::route_map($this->source_route($path)));
+    }
+
+    /**
+     * Проверяет текущий или уже подтверждённый шаг проверенного состояния просмотра.
+     *
+     * @param int $id Размещение шага.
+     * @param array $state Подтверждённое состояние просмотра.
+     * @param array<string,string>|null $route Точный путь, когда проверяется потомок для выгрузки.
+     * @return bool Шаг допущен в данном представлении.
+     */
+    private function step_in_view_state(int $id, array $state, ?array $route = null): bool {
+        $nodeid = $this->placements[$id]['nodeid'];
+        if ($state['stepid'] === $nodeid) {
+            return true;
+        }
+        $accepted = $state['steps'][$nodeid]['route'] ?? null;
+        return $accepted !== null && $this->route_covers($accepted, $id)
+            && ($route === null || self::compatible_paths(self::route_map($accepted), $route));
+    }
+
+    /**
+     * Находит первый допустимый шаг на выбранном маршруте в авторском порядке.
+     *
+     * @param int $id Размещение проверяемого шага.
+     * @param int $owner Размещение его владельца.
+     * @param array<int,int> $path Допущённый путь потомка.
+     * @param array<int,true> $admitted Размещения доступной топологии.
+     * @return bool Этот шаг доступен без подтверждённого перехода.
+     */
+    private function is_first_step(int $id, int $owner, array $path, array $admitted): bool {
         foreach ($this->ownersteps[$owner] as $step) {
-            if (isset($this->visible[$step]) && self::compatible_paths($this->branchpaths[$step], $path)) {
+            if (isset($admitted[$step]) && self::compatible_paths($this->branchpaths[$step], $path)) {
                 return $step === $id;
             }
         }
@@ -3140,6 +3881,8 @@ final class snapshot {
             $display['viewnonce'] = $this->viewnonce;
         }
         if ($this->viewnonce !== null && $this->is_action_owner($id)) {
+            $display['exportanswers'] = isset($projection['exportmenus'][$id]);
+            $display['exportfree'] = $projection['exportmenus'][$id] ?? [];
             $display['workstate'] = $this->display_work_state($id, $this->branchpaths[$id] + $this->displaychoices);
             unset(
                 $display['workstate']['requests'], $display['workstate']['guards'], $display['workstate']['routing'],
@@ -3199,7 +3942,7 @@ final class snapshot {
      * @return array|null Отображаемое состояние полей, результата и ручных статусов.
      */
     private function display_node_work(int $id, array $node): ?array {
-        $saved = $this->work['work'][$node['nodeid']] ?? null;
+        $saved = $this->preview ? null : ($this->work['work'][$node['nodeid']] ?? null);
         if (isset($saved['historicalwork']) && !$this->can_read_history_owner($node['nodeid'])) {
             $saved['historicalwork'] = null;
         }
@@ -3224,7 +3967,7 @@ final class snapshot {
                 && !$this->history_matches_work_variant($owner)) {
             return null;
         }
-        if (($state['reset'] || $this->preview) && !$state['finalized']) {
+        if ($state['reset'] && !$state['finalized']) {
             return $saved !== null && $saved['status'] !== null ? [
                 'status' => $saved['status'], 'editable' => true, 'values' => [], 'result' => null,
             ] : null;

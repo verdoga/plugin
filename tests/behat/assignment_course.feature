@@ -38,7 +38,7 @@ Feature: Navigate and manage SmoothLingua assignments in a course
     Then I should see "Speaking practice" in the "[role='main'] h2" "css_element"
     And I should see "Course navigation lab" in the ".page-context-header h1" "css_element"
     And the SmoothLingua assignments page should retain Moodle course "SL101"
-    When I follow "Peer review"
+    When I click on "[role='main'] .nav-tabs a[href*='/mod/smoothlingua/peerassignments.php?']" "css_element"
     Then I should see "Peer review" in the "[role='main'] h2" "css_element"
     And I should see "Course navigation lab" in the ".page-context-header h1" "css_element"
     And the SmoothLingua assignments page should retain Moodle course "SL101"
@@ -48,8 +48,8 @@ Feature: Navigate and manage SmoothLingua assignments in a course
     And I should not see "Other course pair"
     When I am on the "SL101" "Course" page
     And I navigate to "SmoothLingua assignments" in current page administration
-    And I follow "Peer review"
-    And I follow "Speaking practice"
+    And I click on "[role='main'] .nav-tabs a[href*='/mod/smoothlingua/peerassignments.php?']" "css_element"
+    And I click on "[role='main'] .nav-tabs a[href*='/mod/smoothlingua/assignments.php?']" "css_element"
     And I follow "Welcome talk"
     Then I should see "Welcome lesson"
     And I should see "Welcome course notes"
@@ -76,18 +76,18 @@ Feature: Navigate and manage SmoothLingua assignments in a course
       | <capability> | Allow      | student | Course       | SL101     |
     And I am on the "SL101" "Course" page logged in as "delegate"
     When I navigate to "SmoothLingua assignments" in current page administration
-    Then I should see "<title>"
-    And "<other>" "link" should not exist
-    And "Groups" "link" should not exist
+    Then I should see "<title>" in the "[role='main'] h2" "css_element"
+    And "a[href*='/mod/smoothlingua/<forbiddenpage>?']" "css_element" should not exist
+    And "a[href*='/group/index.php?']" "css_element" should not exist
     When I save the permitted SmoothLingua "<allowed>" change
     And I open the SmoothLingua "<allowed>" assignments page for "SL101"
     Then I should see "<saved>" in the "<table>" "css_element"
     Then the SmoothLingua "<forbidden>" assignments request for "SL101" should deny access without revealing "Welcome talk,Navigation pair"
 
     Examples:
-      | capability                             | title             | other             | allowed | forbidden | saved                | table                            |
-      | mod/smoothlingua:manageassignments     | Speaking practice | Peer review       | speech  | peer      | Individual by choice | #smoothlingua-assignment-targets |
-      | mod/smoothlingua:managepeerassignments | Peer review       | Speaking practice | peer    | speech    | Navigation pair      | #smoothlingua-peer-rules         |
+      | capability                             | title             | forbiddenpage       | allowed | forbidden | saved                | table                            |
+      | mod/smoothlingua:manageassignments     | Speaking practice | peerassignments.php | speech  | peer      | Individual by choice | #smoothlingua-assignment-targets |
+      | mod/smoothlingua:managepeerassignments | Peer review       | assignments.php     | peer    | speech    | Navigation pair      | #smoothlingua-peer-rules         |
 
   @a3
   Scenario Outline: Student and guest cannot read course management pages directly

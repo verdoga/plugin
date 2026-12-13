@@ -18,10 +18,11 @@ declare(strict_types=1);
 
 namespace mod_smoothlingua\output;
 
-use mod_smoothlingua\local\player\page_view;
 use context_module;
+use core\output\action_menu\link_secondary;
 use core\output\core_renderer;
 use core\output\url_select;
+use mod_smoothlingua\local\player\page_view;
 use moodle_url;
 
 /**
@@ -38,20 +39,24 @@ final class lesson {
     /** @var array<int,array{node:array,title:string}> Проекции владельцев для их видимых шагов. */
     private array $stepowners = [];
 
+    /** @var context_module Контекст элемента курса. */
+    private readonly context_module $context;
+
     /**
      * Связывает параметры представления с одним принятым листом.
      *
-     * @param context_module $context Контекст элемента курса.
+     * @param core_renderer $output Штатный рендерер Moodle.
      * @param int $cmid Идентификатор элемента курса.
      * @param ?array $page Принятая проекция текущего листа.
      * @param array{hidecompleted:bool,autoexpand:bool,editable:bool} $preferences Настройки показа.
      */
     private function __construct(
-        private readonly context_module $context,
+        private readonly core_renderer $output,
         private readonly int $cmid,
         private readonly ?array $page,
         private readonly array $preferences,
     ) {
+        $this->context = $output->get_page()->context;
         $this->index_step_owners($page['nodes'] ?? []);
     }
 
@@ -72,11 +77,11 @@ final class lesson {
         array $prepared,
         array $preferences,
     ): array {
-        $export = new self($output->get_page()->context, $cmid, $prepared['page'], $preferences);
+        $export = new self($output, $cmid, $prepared['page'], $preferences);
         if ($prepared['managed'] !== null) {
-            return $export->fragment($output, $courseurl, $prepared['pages'], $prepared['managed']);
+            return $export->fragment($courseurl, $prepared['pages'], $prepared['managed']);
         }
-        return $export->document($output, $courseurl, $prepared['metadata'], $prepared['pages']);
+        return $export->document($courseurl, $prepared['metadata'], $prepared['pages']);
     }
 
     /**
@@ -103,7 +108,7 @@ final class lesson {
             'autoexpand' => (bool) get_user_preferences('smoothlingua_autoexpand', false),
             'editable' => true,
         ];
-        $export = new self($output->get_page()->context, $cmid, $page, $preferences);
+        $export = new self($output, $cmid, $page, $preferences);
         $parentlevel = 3;
         $intask = false;
         $inmaterial = false;
@@ -131,7 +136,7 @@ final class lesson {
                 'branchkeysjson' => self::map_json($page['branchkeys']),
                 'viewkeysjson' => self::map_json($page['viewkeys']),
             ]),
-            'navigation' => $export->work_navigation($output, $pages, $basekey),
+            'navigation' => $export->work_navigation($pages, $basekey),
         ];
     }
 
@@ -165,24 +170,23 @@ final class lesson {
     /**
      * Готовит одно совместимое обновление обеих областей навигации.
      *
-     * @param core_renderer $output Штатный рендерер переключателя.
      * @param list<array> $pages Допущенное оглавление.
      * @param string|null $basekey Предыдущая подтверждённая версия навигации.
      * @return array|null Ключи и идентифицированные HTML-слоты.
      */
-    private function work_navigation(core_renderer $output, array $pages, ?string $basekey): ?array {
+    private function work_navigation(array $pages, ?string $basekey): ?array {
         $key = $this->page['navkey'];
         if ($basekey === null || $basekey === $key) {
             return null;
         }
-        $courseid = $output->get_page()->course->id;
+        $courseid = $this->output->get_page()->course->id;
         $courseurl = new moodle_url('/course/view.php', ['id' => $courseid]);
         $navigation = $this->navigation($courseurl, $pages, $this->page['locator'], $this->page['selectedchoices']);
-        $html = $output->render_from_template('mod_smoothlingua/lesson_managed_fragment', [
+        $html = $this->output->render_from_template('mod_smoothlingua/lesson_managed_fragment', [
             'workresponse' => true,
             'worknavigation' => true,
             'navigation' => $navigation,
-            'selecthtml' => $output->render($this->page_select($navigation, $pages)),
+            'selecthtml' => $this->output->render($this->page_select($navigation, $pages)),
         ]);
         return ['basekey' => $basekey, 'key' => $key, 'html' => $html];
     }
@@ -190,13 +194,12 @@ final class lesson {
     /**
      * Собирает основной контекст урока.
      *
-     * @param core_renderer $output Рендерер штатного переключателя.
      * @param moodle_url $courseurl Ссылка курса.
      * @param array $metadata Метаданные принятого урока.
      * @param list<array> $pages Допущенные страницы в авторском порядке.
      * @return array Контекст основного шаблона.
      */
-    private function document(core_renderer $output, moodle_url $courseurl, array $metadata, array $pages): array {
+    private function document(moodle_url $courseurl, array $metadata, array $pages): array {
         $locator = $this->page['locator'] ?? null;
         $choices = $this->page['selectedchoices'] ?? [];
         $navigation = $this->navigation($courseurl, $pages, $locator, $choices);
@@ -227,7 +230,7 @@ final class lesson {
                 ? get_string('lessoncontent', 'mod_smoothlingua')
                 : self::page_title($this->page)),
             'navigation' => $navigation,
-            'selecthtml' => $pages === [] ? '' : $output->render($this->page_select($navigation, $pages)),
+            'selecthtml' => $pages === [] ? '' : $this->output->render($this->page_select($navigation, $pages)),
             'canonicalurl' => $url->out(false),
             'viewurl' => $this->view_url()->out(false),
             'courseurl' => $courseurl->out(false),
@@ -243,14 +246,12 @@ final class lesson {
     /**
      * Собирает только разрешённую замену и изменившиеся области навигации.
      *
-     * @param core_renderer $output Рендерер штатного переключателя.
      * @param moodle_url $courseurl Ссылка курса.
      * @param list<array> $pages Принятый список страниц.
      * @param array $managed Подтверждённый итог P.
      * @return array Контекст конверта Fragment.
      */
     private function fragment(
-        core_renderer $output,
         moodle_url $courseurl,
         array $pages,
         array $managed,
@@ -291,7 +292,7 @@ final class lesson {
             'target' => $target,
             'navchanged' => $navchanged,
             'navigation' => $navigation,
-            'selecthtml' => $navigation && $pages !== [] ? $output->render($this->page_select($navigation, $pages)) : '',
+            'selecthtml' => $navigation && $pages !== [] ? $this->output->render($this->page_select($navigation, $pages)) : '',
         ];
     }
 
@@ -365,12 +366,25 @@ final class lesson {
     /**
      * Получает название листа, сохраняя исходный номер пустого названия.
      *
-     * @param array $page Метаданные одного допущенного листа.
+     * @param array{title?:?string,sortindex:int} $page Метаданные одного допущенного листа.
      * @return string Литеральная подпись до экранирования.
      */
-    private static function page_title(array $page): string {
+    public static function page_title(array $page): string {
         $title = $page['title'] ?? '';
         return $title === '' ? get_string('lessonpage', 'mod_smoothlingua', $page['sortindex'] + 1) : $title;
+    }
+
+    /**
+     * Получает название урока, общее для страницы и экспорта.
+     *
+     * @param array{title:string,instancename:string} $metadata Метаданные опубликованного урока.
+     * @return string Литеральное название до экранирования.
+     */
+    public static function lesson_title(array $metadata): string {
+        if ($metadata['title'] !== '') {
+            return $metadata['title'];
+        }
+        return $metadata['instancename'] !== '' ? $metadata['instancename'] : get_string('modulename', 'mod_smoothlingua');
     }
 
     /**
@@ -550,7 +564,7 @@ final class lesson {
             'hasfields' => $widget,
             'body' => $appearance['body'],
             'hasbody' => $appearance['body'] !== false,
-            'menuhtml' => $appearance['menuhtml'],
+            'menuhtml' => $owner ? $this->export_menu($node, $domid) : $appearance['menuhtml'],
             'fields' => $widget ? exercise_fields::export($node, $domid, $this->context) : false,
             'completed' => $completed,
             'completedvalue' => $completed ? 'true' : 'false',
@@ -579,6 +593,44 @@ final class lesson {
             'actions' => $actions,
             'hasactions' => $actions !== [],
         ];
+    }
+
+    /**
+     * Добавляет команды для подтверждённой страницы и владельца.
+     *
+     * @param array $node Допущенный владелец карточки.
+     * @param string $domid Постоянный DOM ID карточки.
+     * @return string HTML штатного меню либо пустая строка.
+     */
+    private function export_menu(array $node, string $domid): string {
+        if (!($this->page['exportlesson'] ?? false)) {
+            return '';
+        }
+        $params = [
+            'id' => $this->cmid,
+            'page' => $this->page['locator'],
+            'viewnonce' => $this->page['viewnonce'],
+        ];
+        $path = '/mod/smoothlingua/export.php';
+        $actions = [];
+        if ($node['exportanswers'] ?? false) {
+            $taskparams = $params + ['scope' => 'task', 'ownerid' => $node['nodeid']];
+            $free = $node['exportfree'] ?? [];
+            if ($free !== []) {
+                $taskparams['free'] = page_view::encode_choices($free);
+            }
+            $actions[] = new link_secondary(
+                new moodle_url($path, $taskparams),
+                null,
+                self::literal(get_string('exporttaskanswers', 'mod_smoothlingua')),
+            );
+        }
+        $actions[] = new link_secondary(
+            new moodle_url($path, $params + ['scope' => 'lesson']),
+            null,
+            self::literal(get_string('exportlessonanswers', 'mod_smoothlingua')),
+        );
+        return card_menu::render($this->output, $actions, $domid, get_string('actions'), "$domid-title");
     }
 
     /**
@@ -616,10 +668,9 @@ final class lesson {
         foreach ($nodes as $node) {
             $parent = $owner;
             if ($node['nodetype'] === 'task') {
-                $title = self::node_title($node);
                 $parent = [
                     'node' => $node,
-                    'title' => $title !== '' ? $title : get_string('playertask', 'mod_smoothlingua', $node['sortindex'] + 1),
+                    'title' => self::task_title($node),
                 ];
             } else if ($node['nodetype'] === 'step' && $owner !== null) {
                 $this->stepowners[$node['nodeid']] = $owner;
@@ -699,13 +750,11 @@ final class lesson {
             ];
         }
 
-        $title = self::node_title($node);
+        $title = $owner ? self::task_title($node) : self::node_title($node);
         $disclosure = 'none';
         if ($owner || $type === 'step') {
-            if ($title === '') {
-                $title = $type === 'step'
-                    ? get_string('playerstep', 'mod_smoothlingua', $stepnumber)
-                    : get_string('playertask', 'mod_smoothlingua', $node['sortindex'] + 1);
+            if ($type === 'step' && $title === '') {
+                $title = get_string('playerstep', 'mod_smoothlingua', $stepnumber);
             }
             $active = $this->stepowners[$node['nodeid']]['node']['workstate']['stepid'] ?? null;
             $open = $this->preferences['autoexpand'] || ($type === 'step' && ($stepnumber === 1 || $active === $node['nodeid']));
@@ -758,6 +807,17 @@ final class lesson {
             return min(6, max(5, $parentlevel + 1));
         }
         return min(6, $parentlevel + 1);
+    }
+
+    /**
+     * Получает название карточки, сохраняя исходный номер пустого названия.
+     *
+     * @param array $node Допущенный владелец карточки.
+     * @return string Литеральная подпись до экранирования.
+     */
+    public static function task_title(array $node): string {
+        $title = self::node_title($node);
+        return $title !== '' ? $title : get_string('playertask', 'mod_smoothlingua', $node['sortindex'] + 1);
     }
 
     /**

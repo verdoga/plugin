@@ -92,6 +92,49 @@ final class work {
     }
 
     /**
+     * Читает значения полей из одной закреплённой итоговой попытки каждого владельца.
+     *
+     * @param int $lessonid ID зафиксированного урока.
+     * @param array<int,array{ownerid:int,nodetype:string,checkable:?bool}> $fields Допущенные поля текущей публикации.
+     * @param array<int,int> $attempts ID точных принятых попыток по владельцам.
+     * @return array<int,array{inputkind:string,multifillmode:?string,values:list<array>}> Совместимые ответы по ID полей.
+     */
+    public static function export_values(int $lessonid, array $fields, array $attempts): array {
+        $pairs = [];
+        foreach ($fields as $nodeid => $field) {
+            if (isset($attempts[$field['ownerid']])) {
+                $pairs[$nodeid] = $attempts[$field['ownerid']];
+            }
+        }
+        $responses = self::exact_responses($lessonid, $pairs, identityonly: false);
+        $result = [];
+        foreach ($responses as $nodeid => $response) {
+            $field = $fields[$nodeid];
+            if ($response->inputkind !== $field['nodetype']) {
+                unset($responses[$nodeid]);
+                continue;
+            }
+            $mode = null;
+            if ($response->inputkind === 'multifill') {
+                $mode = $response->timechecked !== null ? 'inline' : 'textarea';
+                if ($mode !== ($field['checkable'] === true ? 'inline' : 'textarea')) {
+                    unset($responses[$nodeid]);
+                    continue;
+                }
+            }
+            $result[$nodeid] = ['inputkind' => $response->inputkind, 'multifillmode' => $mode, 'values' => []];
+        }
+        $values = self::read_values($responses);
+        foreach ($responses as $nodeid => $response) {
+            foreach ($values[(int) $response->id] ?? [] as $value) {
+                unset($value['iscorrect']);
+                $result[$nodeid]['values'][] = $value;
+            }
+        }
+        return $result;
+    }
+
+    /**
      * Читает сданные работы и отдельно применимую историю для страницы.
      *
      * @param cm_info $cm Проверенный элемент курса.

@@ -173,7 +173,7 @@ final class exercise_fields {
                 self::retain_hint($data, $index);
             }
         }
-        $initial = $this->work === null ? implode("\n", $bodies) : '';
+        $initial = $this->editable && $this->values === [] ? implode("\n", $bodies) : '';
         $field = $this->text_field(1, true, $initial);
         $field['label'] = self::literal(self::string('responselabel'));
         return [$position => ['textarea' => $field]];
@@ -187,70 +187,18 @@ final class exercise_fields {
      * @return array<int, array> Исходные текстовые части со встроенными полями.
      */
     private function inline(array &$data, array $gaps): array {
-        $bodies = [];
-        foreach ($data as $index => $entry) {
-            if ($entry['datatype'] === 'text' && $entry['datarole'] === 'body') {
-                if (!is_string($entry['value']) || isset($bodies[$entry['sortindex']])) {
-                    throw new UnexpectedValueException();
-                }
-                $bodies[$entry['sortindex']] = [$index, $entry['value']];
-            }
-        }
-        $bybody = self::gap_positions($bodies, $gaps);
         $parts = [];
-        foreach ($bodies as $position => [$index, $body]) {
+        foreach (multifill_markup::display_segments($data, $gaps) as $body) {
             $segments = [];
-            $cursor = 0;
-            foreach ($bybody[$position] ?? [] as $gap) {
-                $offset = $gap['byteoffset'];
-                if ($cursor < $offset) {
-                    $segments[] = ['text' => self::literal(substr($body, $cursor, $offset - $cursor))];
-                }
-                $segments[] = ['gap' => $this->text_field($gap['inputindex'], false)];
-                $cursor = $offset + strlen(multifill_markup::PLACEHOLDER);
+            foreach ($body['segments'] as $segment) {
+                $segments[] = isset($segment['text'])
+                    ? ['text' => self::literal($segment['text'])]
+                    : ['gap' => $this->text_field($segment['inputindex'], false)];
             }
-            if ($cursor < strlen($body)) {
-                $segments[] = ['text' => self::literal(substr($body, $cursor))];
-            }
-            $parts[$position] = ['inline' => ['segments' => $segments]];
-            self::retain_hint($data, $index);
+            $parts[$body['sortindex']] = ['inline' => ['segments' => $segments]];
+            self::retain_hint($data, $body['sourceindex']);
         }
         return $parts;
-    }
-
-    /**
-     * Проверяет все адреса до сопоставления первой строки сохранённого ввода.
-     *
-     * @param array<int, array{int,string}> $bodies Текстовые части по sortindex.
-     * @param list<array{sortindex:int,inputindex:int,byteoffset:int}> $gaps Публичные координаты R.
-     * @return array<int, list<array>> Координаты по телу.
-     * @throws UnexpectedValueException При несогласованных адресах.
-     */
-    private static function gap_positions(array $bodies, array $gaps): array {
-        if ($gaps === []) {
-            throw new UnexpectedValueException();
-        }
-        $bybody = [];
-        $lastposition = null;
-        $end = 0;
-        $width = strlen(multifill_markup::PLACEHOLDER);
-        foreach ($gaps as $index => $gap) {
-            $position = $gap['sortindex'] ?? null;
-            $offset = $gap['byteoffset'] ?? null;
-            if (!is_int($position) || !is_int($offset) || ($gap['inputindex'] ?? null) !== $index + 1
-                    || !isset($bodies[$position])
-                    || ($lastposition !== null && $position < $lastposition)) {
-                throw new UnexpectedValueException();
-            }
-            if ($offset < ($position === $lastposition ? $end : 0)
-                    || substr($bodies[$position][1], $offset, $width) !== multifill_markup::PLACEHOLDER) {
-                throw new UnexpectedValueException();
-            }
-            $bybody[$position][] = $gap;
-            $lastposition = $position;
-            $end = $offset + $width;
-        }
-        return $bybody;
     }
 
     /**

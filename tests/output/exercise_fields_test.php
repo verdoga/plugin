@@ -253,6 +253,34 @@ final class exercise_fields_test extends \advanced_testcase {
         $this->assertStringNotContainsString('private-key', $dom->ownerDocument->saveHtml($dom));
     }
 
+    /** Сброс самостоятельного textarea возвращает исходные литералы с сохранением статуса принятой работы. */
+    public function test_redo_standalone_textarea_restores_exact_prefill(): void {
+        $initial = "\n  Черновик &amp; <em>строка</em>\n\nКонец.";
+        $node = $this->multifill([self::part(0, 'body', $initial)], false);
+        $initialfield = $this->one($this->render($this->fields($node)), 'textarea:not([readonly])');
+        $this->assertSame($initial, $initialfield->textContent);
+
+        $empty = self::saved(0, 1, ['textvalue' => '']);
+        $node['work'] = self::submitted('multifill', [$empty], [
+            'multifillmode' => 'textarea', 'editable' => true,
+        ]);
+        $editable = $this->one($this->render($this->fields($node)), 'textarea:not([readonly])');
+        $this->assertSame('', $editable->textContent);
+
+        $node['work'] = [
+            'status' => ['completed' => true, 'peerreview' => null, 'teacherreview' => null],
+            'editable' => true, 'values' => [], 'result' => null,
+        ];
+        $work = $this->render($this->fields($node));
+        $reset = $this->one($work, 'textarea:not([readonly])');
+        $this->assertSame($initial, $reset->textContent);
+        $this->assertSame('widget-input-1', $reset->id);
+
+        $node['work'] = self::submitted('multifill', [], ['multifillmode' => 'textarea']);
+        $omitted = $this->one($this->render($this->fields($node)), 'textarea[readonly]');
+        $this->assertSame('', $omitted->textContent);
+    }
+
     /** Сравнивает HTML-значение многострочного поля до работы и после действительно сохранённой пустой строки. */
     public function test_textarea_preserves_leading_lf_empty_parts_and_stored_empty_response(): void {
         $source = fixture_data::cases('phpunit/output/exercise-texts.json', ['textarea-first', 'textarea-last']);
@@ -605,6 +633,44 @@ final class exercise_fields_test extends \advanced_testcase {
                 $this->assertStringNotContainsString('%', $dom->textContent);
             }
             $this->assertDoesNotMatchRegularExpression('/\b(?:Missing|Correct|Incorrect)\b/', $dom->textContent);
+        }
+    }
+
+    /** Свободные списки сохраняют ввод в read-only режиме, без процента или отметок. */
+    public function test_free_list_widgets_render_saved_inputs_without_marks(): void {
+        $options = self::collection(2, 'options', ['Первый', 'Второй']);
+        $items = self::collection(7, 'items', ['Слева', 'Справа']);
+        $positions = self::collection(12, 'positions', ['Утро', 'Вечер']);
+        $choice = self::saved(0, 1, ['choiceindex' => 2, 'choicelabel' => 'Второй']);
+        $cases = [
+            ['singleChoice', [$options], $choice, 'input#widget-input-1-choice-2[checked][disabled]'],
+            ['multipleChoice', [$options], $choice, 'input#widget-input-1-choice-2[checked][disabled]'],
+            [
+                'matching', [$options, $items], ['itemlabel' => 'Слева'] + $choice,
+                'input#widget-input-1-choice-2[checked][disabled]',
+            ],
+            [
+                'ordering', [$items], self::saved(0, 1, ['choiceindex' => 2, 'itemlabel' => 'Слева']),
+                '[data-sl-ordering-editable="false"] [data-sl-ordering-destination="2"] [data-sl-ordering-item="1"]',
+            ],
+            [
+                'ordering', [$items, $positions],
+                self::saved(0, 1, ['choiceindex' => 2, 'itemlabel' => 'Слева', 'choicelabel' => 'Вечер', 'placeindex' => 1]),
+                '[data-sl-ordering-editable="false"] [data-sl-ordering-destination="2"] [data-sl-ordering-item="1"]',
+            ],
+        ];
+        foreach ($cases as [$kind, $data, $value, $selector]) {
+            foreach ([false, null] as $flag) {
+                $node = $this->node($kind, $data, $flag);
+                $node['work'] = self::submitted($kind, [$value], [
+                    'result' => ['correctunits' => 0, 'totalunits' => 0],
+                ]);
+                $fields = $this->fields($node);
+                $dom = $this->render($fields);
+                $this->one($dom, $selector);
+                $this->assertSame('No automatic check result', trim($this->one($dom, '[data-sl-work-result]')->textContent));
+                $this->assertCount(0, $dom->querySelectorAll('[data-sl-work-mark]'));
+            }
         }
     }
 

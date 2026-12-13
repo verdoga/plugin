@@ -20,8 +20,11 @@ namespace mod_smoothlingua\local\player;
 
 use advanced_testcase;
 use completion_info;
+use context_course;
 use context_module;
 use core\exception\moodle_exception;
+use DOMDocument;
+use DOMXPath;
 use mod_smoothlingua\local\content\identity;
 use mod_smoothlingua\local\content\text_storage;
 use mod_smoothlingua\local\review\access;
@@ -29,6 +32,7 @@ use mod_smoothlingua\local\review\confirmation;
 use mod_smoothlingua\local\review\course_settings;
 use mod_smoothlingua\local\review\intake;
 use mod_smoothlingua\local\review\result;
+use mod_smoothlingua\output\lesson;
 use mod_smoothlingua\task\process_review_source;
 use PHPUnit\Framework\Attributes\CoversClass;
 use stdClass;
@@ -70,6 +74,7 @@ final class submission_test extends advanced_testcase {
         require_once($CFG->libdir . '/completionlib.php');
         $this->setAdminUser();
         set_config('enablecompletion', 1);
+        set_config('sendcoursewelcomemessage', ENROL_DO_NOT_SEND_EMAIL, 'enrol_manual');
         $this->course = $this->getDataGenerator()->create_course(['enablecompletion' => 1]);
         $this->learner = $this->enrolled_student();
         $sourceid = 'submission-' . $this->course->id;
@@ -874,6 +879,153 @@ final class submission_test extends advanced_testcase {
         $this->assert_attempt_task($attemptid);
         $this->execute_review_task($attemptid);
         self::assertNotSame($workid, $this->admit_review($attemptid));
+    }
+
+    /** Пробный финал и Redo одного преподавателя не наследуют его учебную сдачу или проверку. */
+    public function test_finalized_staff_preview_is_isolated_from_own_learner_result_and_redo(): void {
+        global $DB;
+
+        $reviewer = $this->review_teacher();
+        $author = $this->review_teacher();
+        $this->set_review_mode($reviewer, true, false);
+        $task = $this->node('preview-owner', 'task');
+        $key = $this->author_key($task);
+        $first = $this->question('preview-first', 'learner one', $task);
+        $second = $this->question('preview-second', 'learner two', $task);
+        $written = $this->question('preview-written', null, $task);
+        $inputs = [$this->answer($first, 'learner one'), $this->answer($second, 'learner two'),
+            $this->answer($written, 'Original text for review')];
+        [$attemptid, $reviewid] = $this->accept_switched_learner_work($author, $reviewer, $task, $inputs);
+        $learnerattempt = $this->attempt(['attemptid' => $attemptid]);
+
+        $this->setUser($author);
+        self::assertSame('preview', $this->read()->action_mode());
+        $request = $this->staff_preview_request($task, [
+            $this->answer($first, 'preview wrong one'), $this->answer($second, 'preview wrong two'),
+        ]);
+        $preview = $this->execute($request);
+        $this->assert_checked($preview, 0, 2);
+        self::assertNull($preview['attemptid']);
+        $this->assert_preview_redo($request, $preview, $key);
+        self::assertCount(1, $DB->get_records('smoothlingua_attempt', ['nodeid' => $task['nodeid'], 'userid' => $author]));
+        self::assertEquals($learnerattempt, $this->attempt(['attemptid' => $attemptid]));
+        $this->assert_switched_learner_history($author, $attemptid, $reviewid);
+    }
+
+    /** Сдаёт работу после настоящего переключения роли Moodle и подтверждает её независимым преподавателем. */
+    private function accept_switched_learner_work(int $author, int $reviewer, array $task, array $inputs): array {
+        global $DB;
+
+        $this->setUser($author);
+        $coursecontext = context_course::instance($this->course->id);
+        $studentrole = (int) $DB->get_field('role', 'id', ['shortname' => 'student'], MUST_EXIST);
+        role_switch($studentrole, $coursecontext);
+        try {
+            self::assertSame('learner', $this->read()->action_mode());
+            $accepted = $this->execute($this->request($task, $inputs));
+            $this->assert_checked($accepted, 2, 2);
+            $attemptid = (int) $accepted['attemptid'];
+        } finally {
+            role_switch(0, $coursecontext);
+        }
+        $reviewid = $this->admit_review($attemptid);
+        $this->confirm_teacher($reviewer, $reviewid, 'Teacher feedback for the learner submission.');
+        $this->assert_review_mark($attemptid, 1, 1);
+        return [$attemptid, $reviewid];
+    }
+
+    /** Строит запрос от выданного просмотра, включая принятую навигацию. */
+    private function staff_preview_request(array $task, array $inputs): array {
+        global $USER;
+
+        $cm = $this->review_cm((int) $USER->id);
+        $route = page_view::parse_request(['pageid' => self::PAGE]);
+        $view = page_view::prepare($cm, $cm->context, (int) $USER->id, $route, openview: true);
+        self::assertIsString($view['viewnonce']);
+        return [
+            'operation' => 'submit', 'page' => $view['page']['locator'], 'contentid' => $this->contentid,
+            'ownerid' => $task['nodeid'], 'managedchoices' => [], 'freechoices' => [], 'viewnonce' => $view['viewnonce'],
+            'workversion' => 0, 'requestid' => bin2hex(random_bytes(16)), 'input' => $inputs,
+        ];
+    }
+
+    /** Сравнивает HTML пробного финала и сброса, права на ключи и новый просмотр. */
+    private function assert_preview_redo(array $request, array $preview, array $key): void {
+        $final = $this->preview_card($request, $preview);
+        $card = "//*[@data-sl-work-owner='{$request['ownerid']}']";
+        $result = $final->query("$card//*[@data-sl-work-result][1]")->item(0);
+        self::assertNotNull($result);
+        self::assertSame(lesson::result_text(['correctunits' => 0, 'totalunits' => 2]), $result->textContent);
+        self::assertCount(2, $final->query("$card//*[@data-sl-work-mark]"));
+        self::assertCount(2, $final->query("$card//*[@data-sl-work-mark][normalize-space()='Incorrect']"));
+        self::assertCount(2, $final->query("$card//input[@readonly and starts-with(@value, 'preview wrong ')]"));
+        self::assertCount(0, $final->query("$card//*[@data-sl-work-history]"));
+        self::assertCount(0, $final->query("$card//a[contains(@href, '/mod/smoothlingua/export.php')]"));
+        $body = $final->query($card)->item(0)->textContent;
+        self::assertStringNotContainsString(get_string('playerteacherreviewed', 'mod_smoothlingua'), $body);
+        self::assertStringNotContainsString('Teacher feedback for the learner submission.', $body);
+        self::assertNotNull($this->viewed($request)->card($key['sourceid']));
+
+        $redo = $this->next_request($request, $preview, 'redo');
+        $reset = $this->execute($redo);
+        self::assertSame('accepted', $reset['state']);
+        $editing = $this->preview_card($redo, $reset);
+        self::assertCount(0, $editing->query("$card//*[@data-sl-work-result or @data-sl-work-mark]"));
+        self::assertCount(0, $editing->query("$card//input[starts-with(@value, 'preview wrong ')]"));
+        self::assertNull($this->viewed($redo)->card($key['sourceid']));
+        $fresh = $this->staff_preview_request(['nodeid' => $request['ownerid']], []);
+        self::assertNotSame($redo['viewnonce'], $fresh['viewnonce']);
+        self::assertNull($this->viewed($fresh)->card($key['sourceid']));
+        $this->assert_preview_cannot_export($fresh);
+    }
+
+    /** Без учебного режима прямой запрос экспорта отклоняется даже с выданным ключом. */
+    private function assert_preview_cannot_export(array $request): void {
+        global $USER;
+
+        $cm = $this->review_cm((int) $USER->id);
+        try {
+            page_view::prepare_export(
+                $cm, $cm->context, (int) $USER->id, $request['page'], $request['viewnonce'], $request['ownerid'], [],
+            );
+            self::fail('Staff preview unexpectedly exported answers');
+        } catch (moodle_exception $exception) {
+            self::assertSame('accessdenied', $exception->errorcode);
+        }
+    }
+
+    /** Получает ту же отрисованную карточку, которую возвращает проверка задания. */
+    private function preview_card(array $request, array $result): DOMXPath {
+        global $PAGE, $USER;
+
+        $PAGE->set_cm($this->review_cm((int) $USER->id), $this->course);
+        $PAGE->set_url('/mod/smoothlingua/check.php', ['id' => $this->cmid]);
+        $response = page_view::action_response($this->read(), $request, $result);
+        self::assertIsString($response['cardhtml']);
+        $document = new DOMDocument();
+        $html = '<meta charset="utf-8">' . $response['cardhtml'];
+        self::assertTrue($document->loadHTML($html, LIBXML_NOERROR | LIBXML_NOWARNING));
+        return new DOMXPath($document);
+    }
+
+    /** Повторное переключение к роли учащегося возвращает прежние ответы и решение о ручной проверке. */
+    private function assert_switched_learner_history(int $author, int $attemptid, int $reviewid): void {
+        global $DB;
+
+        $coursecontext = context_course::instance($this->course->id);
+        $studentrole = (int) $DB->get_field('role', 'id', ['shortname' => 'student'], MUST_EXIST);
+        role_switch($studentrole, $coursecontext);
+        try {
+            $cm = $this->review_cm($author);
+            $history = work::read_history_attempt($cm, $author, $attemptid);
+            self::assertNotNull($history);
+            $values = array_merge(...array_column($history['answers'], 'values'));
+            self::assertSame(['learner one', 'learner two', 'Original text for review'], array_column($values, 'textvalue'));
+            $detail = result::for_attempt($cm, $author, $attemptid, $reviewid);
+            self::assertSame('reviewed', $detail['stages']['teacher']['state']);
+        } finally {
+            role_switch(0, $coursecontext);
+        }
     }
 
     /** Создаёт штатное преподавательское зачисление для ручной очереди. */

@@ -124,6 +124,11 @@ final class lesson_test extends \advanced_testcase {
     /** Читает настоящий результат рендеринга Moodle как HTML, сохраняя Unicode и литеральные сущности. */
     private function dom(string $template, array $context): DOMXPath {
         $html = $this->output->render_from_template("mod_smoothlingua/$template", $context);
+        return $this->html_dom($html);
+    }
+
+    /** @return DOMXPath Элементы страницы либо отдельного ответа действия. */
+    private function html_dom(string $html): DOMXPath {
         $doc = new DOMDocument();
         self::assertTrue($doc->loadHTML('<meta charset="utf-8"><body>' . $html . '</body>', LIBXML_NOERROR | LIBXML_NOWARNING));
         return new DOMXPath($doc);
@@ -343,6 +348,103 @@ final class lesson_test extends \advanced_testcase {
         $this->assert_disclosure($expanded, 20, 4, true);
         $this->assert_disclosure($expanded, 35, 5, true);
         $this->assert_disclosure($expanded, 32, 5, false);
+    }
+
+    /** Меню остаётся в заголовке и получает точные координаты при полной выдаче и замене карточки. */
+    public function test_export_menu_uses_native_controls_and_current_view(): void {
+        $field = $this->node(31, 'question', 'Поле');
+        $owner = $this->node(20, 'task', 'Ответ &amp; <em>текст</em>', [$field]) + [
+            'exportanswers' => true, 'exportfree' => [100 => 120],
+        ];
+        $confirm = $this->node(40, 'task', 'Подтверждение') + ['exportanswers' => false, 'exportfree' => []];
+        $passive = $this->node(50, 'note', 'Соседний материал');
+        $prepared = $this->prepared([$this->page('exports', null, 2, true, false)], [$owner, $confirm, $passive]);
+        $prepared['page'] += ['exportlesson' => true, 'viewnonce' => str_repeat('a', 32)];
+        $page = $prepared['page'];
+        $common = ['id' => (string) $this->cmid, 'page' => $page['locator'], 'viewnonce' => $page['viewnonce']];
+        $task = ['scope' => 'task', 'ownerid' => '20', 'free' => '100.120'];
+
+        $dom = $this->dom('lesson', $this->export($prepared));
+        $this->assert_disclosure($dom, 20, 4, false);
+        $this->assert_export_menu($dom, 20, $common, $task);
+        $this->assert_export_menu($dom, 40, $common);
+        $links = $dom->query($this->at(31) . '//a[contains(@href, "export.php")]'
+            . ' | ' . $this->at(50) . '//a[contains(@href, "export.php")]');
+        self::assertCount(0, $links);
+
+        $page['viewnonce'] = str_repeat('b', 32);
+        $page['nodes'][0]['exportfree'] = [100 => 121];
+        $common['viewnonce'] = $page['viewnonce'];
+        $task['free'] = '100.121';
+        $action = lesson::export_action($this->output, $this->cmid, $page, $prepared['pages'], 20, null);
+        self::assertNotNull($action);
+        $replacement = $this->html_dom($action['cardhtml']);
+        $this->assert_disclosure($replacement, 20, 4, true);
+        $this->assert_export_menu($replacement, 20, $common, $task);
+    }
+
+    /** Сверяет нативные связи ARIA, порядок подписей и точный набор разрешённых параметров. */
+    private function assert_export_menu(DOMXPath $dom, int $ownerid, array $common, ?array $task = null): void {
+        $owner = "smoothlingua-node-{$this->cmid}-$ownerid";
+        $base = "action-menu-$owner-actions";
+        $header = $this->at($ownerid) . '//*[contains(concat(" ", normalize-space(@class), " "), " card-header ")]';
+        $this->element($dom, $header . "//*[@id='$base']");
+        $triggerid = "action-menu-toggle-$owner-actions";
+        $trigger = $this->element($dom, "//*[@id='$base-menubar']//*[@id='$triggerid']");
+        self::assertSame("$owner-title", $trigger->getAttribute('aria-describedby'));
+        self::assertSame("$base-menu", $trigger->getAttribute('aria-controls'));
+        self::assertStringContainsString('Actions', $trigger->textContent);
+        $this->element($dom, "//*[@id='$owner-title']");
+        $menu = $this->element($dom, "//*[@id='$base-menu' and @aria-labelledby='$triggerid']");
+        $links = $dom->query('.//a', $menu);
+        $routes = $task === null ? [] : ['Export task answers' => $common + $task];
+        $routes['Export lesson answers'] = $common + ['scope' => 'lesson'];
+        self::assertCount(count($routes), $links);
+        foreach ($links as $link) {
+            $label = $dom->evaluate('normalize-space(.)', $link);
+            self::assertSame(array_key_first($routes), $label);
+            $expected = array_shift($routes);
+            self::assertFalse($link->hasAttribute('target'));
+            self::assertFalse($link->hasAttribute('download'));
+            $url = parse_url($link->getAttribute('href'));
+            self::assertStringEndsWith('/mod/smoothlingua/export.php', $url['path']);
+            parse_str($url['query'], $params);
+            ksort($expected);
+            ksort($params);
+            self::assertSame($expected, $params);
+        }
+    }
+
+    /** Карточки без разрешённого экспорта не получают пустого меню или ссылок на маршрут. */
+    public function test_export_menu_is_absent_without_scope_flags(): void {
+        $owner = $this->node(30, 'question', 'Пробная карточка') + ['exportanswers' => false, 'exportfree' => []];
+        $prepared = $this->prepared([$this->page('practice', 'Практика', 0, true, false)], [$owner]);
+        $prepared['page'] += ['exportlesson' => false, 'viewnonce' => str_repeat('a', 32)];
+        $dom = $this->dom('lesson', $this->export($prepared, expand: true));
+        $this->assert_disclosure($dom, 30, 4, true);
+        $ownerpath = $this->at(30);
+        self::assertCount(0, $dom->query($ownerpath . '//*[starts-with(@id, "action-menu-")]'));
+        self::assertCount(0, $dom->query($ownerpath . '//a[contains(@href, "export.php")]'));
+    }
+
+    /** Метки для TXT совпадают с литеральными метками плеера, включая авторский ноль. */
+    public function test_shared_export_titles_preserve_authored_labels_and_fallbacks(): void {
+        $page = $this->page('no-title', null, 2, true, false);
+        self::assertSame('Page 3', lesson::page_title($page));
+        $page['title'] = '0';
+        self::assertSame('0', lesson::page_title($page));
+
+        $owner = $this->node(20, 'question', '');
+        self::assertSame('Exercise 21', lesson::task_title($owner));
+        $owner['data'][0]['value'] = 'Название <em> &amp;';
+        self::assertSame('Название <em> &amp;', lesson::task_title($owner));
+
+        $metadata = ['title' => '0', 'instancename' => 'Имя элемента'];
+        self::assertSame('0', lesson::lesson_title($metadata));
+        $metadata['title'] = '';
+        self::assertSame('Имя элемента', lesson::lesson_title($metadata));
+        $metadata['instancename'] = '';
+        self::assertSame(get_string('modulename', 'mod_smoothlingua'), lesson::lesson_title($metadata));
     }
 
     /** Только доказанные переходы принадлежат конкретной строке speaking. */

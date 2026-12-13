@@ -22,13 +22,18 @@ Feature: Submission on the independently imported original SmoothLingua packages
     When I enter mapped SmoothLingua production answers "<case>"
     And I activate "Done" in mapped SmoothLingua production work "owner"
     Then mapped SmoothLingua production work "owner" should show the score "<score>"
+    And mapped SmoothLingua production work "owner" should be completed
     And the mapped SmoothLingua production gaps "4" and "5" should show "<mark>" and "Correct"
     And the mapped SmoothLingua production gap "6" should show "Correct"
+    And the mapped SmoothLingua production gaps should retain "<case>" with mark "<mark>" at gap 4
     And the mapped SmoothLingua production node should have saved "<correct>" of "7" checked units for "robin"
     When I reload the page
     And I open mapped SmoothLingua production work "owner"
     Then the mapped SmoothLingua production gaps "4" and "5" should show "<mark>" and "Correct"
     And the mapped SmoothLingua production gap "6" should show "Correct"
+    And the mapped SmoothLingua production gaps should retain "<case>" with mark "<mark>" at gap 4
+    And mapped SmoothLingua production work "owner" should show the score "<score>"
+    And mapped SmoothLingua production work "owner" should be completed
 
     Examples:
       | case      | mark      | correct | score                   |
@@ -52,16 +57,22 @@ Feature: Submission on the independently imported original SmoothLingua packages
     And I open the mapped SmoothLingua production page
     And I open mapped SmoothLingua production work "owner"
     Then the mapped SmoothLingua production textarea should contain "original"
+    And the mapped SmoothLingua production textarea should be editable without marks and contain "original"
     When I enter mapped SmoothLingua production answers "submitted"
     And I activate "Done" in mapped SmoothLingua production work "owner"
     Then mapped SmoothLingua production work "owner" should be completed
     And mapped SmoothLingua production work "owner" should have no score
+    And the mapped SmoothLingua production textarea should be read-only without marks and contain "submitted"
     And the mapped SmoothLingua production node should have saved "0" of "0" checked units for "robin"
     When I reload the page
     And I open mapped SmoothLingua production work "owner"
     Then the mapped SmoothLingua production textarea should contain "submitted"
+    And the mapped SmoothLingua production textarea should be read-only without marks and contain "submitted"
+    And mapped SmoothLingua production work "owner" should be completed
+    And mapped SmoothLingua production work "owner" should have no score
     When I activate "Redo" in mapped SmoothLingua production work "owner"
     Then the mapped SmoothLingua production textarea should contain "original"
+    And the mapped SmoothLingua production textarea should be editable without marks and contain "original"
 
   @b36 @unit10
   Scenario: Unit 10 restores named group placements and keeps speaking outside local submission
@@ -79,10 +90,14 @@ Feature: Submission on the independently imported original SmoothLingua packages
     When I enter mapped SmoothLingua production answers "placements"
     And I activate "Done" in mapped SmoothLingua production work "owner"
     Then mapped SmoothLingua production work "owner" should show the score "11 of 11 correct (100.00%)"
+    And mapped SmoothLingua production work "owner" should be completed
+    And the mapped SmoothLingua production ordering should show its saved group order
     And the mapped SmoothLingua production node should have saved "11" of "11" checked units for "robin"
     When I reload the page
     And I open mapped SmoothLingua production work "owner"
     Then the mapped SmoothLingua production ordering should show its saved group order
+    And mapped SmoothLingua production work "owner" should show the score "11 of 11 correct (100.00%)"
+    And mapped SmoothLingua production work "owner" should be completed
     When I open mapped SmoothLingua production work "stepowner"
     Then the mapped SmoothLingua speaking exercise should offer no local Done controls
     And SmoothLingua has "1" submitted attempts for "robin" in activity "0U4W"

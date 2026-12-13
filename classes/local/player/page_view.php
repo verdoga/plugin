@@ -135,6 +135,40 @@ final class page_view {
     }
 
     /**
+     * Готовит читаемые карточки из одного допущенного снимка текущей публикации.
+     *
+     * @param cm_info $cm Допущенный элемент курса.
+     * @param context_module $context Контекст этого элемента.
+     * @param int $userid Пользователь сеанса Moodle.
+     * @param string $page Канонический локатор исходной страницы.
+     * @param string $viewnonce Ключ принятого просмотра.
+     * @param int|null $ownerid Постоянный ID владельца или null для всего урока.
+     * @param array<int,int> $free Пары локальных свободных вариантов.
+     * @return array{metadata:array,cards:list<array{pagetitle:string,tasktitle:string,instructions:list<string>,fields:list<array>}>}
+     */
+    public static function prepare_export(
+        cm_info $cm,
+        context_module $context,
+        int $userid,
+        string $page,
+        string $viewnonce,
+        ?int $ownerid,
+        array $free,
+    ): array {
+        $snapshot = snapshot::read($cm, $context, $userid);
+        $cards = [];
+        foreach ($snapshot->export_cards($page, $viewnonce, $ownerid, $free) as $card) {
+            $cards[] = [
+                'pagetitle' => lesson::page_title($card['page']),
+                'tasktitle' => lesson::task_title($card['owner']),
+                'instructions' => $card['instructions'],
+                'fields' => $card['fields'],
+            ];
+        }
+        return ['metadata' => $snapshot->lesson(), 'cards' => $cards];
+    }
+
+    /**
      * Добавляет свежую разрешённую карточку к уже подтверждённому действию.
      *
      * @param snapshot $snapshot Свежий снимок после применения команды.

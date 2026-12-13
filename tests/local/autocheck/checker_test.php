@@ -82,6 +82,82 @@ final class checker_test extends \basic_testcase {
         self::assertArrayNotHasKey('percent', $empty);
     }
 
+    /** Непроверяемые списки не меняют счётчики и исходные отметки каждого проверяемого вида. */
+    public function test_free_list_widgets_do_not_change_checked_units(): void {
+        $checked = self::checked_list_scope();
+        $options = ['single' => [1 => 2], 'multiple' => [1 => 1], 'match' => [1 => 1], 'numbered' => [1 => 1], 'named' => [2 => 1]];
+        $input = [self::text_input('question', [1 => 'x']), self::text_input('gaps', [1 => 'a1'])];
+        foreach ($options as $id => $picks) {
+            $values = [];
+            foreach ($picks as $inputindex => $choiceindex) {
+                $values[] = compact('inputindex', 'choiceindex');
+            }
+            $input[] = ['nodeid' => $id, 'values' => $values];
+        }
+        $before = checker::check($checked, $input);
+        self::assertSame('checked', $before['state']);
+        self::assertSame(5, $before['correctunits']);
+        self::assertSame(11, $before['totalunits']);
+        self::assertSame(500.0 / 11, $before['percent']);
+        self::assertSame([1, 1, 1, 0, 1, 1, 0], array_column($before['nodes'], 'correctunits'));
+        self::assertSame([1, 2, 1, 1, 2, 2, 2], array_column($before['nodes'], 'totalunits'));
+
+        $mixed = [];
+        $expected = [];
+        foreach ($checked as $index => $node) {
+            $mixed[] = $node;
+            $expected[] = $before['nodes'][$index];
+            if (!isset($options[$node['nodeid']])) {
+                continue;
+            }
+            foreach ([false, null] as $flag) {
+                $id = $node['nodeid'] . ($flag === false ? '-free' : '-unset');
+                $mixed[] = self::node($id, $node['nodetype'], $flag);
+                $expected[] = ['nodeid' => $id, 'correctunits' => 0, 'totalunits' => 0, 'marks' => []];
+            }
+        }
+
+        $after = checker::check($mixed, $input);
+        self::assertSame(array_replace($before, ['nodes' => $expected]), $after);
+    }
+
+    /** @return list<array> Проверяемые ноды всех видов, в том числе обе геометрии ordering. */
+    private static function checked_list_scope(): array {
+        $single = self::choice_collection(3, 'options', ['А', 'А'], [2 => ['yes']]);
+        $multiple = self::choice_collection(3, 'options', ['А', 'Б', 'В'], [1 => ['yes'], 3 => ['yes']]);
+        $match = [
+            ...self::choice_collection(3, 'options', ['А', 'Б']),
+            ...self::choice_collection(30, 'items', ['Первый', 'Второй'], [1 => ['А'], 2 => ['Б']]),
+        ];
+        $numbered = self::choice_collection(3, 'items', ['А', 'Б'], [1 => ['1'], 2 => ['2']]);
+        $named = [
+            ...self::choice_collection(3, 'items', ['А', 'Б'], [1 => ['Утро'], 2 => ['Вечер']]),
+            ...self::choice_collection(30, 'positions', ['Утро', 'Пустая группа', 'Вечер']),
+        ];
+        return [
+            self::node('question', 'question', true, [self::body('x')]),
+            self::node('gaps', 'multifill', true, self::gaps(2)),
+            self::node('single', 'singleChoice', true, $single),
+            self::node('multiple', 'multipleChoice', true, $multiple),
+            self::node('match', 'matching', true, $match),
+            self::node('numbered', 'ordering', true, $numbered),
+            self::node('named', 'ordering', true, $named),
+        ];
+    }
+
+    /** @return list<array> Прямая коллекция вариантов, элементов или позиций с исходными ключами. */
+    private static function choice_collection(int $sortindex, string $role, array $labels, array $answers = []): array {
+        $collection = array_replace(self::key($sortindex, $role, '', []), ['datatype' => 'collection', 'textvalue' => null]);
+        $keys = [$collection];
+        foreach ($labels as $offset => $label) {
+            $index = $offset + 1;
+            $key = self::key($sortindex + 3 * $index, substr($role, 0, -1), $label, $answers[$index] ?? []);
+            $key['parentid'] = $collection['id'];
+            $keys[] = $key;
+        }
+        return $keys;
+    }
+
     /** Ровно половина возвращается точными счётчиками и процентом. */
     public function test_exactly_half_returns_fifty_percent(): void {
         $scope = [self::node('n', 'multifill', true, self::gaps(2))];
