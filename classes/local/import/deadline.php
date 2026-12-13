@@ -35,32 +35,26 @@ final class deadline {
     /** @var int Резерв для фиксации контрольной точки и очереди. */
     private const int CHECKPOINT_RESERVE_NS = 350_000_000;
 
-    /** @var int Рабочий бюджет с момента начала PHP-запроса. */
+    /** @var int Рабочий бюджет одного запуска задачи. */
     private const int WORK_BUDGET_NS = self::CLI_LIMIT_NS - self::CLI_EXIT_RESERVE_NS - self::CHECKPOINT_RESERVE_NS;
 
     /** @var int Стартовый резерв свежего CLI на загрузку Moodle и получение блокировок. */
     private const int BOOTSTRAP_AND_LOCKS_NS = 500_000_000;
 
     /**
-     * Переводит границу запроса в абсолютное монотонное время.
+     * Даёт очередной задаче cron собственное монотонное рабочее окно.
      *
-     * @param float $requeststart Время начала CLI-запроса из REQUEST_TIME_FLOAT в секундах Unix.
-     * @return int Абсолютный дедлайн в наносекундах в шкале hrtime(true).
-     * @throws \RuntimeException Если среда не предоставляет пригодное время начала CLI-запроса.
+     * @return int Абсолютный дедлайн по hrtime.
      */
-    public static function from_cli_request(float $requeststart): int {
-        if (!defined('CLI_SCRIPT') || CLI_SCRIPT !== true) {
+    public static function for_cli_task(): int {
+        if (!defined('CLI_SCRIPT') || !CLI_SCRIPT) {
             throw new \RuntimeException('SmoothLingua import requires Moodle CLI');
         }
-
-        $monotonicnow = hrtime(true);
-        $wallclocknow = microtime(true);
-        if (!is_int($monotonicnow) || !is_finite($requeststart) || $requeststart <= 0.0 || $requeststart > $wallclocknow) {
-            throw new \RuntimeException('SmoothLingua import cannot determine the CLI request start time');
+        $now = hrtime(true);
+        if (!is_int($now)) {
+            throw new \RuntimeException('SmoothLingua import requires a monotonic clock');
         }
-
-        $elapsedns = ($wallclocknow - $requeststart) * 1_000_000_000;
-        return $monotonicnow + (int) floor(self::WORK_BUDGET_NS - $elapsedns);
+        return $now + self::WORK_BUDGET_NS;
     }
 
     /**

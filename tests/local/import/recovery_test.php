@@ -20,10 +20,14 @@ namespace mod_smoothlingua\local\import;
 
 use core\context\module;
 use core\event\course_module_deleted;
+use core\task\manager;
 use core_courseformat\formatactions;
 use mod_smoothlingua\local\content\deletion_fence;
 use mod_smoothlingua\local\content\identity;
+use mod_smoothlingua\local\content\multifill_preparation;
+use mod_smoothlingua\task\process_import_piece;
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
 
 /**
  * Проверки повторной уборки после пропущенных событий Moodle.
@@ -230,6 +234,129 @@ final class recovery_test extends \advanced_testcase {
         $this->assertTrue($DB->record_exists('smoothlingua_imp_scope', ['id' => $plan, 'sectionid' => null]));
         $this->assertTrue($DB->record_exists('smoothlingua_import', ['id' => $terminal, 'courseid' => null, 'status' => 'done']));
         $this->assertTrue($DB->record_exists('smoothlingua_coursecfg', ['courseid' => $live, 'teacherreviewenabled' => 1]));
+    }
+
+    /** Новый экземпляр с тем же payload не скрывает разрешённую задачу в очереди. */
+    public function test_pending_authorized_task_survives_newer_duplicate(): void {
+        global $DB;
+        $jobid = $this->job(null, ['phase' => 'checking', 'status' => 'retrying', 'nextcheck' => 1]);
+        $pieceid = $this->copy_piece($jobid);
+        $nextruntime = time() + 600;
+        $authorized = queue::enqueue($pieceid, $nextruntime, 3);
+        $DB->set_field('smoothlingua_imp_piece', 'taskid', $authorized, ['id' => $pieceid]);
+        $duplicate = queue::enqueue($pieceid);
+        $this->assertGreaterThan($authorized, $duplicate);
+
+        $this->run_recovery();
+        $this->assertSame($authorized, (int) $DB->get_field('smoothlingua_imp_piece', 'taskid', ['id' => $pieceid]));
+        $this->assertSame($nextruntime, (int) $DB->get_field('smoothlingua_import', 'nextcheck', ['id' => $jobid]));
+        $this->assertCount(2, manager::get_adhoc_tasks(process_import_piece::class));
+    }
+
+    /** Исчезнувшая задача с отметкой старта учитывается один раз даже без сигнала nextcheck. */
+    public function test_missing_signal_recovers_hard_interruption_once(): void {
+        global $DB;
+        $jobid = $this->job(null, ['phase' => 'checking', 'status' => 'running', 'nextcheck' => null]);
+        $pieceid = $this->copy_piece($jobid, ['operationstarted' => 1, 'interruptions' => 1, 'failures' => 2]);
+        $oldtaskid = queue::enqueue($pieceid);
+        $DB->set_field('smoothlingua_imp_piece', 'taskid', $oldtaskid, ['id' => $pieceid]);
+        manager::delete_adhoc_task($oldtaskid);
+
+        $this->run_recovery();
+        $piece = $DB->get_record('smoothlingua_imp_piece', ['id' => $pieceid], '*', MUST_EXIST);
+        $this->assertSame(2, (int) $piece->interruptions);
+        $this->assertSame(0, (int) $piece->operationstarted);
+        $this->assertSame(2, (int) $piece->failures);
+        $this->assertSame(32, (int) $piece->inputoffset);
+        $this->assertSame(32, (int) $piece->outputoffset);
+        $this->assertNotEquals($oldtaskid, $piece->taskid);
+        $this->assertSame($pieceid, (int) $DB->get_field('smoothlingua_import', 'activepieceid', ['id' => $jobid]));
+        $tasks = manager::get_adhoc_tasks(process_import_piece::class);
+        $this->assertCount(1, $tasks);
+        $this->assertSame(3, $tasks[$piece->taskid]->get_attempts_available());
+
+        $DB->set_field('smoothlingua_import', 'nextcheck', 1, ['id' => $jobid]);
+        $this->run_recovery();
+        $this->assertEquals($piece, $DB->get_record('smoothlingua_imp_piece', ['id' => $pieceid], '*', MUST_EXIST));
+        $this->assertCount(1, manager::get_adhoc_tasks(process_import_piece::class));
+    }
+
+    /** @return array<string, array{string}> Причины недействительности указателя. */
+    public static function damaged_pointer_provider(): array {
+        return [
+            'нет указателя' => ['null'],
+            'нет строки' => ['missing'],
+            'чужая порция' => ['foreign'],
+            'закрытая порция' => ['closed'],
+            'неподходящая операция' => ['operation'],
+        ];
+    }
+
+    /** Повреждённый курсор ведёт только к уборке и не отзывает разрешение чужого исполнителя. */
+    #[DataProvider('damaged_pointer_provider')]
+    public function test_damaged_pointer_cannot_resume_publication(string $damage): void {
+        global $DB;
+        $jobid = $this->job(null, ['phase' => 'checking', 'status' => 'running', 'nextcheck' => 1]);
+        $other = $this->job(null, ['phase' => 'checking', 'status' => 'queued', 'nextcheck' => time() + DAYSECS]);
+        $foreignid = $this->copy_piece($other);
+        $DB->set_field('smoothlingua_imp_piece', 'taskid', queue::enqueue($foreignid), ['id' => $foreignid]);
+        $foreign = $DB->get_record('smoothlingua_imp_piece', ['id' => $foreignid], '*', MUST_EXIST);
+        $pointer = match ($damage) {
+            'null' => null,
+            'missing' => $foreignid + 1000,
+            'foreign' => $foreignid,
+            'closed' => $this->copy_piece($jobid, ['status' => 'done']),
+            'operation' => $this->copy_piece($jobid, ['phase' => 'cleanzip']),
+        };
+        $DB->set_field('smoothlingua_import', 'activepieceid', $pointer, ['id' => $jobid]);
+
+        $this->run_recovery();
+        $job = $DB->get_record('smoothlingua_import', ['id' => $jobid], '*', MUST_EXIST);
+        $this->assertSame('cleaning', $job->phase);
+        $this->assertSame('failed', $job->terminaltarget);
+        $this->assertSame('importworkspacemissing', $job->errorcode);
+        $this->assertNull($job->timecleaned);
+        $this->assertNotEquals($pointer, $job->activepieceid);
+        $cleanup = $DB->get_record('smoothlingua_imp_piece', [
+            'id' => $job->activepieceid, 'importid' => $jobid, 'phase' => 'cleantree',
+        ], '*', MUST_EXIST);
+        $tasks = manager::get_adhoc_tasks(process_import_piece::class);
+        $this->assertSame(['pieceid' => (int) $cleanup->id], (array) $tasks[$cleanup->taskid]->get_custom_data());
+        $this->assertEquals($foreign, $DB->get_record('smoothlingua_imp_piece', ['id' => $foreignid], '*', MUST_EXIST));
+        $this->assertArrayHasKey($foreign->taskid, $tasks);
+    }
+
+    /** Старая отметка проверки не превращает ожидание выбора или паузу в рабочую порцию. */
+    public function test_recovery_does_not_dispatch_waiting_or_paused_jobs(): void {
+        global $DB;
+        $waiting = $this->job(null, [
+            'phase' => 'planning', 'status' => 'awaitingchoice', 'pendingaction' => 'course', 'choiceversion' => 3,
+            'nextcheck' => 1,
+        ]);
+        $paused = $this->job(null, ['phase' => 'checking', 'status' => 'paused', 'nextcheck' => 1]);
+        $pieceid = $this->copy_piece($paused);
+
+        $this->run_recovery();
+        $this->assertTrue($DB->record_exists('smoothlingua_import', [
+            'id' => $waiting, 'status' => 'awaitingchoice', 'pendingaction' => 'course', 'choiceversion' => 3,
+            'activepieceid' => null,
+        ]));
+        $this->assertTrue($DB->record_exists('smoothlingua_import', [
+            'id' => $paused, 'status' => 'paused', 'activepieceid' => $pieceid,
+        ]));
+        $this->assertSame([], manager::get_adhoc_tasks(process_import_piece::class));
+    }
+
+    /** Записывает курсор первой порции и связывает его с владельцем. */
+    private function copy_piece(int $jobid, array $fields = []): int {
+        global $DB;
+        $pieceid = (int) $DB->insert_record('smoothlingua_imp_piece', $fields + [
+            'importid' => $jobid, 'phase' => 'copyzip', 'status' => 'running', 'sortindex' => 1,
+            'inputoffset' => 32, 'outputoffset' => 32, 'cursorstate' => multifill_preparation::IMPORT_CURSOR,
+            'timemodified' => 1,
+        ]);
+        $DB->set_field('smoothlingua_import', 'activepieceid', $pieceid, ['id' => $jobid]);
+        return $pieceid;
     }
 
     /** Запускает рабочую проверку с новым абсолютным дедлайном. */

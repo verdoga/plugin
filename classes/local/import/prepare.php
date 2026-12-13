@@ -68,12 +68,6 @@ final class prepare {
         'outputoffset' => 0,
     ];
 
-    /** @var int Поддерживаемый тип обычного файла в режиме lstat. */
-    private const int REGULAR_FILE = 0100000;
-
-    /** @var int Маска типа файла в режиме lstat. */
-    private const int FILE_TYPE = 0170000;
-
     /**
      * Сохраняет вход операции на время одного вызова.
      *
@@ -944,10 +938,8 @@ final class prepare {
      * @return int Текущий размер обычного файла в байтах.
      */
     private function sealed_size(string $path): int {
-        clearstatcache(true);
-        $stat = @lstat($path);
-        if ($stat === false || ($stat['mode'] & self::FILE_TYPE) !== self::REGULAR_FILE
-                || $stat['nlink'] !== 1 || realpath($path) !== $path) {
+        $stat = workspace_path::file($path, $this->piece->phase);
+        if ($stat === false) {
             $this->missing('sealedfile');
         }
         return $stat['size'];
@@ -960,27 +952,12 @@ final class prepare {
      * @return string Проверенный абсолютный путь внутри dataroot.
      */
     private function workdir(bool $create = false): string {
-        global $CFG;
-
         $importid = (int) $this->job->id;
-        if ($importid <= 0) {
-            $this->missing('workspaceid');
-        }
-        $relative = 'mod_smoothlingua/imports/' . $importid;
-        $root = rtrim($CFG->dataroot, '/');
-        $path = $root . '/' . $relative;
-        clearstatcache(true);
         if ($create) {
-            foreach ([$root, $root . '/mod_smoothlingua', $root . '/mod_smoothlingua/imports', $path] as $directory) {
-                if (@lstat($directory) !== false && (realpath($directory) !== $directory || !is_dir($directory))) {
-                    $this->missing('workspacepath');
-                }
-            }
-            if (make_upload_directory($relative, false) === false) {
-                throw new moodle_exception('importio', 'mod_smoothlingua', '', ['reason' => 'workspacecreate']);
-            }
+            return workspace_path::create_job($importid);
         }
-        if (realpath($path) !== $path || !is_dir($path)) {
+        $path = workspace_path::job($importid);
+        if (workspace_path::directory($path, $this->piece->phase) === null) {
             $this->missing('workspacepath');
         }
         return $path;

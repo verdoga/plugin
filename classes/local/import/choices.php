@@ -66,6 +66,10 @@ final class choices {
             return 'stale';
         }
         try {
+            $DB->mark_tables_for_primary(
+                'smoothlingua_import', 'smoothlingua_imp_piece', 'smoothlingua_imp_scope',
+                'course', 'course_categories', 'course_sections', 'course_modules', 'modules', 'subsection',
+            );
             $job = $DB->get_record('smoothlingua_import', ['id' => $importid, 'userid' => $userid]);
             if ($job === false) {
                 throw new moodle_exception('nopermissions', 'error', '', get_string('smoothlingua:import', 'mod_smoothlingua'));

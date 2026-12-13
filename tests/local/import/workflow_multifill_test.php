@@ -131,20 +131,23 @@ final class workflow_multifill_test extends \advanced_testcase {
 
         workflow::fail($this->pieceid, 'importio', ['operation' => 'lessonready']);
         self::assertEquals($job, $this->job());
-        workflow::fail((int) $cleanup->id, 'importprofilelimit', ['operation' => 'cleantree', 'reason' => 'budget']);
+        workflow::defer((int) $cleanup->id, 'budget', time() + 5);
         $retry = $this->piece((int) $cleanup->id);
         self::assertSame('retrying', $retry->status);
         self::assertNotSame($firsttaskid, $this->assert_queued_task($retry));
         self::assertSame($job->errorparams, $this->job()->errorparams);
 
-        foreach (['cleanstagecm', 'cleanreserve', 'cleanasset', 'cleanspool', 'cleanzip', 'finish', null] as $phase) {
-            workflow::advance((int) $this->job()->activepieceid, $phase, []);
-        }
-        $finished = $this->job();
-        self::assertSame('failed', $finished->status);
-        self::assertNull($finished->activepieceid);
-        self::assertNotNull($finished->timefinished);
-        self::assertSame($job->errorparams, $finished->errorparams);
+        workflow::fail((int) $retry->id, 'importprofilelimit', ['operation' => 'cleantree', 'reason' => 'budget']);
+        $blocked = $this->job();
+        self::assertSame('cleanupblocked', $blocked->status);
+        self::assertSame('failed', $blocked->terminaltarget);
+        self::assertEquals($cleanup->id, $blocked->activepieceid);
+        self::assertNull($blocked->nextcheck);
+        self::assertNull($blocked->timecleaned);
+        $blockedpiece = $this->piece((int) $blocked->activepieceid);
+        self::assertSame('importprofilelimit', $blockedpiece->errorcode);
+        self::assertNull($blockedpiece->taskid);
+        self::assertSame($job->errorparams, $blocked->errorparams);
         self::assertSame($diagnostic, $this->failure_diagnostic('multifillmarkup'));
     }
 

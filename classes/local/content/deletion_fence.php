@@ -733,7 +733,7 @@ final class deletion_fence {
     }
 
     /**
-     * Перепроверяет штатный запрос только для скрытого элемента фазы уборки failed-add.
+     * Перепроверяет штатный запрос только для скрытого элемента фазы уборки незавершённого добавления.
      *
      * @param stdClass $target Точная живая цель под управляемой блокировкой.
      * @return stdClass|false Владелец запроса или отказ в постановке.
@@ -742,7 +742,8 @@ final class deletion_fence {
         global $DB;
 
         $plan = self::stage_owner($target);
-        if ($plan === false || $plan->phase !== 'cleaning' || $plan->status !== 'running' || $plan->terminaltarget !== 'failed'
+        if ($plan === false || $plan->phase !== 'cleaning' || $plan->status !== 'running'
+                || !in_array($plan->terminaltarget, ['failed', 'purged'], true)
                 || ($target->deletioncmid !== null && !self::is_delete_retry($target))
                 || $DB->record_exists('smoothlingua_content', ['lessonid' => $target->lessonid])
                 || cleanup::has_teaching_records((int) $target->lessonid)) {

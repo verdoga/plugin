@@ -18,6 +18,7 @@ declare(strict_types=1);
 
 namespace mod_smoothlingua\local\import;
 
+use core\lock\db_record_lock_factory;
 use core\lock\lock_config;
 use core\plugin_manager;
 use core\task\manager;
@@ -295,10 +296,11 @@ final class worker_multifill_test extends \advanced_testcase {
     public function test_course_lock_precedes_validation_of_selected_plan(): void {
         global $DB;
 
+        set_config('lock_factory', db_record_lock_factory::class);
         $plan = $this->create_plan();
         $piece = $this->queued_reservation_cleanup($plan);
         $foreign = $this->create_plan('Another lesson');
-        $this->queued_reservation_cleanup($foreign);
+        $foreignpiece = $this->queued_reservation_cleanup($foreign);
         $owners = $DB->get_records('smoothlingua_lesson', [], 'id');
         $job = $DB->get_record('smoothlingua_import', ['id' => $plan->importid], '*', MUST_EXIST);
         $selector = ['id' => $piece->id];
@@ -318,13 +320,20 @@ final class worker_multifill_test extends \advanced_testcase {
         $this->assertEquals($deferred, $DB->get_record('smoothlingua_imp_piece', $selector, '*', MUST_EXIST));
 
         worker::run((int) $piece->id, (int) $deferred->taskid, hrtime(true) + 4_000_000_000);
-        $retry = $DB->get_record('smoothlingua_imp_piece', $selector, '*', MUST_EXIST);
-        $this->assertSame('importworkspacemissing', $retry->errorcode);
-        $this->assertEquals(0, $retry->attempts);
-        $this->assertEquals($foreign->id, $retry->importlessonid);
+        $closed = $DB->get_record('smoothlingua_imp_piece', $selector, '*', MUST_EXIST);
+        $this->assertSame('failed', $closed->status);
+        $this->assertSame('importworkspacemissing', $closed->errorcode);
+        $this->assertNull($closed->taskid);
+        $this->assertEquals(0, $closed->attempts);
+        $this->assertEquals($foreign->id, $closed->importlessonid);
         $this->assertEquals($owners, $DB->get_records('smoothlingua_lesson', [], 'id'));
+        $this->assertEquals($foreignpiece, $DB->get_record('smoothlingua_imp_piece', ['id' => $foreignpiece->id]));
         $active = $DB->get_field('smoothlingua_import', 'activepieceid', ['id' => $job->id], MUST_EXIST);
-        $this->assertEquals($piece->id, $active);
+        $cleanup = $DB->get_record('smoothlingua_imp_piece', [
+            'id' => $active, 'importid' => $job->id, 'phase' => 'cleantree', 'status' => 'queued',
+        ], '*', MUST_EXIST);
+        $this->assertNull($cleanup->importlessonid);
+        $this->assertGreaterThan(0, (int) $cleanup->taskid);
     }
 
     /** Другой владелец ключа урока не позволяет снять подтверждённую резервацию. */

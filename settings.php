@@ -49,5 +49,6 @@ if ($ADMIN->fulltree) {
         voice::DEFAULT_PROBE_PATH,
     ));
 }
+$settings->visiblename = get_string('settings');
 $ADMIN->add('modsmoothlingua', $settings);
 $settings = null;

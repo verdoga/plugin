@@ -48,8 +48,7 @@ final class recover_imports extends scheduled_task {
     public function execute(): void {
         global $DB;
 
-        $requeststart = $_SERVER['REQUEST_TIME_FLOAT'] ?? null;
-        $deadlinens = deadline::from_cli_request(is_float($requeststart) ? $requeststart : 0.0);
+        $deadlinens = deadline::for_cli_task();
         $now = hrtime(true);
         if ($deadlinens - $now >= 400_000_000) {
             try {

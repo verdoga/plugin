@@ -90,7 +90,7 @@ final class worker {
 
     /** @var array Ожидаемые ошибки пакета, целевой области и прав. */
     private const array REJECTIONS = [
-        'assetmismatch', 'assetnameinvalid', 'badzip', 'base64invalid', 'coursematchunavailable', 'coursetargetchanged',
+        'activecontentcleanup', 'assetmismatch', 'assetnameinvalid', 'badzip', 'base64invalid', 'coursematchunavailable', 'coursetargetchanged',
         'coursevisibilitychanged', 'duplicateid', 'identitycollision', 'importactorunavailable', 'importpermissiondenied',
         'importprofilelimit', 'importworkspacemissing', 'invalidcontentlink',
         'invalidmoodlename', 'jsoninvalid',
@@ -113,6 +113,7 @@ final class worker {
         if ($pieceid <= 0 || $taskid <= 0) {
             return;
         }
+        $DB->mark_tables_for_primary('smoothlingua_imp_piece');
         $importid = (int) $DB->get_field('smoothlingua_imp_piece', 'importid', ['id' => $pieceid]);
         if ($importid <= 0) {
             return;
@@ -124,6 +125,9 @@ final class worker {
         }
 
         try {
+            $DB->mark_tables_for_primary(
+                'smoothlingua_import', 'smoothlingua_imp_piece', 'smoothlingua_imp_lesson', 'smoothlingua_imp_scope',
+            );
             $piece = $DB->get_record('smoothlingua_imp_piece', ['id' => $pieceid, 'importid' => $importid]);
             $job = $DB->get_record('smoothlingua_import', ['id' => $importid, 'activepieceid' => $pieceid]);
             $runnable = ['queued', 'running', 'retrying'];
@@ -175,11 +179,8 @@ final class worker {
     private static function execute(lock_factory $factory, stdClass $job, stdClass $piece, int $deadlinens): void {
         $phase = $piece->phase;
         $cleanup = in_array($phase, self::CLEANUP, true);
-        if ($cleanup !== ($job->phase === 'cleaning')) {
-            throw new coding_exception('Import job and piece phases disagree');
-        }
         $courseid = (int) $job->courseid;
-        if ($phase === 'cleanstagecm' && $courseid > 0) {
+        if ($phase === 'cleanstagecm' && $job->phase === 'cleaning' && $courseid > 0) {
             self::run_managed_stage_cleanup($courseid, $job, $piece, $deadlinens);
             return;
         }
@@ -196,6 +197,10 @@ final class worker {
                 $courselock = $handle;
             } else if ($phase === 'createcourse') {
                 $courselock = self::take_lock($factory, 'createcourse');
+            }
+            if (!workflow::valid_checkpoint($job, $piece)) {
+                workflow::recover_invalid_checkpoint($job, $piece);
+                return;
             }
             $sourcekey = self::lesson_key($job, $piece, $cleanup);
             if ($sourcekey !== null) {
@@ -282,6 +287,10 @@ final class worker {
     private static function run_managed_stage_cleanup(int $courseid, stdClass $job, stdClass $piece, int $deadlinens): void {
         deletion_fence::begin_managed_course($courseid);
         try {
+            if (!workflow::valid_checkpoint($job, $piece)) {
+                workflow::recover_invalid_checkpoint($job, $piece);
+                return;
+            }
             self::run_step($job, $piece, null, null, $deadlinens);
         } finally {
             deletion_fence::end_managed_course($courseid);
@@ -575,6 +584,7 @@ final class worker {
         $deferral = match ($code) {
             'importdefer_lock' => ['lock', 5],
             'importdefer_budget' => ['budget', 5],
+            'importdefer_nativedelete' => ['nativedelete', 60],
             'reservationbusy' => ['reservation', 60],
             default => null,
         };

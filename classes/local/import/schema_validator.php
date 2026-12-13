@@ -1187,27 +1187,18 @@ final class schema_validator {
      * @return array Локаторы для операций и метаданные для сохранения
      */
     private function resource(json_document $document, string $schema): array {
-        $source = realpath($document->jsonpath);
-        if ($source === false) {
-            $this->lesson_error('importworkspacemissing', 'source');
-        }
-        $lessondir = dirname($source);
-        $index = $lessondir . '/lesson-index.bin';
-        $managed = basename(dirname($lessondir)) === 'lessons' && ctype_digit(basename($lessondir));
-        $workdir = $managed ? dirname($lessondir, 2) : $lessondir;
-        $job = realpath($workdir);
-        if ($job === false) {
-            $this->lesson_error('importworkspacemissing', 'source');
-        }
+        $source = $document->jsonpath;
+        $layout = workspace_path::lesson($source, 'lessonvalidate');
+        $index = rtrim(workspace_path::parent($source, 'lessonvalidate'), '/') . '/lesson-index.bin';
         $identity = [
-            'job' => basename($job),
-            'lesson' => $managed ? basename($lessondir) : basename($source),
+            'job' => basename($layout['workdir']),
+            'lesson' => $layout['lesson'],
             'pathhash' => hash('sha256', $source),
             'source' => $this->file_signature($source),
             'index' => $this->file_signature($index),
             'schema' => $schema,
         ];
-        return ['identity' => $identity, 'workdir' => $job, 'managed' => $managed, 'source' => $source, 'index' => $index];
+        return $layout + ['identity' => $identity, 'source' => $source, 'index' => $index];
     }
 
     /**
@@ -1217,9 +1208,8 @@ final class schema_validator {
      * @return array{dev:int,ino:int,size:int,mtime:int,ctime:int} Признаки неизменяемого файла
      */
     private function file_signature(string $path): array {
-        clearstatcache(true, $path);
-        $stat = @lstat($path);
-        if ($stat === false || ($stat['mode'] & 0170000) !== 0100000) {
+        $stat = workspace_path::file($path, 'lessonvalidate');
+        if ($stat === false) {
             $this->lesson_error('importworkspacemissing', 'source');
         }
         return [
@@ -1356,16 +1346,10 @@ final class schema_validator {
      * @return string Путь каталога
      */
     private function checkpoint_dir(string $workdir, bool $create): string {
-        $path = $workdir . '/checkpoint';
-        clearstatcache(true, $path);
-        $stat = @lstat($path);
-        if ($stat === false && $create) {
-            if (!@mkdir($path, 0700)) {
-                $this->lesson_error('importio', 'checkpoint');
-            }
-            return $path;
-        }
-        if ($stat === false || ($stat['mode'] & 0170000) !== 0040000) {
+        $path = rtrim($workdir, '/') . '/checkpoint';
+        if ($create) {
+            workspace_path::create_directory($path, 'lessonvalidate');
+        } else if (workspace_path::directory($path, 'lessonvalidate') === null) {
             $this->lesson_error('importworkspacemissing', 'checkpoint');
         }
         return $path;
@@ -1379,18 +1363,17 @@ final class schema_validator {
      * @return array Распакованная запись с проверенным хешем
      */
     private function read_checkpoint(string $path, int $limit): array {
-        clearstatcache(true, $path);
-        $stat = @lstat($path);
-        if ($stat === false || ($stat['mode'] & 0170000) !== 0100000 || $stat['size'] < 1 || $stat['size'] > $limit) {
+        $stat = workspace_path::file($path, 'lessonvalidate');
+        if ($stat === false || $stat['size'] < 1 || $stat['size'] > $limit) {
             $this->lesson_error('importworkspacemissing', 'checkpoint');
         }
-        $stream = @fopen($path, 'rb');
-        if ($stream === false) {
-            $this->lesson_error('importio', 'checkpoint');
-        }
+        $stream = workspace_path::open($path, 'rb', 'lessonvalidate');
         try {
             $real = fstat($stream);
-            if ($real === false || $stat['dev'] !== $real['dev'] || $stat['ino'] !== $real['ino'] || $stat['size'] !== $real['size']) {
+            if ($real === false) {
+                $this->lesson_error('importio', 'checkpoint');
+            }
+            if (!workspace_path::same_file($stat, $real) || $stat['size'] !== $real['size']) {
                 $this->lesson_error('importworkspacemissing', 'checkpoint');
             }
             $json = @stream_get_contents($stream, $stat['size'] + 1);
@@ -1449,8 +1432,7 @@ final class schema_validator {
         $partial = $target . '.part';
         // ID текущей порции отличается от подтверждённого ID. Здесь может остаться хвост до DB commit.
         foreach ([$partial, $target] as $unconfirmed) {
-            clearstatcache(true, $unconfirmed);
-            if (@lstat($unconfirmed) !== false && !@unlink($unconfirmed)) {
+            if (workspace_path::file($unconfirmed, 'lessonvalidate') !== false && !@unlink($unconfirmed)) {
                 $this->lesson_error('importio', 'checkpoint');
             }
         }
@@ -1484,7 +1466,8 @@ final class schema_validator {
             $this->subtract_work_bytes($resource['workdir'], 3, $remaining, $deadline);
         } else {
             // Reader автономного урока делит каталог только со своими исходниками и checkpoint.
-            foreach ([$resource['source'], $resource['index'], $resource['workdir'] . '/checkpoint'] as $path) {
+            $checkpoint = rtrim($resource['workdir'], '/') . '/checkpoint';
+            foreach ([$resource['source'], $resource['index'], $checkpoint] as $path) {
                 $this->subtract_work_bytes($path, 1, $remaining, $deadline);
             }
         }
@@ -1500,9 +1483,8 @@ final class schema_validator {
      */
     private function subtract_work_bytes(string $path, int $depth, int &$remaining, int $deadline): void {
         $this->check_deadline($deadline);
-        clearstatcache(true, $path);
-        $stat = @lstat($path);
-        if ($stat === false) {
+        $stat = workspace_path::node($path, 'lessonvalidate');
+        if ($stat === null) {
             $this->lesson_error('importio', 'checkpoint');
         }
         $type = $stat['mode'] & 0170000;
@@ -1516,6 +1498,7 @@ final class schema_validator {
         if ($type !== 0040000 || $depth === 0) {
             $this->lesson_error('importworkspacemissing', 'checkpoint');
         }
+        workspace_path::check_directory($path, $stat, 'lessonvalidate');
         $dir = @opendir($path);
         if ($dir === false) {
             $this->lesson_error('importio', 'checkpoint');
@@ -1540,10 +1523,7 @@ final class schema_validator {
      * @param int $deadline Абсолютная граница hrtime
      */
     private function write_checkpoint(string $partial, string $target, string $json, int $deadline): void {
-        $stream = @fopen($partial, 'xb');
-        if ($stream === false) {
-            $this->lesson_error('importio', 'checkpoint');
-        }
+        $stream = workspace_path::open($partial, 'x+b', 'lessonvalidate');
         try {
             if (@fwrite($stream, $json) !== strlen($json) || !@fflush($stream) || !@fsync($stream)) {
                 $this->lesson_error('importio', 'checkpoint');
@@ -1552,6 +1532,10 @@ final class schema_validator {
             fclose($stream);
         }
         $this->check_deadline($deadline);
+        if (workspace_path::file($partial, 'lessonvalidate') === false) {
+            $this->lesson_error('importworkspacemissing', 'checkpoint');
+        }
+        workspace_path::file($target, 'lessonvalidate');
         if (!@rename($partial, $target)) {
             $this->lesson_error('importio', 'checkpoint');
         }

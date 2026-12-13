@@ -22,6 +22,8 @@ use core\context\system as context_system;
 use core\lock\lock_config;
 use core\lock\lock_factory;
 use core_user;
+use dml_exception;
+use file_exception;
 use mod_smoothlingua\local\content\deletion_fence;
 use mod_smoothlingua\observer;
 use moodle_exception;
@@ -66,8 +68,14 @@ final class recovery {
     /** @var array Состояния с правом на продолжение. */
     private const array ACTIVE = ['queued', 'running', 'retrying'];
 
-    /** @var array Операции, допустимые после перехода к уборке. */
-    private const array CLEANUP = ['cleantree', 'cleanstagecm', 'cleanreserve', 'cleanasset', 'cleanspool', 'cleanzip', 'finish'];
+    /** @var string Позиция обхода активных заданий без сигнала. */
+    private const string UNSIGNALED_CURSOR = 'recoveryunsignaledafterid';
+
+    /** @var string Позиция обхода удаляемой истории. */
+    private const string PURGE_CURSOR = 'recoverypurgeafterid';
+
+    /** @var int Допуск отсутствия продвижения при удалении истории. */
+    private const int PURGE_WAIT = 1800;
 
     /**
      * Проверяет ограниченную очередь сигналов восстановления.
@@ -89,7 +97,15 @@ final class recovery {
             try {
                 self::recover_course_links($now + intdiv($budget, 4));
             } finally {
-                self::recover_due_pieces($factory, $cutoff, $deadlinens);
+                try {
+                    self::recover_due_pieces($factory, $cutoff, $now + intdiv($budget, 2));
+                } finally {
+                    try {
+                        self::recover_by_id($factory, self::UNSIGNALED_CURSOR, $cutoff, $now + intdiv($budget * 3, 4));
+                    } finally {
+                        self::recover_by_id($factory, self::PURGE_CURSOR, $cutoff, $deadlinens);
+                    }
+                }
             }
         }
     }
@@ -169,9 +185,10 @@ final class recovery {
                  WHERE j.id > :afterid
                    AND ((j.courseid > 0
                          AND NOT EXISTS (SELECT 1 FROM {course} c WHERE c.id = j.courseid)
-                         AND (j.status IN (:done, :failed) OR j.phase <> :cleaning
-                              OR j.terminaltarget IS NULL OR j.terminaltarget <> :failuretarget))
-                        OR (j.courseid IS NULL AND j.status IN (:olddone, :oldfailed)
+                         AND (j.status IN (:done, :failed, :purging, :paused)
+                              OR (j.status <> :blocked AND (j.terminaltarget IS NULL
+                                  OR j.terminaltarget NOT IN (:failuretarget, :purgetarget)))))
+                        OR (j.courseid IS NULL AND j.status IN (:olddone, :oldfailed, :oldpurging)
                             AND EXISTS (SELECT 1 FROM {smoothlingua_imp_scope} p
                                    LEFT JOIN {course_sections} cs ON cs.id = p.sectionid
                                    LEFT JOIN {smoothlingua_scope} s ON s.id = p.scopeid
@@ -181,10 +198,14 @@ final class recovery {
             'afterid' => $afterid,
             'done' => 'done',
             'failed' => 'failed',
-            'cleaning' => 'cleaning',
+            'purging' => 'purging',
+            'paused' => 'paused',
+            'blocked' => 'cleanupblocked',
+            'purgetarget' => 'purged',
             'failuretarget' => 'failed',
             'olddone' => 'done',
             'oldfailed' => 'failed',
+            'oldpurging' => 'purging',
         ];
         return $DB->get_records_sql($sql, $params, 0, self::PAGE_SIZE);
     }
@@ -199,6 +220,7 @@ final class recovery {
     private static function reconcile_deleted_course(int $importid, ?int $courseid, int $deadlinens): void {
         global $DB;
 
+        $DB->mark_tables_for_primary('smoothlingua_import');
         $job = $DB->get_record('smoothlingua_import', ['id' => $importid, 'courseid' => $courseid], 'id, status');
         if ($job === false || hrtime(true) >= $deadlinens) {
             return;
@@ -207,7 +229,7 @@ final class recovery {
             self::repair_terminal_job($importid, null);
             return;
         }
-        if ($job->status !== 'done' && $job->status !== 'failed') {
+        if (!in_array($job->status, ['done', 'failed', 'purging'], true)) {
             workflow::cancel_deleted_course_job($importid, $courseid);
             return;
         }
@@ -234,12 +256,13 @@ final class recovery {
     private static function repair_terminal_job(int $importid, ?int $courseid): void {
         global $DB;
 
+        $DB->mark_tables_for_primary('smoothlingua_import', 'course');
         $job = $DB->get_record(
             'smoothlingua_import',
             ['id' => $importid, 'courseid' => $courseid],
             'id, status, activepieceid',
         );
-        if ($job === false || $job->activepieceid !== null || !in_array($job->status, ['done', 'failed'], true)
+        if ($job === false || $job->activepieceid !== null || !in_array($job->status, ['done', 'failed', 'purging'], true)
                 || ($courseid !== null && $DB->record_exists('course', ['id' => $courseid]))) {
             return;
         }
@@ -503,13 +526,16 @@ final class recovery {
     private static function recover_due_pieces(lock_factory $factory, int $cutoff, int $deadlinens): void {
         global $DB;
 
-        $aftertime = PHP_INT_MIN;
+        $DB->mark_tables_for_primary('smoothlingua_import', 'smoothlingua_imp_piece');
+        $aftertime = 0;
         $afterid = 0;
         for ($count = 0; $count < self::SCAN_LIMIT && hrtime(true) < $deadlinens; $count += count($jobs)) {
             $jobs = $DB->get_records_select(
                 'smoothlingua_import',
-                'nextcheck <= :cutoff AND (nextcheck > :aftertime OR (nextcheck = :sametime AND id > :afterid))',
-                ['cutoff' => $cutoff, 'aftertime' => $aftertime, 'sametime' => $aftertime, 'afterid' => $afterid],
+                'status IN (:queued, :running, :retrying) AND nextcheck <= :cutoff
+                    AND (nextcheck > :aftertime OR (nextcheck = :sametime AND id > :afterid))',
+                ['cutoff' => $cutoff, 'aftertime' => $aftertime, 'sametime' => $aftertime, 'afterid' => $afterid,
+                    'queued' => 'queued', 'running' => 'running', 'retrying' => 'retrying'],
                 'nextcheck ASC, id ASC',
                 'id, nextcheck',
                 0,
@@ -541,6 +567,106 @@ final class recovery {
     }
 
     /**
+     * Независимо обходит задания без сигнала или явно удаляемую историю.
+     *
+     * @param lock_factory $factory Фабрика блокировок импорта.
+     * @param string $key Настройка подтверждённого курсора обхода.
+     * @param int $cutoff Верхняя граница сигналов текущего обхода.
+     * @param int $deadlinens Рабочий дедлайн обхода.
+     */
+    private static function recover_by_id(lock_factory $factory, string $key, int $cutoff, int $deadlinens): void {
+        global $DB;
+
+        if (hrtime(true) >= $deadlinens) {
+            return;
+        }
+        $DB->mark_tables_for_primary('smoothlingua_import', 'smoothlingua_imp_piece');
+        $cursor = max(0, (int) get_config('mod_smoothlingua', $key));
+        $afterid = $cursor;
+        $purging = $key === self::PURGE_CURSOR;
+        if ($purging) {
+            $filter = 'status = :purging AND (nextcheck IS NULL OR nextcheck <= :cutoff)';
+            $params = ['purging' => 'purging', 'cutoff' => $cutoff];
+        } else {
+            $filter = 'status IN (:queued, :running, :retrying) AND (nextcheck IS NULL OR nextcheck < 0)';
+            $params = ['queued' => 'queued', 'running' => 'running', 'retrying' => 'retrying'];
+        }
+        $jobs = $DB->get_records_select('smoothlingua_import', "id > :afterid AND $filter", ['afterid' => $cursor] + $params,
+            'id ASC', 'id', 0, self::PAGE_SIZE);
+        try {
+            foreach ($jobs as $job) {
+                if (hrtime(true) >= $deadlinens) {
+                    return;
+                }
+                $afterid = (int) $job->id;
+                $lock = $factory->get_lock('job:' . $afterid, 0, 15);
+                if ($lock === false) {
+                    continue;
+                }
+                try {
+                    if ($purging) {
+                        self::reconcile_purge($afterid, $cutoff, $deadlinens);
+                    } else {
+                        self::reconcile($afterid, $cutoff);
+                    }
+                } finally {
+                    $lock->release();
+                }
+            }
+            if (count($jobs) < self::PAGE_SIZE) {
+                $afterid = 0;
+            }
+        } finally {
+            if ($afterid !== $cursor) {
+                set_config($key, (string) $afterid, 'mod_smoothlingua');
+            }
+        }
+    }
+
+    /**
+     * Продвигает удаление истории или сохраняет конечную безопасную диагностику.
+     *
+     * @param int $importid Задание под блокировкой.
+     * @param int $cutoff Верхняя граница сигналов текущего обхода.
+     * @param int $deadlinens Рабочий дедлайн обхода.
+     */
+    private static function reconcile_purge(int $importid, int $cutoff, int $deadlinens): void {
+        global $DB;
+
+        $DB->mark_tables_for_primary('smoothlingua_import');
+        $job = $DB->get_record('smoothlingua_import', ['id' => $importid, 'status' => 'purging'],
+            'id, courseid, nextcheck, timemodified');
+        if ($job === false || (int) $job->nextcheck > $cutoff || hrtime(true) >= $deadlinens) {
+            return;
+        }
+        try {
+            $result = retention::purge_requested($job, $deadlinens);
+        } catch (dml_exception | file_exception $exception) {
+            if ($DB->is_transaction_started()) {
+                throw $exception;
+            }
+            $result = 'deferred';
+        }
+        if ($result === 'removed') {
+            return;
+        }
+        if ($result === 'blocked') {
+            workflow::block_purge($importid, 'importpurgeconflict');
+            return;
+        }
+        $now = time();
+        if ($result === 'deferred') {
+            $lastprogress = (int) $DB->get_field('smoothlingua_import', 'timemodified', ['id' => $importid]);
+            if ($now - $lastprogress >= self::PURGE_WAIT) {
+                workflow::block_purge($importid, 'importpurgefailed');
+                return;
+            }
+        }
+        $delay = $result === 'deferred' ? 60 : 5;
+        $DB->set_field('smoothlingua_import', 'nextcheck', $now + $delay, ['id' => $importid]);
+    }
+
+    /**
      * Перечитывает сигнал, порцию и исполнителя под блокировкой задания.
      *
      * @param int $importid Задание, на которое получена блокировка.
@@ -549,17 +675,16 @@ final class recovery {
     private static function reconcile(int $importid, int $cutoff): void {
         global $DB;
 
-        $job = $DB->get_record(
-            'smoothlingua_import',
-            ['id' => $importid],
-            'id, nextcheck, activepieceid, status, phase, terminaltarget, userid, courseid, zipname',
+        $DB->mark_tables_for_primary(
+            'smoothlingua_import', 'smoothlingua_imp_piece', 'smoothlingua_imp_lesson', 'smoothlingua_imp_scope',
         );
-        if ($job === false || $job->nextcheck === null || (int) $job->nextcheck > $cutoff) {
+        $job = $DB->get_record('smoothlingua_import', ['id' => $importid]);
+        if ($job === false || !in_array($job->status, self::ACTIVE, true) || (int) $job->nextcheck > $cutoff) {
             return;
         }
-        $piece = self::active_piece($job);
-        if ($piece === null) {
-            $DB->set_field('smoothlingua_import', 'nextcheck', null, ['id' => $importid]);
+        $piece = workflow::owned_piece($job);
+        if ($piece === null || !workflow::valid_checkpoint($job, $piece)) {
+            workflow::recover_invalid_checkpoint($job, $piece);
             return;
         }
 
@@ -583,32 +708,6 @@ final class recovery {
     }
 
     /**
-     * Разрешает только текущую незавершённую порцию из области задания.
-     *
-     * @param stdClass $job Запись задания под блокировкой.
-     * @return stdClass|null Разрешённая порция либо отсутствие работы.
-     */
-    private static function active_piece(stdClass $job): ?stdClass {
-        global $DB;
-
-        $cleaning = $job->phase === 'cleaning';
-        if ($job->activepieceid === null || !in_array($job->status, self::ACTIVE, true)
-                || (!$cleaning && $job->terminaltarget !== null)) {
-            return null;
-        }
-        $piece = $DB->get_record(
-            'smoothlingua_imp_piece',
-            ['id' => $job->activepieceid, 'importid' => $job->id],
-            'id, taskid, status, phase, failures, operationstarted, interruptions, importlessonid, planscopeid',
-        );
-        if ($piece === false || !in_array($piece->status, self::ACTIVE, true)
-                || $cleaning !== in_array($piece->phase, self::CLEANUP, true)) {
-            return null;
-        }
-        return $piece;
-    }
-
-    /**
      * Атомарно учитывает жёсткое прерывание и меняет исполнителя или состояние.
      *
      * @param stdClass $job Задание под блокировкой.
@@ -622,7 +721,7 @@ final class recovery {
         $interrupted = (int) $piece->operationstarted === 1;
         $interruptions = (int) $piece->interruptions + (int) $interrupted;
         $code = match (true) {
-            $interrupted && $interruptions >= self::INTERRUPTION_LIMIT => 'operationinterrupted',
+            $interruptions >= self::INTERRUPTION_LIMIT => 'operationinterrupted',
             $remaining <= 0 => 'importretryexhausted',
             default => self::actor_failure($job, $piece->phase),
         };

@@ -49,7 +49,8 @@ final class manifest_reader_test extends \basic_testcase {
 
     protected function setUp(): void {
         parent::setUp();
-        $this->directory = make_request_directory();
+        $this->directory = make_request_directory() . '/manifest workspace';
+        $this->assertTrue(mkdir($this->directory));
         $profile = [
             'maxentries' => 100,
             'maxcentralbytes' => 65536,
@@ -143,11 +144,11 @@ final class manifest_reader_test extends \basic_testcase {
 
     /** Строит план из неизменяемых путей одной задачи. */
     private function build(int $deadline = PHP_INT_MAX): bool {
-        return $this->reader->build_plan(
-            $this->directory . '/manifest.json',
-            $this->directory . '/zip-index.ndjson',
-            $deadline,
-        );
+        $manifest = $this->directory . '/manifest.json';
+        if (DIRECTORY_SEPARATOR === '\\') {
+            $manifest = str_replace('/', '\\', $manifest);
+        }
+        return $this->reader->build_plan($manifest, $this->directory . '/zip-index.ndjson', $deadline);
     }
 
     /**
@@ -157,6 +158,9 @@ final class manifest_reader_test extends \basic_testcase {
      */
     private function read_records(): array {
         $path = $this->directory . '/manifest-plan.ndjson';
+        if (DIRECTORY_SEPARATOR === '\\') {
+            $path = str_replace('/', '\\', $path);
+        }
         $lines = file($path);
         $this->assertIsArray($lines);
         $offset = 0;
@@ -216,6 +220,27 @@ final class manifest_reader_test extends \basic_testcase {
         ksort($record);
         ksort($expected);
         $this->assertSame($expected, $record);
+    }
+
+    /** Родительские каталоги манифеста и каталога ZIP сохраняют различие регистра в Linux. */
+    public function test_reject_catalog_from_case_distinct_directory(): void {
+        $alternate = dirname($this->directory) . '/Manifest workspace';
+        if (is_dir($alternate)) {
+            $this->markTestSkipped('Файловая система не различает регистр имён каталогов.');
+        }
+        $lesson = self::lesson('DEMO-INTRO', 'l001.json');
+        $this->write_inputs(['title' => 'Курс', 'lessons' => [$lesson], 'sections' => []], ['l001.json']);
+        $this->assertTrue(mkdir($alternate));
+        $catalog = $alternate . '/zip-index.ndjson';
+        $this->assertTrue(copy($this->directory . '/zip-index.ndjson', $catalog));
+
+        try {
+            $this->reader->build_plan($this->directory . '/manifest.json', $catalog, PHP_INT_MAX);
+            $this->fail('Каталог ZIP другого рабочего каталога принят.');
+        } catch (moodle_exception $exception) {
+            $this->assertSame('importworkspacemissing', $exception->errorcode);
+            $this->assertFileDoesNotExist($this->directory . '/manifest-plan.ndjson');
+        }
     }
 
     /** Математические целые попадают в запись плана с точным значением и типом. */
@@ -341,7 +366,8 @@ final class manifest_reader_test extends \basic_testcase {
 
     /** Нарушение контракта даёт конечную диагностику без запечатанного плана. */
     #[DataProvider('invalid_inputs')]
-    public function test_invalid_manifest(array $course, array $entries, string $code): void {
+    public function test_invalid_manifest(string $fixture, string $code): void {
+        [$course, $entries] = fixture_data::cases('phpunit/import/manifest-invalid.json', [$fixture])[$fixture];
         $this->write_inputs($course, $entries);
         try {
             $this->build();
@@ -352,7 +378,7 @@ final class manifest_reader_test extends \basic_testcase {
         }
     }
 
-    /** @return iterable<string,array{array,list<string>,string}> Пары входов с изолированным дефектом. */
+    /** @return iterable<string,array{string,string}> Сценарии с изолированным дефектом и ожидаемым диагнозом. */
     public static function invalid_inputs(): iterable {
         $expected = [
             'урок отсутствует в ZIP' => 'zipentrymissing',
@@ -370,9 +396,8 @@ final class manifest_reader_test extends \basic_testcase {
             'смесь двух форм' => 'jsonschemainvalid',
             'отсутствующий обязательный подзаголовок' => 'jsonschemainvalid',
         ];
-        $inputs = fixture_data::cases('phpunit/import/manifest-invalid.json', array_keys($expected));
         foreach ($expected as $name => $error) {
-            yield $name => [...$inputs[$name], $error];
+            yield $name => [$name, $error];
         }
     }
 }
