@@ -398,6 +398,7 @@ final class recovery {
         $DB->mark_tables_for_primary(
             'smoothlingua',
             'smoothlingua_coursecfg',
+            'smoothlingua_reviewwork',
             'smoothlingua_peerrule',
             'smoothlingua_scope',
             'smoothlingua_lesson',
@@ -424,6 +425,10 @@ final class recovery {
                   FROM {smoothlingua_coursecfg} cfg
                  WHERE cfg.courseid > :aftercfg AND NOT EXISTS (SELECT 1 FROM {course} c WHERE c.id = cfg.courseid)
                  UNION
+                SELECT w.courseid
+                  FROM {smoothlingua_reviewwork} w
+                 WHERE w.courseid > :afterreview AND NOT EXISTS (SELECT 1 FROM {course} c WHERE c.id = w.courseid)
+                 UNION
                 SELECT peer.courseid
                   FROM {smoothlingua_peerrule} peer
                  WHERE peer.courseid > :afterpeer
@@ -445,6 +450,7 @@ final class recovery {
             'modulelevel' => CONTEXT_MODULE,
             'aftercfg' => $afterid,
             'afterpeer' => $afterid,
+            'afterreview' => $afterid,
             'peersection' => 'section',
             'afterscope' => $afterid,
             'sectionkind' => 'section',

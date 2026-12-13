@@ -49,6 +49,13 @@ $observers = [
     ],
 ];
 
+$observers[] = [
+    'eventname' => '\core\event\role_unassigned',
+    'callback' => '\mod_smoothlingua\local\review\course_settings::capture_role_removal',
+    'internal' => true,
+    'priority' => 1000,
+];
+
 foreach ([
     'group_member_added', 'group_member_removed', 'group_deleted', 'group_updated',
     'grouping_group_assigned', 'grouping_group_unassigned', 'grouping_deleted',
@@ -63,3 +70,25 @@ foreach ([
         'internal' => false,
     ];
 }
+
+foreach (['context_locked', 'context_unlocked', 'course_section_updated', 'grouping_updated', 'enrol_instance_created'] as $eventname) {
+    $observers[] = [
+        'eventname' => '\core\event\\' . $eventname,
+        'callback' => '\mod_smoothlingua\observer::review_sources_changed',
+        'internal' => false,
+    ];
+}
+
+foreach (['peer_rule_changed', 'assignment_settings_changed', 'group_assignment_closed'] as $eventname) {
+    $observers[] = [
+        'eventname' => '\mod_smoothlingua\event\\' . $eventname,
+        'callback' => '\mod_smoothlingua\observer::review_sources_changed',
+        'internal' => false,
+    ];
+}
+
+$observers[] = [
+    'eventname' => '\mod_smoothlingua\event\role_cycle_completed',
+    'callback' => '\mod_smoothlingua\task\process_review_source::on_role_cycle_completed',
+    'internal' => false,
+];

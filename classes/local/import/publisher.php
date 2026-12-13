@@ -29,6 +29,7 @@ use dml_multiple_records_exception;
 use mod_smoothlingua\local\assignment\reconcile;
 use mod_smoothlingua\local\content\publication;
 use mod_smoothlingua\local\content\reader;
+use mod_smoothlingua\task\reconcile_reviews;
 use moodle_exception;
 use stdClass;
 
@@ -101,7 +102,12 @@ final class publisher {
         );
         $displaycm = $withassignments ? get_fast_modinfo($course, $userid)->get_cm($cmid) : null;
         $before = $displaycm === null ? null : reader::read_display_publication($displaycm, true);
+        $current = $DB->get_field('smoothlingua_lesson', 'currentcontentid', ['id' => $plan->lessonid]);
         $previousid = publication::switch_current($importlessonid, $cmid);
+        $published = $DB->get_field('smoothlingua_lesson', 'currentcontentid', ['id' => $plan->lessonid]);
+        if ($current !== $published) {
+            reconcile_reviews::queue((int) $plan->courseid, $cmid, $userid);
+        }
         if ($displaycm !== null) {
             self::reconcile_assignments($displaycm, $plan, $before, $previousid, $deadlinens);
         }

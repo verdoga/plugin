@@ -27,10 +27,17 @@ use core\exception\required_capability_exception;
 use core\session\manager;
 use core_useragent;
 use mod_smoothlingua\event\lesson_read_failed;
+use mod_smoothlingua\local\import\deadline;
+use mod_smoothlingua\local\player\review_snapshot;
 use mod_smoothlingua\local\player\snapshot;
+use mod_smoothlingua\local\player\work;
+use mod_smoothlingua\local\review\access as review_access;
+use mod_smoothlingua\local\review\audit;
+use mod_smoothlingua\local\review\result as review_result;
 use moodle_url;
 use stdClass;
 use stored_file;
+use UnexpectedValueException;
 
 /**
  * Выдаёт вложения текущей публикации урока через Moodle File API.
@@ -42,6 +49,7 @@ use stored_file;
 final class asset_file {
     /** @var string Область файлов опубликованного урока. */
     private const string FILEAREA = 'lessonasset';
+    private const string ATTEMPTAREA = 'attemptasset';
 
     /** @var string Форма канонического имени в URL и File API. */
     private const string FILENAME_PATTERN = '/\Aasset(?:\.[a-z0-9]{1,16})?\z/';
@@ -126,14 +134,17 @@ final class asset_file {
     ): bool {
         global $USER;
 
-        if ($filearea !== self::FILEAREA || !$context instanceof context_module || $cm->modname !== 'smoothlingua'
+        if (!in_array($filearea, [self::FILEAREA, self::ATTEMPTAREA], true) || !$context instanceof context_module || $cm->modname !== 'smoothlingua'
                 || (int) $context->instanceid !== (int) $cm->id || (int) $context->id !== (int) $cm->context->id
                 || (int) ($course->id ?? 0) <= 0 || (int) $course->id !== (int) $cm->course
                 || (int) $cm->instance <= 0) {
             return false;
         }
+        if ($filearea === self::ATTEMPTAREA) {
+            return self::can_view($course, $cm, $context) && self::serve_attempt($cm, (int) $USER->id, $args, $forcedownload);
+        }
         if (!array_is_list($args) || count($args) !== 2 || (!is_string($args[0]) && !is_int($args[0]))
-                || !is_string($args[1]) || preg_match(self::FILENAME_PATTERN, $args[1]) !== 1) {
+                || !is_string($args[1])) {
             return false;
         }
         $assetid = (int) $args[0];
@@ -141,6 +152,9 @@ final class asset_file {
             return false;
         }
 
+        if (preg_match(self::FILENAME_PATTERN, $args[1]) !== 1) {
+            return false;
+        }
         $viewnonce = $_GET['viewnonce'] ?? null;
         if (array_key_exists('viewnonce', $_GET) && (!is_string($viewnonce)
                 || preg_match('/\A[0-9a-f]{32}\z/', $viewnonce) !== 1)) {
@@ -152,6 +166,155 @@ final class asset_file {
             return false;
         }
         self::send($result['file'], $result['sourcefilename'], $forcedownload);
+    }
+
+    /** Копирует подтверждённое вложение в транзакции приёма обычной попытки. */
+    public static function copy_to_attempt(
+        int $contextid,
+        int $attemptid,
+        int $userid,
+        int $token,
+        array $asset,
+    ): array {
+        $file = self::resolve($contextid, $asset);
+        $extension = pathinfo($asset['filename'], PATHINFO_EXTENSION);
+        $name = 'a' . $token . '.' . ($extension === '' ? 'bin' : $extension);
+        $role = $asset['datarole'] ?? 'body';
+        if ($file === null || !self::valid_attempt_filename($name, $token)
+                || (int) $file->get_filesize() > deadline::profile()['maxassetbytes']
+                || !self::valid_attempt_mimetype($name, $role, $file->get_mimetype())) {
+            throw new UnexpectedValueException('Invalid SmoothLingua attempt asset.');
+        }
+        $metadata = [
+            'token' => $token, 'filename' => $name, 'role' => $role, 'mimetype' => $file->get_mimetype(),
+            'sizebytes' => (int) $file->get_filesize(), 'contenthash' => $file->get_contenthash(),
+            'sourcefilename' => $asset['sourcefilename'],
+        ];
+        $copy = get_file_storage()->create_file_from_storedfile([
+            'contextid' => $contextid, 'component' => 'mod_smoothlingua', 'filearea' => self::ATTEMPTAREA,
+            'itemid' => $attemptid, 'filepath' => '/', 'filename' => $name, 'userid' => $userid,
+        ], $file);
+        $root = get_file_storage()->get_file($contextid, 'mod_smoothlingua', self::ATTEMPTAREA, $attemptid, '/', '.');
+        if (!self::matches_attempt_asset($copy, $contextid, $attemptid, $userid, $metadata)
+                || $root === false || !$root->is_directory() || (int) $root->get_userid() !== $userid) {
+            throw new UnexpectedValueException('Invalid SmoothLingua attempt asset.');
+        }
+        return $metadata;
+    }
+
+    /** Строит URL из подтверждённого манифеста и способа допуска. */
+    public static function attempt_url(
+        int $contextid,
+        int $attemptid,
+        string $filename,
+        array $params,
+        bool $forcedownload = false,
+    ): moodle_url {
+        $url = moodle_url::make_pluginfile_url(
+            $contextid, 'mod_smoothlingua', self::ATTEMPTAREA, $attemptid, '/', $filename, $forcedownload,
+        );
+        $url->params($params);
+        return $url;
+    }
+
+    /** Проверяет каноническое имя без произвольных участков пути. */
+    public static function valid_attempt_filename(string $name, ?int $token = null): bool {
+        return preg_match('/\Aa([1-9][0-9]*)\.[a-z0-9]{1,16}\z/D', $name, $match) === 1
+            && (string) (int) $match[1] === $match[1] && ($token === null || (int) $match[1] === $token);
+    }
+
+    /** Применяет к копии политику MIME опубликованного файла. */
+    public static function valid_attempt_mimetype(string $filename, string $role, string $mimetype): bool {
+        return in_array($role, ['body', 'before', 'after', 'hint', 'script', 'subtitles', 'title'], true)
+            && ($mimetype === 'application/octet-stream'
+                || self::inline_mimetype('asset.' . pathinfo($filename, PATHINFO_EXTENSION), $role) === $mimetype);
+    }
+
+    /** Выдаёт точный файл или фиксирует итоговый отказ HTTP-запроса проверяющего. */
+    private static function serve_attempt(cm_info $cm, int $userid, array $args, bool $forcedownload): bool {
+        $rawreview = $_GET['reviewid'] ?? null;
+        $reviewid = $rawreview === null ? null : (int) (is_string($rawreview) ? $rawreview : 0);
+        $stage = $_GET['stage'] ?? null;
+        $auditkind = in_array($stage, ['peer', 'teacher'], true) ? $stage : 'work';
+        $reason = 'invalid_input';
+        if (array_is_list($args) && count($args) === 2 && (is_string($args[0]) || is_int($args[0])) && is_string($args[1])
+                && ($attemptid = (int) $args[0]) > 0 && (string) $attemptid === (string) $args[0]
+                && self::valid_attempt_filename($args[1]) && !array_key_exists('viewnonce', $_GET)
+                && ($rawreview === null || ($reviewid > 0 && (string) $reviewid === $rawreview))
+                && ($stage === null || ($reviewid !== null && $auditkind !== 'work'))) {
+            $reason = 'denied';
+            try {
+                $result = self::read_attempt($cm, $userid, $attemptid, $args[1], $reviewid, $stage);
+            } catch (UnexpectedValueException | moodle_exception $failure) {
+                if ($stage === null && $failure instanceof moodle_exception) {
+                    throw $failure;
+                }
+                $result = null;
+                $reason = 'technical_failure';
+            }
+            if ($result !== null) {
+                self::send($result['file'], $result['sourcefilename'], $forcedownload);
+            }
+        }
+        if ($stage !== null && $userid > 0 && !isguestuser($userid)) {
+            audit::failed($cm, $userid, 'read', $auditkind, $reason);
+        }
+        return false;
+    }
+
+    /** Повторно проверяет допуск автора или действующую позицию и читает только точный файл. */
+    private static function read_attempt(
+        cm_info $cm,
+        int $userid,
+        int $attemptid,
+        string $filename,
+        ?int $reviewid,
+        ?string $stage,
+    ): ?array {
+        if ($stage !== null) {
+            $member = review_access::for_source($cm, $userid, $reviewid, $stage, $attemptid);
+            if ($member === null || $member['speaking']) {
+                return null;
+            }
+            $owner = $member['userid'];
+        } else {
+            $history = work::read_history_attempt($cm, $userid, $attemptid, details: false);
+            if ($history === null || isset($history['speaking'])
+                    || ($reviewid !== null && review_result::for_attempt($cm, $userid, $attemptid, $reviewid) === null)) {
+                return null;
+            }
+            $owner = $userid;
+        }
+
+        $asset = review_snapshot::manifest($attemptid)['files'][$filename] ?? null;
+        if ($asset === null) {
+            return null;
+        }
+        $file = self::read_attempt_file((int) $cm->context->id, $attemptid, $owner, $asset);
+        if ($file === null) {
+            throw new UnexpectedValueException('Unavailable SmoothLingua saved file.');
+        }
+        return ['file' => $file, 'sourcefilename' => $asset['sourcefilename']];
+    }
+
+    /** Читает точный файл из уже подтверждённого манифеста допущенной работы. */
+    public static function read_attempt_file(int $contextid, int $attemptid, int $owner, array $asset): ?stored_file {
+        global $DB;
+        $DB->mark_tables_for_primary('files');
+        $file = get_file_storage()->get_file(
+            $contextid, 'mod_smoothlingua', self::ATTEMPTAREA, $attemptid, '/', $asset['filename'],
+        );
+        return $file !== false && self::matches_attempt_asset($file, $contextid, $attemptid, $owner, $asset) ? $file : null;
+    }
+
+    /** Сверяет владельца, точный ключ File API и сохранённые метаданные файла. */
+    private static function matches_attempt_asset(stored_file $file, int $contextid, int $attemptid, int $owner, array $asset): bool {
+        return !$file->is_directory() && !$file->is_external_file() && (int) $file->get_status() === 0
+            && (int) $file->get_userid() === $owner && (int) $file->get_contextid() === $contextid
+            && $file->get_component() === 'mod_smoothlingua' && $file->get_filearea() === self::ATTEMPTAREA
+            && (int) $file->get_itemid() === $attemptid && $file->get_filepath() === '/'
+            && $file->get_filename() === $asset['filename'] && $file->get_mimetype() === $asset['mimetype']
+            && (int) $file->get_filesize() === $asset['sizebytes'] && $file->get_contenthash() === $asset['contenthash'];
     }
 
     /**
@@ -306,7 +469,7 @@ final class asset_file {
      * @param string $filename Исходное имя вложения.
      * @return bool Допустимость имени для выдачи.
      */
-    private static function valid_source_filename(string $filename): bool {
+    public static function valid_source_filename(string $filename): bool {
         return $filename !== '' && $filename !== '.' && $filename !== '..' && strpbrk($filename, '/\\') === false
             && mb_check_encoding($filename, 'UTF-8') && preg_match('/\p{Cc}/u', $filename) === 0;
     }

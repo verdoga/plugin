@@ -20,6 +20,7 @@ declare(strict_types=1);
 use core\exception\invalid_parameter_exception;
 use core\exception\moodle_exception;
 use mod_smoothlingua\local\player\work;
+use mod_smoothlingua\local\review\audit;
 use mod_smoothlingua\local\speaking\access;
 use mod_smoothlingua\local\speaking\voice;
 
@@ -34,14 +35,8 @@ if (!in_array($method, ['GET', 'HEAD'], true)) {
 
 try {
     $cmid = validate_param($_GET['cmid'] ?? null, PARAM_INT);
-    $nodeid = validate_param($_GET['nodeid'] ?? null, PARAM_INT);
-    $chatid = validate_param($_GET['chatid'] ?? null, PARAM_INT);
-    $messageid = validate_param($_GET['messageid'] ?? null, PARAM_INT);
-    $assignmentid = validate_param($_GET['assignmentid'] ?? null, PARAM_INT, NULL_ALLOWED);
-    $attemptid = validate_param($_GET['attemptid'] ?? null, PARAM_INT, NULL_ALLOWED);
-    if (min($cmid, $nodeid, $chatid, $messageid) < 1 || ($assignmentid !== null && $assignmentid < 1)
-            || ($attemptid !== null && $attemptid < 1)) {
-        throw new moodle_exception('assignmentaccessdenied', 'mod_smoothlingua');
+    if ($cmid < 1) {
+        throw new invalid_parameter_exception();
     }
     [$course, $cm] = get_course_and_cm_from_cmid($cmid, 'smoothlingua');
 } catch (dml_missing_record_exception | invalid_parameter_exception) {
@@ -54,20 +49,54 @@ try {
 }
 
 require_login($course, false, $cm);
-if ($attemptid === null) {
-    $scope = access::resolve($cm, $nodeid, (int) $USER->id, $assignmentid, $chatid);
-} else {
-    $scope = work::speaking_history_scope($cm, (int) $USER->id, $attemptid);
-    if ($scope === null || $scope['chat'] === null || $scope['through'] === null || $scope['through'] < 1) {
-        throw new moodle_exception('assignmentaccessdenied', 'mod_smoothlingua');
+$userid = (int) $USER->id;
+$stage = $_GET['stage'] ?? null;
+$reviewmode = $stage !== null || array_key_exists('reviewid', $_GET);
+$auditkind = in_array($stage, ['peer', 'teacher'], true) ? $stage : 'work';
+$auditreview = $reviewmode && $userid > 0 && !isguestuser($userid);
+try {
+    $nodeid = validate_param($_GET['nodeid'] ?? null, PARAM_INT);
+    $chatid = validate_param($_GET['chatid'] ?? null, PARAM_INT);
+    $messageid = validate_param($_GET['messageid'] ?? null, PARAM_INT);
+    $assignmentid = validate_param($_GET['assignmentid'] ?? null, PARAM_INT, NULL_ALLOWED);
+    $attemptid = validate_param($_GET['attemptid'] ?? null, PARAM_INT, NULL_ALLOWED);
+    $reviewid = validate_param($_GET['reviewid'] ?? null, PARAM_INT, NULL_ALLOWED);
+    if (($reviewid === null) !== ($stage === null)
+            || ($reviewid !== null && ($reviewid < 1 || $attemptid === null || $auditkind === 'work'))
+            || min($nodeid, $chatid, $messageid, $assignmentid ?? 1, $attemptid ?? 1) < 1) {
+        throw new invalid_parameter_exception();
     }
-    $identity = $scope['identity'];
-    $archivedassignmentid = $identity['ownertype'] === 'joint' ? $identity['ownerid'] : null;
-    if ((int) $scope['cm']->id !== $cmid || $identity['nodeid'] !== $nodeid || (int) $scope['chat']->id !== $chatid
-            || $archivedassignmentid !== $assignmentid) {
-        throw new moodle_exception('assignmentaccessdenied', 'mod_smoothlingua');
+} catch (invalid_parameter_exception) {
+    if ($auditreview) {
+        audit::failed($cm, $userid, 'read', $auditkind, 'invalid_input');
     }
+    throw new moodle_exception('assignmentaccessdenied', 'mod_smoothlingua');
 }
-// Маршрут не публикует валидатор, поэтому If-Range всегда означает полный ответ.
-$range = isset($_SERVER['HTTP_IF_RANGE']) ? '' : ($_SERVER['HTTP_RANGE'] ?? '');
-voice::serve($scope, $messageid, $method, $range);
+
+try {
+    if ($attemptid === null) {
+        $scope = access::resolve($cm, $nodeid, $userid, $assignmentid, $chatid);
+    } else {
+        $scope = $reviewid === null ? work::speaking_history_scope($cm, $userid, $attemptid)
+            : access::review_scope($cm, $userid, $attemptid, $reviewid, $stage);
+        if ($scope === null || $scope['chat'] === null || $scope['through'] === null || $scope['through'] < 1) {
+            throw new moodle_exception('assignmentaccessdenied', 'mod_smoothlingua');
+        }
+        $identity = $scope['identity'];
+        $archivedassignmentid = $identity['ownertype'] === 'joint' ? $identity['ownerid'] : null;
+        if ((int) $scope['cm']->id !== $cmid || $identity['nodeid'] !== $nodeid || (int) $scope['chat']->id !== $chatid
+                || $archivedassignmentid !== $assignmentid) {
+            throw new moodle_exception('assignmentaccessdenied', 'mod_smoothlingua');
+        }
+    }
+    // Маршрут не публикует валидатор, поэтому If-Range всегда означает полный ответ.
+    $range = isset($_SERVER['HTTP_IF_RANGE']) ? '' : ($_SERVER['HTTP_RANGE'] ?? '');
+    voice::serve($scope, $messageid, $method, $range);
+} catch (moodle_exception | UnexpectedValueException $failure) {
+    if ($auditreview) {
+        $reason = $failure instanceof moodle_exception && $failure->errorcode === 'assignmentaccessdenied'
+            ? 'denied' : 'technical_failure';
+        audit::failed($cm, $userid, 'read', $auditkind, $reason);
+    }
+    throw $failure;
+}

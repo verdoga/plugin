@@ -20,11 +20,15 @@ namespace mod_smoothlingua\local\player;
 
 use mod_smoothlingua\fixture_data;
 use cm_info;
-use mod_smoothlingua\integration\review_provider;
+use context_module;
+use mod_smoothlingua\local\review\confirmation;
+use mod_smoothlingua\local\review\course_settings;
+use mod_smoothlingua\local\review\intake;
+use mod_smoothlingua\local\review\provider;
+use mod_smoothlingua\local\review\result;
 use mod_smoothlingua\local\content\identity;
 use mod_smoothlingua\local\content\text_storage;
 use PHPUnit\Framework\Attributes\CoversClass;
-use PHPUnit\Framework\Attributes\DataProvider;
 
 require_once(__DIR__ . '/../../fixture_data.php');
 
@@ -377,185 +381,125 @@ final class work_test extends \advanced_testcase {
         }
     }
 
-    /** Четыре независимых режима и отсутствие строки настроек. */
-    public static function review_modes(): array {
-        return [
-            'absent' => [null, null], 'neither' => [false, false], 'peer' => [true, false],
-            'teacher' => [false, true], 'both' => [true, true],
-        ];
-    }
-
-    /** Ручная применимость и сохранённые флаги дают независимые статусы каждого включённого вида. */
-    #[DataProvider('review_modes')]
-    public function test_manual_review_uses_enabled_kind_and_applicable_submission(?bool $peer, ?bool $teacher): void {
-        global $DB;
-        if ($peer !== null) {
-            $DB->insert_record('smoothlingua_coursecfg', [
-                'courseid' => $this->cm->course, 'peerreviewenabled' => $peer, 'teacherreviewenabled' => $teacher,
-            ]);
-        }
-        $one = $this->node('review-one');
-        $two = $this->node('review-two');
-        $nodes = [];
-        foreach ([[$one, true], [$two, false]] as [$owner, $finished]) {
-            $attempt = $this->attempt($owner, 25, 1, [
-                'iscomplete' => $finished, 'ispeerreviewed' => $finished, 'isteacherreviewed' => !$finished,
-            ]);
-            $this->value($this->response($attempt, $owner, 'question'), 0, 1, ['textvalue' => 'manual answer']);
-            $nodes[$owner] = $this->widget($owner, 'question', false);
-        }
-        $auto = $this->node('automatic-only');
-        $this->value($this->response($this->attempt($auto, 26), $auto, 'question', 0, 1), 0, 1, ['textvalue' => 'automatic']);
-        $nodes[$auto] = $this->widget($auto);
-        $empty = $this->node('no-evidence-of-manual-input');
-        $this->response($this->attempt($empty, 27), $empty, 'question');
-        $nodes[$empty] = $this->widget($empty, 'question', false);
-        $draft = $this->node('manual-draft');
-        $this->value($this->response($this->attempt($draft, null), $draft, 'question'), 0, 1, ['textvalue' => 'draft']);
-        $nodes[$draft] = $this->widget($draft, 'question', false);
-
-        $page = work::read($this->cm, $this->lessonid, $this->userid, array_keys($nodes), $nodes, []);
-        foreach ([[$one, true, 'reviewed', 'pending'], [$two, false, 'pending', 'reviewed']] as [$owner, $done, $p, $t]) {
-            self::assertSame($done, $page['completed'][$owner]);
-            $this->assert_fields([
-                'completed' => $done, 'peerreview' => $peer ? $p : null, 'teacherreview' => $teacher ? $t : null,
-                'peerreviewurl' => null, 'teacherreviewurl' => null,
-            ], $page['work'][$owner]['status']);
-        }
-        foreach ([$auto, $empty] as $owner) {
-            $this->assert_fields(['peerreview' => null, 'teacherreview' => null], $page['work'][$owner]['status']);
-        }
-        self::assertNull($page['work'][$draft] ?? null);
-        self::assertArrayNotHasKey($draft, $page['accepted']);
-    }
-
-    /** Подключает контролируемые ответы через штатную точку обнаружения поставщика. */
-    private function configure_review_provider(): review_provider {
-        $provider = new class implements review_provider {
-            /** @var array Вызовы настоящей точки контракта в пределах этого теста. */
-            public static array $calls = [];
-            /** @var array Строки результата с заведомо точными и неточными ключами. */
-            public static array $facts = [];
-            /** Сохраняет вход; ответы задаются до вызова, независимо от полученных ключей. */
-            public function outcomes(array $context, array $works): array {
-                self::$calls[] = [$context, $works];
-                return self::$facts;
-            }
-        };
-        $classname = 'mod_book\\smoothlingua\\review_provider';
-        if (!class_exists($classname)) {
-            class_alias($provider::class, $classname);
-        }
-        self::assertInstanceOf($classname, $provider);
-        set_config('reviewprovider', 'mod_book', 'mod_smoothlingua');
-        return $provider;
-    }
-
-    /** Варианты адреса одной подтверждённой проверки. Все значения искусственные. */
-    public static function review_links(): array {
-        return [
-            'read link' => [[], '#review', true],
-            'csrf query parameter' => [['csrf' => 'dummy'], '#review', false],
-            'credential in fragment' => [[], '#token=dummy', false],
-            'answer in query' => [['answer' => 'sampleWord'], '#review', false, 'pending'],
-        ];
-    }
-
-    /** Проверяет доступность ссылки отдельно от подтверждённого статуса и другого вида проверки. */
-    #[DataProvider('review_links')]
-    public function test_review_link_preserves_matching_status(
-        array $params,
-        string $fragment,
-        bool $visible,
-        string $peerstate = 'reviewed',
-    ): void {
-        global $DB;
-        $DB->insert_record('smoothlingua_coursecfg', [
-            'courseid' => $this->cm->course, 'peerreviewenabled' => 1, 'teacherreviewenabled' => 1,
-        ]);
-        $this->setAdminUser();
-        $book = $this->getDataGenerator()->create_module('book', ['course' => $this->cm->course]);
-        $this->setUser($this->userid);
-        $owner = $this->node('review-link');
-        // Противоположный локальный статус позволяет отличить ответ поставщика от возврата к флагу БД.
-        $attempt = $this->attempt($owner, 12, 1, ['ispeerreviewed' => (int) ($peerstate === 'pending')]);
-        $this->value($this->response($attempt, $owner, 'question'), 0, 1, ['textvalue' => 'manual response']);
-        $fact = [
-            'courseid' => (int) $this->cm->course, 'cmid' => (int) $this->cm->id, 'lessonid' => $this->lessonid,
-            'userid' => $this->userid, 'ownerid' => $owner, 'attemptid' => $attempt,
-        ];
-        $local = '/mod/book/view.php?id=' . $book->cmid;
-        $provider = $this->configure_review_provider();
-        try {
-            $provider::$facts = [
-                $fact + ['kind' => 'peer', 'state' => $peerstate, 'url' => new \moodle_url($local . $fragment, $params)],
-                $fact + ['kind' => 'teacher', 'state' => 'reviewed', 'url' => new \moodle_url($local)],
-            ];
-            $page = work::read($this->cm, $this->lessonid, $this->userid, [$owner], [
-                $owner => $this->widget($owner, 'question', false),
-            ], []);
-            $status = $page['work'][$owner]['status'];
-            self::assertSame($peerstate, $status['peerreview']);
-            self::assertSame($visible ? $local . '#review' : null, $status['peerreviewurl']?->out_as_local_url(false));
-            self::assertSame('reviewed', $status['teacherreview']);
-            self::assertSame($local, $status['teacherreviewurl']?->out_as_local_url(false));
-        } finally {
-            $provider::$calls = [];
-            $provider::$facts = [];
-        }
-    }
-
-    /** Адресному чтению не нужен поставщик, который реально вызывается для той же полной работы. */
-    public function test_direct_proof_omits_review_provider_called_by_page(): void {
-        global $DB;
-        $DB->insert_record('smoothlingua_coursecfg', [
-            'courseid' => $this->cm->course, 'peerreviewenabled' => 1, 'teacherreviewenabled' => 1,
-        ]);
-        $owner = $this->node('manual-task');
-        $child = $this->node('manual-input');
-        $old = $this->attempt($owner, 8);
-        $attempt = $this->attempt($owner, 9, 2);
-        $this->value($this->response($attempt, $child, 'question'), 0, 1, ['textvalue' => 'manual response']);
-        $provider = $this->configure_review_provider();
+    /** Нативный поставщик читает ровно один подтверждённый кортеж и даёт личную ссылку. */
+    public function test_native_review_projection_checks_exact_attempt_tuple(): void {
+        $this->preventResetByRollback();
+        $teacher = $this->enable_teacher_review();
+        [$owner, $child, $attempt] = $this->submit_review_answer();
         $context = [
             'courseid' => (int) $this->cm->course, 'cmid' => (int) $this->cm->id,
             'lessonid' => $this->lessonid, 'userid' => $this->userid,
         ];
-        $review = $context + ['ownerid' => $owner, 'attemptid' => $attempt, 'state' => 'reviewed', 'url' => null];
-        $provider::$facts = [
-            $review + ['kind' => 'teacher'],
-            array_replace($review, ['kind' => 'peer', 'attemptid' => $old]),
-            array_replace($review, ['kind' => 'peer', 'userid' => (int) $this->getDataGenerator()->create_user()->id]),
-        ];
-        try {
-            $before = $this->learning_rows();
-            [$proof, $trace] = $this->trace_proof([$owner], [$child => $owner]);
-            self::assertSame([$owner => $attempt], $proof['accepted']);
-            self::assertSame([$child => $attempt], $proof['responseattempts']);
-            self::assertStringNotContainsString('smoothlingua_coursecfg', $trace);
-            self::assertSame([], $provider::$calls);
-            self::assertSame($before, $this->learning_rows());
-            $page = work::read($this->cm, $this->lessonid, $this->userid, [$owner], [
-                $child => $this->widget($owner, 'question', false),
-            ], []);
-            $kinds = [];
-            foreach ($provider::$calls as [$actualcontext, $requests]) {
-                $this->assert_fields($context, $actualcontext);
-                foreach ($requests as $request) {
-                    $this->assert_fields(['ownerid' => $owner, 'attemptid' => $attempt], $request);
-                    $kinds[] = $request['kind'];
-                }
-            }
-            sort($kinds);
-            self::assertSame(['peer', 'teacher'], $kinds);
-            $this->assert_fields([
-                'peerreview' => 'pending', 'teacherreview' => 'reviewed', 'peerreviewurl' => null, 'teacherreviewurl' => null,
-            ], $page['work'][$owner]['status']);
-            self::assertSame($before, $this->learning_rows());
-        } finally {
-            $provider::$calls = [];
-            $provider::$facts = [];
+        $target = ['ownerid' => $owner, 'attemptid' => $attempt, 'kind' => 'teacher'];
+        $native = new provider();
+        $facts = $native->outcomes($context, [
+            $target, $target, ['ownerid' => $child] + $target, ['kind' => 'peer'] + $target,
+            ['attemptid' => $attempt + 1] + $target,
+        ]);
+        self::assertCount(1, $facts);
+        $this->assert_fields($context + $target + ['state' => 'pending'], $facts[0]);
+        self::assertSame([], $native->outcomes(['lessonid' => $this->lessonid + 1] + $context, [$target]));
+        self::assertSame([], $native->outcomes(['userid' => $teacher] + $context, [$target]));
+        self::assertSame(
+            "/mod/smoothlingua/workhistory.php?id={$this->cm->id}&attemptid={$attempt}#review-result",
+            $facts[0]['url']->out_as_local_url(false),
+        );
+        $this->assert_native_page_status($owner, $child, 'pending', $facts[0]['url']);
+        $this->confirm_native_teacher_review($teacher, $attempt);
+        $this->assert_native_page_status($owner, $child, 'reviewed', $facts[0]['url']);
+    }
+
+    /** Чтение учебного доказательства и краткой истории исключает подробную ручную проверку. */
+    public function test_answer_proof_and_summary_do_not_read_the_native_review(): void {
+        $this->preventResetByRollback();
+        $this->enable_teacher_review();
+        [$owner, $child, $attempt] = $this->submit_review_answer();
+        $before = $this->learning_rows();
+        [$proof, $trace] = $this->trace_proof([$owner], [$child => $owner]);
+        self::assertSame([$owner => $attempt], $proof['accepted']);
+        self::assertSame([$child => $attempt], $proof['responseattempts']);
+        foreach (['smoothlingua_coursecfg', 'smoothlingua_reviewwork', 'smoothlingua_reviewdecision'] as $table) {
+            self::assertStringNotContainsString($table, $trace);
         }
+        $summary = work::read_history_attempt($this->cm, $this->userid, $attempt, details: false);
+        self::assertSame($attempt, $summary['attemptid']);
+        self::assertArrayNotHasKey('reviews', $summary);
+        self::assertSame('pending', result::for_attempt($this->cm, $this->userid, $attempt)['stages']['teacher']['state']);
+        self::assertSame($before, $this->learning_rows());
+    }
+
+    /** Создаёт действующего учителя и включает его режим до приёма сдачи. */
+    private function enable_teacher_review(): int {
+        $generator = $this->getDataGenerator();
+        $teacher = (int) $generator->create_user()->id;
+        self::assertTrue($generator->enrol_user($teacher, $this->cm->course, 'editingteacher'));
+        $this->setUser($teacher);
+        self::assertTrue(course_settings::save((int) $this->cm->course, false, true, $teacher, [
+            'peerreviewenabled' => false, 'teacherreviewenabled' => false,
+        ]));
+        $this->setUser($this->userid);
+        return $teacher;
+    }
+
+    /** Формирует одно обычное упражнение и сохраняет ответ через учебное действие. */
+    private function submit_review_answer(): array {
+        global $DB;
+        $owner = $this->node('native-review-task');
+        $child = $this->node('native-review-field');
+        $contentid = (int) $DB->get_field('smoothlingua_lesson', 'currentcontentid', ['id' => $this->lessonid]);
+        $pageid = $DB->insert_record('smoothlingua_page', [
+            'contentid' => $contentid, 'sourceid' => 'manual-review', 'sourcekey' => hash('sha256', 'manual-review'),
+            'title' => 'Manual review', 'sortindex' => 0,
+        ]);
+        $placement = ['contentid' => $contentid, 'pageid' => $pageid, 'sortindex' => 0];
+        $parent = $DB->insert_record('smoothlingua_nodecontent', ['nodeid' => $owner, 'nodetype' => 'task'] + $placement);
+        $field = $DB->insert_record('smoothlingua_nodecontent', [
+            'nodeid' => $child, 'parentid' => $parent, 'nodetype' => 'question', 'checkable' => 0, 'sortindex' => 1,
+        ] + $placement);
+        $DB->insert_record('smoothlingua_data', [
+            'nodecontentid' => $field, 'sortindex' => 0, 'datatype' => 'text', 'datarole' => 'body',
+            'textvalue' => text_storage::encode('Write an example.'), 'hint' => '',
+        ]);
+
+        $view = snapshot::read($this->cm, context_module::instance($this->cm->id), $this->userid, true);
+        $page = $view->page('manual-review')['locator'];
+        $nonce = $view->open_view($page);
+        self::assertNotNull($nonce);
+        $final = submission::execute($view, [
+            'operation' => 'submit', 'page' => $page, 'contentid' => $contentid, 'ownerid' => $owner,
+            'managedchoices' => [], 'freechoices' => [], 'viewnonce' => $nonce, 'workversion' => 0,
+            'requestid' => bin2hex(random_bytes(16)), 'input' => [
+                ['nodeid' => 'native-review-field', 'values' => [['inputindex' => 1, 'textvalue' => 'An example.']]],
+            ],
+        ]);
+        self::assertSame('accepted', $final['state']);
+        $attemptid = (int) $final['attemptid'];
+        self::assertGreaterThan(0, $attemptid);
+        self::assertContains(intake::accept_attempt($attemptid)['status'], ['accepted', 'replayed']);
+        return [$owner, $child, $attemptid];
+    }
+
+    /** Читает краткую оценку в штатной проекции плеера. */
+    private function assert_native_page_status(int $owner, int $child, string $state, \moodle_url $url): void {
+        $page = work::read($this->cm, $this->lessonid, $this->userid, [$owner], [
+            $child => $this->widget($owner, 'question', false),
+        ], []);
+        $status = $page['work'][$owner]['status'];
+        $this->assert_fields(['completed' => true, 'peerreview' => null, 'teacherreview' => $state], $status);
+        self::assertSame($url->out_as_local_url(false), $status['teacherreviewurl']->out_as_local_url(false));
+    }
+
+    /** Записывает реальное подтверждение вместо подставного статуса провайдера. */
+    private function confirm_native_teacher_review(int $teacher, int $attemptid): void {
+        $reviewid = result::for_attempt($this->cm, $this->userid, $attemptid)['workid'];
+        $this->setUser($teacher);
+        $cm = get_fast_modinfo($this->cm->course, $teacher)->get_cm($this->cm->id);
+        $detail = result::for_review($cm, $teacher, $reviewid, 'teacher');
+        self::assertNotNull($detail);
+        self::assertSame('accepted', confirmation::confirm(
+            $cm, $teacher, $reviewid, 'teacher', 'Reviewed example.', $detail['operationkey'],
+        )['status']);
+        $this->setUser($this->userid);
     }
 
     /** Локальный флаг не заменяет сверенный персональный результат речевой практики. */

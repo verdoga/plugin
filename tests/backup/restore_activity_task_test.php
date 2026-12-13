@@ -67,6 +67,7 @@ final class restore_activity_task_test extends \advanced_testcase {
             'отсутствует версия архива' => ['missingversion'],
             'архив v1' => ['v1'],
             'архив v2' => ['v2'],
+            'архив v3' => ['v3'],
             'неизвестная версия архива' => ['unknownversion'],
             'неизвестный формат ревизии' => ['unknownrenderformat'],
         ];
@@ -389,7 +390,7 @@ final class restore_activity_task_test extends \advanced_testcase {
         $tempdir = restore_controller::get_tempdir_name($courseid, $USER->id);
         $path = make_backup_temp_directory($tempdir);
         get_file_packer('application/vnd.moodle.backup')->extract_to_pathname($archive, $path);
-        if (in_array($damage, ['missingversion', 'v1', 'v2', 'unknownversion', 'unknownrenderformat'], true)) {
+        if (in_array($damage, ['missingversion', 'v1', 'v2', 'v3', 'unknownversion', 'unknownrenderformat'], true)) {
             $this->damage_archive_header($path, $damage);
         } else if ($damage !== null) {
             $this->damage_media($path, $damage);
@@ -405,10 +406,11 @@ final class restore_activity_task_test extends \advanced_testcase {
     /** Меняет или удаляет ровно одно обязательное поле заголовка. */
     private function damage_archive_header(string $path, string $damage): void {
         [$tag, $expected, $value] = match ($damage) {
-            'missingversion' => ['archiveversion', '3', null],
-            'v1' => ['archiveversion', '3', '1'],
-            'v2' => ['archiveversion', '3', '2'],
-            'unknownversion' => ['archiveversion', '3', '99'],
+            'missingversion' => ['archiveversion', '4', null],
+            'v1' => ['archiveversion', '4', '1'],
+            'v2' => ['archiveversion', '4', '2'],
+            'v3' => ['archiveversion', '4', '3'],
+            'unknownversion' => ['archiveversion', '4', '99'],
             'unknownrenderformat' => ['lesson/content/renderformat', 'multifill', 'unknown'],
         };
         $files = glob($path . '/activities/smoothlingua_*/smoothlingua.xml');

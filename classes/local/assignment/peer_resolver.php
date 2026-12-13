@@ -81,11 +81,11 @@ final class peer_resolver {
         if (!peer_rules::enabled($publication['courseid'])) {
             return self::result('disabled');
         }
-        $byauthor = self::resolve_pairs($live, $path, array_values($authors));
+        [$byauthor, $denied] = self::resolve_pairs($live, $path, array_values($authors));
         if (!reader::is_display_publication_current($live, $publication['contentid'])) {
             return self::result('stale_target');
         }
-        return $byauthor === [] ? self::result('no_pairs') : self::result('resolved', $byauthor);
+        return $byauthor === [] ? self::result($denied ? 'inaccessible' : 'no_pairs') : self::result('resolved', $byauthor);
     }
 
     /**
@@ -174,39 +174,44 @@ final class peer_resolver {
     }
 
     /**
-     * Подбирает пары в серверном контексте полной видимости и проверяет личный допуск их участников.
+     * Подбирает пары от лица каждого автора и независимо проверяет допуск другого участника.
      *
      * @param cm_info $cm Действующий урок.
      * @param list<array> $path Подтверждённый путь наследования одной работы.
      * @param list<int> $authors Допущенные авторы.
-     * @return array<int,list<array>> Пары по авторам.
+     * @return array{array<int,list<array>>,bool} Пары по авторам и наличие отказа в доступе.
      */
     private static function resolve_pairs(cm_info $cm, array $path, array $authors): array {
-        global $USER;
-
         $decisions = peer_rules::effective_for_path((int) $cm->course, $path);
-        $visible = groups::visible_peer_groups($cm, (int) $USER->id);
         $byauthor = [];
+        $denied = false;
         $access = array_fill_keys($authors, true);
-        foreach (array_intersect_key($decisions, $visible) as $groupid => $decision) {
-            if ($decision['action'] !== 'add') {
-                continue;
-            }
-            $members = groups::eligible_members($cm->context, $groupid);
-            $reviewed = array_intersect($authors, $members);
-            if (count($members) !== 2 || $reviewed === []) {
-                continue;
-            }
-            if (!self::eligible_pair($cm, $members, $access)) {
-                continue;
-            }
-            $source = array_intersect_key($decision['source'], ['scopekind' => true, 'scopeid' => true, 'level' => true]);
-            foreach ($reviewed as $userid) {
-                $byauthor[$userid][] = ['groupid' => $groupid, 'memberids' => $members, 'source' => $source];
+        foreach ($authors as $authorid) {
+            $memberships = groups_get_user_groups((int) $cm->course, $authorid, true);
+            foreach ($memberships[0] as $id) {
+                $groupid = (int) $id;
+                $decision = $decisions[$groupid] ?? null;
+                if ($decision === null || $decision['action'] !== 'add') {
+                    continue;
+                }
+                if (!groups::permits_explicit_group($cm, $authorid, $groupid, true)) {
+                    $denied = true;
+                    continue;
+                }
+                $members = groups::eligible_members($cm->context, $groupid, $authorid);
+                if (count($members) !== 2 || !in_array($authorid, $members, true)) {
+                    continue;
+                }
+                if (!self::eligible_pair($cm, $members, $access, $groupid)) {
+                    $denied = true;
+                    continue;
+                }
+                $source = array_intersect_key($decision['source'], ['scopekind' => true, 'scopeid' => true, 'level' => true]);
+                $byauthor[$authorid][] = ['groupid' => $groupid, 'memberids' => $members, 'source' => $source];
             }
         }
         ksort($byauthor, SORT_NUMERIC);
-        return $byauthor;
+        return [$byauthor, $denied];
     }
 
     /**
@@ -215,12 +220,13 @@ final class peer_resolver {
      * @param cm_info $cm Урок.
      * @param list<int> $members Подтверждённый допущенный состав.
      * @param array<int,bool> $access Личный доступ, установленный в рамках разрешения работы.
+     * @param int $groupid ID группы Moodle.
      * @return bool Пара доступна для новой выдачи.
      */
-    private static function eligible_pair(cm_info $cm, array $members, array &$access): bool {
+    private static function eligible_pair(cm_info $cm, array $members, array &$access, int $groupid): bool {
         foreach ($members as $userid) {
             $access[$userid] ??= course_hierarchy::learner_can_access($cm, $userid);
-            if (!$access[$userid]) {
+            if (!$access[$userid] || !groups::permits_explicit_group($cm, $userid, $groupid, true)) {
                 return false;
             }
         }

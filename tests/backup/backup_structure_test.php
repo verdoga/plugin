@@ -250,7 +250,6 @@ final class backup_structure_test extends \advanced_testcase {
             $this->historyusers[] = $student;
             $attempt = $this->row('attempt', [], [
                 'nodeid' => $attemptnode, 'userid' => $student, 'attemptno' => 2, 'iscomplete' => 1,
-                'ispeerreviewed' => $index, 'isteacherreviewed' => 1 - $index,
                 'timecreated' => 99, 'timemodified' => 108, 'timesubmitted' => 105,
             ], $include ? 'lesson/attempts/attempt' : '');
             $response = $this->row('response', [], [
@@ -383,7 +382,7 @@ final class backup_structure_test extends \advanced_testcase {
         $this->assertSame('smoothlingua', (string) $activity['modulename']);
         $module = $activity->smoothlingua;
         $this->assertCount(1, $module);
-        $this->assert_fields($module, ['archiveversion' => 3, 'state' => 'published', 'historyincluded' => (int) $history]);
+        $this->assert_fields($module, ['archiveversion' => 4, 'state' => 'published', 'historyincluded' => (int) $history, 'reviewepoch' => 1]);
         foreach ($this->rows as $path => $expectedrows) {
             $rows = $module->xpath($path);
             $this->assertCount(count($expectedrows), $rows, $path);
@@ -395,7 +394,7 @@ final class backup_structure_test extends \advanced_testcase {
             }
         }
         foreach ($module->xpath('lesson/attempts/attempt') as $attempt) {
-            $this->assert_fields($attempt, ['workkind' => 'personal']);
+            $this->assert_fields($attempt, ['workkind' => 'personal', 'ispeerreviewed' => 0, 'isteacherreviewed' => 0]);
         }
         foreach (['pages/page', 'answerkeys/answerkey'] as $path) {
             $order = $module->xpath('lesson/content/' . $path . '/sortindex');

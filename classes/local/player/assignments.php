@@ -35,6 +35,7 @@ use mod_smoothlingua\local\assignment\context as assignment_context;
 use mod_smoothlingua\local\content\work_tree;
 use mod_smoothlingua\local\speaking\provider as speaking_provider;
 use moodle_url;
+use mod_smoothlingua\local\review\result as review_result;
 use Throwable;
 
 /**
@@ -234,6 +235,17 @@ final class assignments {
                 $purpose,
             );
         }
+        if ($purpose === 'page') {
+            foreach ($results as &$result) {
+                foreach ($result['rows'] as &$row) {
+                    if ($row['attemptid'] !== null) {
+                        $row['review'] = review_result::for_attempt($cm, $userid, $row['attemptid']);
+                    }
+                }
+                unset($row);
+            }
+            unset($result);
+        }
         return $results;
     }
 
@@ -391,6 +403,8 @@ final class assignments {
             $matched[$nodeid] ??= [];
             $matched[$nodeid][$index] = array_key_exists($index, $matched[$nodeid]) ? null : [
                 'submitted' => is_bool($reply['submitted'] ?? null) ? $reply['submitted'] : null,
+                'attemptid' => $withurl && ($reply['submitted'] ?? null) === true && self::positive_int($reply['attemptid'] ?? null)
+                    ? $reply['attemptid'] : null,
                 'url' => $withurl ? ($reply['url'] ?? null) : null,
             ];
         }
@@ -436,7 +450,7 @@ final class assignments {
                     $submitted,
                     self::local_target($status['url'] ?? null, '/mod/smoothlingua', true),
                     self::local_target($meetings[$index]['url'] ?? null, $meetingdir),
-                );
+                ) + ['attemptid' => $status['attemptid'] ?? null];
             }
         }
         return [

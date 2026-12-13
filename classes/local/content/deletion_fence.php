@@ -24,6 +24,8 @@ use core\lock\lock_config;
 use core\lock\lock_factory;
 use core\shutdown_manager;
 use core_courseformat\formatactions;
+use mod_smoothlingua\local\review\course_settings;
+use mod_smoothlingua\local\review\review_archive;
 use stdClass;
 use stored_file;
 use tool_recyclebin\category_bin;
@@ -40,13 +42,14 @@ use WeakMap;
  * @phpstan-type ModuleIdentity array{cmid:int, instanceid:int, moduleid:int, sectionid:int, lessonid:int,
  *     sourcekey:string, contentid:?int, state:'published'|'pending_add'|'delete_retry', planid:?int}
  * @phpstan-type NativeScope array{lock:lock, expires:int, external:bool, categoryid:int, module:?ModuleIdentity,
- *     archive:bool, omitted:array<int,true>, backupid:?string, stamps:array<int,array{target:ModuleIdentity, digest:?string}>}
+ *     archive:bool, omitted:array<int,true>, backupid:?string,
+ *     stamps:array<int,array{target:ModuleIdentity, digest:?string, historyincluded:bool}>}
  * @phpstan-type FileTuple array{fileid:int, cmid:int, instanceid:int, contextid:int, component:string, filearea:string,
  *     itemid:int, filepath:string, filename:string, kind:string, userid:?int, contenthash:string, filesize:int,
  *     mimetype:?string, source:?string, author:?string, license:?string, sortorder:int, status:int, timecreated:int,
  *     timemodified:int, repositorytype:?string, repositoryid:?int, reference:?string}
  * @phpstan-type ArchiveSource array{courseid:int, cmid:int, instanceid:int, contextid:int, name:string, intro:?string,
- *     introformat:int, files:list<FileTuple>}
+ *     introformat:int, files:list<FileTuple>, historyincluded:bool, reviewepoch:int, reviewdigest:?string}
  */
 final class deletion_fence {
     /** @var int Срок удержания для нативного удаления и его резервного копирования. */
@@ -273,7 +276,9 @@ final class deletion_fence {
         if (!self::active_native(self::$native[$courseid])) {
             self::defer();
         }
-        self::$native[$courseid]['stamps'][$cmid] = ['target' => $identity, 'digest' => $digest];
+        self::$native[$courseid]['stamps'][$cmid] = [
+            'target' => $identity, 'digest' => $digest, 'historyincluded' => $source['historyincluded'] ?? false,
+        ];
     }
 
     /**
@@ -511,7 +516,9 @@ final class deletion_fence {
             return;
         }
         if ($stamp['target'] !== $identity || ($identity['contentid'] !== null
-                && $stamp['digest'] !== self::source_digest(self::published_source($target, $identity['contentid'])))) {
+                && $stamp['digest'] !== self::source_digest(
+                    self::published_source($target, $identity['contentid'], $stamp['historyincluded']),
+                ))) {
             self::defer();
         }
     }
@@ -757,10 +764,10 @@ final class deletion_fence {
             return null;
         }
         if ($contentid === null || $source === null || !isset($source['files']) || !is_array($source['files'])
-                || !array_is_list($source['files'])) {
+                || !array_is_list($source['files']) || !is_bool($source['historyincluded'] ?? null)) {
             self::defer();
         }
-        $live = self::published_source($target, $contentid);
+        $live = self::published_source($target, $contentid, $source['historyincluded']);
         if (self::order_source_fields($live) !== self::order_source_fields($source)) {
             self::defer();
         }
@@ -772,16 +779,20 @@ final class deletion_fence {
      *
      * @param stdClass $target Владелец опубликованной ревизии.
      * @param int $contentid ID этой ревизии.
+     * @param bool $historyincluded Доказанный режим персональной истории резервной копии.
      * @return ArchiveSource Исходные поля активности с упорядоченной описью логических файлов.
      */
-    private static function published_source(stdClass $target, int $contentid): array {
+    private static function published_source(stdClass $target, int $contentid, bool $historyincluded): array {
         global $DB;
 
         $contextid = $DB->get_field('context', 'id', ['contextlevel' => CONTEXT_MODULE, 'instanceid' => $target->cmid]);
         if ($contextid === false) {
             self::defer();
         }
-        $files = self::published_files((int) $contextid, $contentid);
+        $reviews = $historyincluded ? review_archive::live(
+            (int) $target->courseid, (int) $target->cmid, (int) $target->lessonid, (int) $contextid,
+        ) : null;
+        $files = self::published_files((int) $contextid, $contentid) + ($reviews['files'] ?? []);
         $manifest = [];
         foreach ($files as $file) {
             $manifest[] = self::archive_file_tuple($file, (int) $target->cmid, (int) $target->instanceid);
@@ -796,6 +807,9 @@ final class deletion_fence {
             'intro' => $target->intro,
             'introformat' => (int) $target->introformat,
             'files' => $manifest,
+            'historyincluded' => $historyincluded,
+            'reviewepoch' => course_settings::stored_epoch((int) $target->courseid),
+            'reviewdigest' => $reviews['digest'] ?? null,
         ];
     }
 

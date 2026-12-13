@@ -57,6 +57,29 @@ $capabilities = [
             'manager' => CAP_ALLOW,
         ],
     ],
+    'mod/smoothlingua:managereviewsettings' => [
+        'captype' => 'write',
+        'contextlevel' => CONTEXT_COURSE,
+        'archetypes' => [
+            'editingteacher' => CAP_ALLOW,
+            'manager' => CAP_ALLOW,
+        ],
+    ],
+    'mod/smoothlingua:peerreview' => [
+        'captype' => 'write',
+        'contextlevel' => CONTEXT_MODULE,
+        'archetypes' => [
+            'student' => CAP_ALLOW,
+        ],
+    ],
+    'mod/smoothlingua:teacherreview' => [
+        'captype' => 'write',
+        'contextlevel' => CONTEXT_MODULE,
+        'archetypes' => [
+            'teacher' => CAP_ALLOW,
+            'editingteacher' => CAP_ALLOW,
+        ],
+    ],
     'mod/smoothlingua:view' => [
         'captype' => 'read',
         'contextlevel' => CONTEXT_MODULE,
@@ -82,5 +105,10 @@ $capabilities = [
             'editingteacher' => CAP_ALLOW,
             'manager' => CAP_ALLOW,
         ],
+    ],
+    'mod/smoothlingua:viewreviewoverview' => [
+        'captype' => 'read',
+        'contextlevel' => CONTEXT_SYSTEM,
+        'archetypes' => [],
     ],
 ];

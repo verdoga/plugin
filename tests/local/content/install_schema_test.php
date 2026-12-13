@@ -22,6 +22,7 @@ use advanced_testcase;
 use core\task\manager;
 use mod_smoothlingua\task\purge_import_logs;
 use mod_smoothlingua\task\recover_imports;
+use mod_smoothlingua\task\sweep_reviews;
 use PHPUnit\Framework\Attributes\CoversNothing;
 use PHPUnit\Framework\Attributes\DataProvider;
 
@@ -55,6 +56,8 @@ final class install_schema_test extends advanced_testcase {
             'peerreviewenabled' => ['I', 1, true, '0'],
             'teacherreviewenabled' => ['I', 1, true, '0'],
             'commonresultsenabled' => ['I', 1, true, '0'],
+            'reviewepoch' => ['I', 10, true, '1'],
+            'teacherreviewgeneration' => ['I', 10, true, '1'],
         ],
         'smoothlingua_scope' => [
             'courseid' => ['I', 10, true, null],
@@ -149,6 +152,8 @@ final class install_schema_test extends advanced_testcase {
             'submissionhash' => ['C', 64, false, null],
             'contentversion' => ['I', 10, false, null],
             'steps' => ['X', null, false, null],
+            'reviewsnapshot' => ['X', null, false, null],
+            'reviewepoch' => ['I', 10, true, '0'],
         ],
         'smoothlingua_response' => [
             'attemptid' => ['I', 10, true, null],
@@ -282,6 +287,8 @@ final class install_schema_test extends advanced_testcase {
             'confirmversion' => ['I', 10, true, '1'],
             'timecreated' => ['I', 10, true, null],
             'timeclosed' => ['I', 10, false, null],
+            'reviewepoch' => ['I', 10, true, '0'],
+            'reviewproofkey' => ['C', 64, false, null],
         ],
         'smoothlingua_groupbind' => [
             'cfgid' => ['I', 10, true, null],
@@ -360,6 +367,49 @@ final class install_schema_test extends advanced_testcase {
             'usermodified' => ['I', 10, true, null],
             'timemodified' => ['I', 10, true, null],
         ],
+        'smoothlingua_reviewwork' => [
+            'courseid' => ['I', 10, true, null],
+            'cmid' => ['I', 10, true, null],
+            'nodeid' => ['I', 10, true, null],
+            'assignmentid' => ['I', 10, false, null],
+            'sourcekind' => ['C', 12, true, null],
+            'sourcekey' => ['C', 64, true, null],
+            'scopekey' => ['C', 64, true, null],
+            'reviewepoch' => ['I', 10, true, null],
+            'state' => ['C', 16, true, null],
+            'peerstate' => ['C', 16, true, null],
+            'teacherstate' => ['C', 16, true, null],
+            'reason' => ['C', 32, false, null],
+            'peerreason' => ['C', 32, false, null],
+            'teacherreason' => ['C', 32, false, null],
+            'timecreated' => ['I', 10, true, null],
+            'timemodified' => ['I', 10, true, null],
+        ],
+        'smoothlingua_reviewattempt' => [
+            'workid' => ['I', 10, true, null],
+            'attemptid' => ['I', 10, true, null],
+            'requiresreview' => ['I', 1, true, null],
+            'peercovered' => ['I', 1, true, '0'],
+            'teachercovered' => ['I', 1, true, '0'],
+        ],
+        'smoothlingua_reviewdecision' => [
+            'workid' => ['I', 10, true, null],
+            'kind' => ['C', 12, true, null],
+            'recipientid' => ['I', 10, true, null],
+            'reviewerid' => ['I', 10, false, null],
+            'state' => ['C', 12, true, null],
+            'comment' => ['X', null, false, null],
+            'timeconfirmed' => ['I', 10, false, null],
+            'queuekey' => ['C', 64, false, null],
+            'operationkey' => ['C', 96, false, null],
+            'timequeued' => ['I', 10, true, null],
+            'counted' => ['I', 1, true, '0'],
+        ],
+        'smoothlingua_attemptpart' => [
+            'attemptid' => ['I', 10, true, null],
+            'partno' => ['I', 10, true, null],
+            'payload' => ['X', null, true, null],
+        ],
     ];
 
     /** @var array Списки полей уникальных индексов в порядке ключа. */
@@ -395,6 +445,10 @@ final class install_schema_test extends advanced_testcase {
         'smoothlingua_spwork' => ['attemptid'],
         'smoothlingua_spnotify' => ['messageid,recipientid'],
         'smoothlingua_peerrule' => ['courseid,scopekind,scopeid,groupid'],
+        'smoothlingua_reviewwork' => ['sourcekey'],
+        'smoothlingua_reviewattempt' => ['workid,attemptid'],
+        'smoothlingua_reviewdecision' => ['workid,kind,recipientid'],
+        'smoothlingua_attemptpart' => ['attemptid,partno'],
     ];
 
     /** @var array Объявленные неуникальные индексы по имени XMLDB и порядку полей. */
@@ -434,6 +488,8 @@ final class install_schema_test extends advanced_testcase {
         'smoothlingua_spmsg' => ['chatid,id', 'chatid,userid,passno,id'],
         'smoothlingua_spwork' => ['chatid,attemptid'],
         'smoothlingua_peerrule' => ['groupid' => 'groupid'],
+        'smoothlingua_reviewwork' => ['courseid,state', 'scopekey'],
+        'smoothlingua_reviewdecision' => ['kind,state,recipientid,timequeued'],
     ];
 
     /** @var array Внешние ключи XMLDB по исходному полю и целевой таблице, везде ссылка на id. */
@@ -562,6 +618,15 @@ final class install_schema_test extends advanced_testcase {
             'courseid' => 'course',
             'usermodified' => 'user',
         ],
+        'smoothlingua_reviewwork' => [
+            'courseid' => 'course',
+            'cmid' => 'course_modules',
+            'nodeid' => 'smoothlingua_node',
+            'assignmentid' => 'smoothlingua_grpassign',
+        ],
+        'smoothlingua_reviewattempt' => ['workid' => 'smoothlingua_reviewwork', 'attemptid' => 'smoothlingua_attempt'],
+        'smoothlingua_reviewdecision' => ['workid' => 'smoothlingua_reviewwork', 'reviewerid' => 'user'],
+        'smoothlingua_attemptpart' => ['attemptid' => 'smoothlingua_attempt'],
     ];
 
     /** Набор установленного компонента включает ровно таблицы договора. */
@@ -580,15 +645,17 @@ final class install_schema_test extends advanced_testcase {
     public function test_installed_release(): void {
         $plugin = \core\plugin_manager::instance()->get_present_plugins('mod')['smoothlingua'];
         self::assertSame('mod_smoothlingua', $plugin->component);
-        self::assertSame('0.3', $plugin->release);
+        self::assertSame('0.4', $plugin->release);
         self::assertSame(2026100500, $plugin->requires);
-        self::assertSame(2026121201, $plugin->version);
+        self::assertSame(2026121300, $plugin->version);
+        self::assertSame(MATURITY_BETA, $plugin->maturity);
         self::assertSame((string) $plugin->version, get_config('mod_smoothlingua', 'version'));
     }
 
-    /** Обе задачи доступны через Task API после установки целевой схемы. */
+    /** Задачи доступны через Task API после установки целевой схемы. */
     public function test_installed_tasks(): void {
         self::assertInstanceOf(recover_imports::class, manager::get_scheduled_task(recover_imports::class));
+        self::assertInstanceOf(sweep_reviews::class, manager::get_scheduled_task(sweep_reviews::class));
         self::assertInstanceOf(purge_import_logs::class, manager::get_scheduled_task(purge_import_logs::class));
     }
 
@@ -749,7 +816,7 @@ final class install_schema_test extends advanced_testcase {
 
         $expected = ['id' => ['R', 10, true, null]] + self::FIELDS[$table];
         $columns = $DB->get_columns($table, false);
-        self::assertSame(array_keys($expected), array_keys($columns), $table);
+        $this->assert_column_names($table, array_keys($expected), array_keys($columns));
         self::assertTrue($columns['id']->primary_key, "$table.id — первичный ключ");
         self::assertTrue($columns['id']->auto_increment, "$table.id — автоинкремент");
         foreach ($expected as $name => [$type, $length, $required, $default]) {
@@ -809,8 +876,8 @@ final class install_schema_test extends advanced_testcase {
         self::assertTrue($file->fileExists(), $path);
         self::assertTrue($file->loadXMLStructure(), $path);
         $schema = $file->getStructure();
-        self::assertSame('20261212', $schema->getVersion());
-        $this->assert_speaking_table_order($schema->getTables());
+        self::assertSame('20261213', $schema->getVersion());
+        $this->assert_dependent_table_order($schema->getTables());
         $provenance = $schema->getTable('smoothlingua_content')->getKey('importlessonid');
         self::assertInstanceOf(\xmldb_key::class, $provenance);
         self::assertSame(XMLDB_KEY_FOREIGN_UNIQUE, $provenance->getType());
@@ -829,7 +896,7 @@ final class install_schema_test extends advanced_testcase {
             self::assertInstanceOf(\xmldb_table::class, $table, $name);
             $expected = ['id' => ['R', 10, true, null]] + $fields;
             $names = array_map(static fn(\xmldb_field $field): string => $field->getName(), $table->getFields());
-            self::assertSame(array_keys($expected), $names, "$name — порядок полей XMLDB");
+            $this->assert_column_names($name, array_keys($expected), $names);
             foreach ($expected as $fieldname => [$type, $length, $required, $default]) {
                 $field = $table->getField($fieldname);
                 $path = "$name.$fieldname";
@@ -857,7 +924,8 @@ final class install_schema_test extends advanced_testcase {
                 }
             }
             $expectedindexes = self::SEARCH_INDEXES[$name] ?? [];
-            if (str_starts_with($name, 'smoothlingua_sp') && $name !== 'smoothlingua_speaking') {
+            if (in_array($name, ['smoothlingua_reviewwork', 'smoothlingua_reviewdecision'], true)
+                    || (str_starts_with($name, 'smoothlingua_sp') && $name !== 'smoothlingua_speaking')) {
                 self::assertEqualsCanonicalizing(array_values($expectedindexes), array_values($indexes), $name);
             } else {
                 self::assertEquals($expectedindexes, $indexes, "$name — индексы поиска XMLDB");
@@ -865,14 +933,27 @@ final class install_schema_test extends advanced_testcase {
         }
     }
 
+    /** Сохраняет порядок прежних полей, а новые проверяет по составу схемы. */
+    private function assert_column_names(string $table, array $expected, array $actual): void {
+        self::assertEqualsCanonicalizing($expected, $actual, $table);
+        if (str_starts_with($table, 'smoothlingua_review') || $table === 'smoothlingua_attemptpart') {
+            return;
+        }
+        $new = ['reviewsnapshot', 'reviewepoch', 'reviewproofkey', 'teacherreviewgeneration'];
+        self::assertSame(array_values(array_diff($expected, $new)), array_values(array_diff($actual, $new)), $table);
+    }
+
     /**
-     * Проверяет, что владельцы и сообщения создаются раньше связанных таблиц.
+     * Проверяет, что владельцы и зависимые записи создаются раньше связанных таблиц.
      *
      * @param array<string,\xmldb_table> $tables Таблицы в порядке XMLDB.
      */
-    private function assert_speaking_table_order(array $tables): void {
+    private function assert_dependent_table_order(array $tables): void {
         $names = array_map(static fn(\xmldb_table $table): string => $table->getName(), array_values($tables));
-        foreach (['spchat', 'spmsg', 'spvoice', 'spwork', 'spnotify'] as $suffix) {
+        $dependents = [
+            'spchat', 'spmsg', 'spvoice', 'spwork', 'spnotify', 'reviewwork', 'reviewattempt', 'reviewdecision', 'attemptpart',
+        ];
+        foreach ($dependents as $suffix) {
             $name = 'smoothlingua_' . $suffix;
             $position = array_search($name, $names, true);
             self::assertNotFalse($position, $name);

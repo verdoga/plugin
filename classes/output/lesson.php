@@ -555,6 +555,8 @@ final class lesson {
             'completed' => $completed,
             'completedvalue' => $completed ? 'true' : 'false',
             'status' => $owner ? self::review_status($node['work']['status'] ?? null) : [],
+            'reviewresult' => $owner && isset($node['work']['status']['reviewdetail'])
+                ? review_result::export($node['work']['status']['reviewdetail']) : null,
             'resulttext' => match ($type) {
                 'task' => self::result_text($node['work']['result'] ?? (!empty($state['finalized']) ? $state['outcome'] : null)),
                 'step' => self::result_text($stepstate['outcome'] ?? ($stepstate === null ? null : self::saved_step_result($node))),
@@ -1147,7 +1149,7 @@ final class lesson {
      * @param ?array{correctunits:int,totalunits:int} $result Сохранённые счётчики.
      * @return string Готовая подпись результата или пустое значение.
      */
-    private static function result_text(?array $result): string {
+    public static function result_text(?array $result): string {
         if ($result === null) {
             return '';
         }
@@ -1237,6 +1239,7 @@ final class lesson {
             ]),
             'progress' => get_string($assignment['complete'] ? 'assignmentworkcomplete' : 'assignmentworkpending', 'mod_smoothlingua'),
             'state' => $state === null ? '' : get_string($state, 'mod_smoothlingua'),
+            'detailsurl' => ($assignment['detailsurl'] ?? null)?->out(false),
             'swapform' => $assignment['swapstate'] === 'available' ? $this->assignment_form($assignment, null) : null,
             'materialform' => ($node['materialassignment'] ?? null) === $id
                 ? $this->assignment_form($assignment, $node['materialmarker']) : null,
@@ -1324,6 +1327,7 @@ final class lesson {
                 'rolehtml' => self::literal($row['role'] ?? ''),
                 'hasrole' => ($row['role'] ?? '') !== '',
                 'submissionlabel' => $submission,
+                'reviewresult' => isset($row['review']) ? review_result::export($row['review']) : null,
                 'links' => self::speaking_links($row['links'], $actionlabel),
             ];
         }

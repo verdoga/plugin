@@ -41,6 +41,7 @@ use mod_smoothlingua\local\content\deletion_fence;
 use mod_smoothlingua\local\content\text_storage;
 use mod_smoothlingua\local\import\workflow;
 use mod_smoothlingua\local\player\work;
+use mod_smoothlingua\local\review\review_erasure;
 use moodle_exception;
 use stdClass;
 use Throwable;
@@ -75,7 +76,7 @@ final class provider implements metadata_provider, request_provider, core_userli
     private const array PERSONAL_FIELDS = [
         'smoothlingua_attempt' => [
             'nodeid', 'userid', 'attemptno', 'iscomplete', 'ispeerreviewed', 'isteacherreviewed',
-            'timecreated', 'timemodified', 'timesubmitted', 'contentversion', 'steps',
+            'timecreated', 'timemodified', 'timesubmitted', 'contentversion', 'steps', 'reviewepoch', 'reviewsnapshot',
         ],
         'smoothlingua_response' => [
             'attemptid', 'nodeid', 'inputkind', 'correctunits', 'totalunits', 'timechecked', 'timecreated', 'timemodified',
@@ -111,11 +112,21 @@ final class provider implements metadata_provider, request_provider, core_userli
         'smoothlingua_groupbind' => ['cfgid', 'groupid', 'assignmentid', 'reason'],
         'smoothlingua_grpassign' => [
             'cfgid', 'groupid', 'groupname', 'mode', 'swaproles', 'passcount', 'currentpass',
-            'confirmversion', 'timecreated', 'timeclosed',
+            'confirmversion', 'timecreated', 'timeclosed', 'reviewepoch', 'reviewproofkey',
         ],
         'smoothlingua_grprole' => ['assignmentid', 'roleindex', 'userid', 'branchnodeid', 'branchname'],
         'smoothlingua_grppass' => ['assignmentid', 'passno', 'userid', 'timecomplete', 'timeswap'],
         'smoothlingua_grpwork' => ['attemptid', 'assignmentid', 'passno'],
+        'smoothlingua_attemptpart' => ['attemptid', 'partno', 'payload'],
+        'smoothlingua_reviewwork' => [
+            'courseid', 'cmid', 'nodeid', 'assignmentid', 'sourcekind', 'sourcekey', 'scopekey', 'reviewepoch',
+            'state', 'peerstate', 'teacherstate', 'reason', 'peerreason', 'teacherreason', 'timecreated', 'timemodified',
+        ],
+        'smoothlingua_reviewattempt' => ['workid', 'attemptid', 'requiresreview', 'peercovered', 'teachercovered'],
+        'smoothlingua_reviewdecision' => [
+            'workid', 'kind', 'recipientid', 'reviewerid', 'state', 'comment', 'timeconfirmed', 'queuekey',
+            'operationkey', 'timequeued', 'counted',
+        ],
         'smoothlingua_peerrule' => ['courseid', 'scopekind', 'scopeid', 'groupid', 'enabled', 'usermodified', 'timemodified'],
     ];
 
@@ -143,7 +154,7 @@ final class provider implements metadata_provider, request_provider, core_userli
             }
             $collection->add_database_table($table, $descriptions, $summary);
         }
-        $collection->link_subsystem('core_files', 'privacy:metadata:core_files');
+        $collection->add_subsystem_link('core_files', ['attemptasset' => 'privacy:metadata:attemptasset'], 'privacy:metadata:core_files');
         foreach (self::DISPLAY_PREFERENCES as $name => $summary) {
             $collection->add_user_preference($name, $summary);
         }
@@ -227,6 +238,13 @@ final class provider implements metadata_provider, request_provider, core_userli
             'assignmentauthor' => $userid,
             'rosteruser' => $userid,
         ]);
+        $contexts->add_from_sql(
+            'SELECT ctx.id' . self::MODULE_LESSON . ' AND EXISTS (
+                SELECT 1 FROM (' . review::PARTICIPANTS . ') p
+                 WHERE p.cmid = cm.id AND p.courseid = cm.course AND p.lessonid = l.id AND p.userid = :reviewuser
+            )',
+            ['contextlevel' => CONTEXT_MODULE, 'modname' => 'smoothlingua', 'reviewuser' => $userid],
+        );
         $contexts->add_from_sql(
             "SELECT ctx.id FROM {context} ctx
                JOIN {smoothlingua_peerrule} p ON p.courseid = ctx.instanceid
@@ -319,6 +337,13 @@ final class provider implements metadata_provider, request_provider, core_userli
             'settingslesson' => $lesson->id, 'settingsguest' => $guest,
             'rosterlesson' => $lesson->id, 'rosterguest' => $guest,
         ]);
+        $userlist->add_from_sql(
+            'userid',
+            'SELECT DISTINCT p.userid FROM (' . review::PARTICIPANTS . ') p
+              WHERE p.courseid = :courseid AND p.cmid = :cmid AND p.lessonid = :lessonid
+                AND p.userid > 0 AND p.userid <> :guest',
+            ['courseid' => $lesson->courseid, 'cmid' => $context->instanceid, 'lessonid' => $lesson->id, 'guest' => $guest],
+        );
     }
 
     /**
@@ -343,6 +368,7 @@ final class provider implements metadata_provider, request_provider, core_userli
             $lesson = self::get_lesson($context);
             if ($lesson !== false) {
                 self::export_attempts($context, $lesson, $userid);
+                review::export($context, $lesson, $userid);
                 self::export_speaking($context, $lesson, $userid);
                 speaking::export($context, (int) $lesson->id, $userid);
                 self::export_assignments($context, (int) $lesson->id, $userid);
@@ -407,7 +433,7 @@ final class provider implements metadata_provider, request_provider, core_userli
         if (!$context instanceof module) {
             return false;
         }
-        $fields = 'l.id, l.sourceid';
+        $fields = 'l.id, l.sourceid, l.courseid';
         $scope = ' AND ctx.id = :contextid AND cm.id = :cmid';
         if ($fordeletion) {
             $DB->mark_tables_for_primary('context', 'course_modules', 'modules', 'course', 'smoothlingua', 'smoothlingua_lesson');
@@ -461,6 +487,7 @@ final class provider implements metadata_provider, request_provider, core_userli
                 $path = self::node_export_path($heading, $data);
                 $path[] = (string) $attempt->id;
                 writer::with_context($context)->export_data($path, $data);
+                review::export_snapshot($context, $attempt, $path);
             }
         } finally {
             $attempts->close();
@@ -757,6 +784,9 @@ final class provider implements metadata_provider, request_provider, core_userli
         $transaction = $DB->start_delegated_transaction();
         try {
             cleanup::require_speaking_scope($lessonid);
+            review_erasure::module_fenced(
+                (int) $lesson->courseid, (int) $context->instanceid, $lessonid, $context, $userids, 'privacy_erased',
+            );
             cleanup::discard_speaking_chats($lessonid, $userids);
             $DB->delete_records_subquery('smoothlingua_spwork', 'attemptid', 'id', $attemptids, $params);
             if ($userids !== null) {

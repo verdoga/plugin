@@ -31,8 +31,11 @@ use mod_smoothlingua\local\content\deletion_fence;
 use mod_smoothlingua\local\content\reader;
 use mod_smoothlingua\local\content\text_storage;
 use mod_smoothlingua\local\player\work;
+use mod_smoothlingua\local\player\review_source;
+use mod_smoothlingua\local\review\course_settings;
 use mod_smoothlingua\local\speaking\publication as speaking_publication;
 use mod_smoothlingua\local\speaking\roles as speaking_roles;
+use mod_smoothlingua\task\process_review_source;
 use mod_smoothlingua\task\refresh_assignment_completion;
 use moodle_exception;
 use stdClass;
@@ -239,7 +242,7 @@ final class cycle {
      * @param int $now Время принятия.
      * @return array Изменение и текущий контекст.
      */
-    public static function record_completion(array $context, bool $complete, int $now): array {
+    public static function record_completion(array $context, bool $complete, int $now, ?int $attemptid = null): array {
         $assignment = self::assignment_for_completion($context);
         if (!$complete || (int) $assignment->currentpass < (int) $assignment->passcount) {
             $result = self::reconcile_open_pass($context['assignmentid'], [$context['userid'] => $complete], $now);
@@ -254,7 +257,9 @@ final class cycle {
         $pass = self::evidence_context($assignment, $context['targetnodeid']);
         $pass['roles'][$context['userid']]['materialviewed'] = true;
         $proof = work::assignment_completion($cm, $publication, $pass, speakingnodesbyuser: $speakingnodes);
-        $result = self::reconcile_proved_pass($cm, $pass, $proof, $speakingnodes, $now, $context['userid']);
+        $result = self::reconcile_proved_pass(
+            $cm, $pass, $proof, $speakingnodes, $now, $context['userid'], attemptid: $attemptid, material: $attemptid === null,
+        );
         return self::completion_result($context, $result);
     }
 
@@ -274,11 +279,12 @@ final class cycle {
         array $context,
         int $now,
         bool $acceptedrepeat,
+        int $attemptid,
     ): array {
         $assignment = self::assignment_for_completion($context);
         $pass = self::evidence_context($assignment, $context['targetnodeid']);
         $proof = work::assignment_completion($cm, $publication, $pass, speakingnodesbyuser: $speakingnodes);
-        $result = self::reconcile_proved_pass($cm, $pass, $proof, $speakingnodes, $now, $context['userid'], $acceptedrepeat);
+        $result = self::reconcile_proved_pass($cm, $pass, $proof, $speakingnodes, $now, $context['userid'], $acceptedrepeat, $attemptid);
         foreach ($result['changed'] ? array_keys($pass['roles']) : [$context['userid']] as $userid) {
             self::queue_refresh((int) $cm->id, $userid);
         }
@@ -335,6 +341,8 @@ final class cycle {
         int $now,
         ?int $userid = null,
         bool $acceptedrepeat = false,
+        ?int $attemptid = null,
+        bool $material = false,
     ): array {
         $proven = array_filter($proof, static fn(?bool $ready): bool => $ready === true);
         $fullproof = array_diff_key($pass['roles'], $proven) === [];
@@ -346,11 +354,39 @@ final class cycle {
         if ($result['cyclecompleted'] || $acceptedrepeat) {
             speaking_publication::freeze($pass['assignmentid'], $pass['passno'], $speakingnodes);
         }
+        if ($attemptid !== null || ($material && $result['cyclecompleted'])) {
+            self::capture_review_proof($cm, $pass['assignmentid'], $attemptid);
+        }
         if ($result['cyclecompleted']) {
+            process_review_source::queue_cycle((int) $cm->id, $pass['assignmentid']);
             role_cycle_completed::create(self::event_data($pass + ['cmid' => (int) $cm->id, 'userid' => $userid], 'completed'))
                 ->trigger();
         }
         return $result;
+    }
+
+    /** Закрепляет только новый набор, доказанный при приёме попытки или нового обязательного просмотра. */
+    private static function capture_review_proof(cm_info $cm, int $assignmentid, ?int $attemptid): void {
+        global $DB;
+        $assignment = $DB->get_record('smoothlingua_grpassign', ['id' => $assignmentid], 'id,swaproles', MUST_EXIST);
+        if (!(bool) $assignment->swaproles) {
+            return;
+        }
+        $source = review_source::cycle((int) $cm->id, $assignmentid);
+        if (!in_array($source['status'], ['ready', 'inapplicable'], true)
+                || ($attemptid !== null && !isset($source['attempts'][$attemptid]))) {
+            return;
+        }
+        $ids = array_keys($source['attempts']);
+        $key = review_source::cycle_key($ids);
+        $old = $source['scope']['reviewproofkey'];
+        if ($old !== null && (hash_equals($old, $key)
+                || ($attemptid === null && !review_source::advances_cycle((int) $cm->id, $assignmentid, $old, $ids)))) {
+            return;
+        }
+        $DB->update_record('smoothlingua_grpassign', [
+            'id' => $assignmentid, 'reviewproofkey' => $key, 'reviewepoch' => course_settings::epoch((int) $cm->course),
+        ]);
     }
 
     /**

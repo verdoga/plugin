@@ -26,6 +26,8 @@ use mod_smoothlingua\event\speaking_action;
 use mod_smoothlingua\event\speaking_chat_created;
 use mod_smoothlingua\local\assignment\cycle;
 use mod_smoothlingua\local\content\deletion_fence;
+use mod_smoothlingua\local\review\course_settings;
+use mod_smoothlingua\task\process_review_source;
 use stdClass;
 
 /**
@@ -176,8 +178,11 @@ final class conversation {
             }
             $course->release();
         }
-        if ($result['status'] === 'applied' && $command['action'] === 'done') {
-            self::refresh_completion((int) $cm->id, $userid);
+        if ($command['action'] === 'done' && $result['recordid'] !== null) {
+            if ($result['status'] === 'applied') {
+                self::refresh_completion((int) $cm->id, $userid);
+            }
+            process_review_source::after_acceptance($result['recordid']);
         }
         return $result;
     }
@@ -418,16 +423,18 @@ final class conversation {
             }
             return $id;
         }
-        $id = submission::done($chat, $userid, $passno, $version, $command['operation'], $command['workid'], $now);
+        $epoch = ($scope['role']['passcount'] ?? 1) === 1 ? course_settings::epoch((int) $scope['cm']->course) : 0;
+        $id = submission::done($chat, $userid, $passno, $version, $command['operation'], $command['workid'], $now, $epoch);
         if ($id !== null) {
             self::record($scope, (int) $chat->id, 'submitted', 'attemptid', $id);
-            self::record_completion($scope, $now, $command['workid'] !== 0);
+            self::record_completion($scope, $now, $command['workid'] !== 0, $id);
+            process_review_source::queue_attempt($id);
         }
         return $id;
     }
 
     /** Пересчитывает собственный прогресс и прогресс состава по проверенной публикации. */
-    private static function record_completion(array $scope, int $now, bool $acceptedrepeat): void {
+    private static function record_completion(array $scope, int $now, bool $acceptedrepeat, int $attemptid): void {
         $publication = $scope['publication'];
         $role = $scope['role'];
         if ($role === null) {
@@ -439,7 +446,7 @@ final class conversation {
             'lessonid' => $scope['lessonid'], 'contentid' => $publication['contentid'],
             'nodeid' => $scope['identity']['nodeid'], 'userid' => $scope['userid'],
         ];
-        cycle::record_speaking_completion($scope['cm'], $publication, $context, $now, $acceptedrepeat);
+        cycle::record_speaking_completion($scope['cm'], $publication, $context, $now, $acceptedrepeat, $attemptid);
     }
 
     /** Запускает быстрый пересчёт после фиксации, сохраняя штатную очередь при сбое. */

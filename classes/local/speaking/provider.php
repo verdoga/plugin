@@ -63,10 +63,10 @@ final class provider implements speaking_provider {
         $statuses = [];
         foreach ($keys as $key) {
             $url = $cm === null ? null : self::chat_target($cm, $key);
-            $matches = submission::read_accepted([$key]) ?: [$key + ['submitted' => null]];
-            foreach ($matches as $match) {
-                $statuses[] = $match + ['url' => $url];
-            }
+            $accepted = submission::accepted_record($key);
+            $statuses[] = $key + [
+                'submitted' => $accepted !== null, 'attemptid' => $accepted === null ? null : (int) $accepted->id, 'url' => $url,
+            ];
         }
         return $statuses;
     }

@@ -28,13 +28,13 @@ namespace mod_smoothlingua\local\player;
 
 use cm_info;
 use core\exception\moodle_exception;
-use core\plugin_manager;
 use JsonException;
-use mod_smoothlingua\integration\review_provider;
+use mod_smoothlingua\local\review\provider as review_provider;
+use mod_smoothlingua\local\review\result as review_result;
 use mod_smoothlingua\local\assignment\context as assignment_context;
 use mod_smoothlingua\local\content\text_storage;
 use mod_smoothlingua\local\speaking\access as speaking_access;
-use moodle_url;
+use mod_smoothlingua\local\speaking\submission as speaking_submission;
 use stdClass;
 use Throwable;
 use UnexpectedValueException;
@@ -50,11 +50,6 @@ final class work {
 
     /** @var array<string,string> Поля курса для независимых видов проверки. */
     private const array REVIEW_FLAGS = ['peer' => 'peerreviewenabled', 'teacher' => 'teacherreviewenabled'];
-
-    /** @var string Компоненты маршрута, обозначающие перенаправление или изменение работы. */
-    private const string UNSAFE_ACTION = 'accept|add|approve|assign|cancel|change|clear|confirm|create|delete|disable|dispatch|'
-        . 'edit|enable|enqueue|execute|grade|hide|join|leave|move|publish|purge|redirect|reject|remove|reset|restore|revoke|'
-        . 'run|save|schedule|send|set|start|submit|unassign|unpublish|update|upload|write';
 
     /**
      * Читает только ID принятых попыток и относящихся строк ответа для Answers.
@@ -147,7 +142,7 @@ final class work {
             ];
         }
         $completed = self::completed($owners, $attempts, $speaking);
-        $reviews = self::read_reviews($cm, $lessonid, $userid, $ordinary, $responsenodes, $responses, $values);
+        $reviews = self::read_reviews($cm, $lessonid, $userid, $ordinary);
         $display = self::display_works(
             $attempts,
             $ownerbynode,
@@ -390,7 +385,28 @@ final class work {
         if (!$details || isset($summary['speaking'])) {
             return $summary;
         }
-        return $summary + self::ordinary_history_details($cm, $userid, $attempt);
+        $lessonid = (int) $attempt->lessonid;
+        $work = self::accepted_ordinary($attemptid, $lessonid, $summary['label']);
+        $ownerid = (int) $attempt->nodeid;
+        $reviews = self::read_reviews($cm, $lessonid, $userid, [$ownerid => $attempt])[$ownerid] ?? [];
+        return $summary + [
+            'answers' => self::history_answers($work['answers']),
+            'reviews' => array_intersect_key($reviews, self::REVIEW_FLAGS),
+        ];
+    }
+
+    /** Выдаёт только сохранённые строки ответа с исходными подписями в порядке записи. */
+    private static function history_answers(array $answers): array {
+        $saved = [];
+        foreach ($answers as $answer) {
+            if ($answer['responseid'] !== null) {
+                $saved[$answer['responseid']] = array_intersect_key($answer, array_fill_keys([
+                    'label', 'inputkind', 'values', 'result', 'feedback',
+                ], true));
+            }
+        }
+        ksort($saved, SORT_NUMERIC);
+        return array_values($saved);
     }
 
     /**
@@ -423,44 +439,178 @@ final class work {
     }
 
     /**
-     * Читает сохранённые ответы и факты проверки обычной попытки.
+     * Сверяет каждую сохранённую строку ответа с неизменяемой формой принятой работы.
      *
-     * @param cm_info $cm Элемент курса.
-     * @param int $userid Автор из текущей Moodle-сессии.
-     * @param stdClass $attempt Допущенная обычная попытка.
-     * @return array Сохранённые ответы и сведения проверки.
+     * @return array{owner:array,answers:array,requiresreview:bool,result:array} Факты одного точного источника.
      */
-    private static function ordinary_history_details(cm_info $cm, int $userid, stdClass $attempt): array {
+    public static function accepted_ordinary(int $attemptid, int $lessonid, string $ownersource): array {
         global $DB;
-        $attemptid = (int) $attempt->id;
-        $lessonid = (int) $attempt->lessonid;
-        $sql = "SELECT r.id, r.nodeid, r.inputkind, r.correctunits, r.totalunits, r.feedback, r.timechecked, n.sourceid
+        $DB->mark_tables_for_primary('smoothlingua_response', 'smoothlingua_responsevalue', 'smoothlingua_node');
+        $sql = "SELECT r.id, n.sourceid, r.inputkind, r.correctunits, r.totalunits, r.feedback, r.timechecked
                   FROM {smoothlingua_response} r
-                  JOIN {smoothlingua_node} n ON n.id = r.nodeid AND n.lessonid = :lessonid
-                 WHERE r.attemptid = :attemptid
-              ORDER BY r.id";
-        $responses = $DB->get_records_sql($sql, ['lessonid' => $lessonid, 'attemptid' => $attemptid]);
-        $values = self::read_values($responses);
-        $answers = [];
-        foreach ($responses as $response) {
-            $answers[] = [
-                'label' => self::decode($response->sourceid),
-                'inputkind' => $response->inputkind,
-                'values' => $values[(int) $response->id] ?? [],
-                'result' => self::result($response),
-                'feedback' => self::decode_feedback($response->feedback),
-            ];
+             LEFT JOIN {smoothlingua_node} n ON n.id = r.nodeid AND n.lessonid = :lessonid
+                 WHERE r.attemptid = :attemptid";
+        $rows = $DB->get_records_sql($sql, ['lessonid' => $lessonid, 'attemptid' => $attemptid]);
+        $values = self::read_values($rows);
+        foreach ($rows as $row) {
+            $row->id = (int) $row->id;
+            $row->sourceid = text_storage::decode($row->sourceid);
+            $row->correctunits = self::nullable_response_integer($row->correctunits);
+            $row->totalunits = self::nullable_response_integer($row->totalunits);
+            $row->timechecked = self::nullable_response_integer($row->timechecked);
         }
-        $reviewcontext = [
-            'courseid' => (int) $cm->course, 'cmid' => (int) $cm->id, 'lessonid' => $lessonid, 'userid' => $userid,
+        return self::accepted_ordinary_records($ownersource, review_snapshot::display($attemptid), $rows, $values);
+    }
+
+    /**
+     * Сверяет сохранённую геометрию и ответы одного доказанного владельца без чтения текущего урока.
+     *
+     * @param string $ownersource Декодированный постоянный исходный ID владельца.
+     * @param iterable<array> $records Записи потока снимка либо геометрия из уже проверенного потока.
+     * @param iterable<stdClass> $responses Ответы одной попытки с декодированными ID, счётчиками и JSON обратной связи.
+     * @param array<int,list<array>> $values Декодированные значения по ID ответа в порядке sortindex.
+     * @return array{owner:array,answers:array,requiresreview:bool,result:array} Подтверждённые факты.
+     * @throws UnexpectedValueException При несогласованности сохранённых данных.
+     */
+    public static function accepted_ordinary_records(string $ownersource, iterable $records, iterable $responses, array $values): array {
+        $byid = self::response_sources($responses, $values);
+        $facts = ['owner' => null, 'answers' => [], 'requiresreview' => false, 'result' => ['correctunits' => 0, 'totalunits' => 0]];
+        $widget = null;
+        foreach ($records as $record) {
+            switch ($record['record']) {
+                case 'owner':
+                    if ($facts['owner'] !== null || $record['sourceid'] !== $ownersource) {
+                        throw new UnexpectedValueException('Invalid SmoothLingua saved owner identity.');
+                    }
+                    $facts['owner'] = $record;
+                    break;
+                case 'item':
+                case 'section':
+                case 'file':
+                    self::collect_response($widget, $byid, $values, $facts);
+                    $widget = ($record['kind'] ?? null) === 'widget' ? $record + ['items' => [], 'options' => []] : null;
+                    break;
+                case 'input':
+                    $widget['items'][$record['inputindex']] = $record['label'];
+                    break;
+                case 'choice':
+                    $widget['options'][$record['choiceindex']] = $record['label'];
+                    break;
+            }
+        }
+        self::collect_response($widget, $byid, $values, $facts);
+        if ($facts['owner'] === null || $byid !== []) {
+            throw new UnexpectedValueException('Invalid SmoothLingua saved response scope.');
+        }
+        return $facts;
+    }
+
+    /** Сверяет уникальность ответов и принадлежность всех наборов значений. */
+    private static function response_sources(iterable $responses, array $values): array {
+        $byid = $ids = [];
+        foreach ($responses as $row) {
+            if (!$row instanceof stdClass || !is_int($row->id ?? null) || $row->id <= 0
+                    || !is_string($row->sourceid ?? null) || $row->sourceid === '' || !is_string($row->inputkind ?? null)) {
+                throw new UnexpectedValueException('Invalid SmoothLingua saved response source.');
+            }
+            $key = ':' . $row->sourceid;
+            if (isset($ids[$row->id]) || isset($byid[$key])) {
+                throw new UnexpectedValueException('Duplicate SmoothLingua saved response source.');
+            }
+            foreach (['correctunits', 'totalunits', 'timechecked'] as $field) {
+                if (!property_exists($row, $field) || ($row->$field !== null && !is_int($row->$field))) {
+                    throw new UnexpectedValueException('Invalid SmoothLingua saved response number.');
+                }
+            }
+            if (!property_exists($row, 'feedback') || ($row->feedback !== null && !is_string($row->feedback))) {
+                throw new UnexpectedValueException('Invalid SmoothLingua saved response feedback.');
+            }
+            $ids[$row->id] = true;
+            $byid[$key] = $row;
+        }
+        if (array_diff_key($values, $ids) !== []) {
+            throw new UnexpectedValueException('Invalid SmoothLingua saved value scope.');
+        }
+        return $byid;
+    }
+
+    /** Нормализует числовую строку базы до передачи чистому доказательству. */
+    private static function nullable_response_integer(int|string|null $value): ?int {
+        if ($value === null) {
+            return null;
+        }
+        $number = filter_var($value, FILTER_VALIDATE_INT);
+        if ($number === false) {
+            throw new UnexpectedValueException('Invalid SmoothLingua saved response number.');
+        }
+        return $number;
+    }
+
+    /** Присоединяет сохранённые значения и точные счётчики к одной авторской форме. */
+    private static function collect_response(?array $widget, array &$byid, array $values, array &$facts): void {
+        if ($widget === null) {
+            return;
+        }
+        $key = ':' . $widget['sourceid'];
+        if (isset($facts['answers'][$key])) {
+            throw new UnexpectedValueException('Duplicate SmoothLingua saved widget.');
+        }
+        $row = $byid[$key] ?? null;
+        unset($byid[$key]);
+        $answer = [
+            'responseid' => $row === null ? null : (int) $row->id,
+            'label' => $widget['sourceid'],
+            'inputkind' => $widget['nodetype'], 'values' => [], 'result' => null, 'feedback' => null, 'inputs' => $widget['items'],
         ];
-        $ownerid = (int) $attempt->nodeid;
-        $requests = array_map(
-            static fn(string $kind): array => ['ownerid' => $ownerid, 'attemptid' => $attemptid, 'kind' => $kind],
-            array_keys(self::REVIEW_FLAGS),
-        );
-        $reviews = self::provider_reviews($reviewcontext, $requests)[$ownerid] ?? [];
-        return ['answers' => $answers, 'reviews' => $reviews];
+        if ($row !== null) {
+            $answer['values'] = $values[(int) $row->id] ?? [];
+            $answer['result'] = self::result($row);
+            $answer['feedback'] = self::decode_feedback($row->feedback);
+            self::validate_geometry($widget, $row, $answer);
+            foreach ($facts['result'] as $field => $sum) {
+                $facts['result'][$field] = $sum + ($answer['result'][$field] ?? 0);
+            }
+            $facts['requiresreview'] = $facts['requiresreview']
+                || (!$widget['checkable'] && self::has_input($widget['nodetype'], $widget['initial'], $answer['values']));
+        }
+        $facts['answers'][$key] = $answer;
+    }
+
+    /** Проверяет согласованность типа, адресов, счётчиков и автоматических отметок. */
+    private static function validate_geometry(array $widget, stdClass $row, array $answer): void {
+        $type = $widget['nodetype'];
+        $result = $answer['result'];
+        $bothnull = $row->correctunits === null && $row->totalunits === null;
+        $checkable = $widget['checkable'];
+        if ($row->inputkind !== $type || ($result === null && !$bothnull)
+                || ($checkable && ($row->timechecked === null || ($result['totalunits'] ?? 0) !== count($widget['items'])))
+                || (!$checkable && ($row->timechecked !== null || ($result['totalunits'] ?? 0) !== 0))) {
+            throw new UnexpectedValueException('Invalid SmoothLingua saved response geometry.');
+        }
+        $form = $widget + [
+            'named' => $type === 'ordering' && array_filter($widget['options'], static fn(?string $label): bool => $label !== null) !== [],
+        ];
+        $inputs = [];
+        foreach ($answer['values'] as $value) {
+            $inputs[] = array_filter(
+                array_intersect_key($value, array_flip(['inputindex', 'textvalue', 'choiceindex', 'placeindex'])),
+                static fn(mixed $input): bool => $input !== null,
+            );
+        }
+        $validated = submission::widget_values($type, $form, $inputs);
+        $saved = array_map(static function (array $value): array {
+            $value['iscorrect'] = null;
+            return $value;
+        }, $answer['values']);
+        if ($validated !== $saved) {
+            throw new UnexpectedValueException('Invalid SmoothLingua saved response address.');
+        }
+        foreach ($answer['feedback']['marks'] ?? [] as $mark) {
+            if (($mark['inputindex'] !== null && !array_key_exists($mark['inputindex'], $widget['items']))
+                    || ($mark['choiceindex'] !== null && !array_key_exists($mark['choiceindex'], $widget['options']))) {
+                throw new UnexpectedValueException('Invalid SmoothLingua saved feedback address.');
+            }
+        }
     }
 
     /**
@@ -500,51 +650,13 @@ final class work {
         if ($scope['readtier'] !== ($assignmentid === null ? 'individual' : 'assignment')) {
             return null;
         }
-        $through = self::accepted_speaking_boundary($attempt, $userid);
+        $through = speaking_submission::accepted_boundary(
+            $cm, (int) $attempt->lessonid, (int) $attempt->nodeid, $userid, (int) $attempt->id,
+            (int) $attempt->speakingchatid, $assignmentid, $attempt->passno === null ? null : (int) $attempt->passno,
+        );
         return $through === null ? null : array_replace($scope, [
             'through' => $through, 'role' => null, 'canwrite' => false, 'cansubmit' => false,
         ]);
-    }
-
-    /**
-     * Проверяет сохранённое собственное сообщение, проход и обе границы той же переписки.
-     *
-     * @param stdClass $attempt Допущенная попытка с исходным контекстом.
-     * @param int $userid Автор попытки и сообщения-доказательства.
-     * @return int|null Положительный включительный предел принятой версии.
-     */
-    private static function accepted_speaking_boundary(stdClass $attempt, int $userid): ?int {
-        global $DB;
-        $joint = $attempt->assignmentid !== null;
-        $params = [
-            'attemptid' => $attempt->id, 'nodeid' => $attempt->nodeid, 'userid' => $userid,
-            'chatid' => $attempt->speakingchatid, 'ownertype' => $joint ? 'joint' : 'individual',
-            'ownerid' => $joint ? $attempt->assignmentid : $userid,
-        ];
-        $passcondition = 'g.id IS NULL AND proof.passno IS NULL';
-        if ($joint) {
-            $params['passno'] = $attempt->passno;
-            $passcondition = 'g.assignmentid = c.ownerid AND g.passno = :passno AND proof.passno = g.passno AND EXISTS (
-                SELECT 1 FROM {smoothlingua_grppass} p
-                 WHERE p.assignmentid = g.assignmentid AND p.passno = g.passno AND p.userid = a.userid)';
-        }
-        $sql = "SELECT boundary.id
-                  FROM {smoothlingua_attempt} a
-                  JOIN {smoothlingua_spwork} w ON w.attemptid = a.id
-                  JOIN {smoothlingua_spchat} c ON c.id = w.chatid AND c.nodeid = a.nodeid
-                  JOIN {smoothlingua_spmsg} boundary ON boundary.id = w.throughmessageid AND boundary.chatid = c.id
-                  JOIN {smoothlingua_spmsg} proof ON proof.id = w.proofmessageid AND proof.chatid = c.id AND proof.userid = a.userid
-             LEFT JOIN {smoothlingua_spmsg} baseline ON baseline.id = w.aftermessageid AND baseline.chatid = c.id
-             LEFT JOIN {smoothlingua_spvoice} v ON v.messageid = proof.id
-             LEFT JOIN {smoothlingua_grpwork} g ON g.attemptid = a.id
-                 WHERE a.id = :attemptid AND a.nodeid = :nodeid AND a.userid = :userid
-                   AND a.iscomplete = 1 AND a.timesubmitted IS NOT NULL
-                   AND c.id = :chatid AND c.ownertype = :ownertype AND c.ownerid = :ownerid
-                   AND (proof.kind = 'text' OR (proof.kind = 'voice' AND v.id IS NOT NULL))
-                   AND proof.id <= boundary.id AND (w.aftermessageid IS NULL OR proof.id > baseline.id)
-                   AND $passcondition";
-        $through = (int) $DB->get_field_sql($sql, $params);
-        return $through > 0 ? $through : null;
     }
 
     /**
@@ -1045,6 +1157,7 @@ final class work {
                 'teacherreview' => $teacher['state'] ?? null,
                 'peerreviewurl' => $peer['url'] ?? null,
                 'teacherreviewurl' => $teacher['url'] ?? null,
+                'reviewdetail' => $reviews[$ownerid]['detail'] ?? null,
             ];
         }
         foreach ($ownerbynode as $nodeid => $ownerid) {
@@ -1125,263 +1238,49 @@ final class work {
         return ['correctunits' => $correct, 'totalunits' => $total];
     }
 
-    /**
-     * Определяет доступные локальные факты и запрашивает применимые внешние проверки.
-     *
-     * @param cm_info $cm Проверенный элемент курса.
-     * @param int $lessonid ID зафиксированного урока.
-     * @param int $userid ID действующего пользователя.
-     * @param array<int,stdClass> $attempts Принятые обычные работы.
-     * @param array<int,array> $nodes Допущенные виджеты.
-     * @param array<int,stdClass> $responses Точные строки ответа.
-     * @param array<int,list<array>> $values Сохранённые значения по ID ответа.
-     * @return array<int,array> Состояния проверок по владельцу и виду.
-     */
-    private static function read_reviews(
-        cm_info $cm,
-        int $lessonid,
-        int $userid,
-        array $attempts,
-        array $nodes,
-        array $responses,
-        array $values,
-    ): array {
-        global $DB;
-
-        if ($attempts === []) {
-            return [];
-        }
-        $config = $DB->get_record('smoothlingua_coursecfg', ['courseid' => $cm->course], implode(', ', self::REVIEW_FLAGS));
-        $enabled = array_filter(self::REVIEW_FLAGS, static fn(string $field): bool => (int) ($config->$field ?? 0) === 1);
-        $applicability = self::review_applicability($attempts, $nodes, $responses, $values);
+    /** Сопоставляет собственные принятые попытки с кратким и подробным выводом встроенной проверки. */
+    private static function read_reviews(cm_info $cm, int $lessonid, int $userid, array $attempts): array {
+        $context = ['courseid' => (int) $cm->course, 'cmid' => (int) $cm->id, 'lessonid' => $lessonid, 'userid' => $userid];
         $reviews = [];
         $requests = [];
         foreach ($attempts as $ownerid => $attempt) {
-            $scope = $applicability[$ownerid] ?? 'unknown';
             foreach (array_keys(self::REVIEW_FLAGS) as $kind) {
-                $reviewed = (int) $attempt->{'is' . $kind . 'reviewed'} === 1;
-                if (isset($enabled[$kind]) && ($reviewed || $scope !== 'automatic')) {
-                    $state = $reviewed ? 'reviewed' : ($scope === 'manual' ? 'pending' : null);
-                    $reviews[$ownerid][$kind] = ['state' => $state, 'url' => null];
-                }
                 $requests[] = ['ownerid' => $ownerid, 'attemptid' => (int) $attempt->id, 'kind' => $kind];
             }
+            $result = review_result::for_attempt($cm, $userid, (int) $attempt->id);
+            if ($result !== null && $result['state'] !== 'none') {
+                $reviews[$ownerid]['detail'] = $result;
+            }
         }
-        $context = ['courseid' => (int) $cm->course, 'cmid' => (int) $cm->id, 'lessonid' => $lessonid, 'userid' => $userid];
-        foreach (self::provider_reviews($context, $requests) as $ownerid => $kinds) {
-            $reviews[$ownerid] = $kinds + ($reviews[$ownerid] ?? []);
+        if ($requests !== []) {
+            foreach ((new review_provider())->outcomes($context, $requests) as $outcome) {
+                $reviews[$outcome['ownerid']][$outcome['kind']] = ['state' => $outcome['state'], 'url' => $outcome['url']];
+            }
         }
         return $reviews;
-    }
-
-    /**
-     * Различает ручной ввод, известные автоматические ответы и неясную историю.
-     *
-     * @param array<int,stdClass> $attempts Принятые обычные работы.
-     * @param array<int,array> $nodes Допущенные виджеты.
-     * @param array<int,stdClass> $responses Точные строки ответа.
-     * @param array<int,list<array>> $values Сохранённые значения по ID ответа.
-     * @return array<int,string> Применимость по ID владельца.
-     */
-    private static function review_applicability(array $attempts, array $nodes, array $responses, array $values): array {
-        $facts = [];
-        foreach ($nodes as $nodeid => $node) {
-            $ownerid = $node['ownerid'];
-            if (!isset($attempts[$ownerid])) {
-                continue;
-            }
-            $response = $responses[$nodeid] ?? null;
-            $kind = $node['nodetype'];
-            $stored = self::result($response);
-            $fact = 'unknown';
-            if ($response !== null && $response->inputkind === $kind) {
-                if ($node['checkable'] === true && ($stored['totalunits'] ?? 0) > 0) {
-                    $fact = 'automatic';
-                } else if ($node['checkable'] !== true && ($stored['totalunits'] ?? 0) === 0
-                        && (($response->correctunits === null && $response->totalunits === null) || $stored !== null)
-                        && self::has_input($kind, $values[(int) $response->id] ?? [])) {
-                    $fact = 'manual';
-                }
-            }
-            $facts[$ownerid][$fact] = true;
-        }
-        $result = [];
-        foreach ($facts as $ownerid => $counts) {
-            $result[$ownerid] = isset($counts['manual']) ? 'manual' : (isset($counts['unknown']) ? 'unknown' : 'automatic');
-        }
-        return $result;
     }
 
     /**
      * Проверяет наличие сохранённого ввода по форме виджета.
      *
      * @param string $kind Тип совместимой строки ответа.
+     * @param string|null $initial Исходный авторский текст поля.
      * @param list<array> $values Сохранённые значения строки.
-     * @return bool Есть непустой текст или выбранный экземпляр.
+     * @return bool Есть содержательный введённый текст или выбранный экземпляр.
      */
-    private static function has_input(string $kind, array $values): bool {
-        $textinput = $kind === 'question' || $kind === 'multifill';
+    private static function has_input(string $kind, ?string $initial, array $values): bool {
+        if ($kind !== 'question' && $kind !== 'multifill') {
+            return array_any($values, static fn(array $value): bool => $value['choiceindex'] > 0);
+        }
+        $seed = $initial === null ? null : submission::normalize_lines($initial);
         foreach ($values as $value) {
-            if ($value['inputindex'] > 0 && ($textinput ? trim($value['textvalue'] ?? '') !== '' : $value['choiceindex'] > 0)) {
+            $text = $value['textvalue'];
+            if ($text !== null && submission::has_nonblank_text($text)
+                    && ($seed === null || submission::normalize_lines($text) !== $seed)) {
                 return true;
             }
         }
         return false;
-    }
-
-    /**
-     * Запрашивает существующие проверки у одного настроенного компонента.
-     *
-     * @param array{courseid:int,cmid:int,lessonid:int,userid:int} $context Контекст допущенной работы.
-     * @param list<array{ownerid:int,attemptid:int,kind:string}> $requests Запрошенные точные работы и виды.
-     * @return array<int,array> Подтверждённые состояния и ссылки по владельцу и виду.
-     */
-    private static function provider_reviews(array $context, array $requests): array {
-        if ($requests === []) {
-            return [];
-        }
-        $component = get_config('mod_smoothlingua', 'reviewprovider');
-        if (!is_string($component) || !str_contains($component, '_')
-                || \core\param::COMPONENT->clean($component) !== $component) {
-            return [];
-        }
-        try {
-            $info = plugin_manager::instance()->get_plugin_info($component);
-            if ($info === null || !$info->is_installed_and_upgraded() || $info->is_enabled() === false) {
-                return [];
-            }
-            $class = '\\' . $component . '\\smoothlingua\\review_provider';
-            if (!class_exists($class) || !is_subclass_of($class, review_provider::class)) {
-                return [];
-            }
-            $provider = new $class();
-            $outcomes = $provider->outcomes($context, $requests);
-            $directory = $info->get_dir();
-        } catch (Throwable) {
-            // Сбой внешнего компонента не отменяет собственные сохранённые факты.
-            return [];
-        }
-        return self::match_reviews($context, $requests, $outcomes, $directory);
-    }
-
-    /**
-     * Принимает только однозначные ответы с точным ключом запрошенной проверки.
-     *
-     * @param array<string,int> $context Контекст запроса.
-     * @param list<array{ownerid:int,attemptid:int,kind:string}> $requests Запрошенные работы и виды.
-     * @param array $outcomes Необработанный список поставщика.
-     * @param string $directory Опубликованное поддерево поставщика.
-     * @return array<int,array> Подтверждённые виды по ID владельца.
-     */
-    private static function match_reviews(array $context, array $requests, array $outcomes, string $directory): array {
-        if (!array_is_list($outcomes)) {
-            return [];
-        }
-        $expected = [];
-        foreach ($requests as $request) {
-            $expected[$request['ownerid']][$request['kind']] = $request['attemptid'];
-        }
-        $seen = [];
-        $reviews = [];
-        foreach ($outcomes as $outcome) {
-            if (!is_array($outcome)) {
-                continue;
-            }
-            foreach ($context as $field => $value) {
-                if (($outcome[$field] ?? null) !== $value) {
-                    continue 2;
-                }
-            }
-            $ownerid = $outcome['ownerid'] ?? null;
-            $kind = $outcome['kind'] ?? null;
-            $attemptid = $outcome['attemptid'] ?? null;
-            if (!is_int($ownerid) || !is_string($kind) || !isset($expected[$ownerid][$kind])
-                    || $expected[$ownerid][$kind] !== $attemptid) {
-                continue;
-            }
-            if (isset($seen[$ownerid][$kind])) {
-                unset($reviews[$ownerid][$kind]);
-                continue;
-            }
-            $seen[$ownerid][$kind] = true;
-            $state = $outcome['state'] ?? null;
-            if ($state === 'pending' || $state === 'reviewed') {
-                $url = self::review_url($outcome['url'] ?? null, $directory);
-                $reviews[$ownerid][$kind] = ['state' => $state, 'url' => $url];
-            }
-        }
-        return $reviews;
-    }
-
-    /**
-     * Проверяет локальный URL чтения поставщика независимо от подтверждённого статуса.
-     *
-     * @param mixed $value Значение из ответа поставщика.
-     * @param string $directory Опубликованное поддерево поставщика.
-     * @return moodle_url|null Допустимый адрес уже существующей проверки.
-     */
-    private static function review_url(mixed $value, string $directory): ?moodle_url {
-        $directory = rtrim($directory, '/');
-        if (!$value instanceof moodle_url || $directory === '') {
-            return null;
-        }
-        try {
-            $url = new moodle_url($value);
-            // Пустой массив параметров исчезает при построении строки URL.
-            if (array_filter($url->params(), 'is_array') !== []
-                    || !in_array($url->get_scheme(), ['http', 'https'], true) || !$url->is_local_url()) {
-                return null;
-            }
-            $parts = parse_url($url->out_as_local_url(false));
-            $path = $parts['path'] ?? '';
-            if (!str_starts_with($path, $directory . '/')
-                    || preg_match('~\A(?:/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*)+/?\z~D', $path) !== 1
-                    || self::unsafe_action(substr($path, strlen($directory)))
-                    || preg_match('/\A[A-Za-z0-9._~-]*\z/D', $parts['fragment'] ?? '') !== 1) {
-                return null;
-            }
-            return !isset($parts['query']) || self::safe_review_query($parts['query']) ? $url : null;
-        } catch (Throwable) {
-            return null;
-        }
-    }
-
-    /**
-     * Разрешает только канонические идентификаторы Moodle и известные варианты просмотра.
-     *
-     * @param string $query Параметры локального выведенного адреса.
-     * @return bool Все параметры безопасны для ссылки чтения.
-     */
-    private static function safe_review_query(string $query): bool {
-        $seen = [];
-        foreach (explode('&', $query) as $parameter) {
-            [$name, $value] = array_pad(explode('=', $parameter, 2), 2, '');
-            $name = rawurldecode($name);
-            $value = rawurldecode($value);
-            $valid = match ($name) {
-                'id', 'courseid', 'cmid', 'lessonid', 'nodeid', 'ownerid', 'userid', 'attemptid', 'reviewid',
-                'responseid', 'chapterid', 'attempt', 'asid' => (int) $value > 0 && (string) (int) $value === $value,
-                'kind' => in_array($value, ['peer', 'teacher'], true),
-                'action', 'do', 'op', 'operation' => in_array($value, ['display', 'list', 'read', 'review', 'show', 'view'], true),
-                default => false,
-            };
-            if (!$valid || isset($seen[$name])) {
-                return false;
-            }
-            $seen[$name] = true;
-        }
-        return true;
-    }
-
-    /**
-     * Распознаёт операции изменения в маршруте, включая составные имена.
-     *
-     * @param string $part Часть пути поставщика.
-     * @return bool Компонент содержит операцию изменения.
-     */
-    private static function unsafe_action(string $part): bool {
-        $part = preg_replace('/(?<=[a-z0-9])(?=[A-Z])/', '_', $part);
-        return preg_match('/(?:^|[^a-z0-9])(?:' . self::UNSAFE_ACTION . ')(?:$|[^a-z0-9])/i', $part) === 1;
     }
 
     /**

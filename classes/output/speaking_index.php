@@ -133,7 +133,20 @@ final class speaking_index {
             return null;
         }
         $component = 'mod_smoothlingua';
+        $review = speaking_chat::review($scope, isset($work['accepted']) ? (int) $work['accepted']->attemptid : null);
+        $reviews = [];
+        if ($review !== null && $review['state'] !== 'none') {
+            foreach ($review['stages'] as $kind => $stage) {
+                if ($stage['state'] !== 'off') {
+                    $reviews[] = [
+                        'label' => get_string('reviewstage_' . $kind, $component),
+                        'status' => get_string('reviewstate_' . $stage['state'], $component),
+                    ];
+                }
+            }
+        }
         return [
+            'reviews' => $reviews, 'reviewurl' => ($review['detailsurl'] ?? null)?->out(false),
             'url' => access::chat_url($scope)->out(false),
             'title' => speaking_chat::title($scope),
             'lesson' => format_string($cm->name, true, ['context' => $cm->context, 'escape' => false]),

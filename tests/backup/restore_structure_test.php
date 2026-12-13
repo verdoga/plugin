@@ -326,7 +326,7 @@ final class restore_structure_test extends \advanced_testcase {
         $removed = reader::resolve_node_id($cmid, 'removed');
         $attempt = $DB->insert_record('smoothlingua_attempt', [
             'nodeid' => $task, 'userid' => $userid, 'attemptno' => 2, 'iscomplete' => 1,
-            'isteacherreviewed' => 1, 'timecreated' => 1700000000, 'timemodified' => 1700000010, 'timesubmitted' => 1700000005,
+            'timecreated' => 1700000000, 'timemodified' => 1700000010, 'timesubmitted' => 1700000005,
         ]);
         $response = $DB->insert_record('smoothlingua_response', [
             'attemptid' => $attempt, 'nodeid' => $removed, 'inputkind' => 'multifill', 'correctunits' => 0, 'totalunits' => 1,
@@ -443,12 +443,14 @@ final class restore_structure_test extends \advanced_testcase {
         self::assertFalse($DB->record_exists('course_modules', ['course' => $targetid, 'module' => $moduleid]));
     }
 
-    /** @return array<string,array{string,?string}> Нарушения обязательной маркировки личной попытки v3. */
+    /** @return array<string,array{string,?string}> Нарушения обязательной маркировки личной попытки v4. */
     public static function archive_attempt_errors(): array {
         return [
             'нет типа работы' => ['workkind', null],
             'неизвестный тип работы' => ['workkind', 'unknown'],
             'личной работе приписано назначение' => ['assignmentid', '99'],
+            'ручная отметка не подтверждена решением' => ['isteacherreviewed', '1'],
+            'поколение попытки превышает поколение курса' => ['reviewepoch', '2'],
         ];
     }
 

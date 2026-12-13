@@ -98,6 +98,7 @@ class SpeakingChat {
     constructor(root, state, options, labels) {
         this.root = root;
         this.state = state;
+        this.reviewHtml = this.element('review').innerHTML;
         this.labels = labels;
         this.canonical = root.dataset.speakingUrl;
         this.status = this.element('status');
@@ -288,6 +289,7 @@ class SpeakingChat {
         }
         this.work.href = data.workurl;
         this.syncControls(data.state);
+        this.syncReview(data.reviewhtml);
         this.history.restrict(data.state.through);
         const messages = this.history.merge(data.history, direction);
         this.history.updateLink(this.canonical);
@@ -335,6 +337,19 @@ class SpeakingChat {
             }
         }
         this.sound.hidden = !state.present;
+    }
+
+    /**
+     * Обновляет результаты из общего серверного шаблона без замены неизменившихся ссылок.
+     *
+     * @param {String} html Экранированная разметка результата проверки.
+     */
+    syncReview(html) {
+        const target = this.element('review');
+        if (typeof html === 'string' && this.reviewHtml !== html) {
+            target.innerHTML = html;
+            this.reviewHtml = html;
+        }
     }
 
     /** Оставляет устаревший черновик доступным для копирования и прослушивания. */
@@ -505,6 +520,7 @@ class SpeakingChat {
         window.clearTimeout(this.pollTimer);
         this.preserveDraft();
         this.history.clear();
+        this.syncReview('');
         this.forgetRetry();
         this.root.querySelector('[data-speaking-context-area]').hidden = true;
         this.sound.hidden = true;

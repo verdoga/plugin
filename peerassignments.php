@@ -35,6 +35,7 @@ use mod_smoothlingua\local\assignment\peer_rules;
 use mod_smoothlingua\output\peer_assignment_table;
 
 require_once(__DIR__ . '/../../config.php');
+require_once(__DIR__ . '/lib.php');
 
 const SMOOTHLINGUA_PEER_PERPAGE = 15;
 
@@ -42,7 +43,6 @@ $courseid = smoothlingua_peer_id($_POST['id'] ?? $_GET['id'] ?? null);
 $course = get_course($courseid);
 require_login($course, false);
 $context = course_context::instance($courseid);
-// Список работ пока не имеет отдельного API проверки права.
 require_capability('mod/smoothlingua:managepeerassignments', $context);
 if ($courseid === (int) SITEID || isguestuser()) {
     throw new moodle_exception('peer_scope_unavailable', 'mod_smoothlingua');
@@ -150,8 +150,13 @@ if ($scopekind === 'lesson') {
     }
     echo $OUTPUT->paging_bar($inactive['total'], $pages['inactivepage'], SMOOTHLINGUA_PEER_PERPAGE, $url, 'inactivepage');
 }
-echo $OUTPUT->heading(get_string('peer_work', 'mod_smoothlingua'), 3);
-echo $OUTPUT->notification(get_string('peer_work_unavailable', 'mod_smoothlingua'), 'info', false);
+$reviewlinks = [];
+foreach (smoothlingua_review_course_links($course, (int) $USER->id) as $link) {
+    $reviewlinks[] = html_writer::link($link['url'], $link['label']);
+}
+if ($reviewlinks !== []) {
+    echo html_writer::alist($reviewlinks);
+}
 echo $OUTPUT->footer();
 
 /**

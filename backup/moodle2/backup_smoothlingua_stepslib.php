@@ -24,6 +24,8 @@ use mod_smoothlingua\local\content\deletion_fence;
 use mod_smoothlingua\local\content\identity;
 use mod_smoothlingua\local\content\revision_format;
 use mod_smoothlingua\local\content\staging;
+use mod_smoothlingua\local\review\course_settings;
+use mod_smoothlingua\local\review\review_archive;
 use mod_smoothlingua\local\content\text_storage;
 use mod_smoothlingua\local\import\placement;
 
@@ -152,7 +154,8 @@ final class backup_smoothlingua_activity_structure_step extends backup_activity_
     /**
      * Возвращает источники описи после завершения нативной задачи деятельности.
      *
-     * @return array{courseid:int,cmid:int,instanceid:int,contextid:int,name:string,intro:?string,introformat:int,files:list<array>}|null
+     * @return array{courseid:int,cmid:int,instanceid:int,contextid:int,name:string,intro:?string,introformat:int,
+     *     files:list<array>,historyincluded:bool,reviewepoch:int,reviewdigest:?string}|null
      */
     public function get_archived_source(): ?array {
         return self::$archivedsources[$this] ?? null;
@@ -166,7 +169,7 @@ final class backup_smoothlingua_activity_structure_step extends backup_activity_
         $snapshot = $this->task->get_snapshot();
         $root = [
             'id' => $snapshot->instanceid,
-            'archiveversion' => 3,
+            'archiveversion' => 4,
             'state' => $snapshot->state,
             'historyincluded' => 0,
         ];
@@ -181,16 +184,20 @@ final class backup_smoothlingua_activity_structure_step extends backup_activity_
 
         $userinfo = (bool) ($this->get_setting_value('users') && $this->get_setting_value('userinfo'));
         [$instance, $lesson, $content] = $this->published_records($snapshot);
-        $root = array_replace($root, (array) $instance, ['historyincluded' => (int) $userinfo]);
+        $root = array_replace($root, (array) $instance, [
+            'historyincluded' => (int) $userinfo,
+            'reviewepoch' => course_settings::stored_epoch((int) $snapshot->courseid),
+        ]);
         $activity = new backup_smoothlingua_text_element('smoothlingua', ['id'], [
             'archiveversion', 'state', 'historyincluded', 'name', 'intro', 'introformat', 'completionalltasks',
-            'timecreated', 'timemodified',
+            'timecreated', 'timemodified', 'reviewepoch',
         ], ['name']);
         $activity->set_source_array([$root]);
         $files = $this->add_collection($activity, 'files', 'file', self::FILE_FIELDS);
         $scopeid = $snapshot->iscourse ? $this->add_course_metadata($activity, $snapshot, $lesson) : null;
-        $assets = $this->add_lesson($activity, $lesson, $content, $scopeid, $userinfo);
-        $manifest = $this->export_files($snapshot, $assets);
+        $reviews = $userinfo ? $this->read_review_graph($snapshot) : null;
+        $assets = $this->add_lesson($activity, $lesson, $content, $scopeid, $reviews);
+        $manifest = $this->export_files($snapshot, $assets, $reviews);
         $filerows = array_map(static fn(array $tuple): array => ['id' => $tuple['fileid']] + $tuple, $manifest);
         $files->set_source_array($filerows);
         self::$archivedsources ??= new WeakMap();
@@ -203,6 +210,9 @@ final class backup_smoothlingua_activity_structure_step extends backup_activity_
             'intro' => $instance->intro,
             'introformat' => (int) $instance->introformat,
             'files' => $manifest,
+            'historyincluded' => $userinfo,
+            'reviewepoch' => $root['reviewepoch'],
+            'reviewdigest' => $reviews['digest'] ?? null,
         ];
         return $this->prepare_activity_structure($activity);
     }
@@ -267,7 +277,7 @@ final class backup_smoothlingua_activity_structure_step extends backup_activity_
      * @param stdClass $lesson Запись урока.
      * @param stdClass $content Текущая публикация.
      * @param int|null $scopeid Доказанное действующее размещение.
-     * @param bool $userinfo Эффективный перенос истории Moodle.
+     * @param array|null $reviews Опись ручной истории, если разрешён перенос данных Moodle.
      * @return array<int,stdClass> Медиа, включённые в текущую ревизию.
      */
     private function add_lesson(
@@ -275,7 +285,7 @@ final class backup_smoothlingua_activity_structure_step extends backup_activity_
         stdClass $lesson,
         stdClass $content,
         ?int $scopeid,
-        bool $userinfo,
+        ?array $reviews,
     ): array {
         $lesson->scopeid = $scopeid;
         $lessonxml = new backup_smoothlingua_text_element('lesson', ['id'], [
@@ -292,6 +302,7 @@ final class backup_smoothlingua_activity_structure_step extends backup_activity_
         $contentxml->set_source_array([$content]);
         [$placements, $assets] = $this->add_content_tree($contentxml, (int) $content->id);
         $lessonid = (int) $lesson->id;
+        $userinfo = $reviews !== null;
         $nodes = $this->read_nodes($lessonid, (int) $content->id, $placements, $userinfo);
         if ($userinfo) {
             $this->validate_speaking_source($lessonid, $nodes);
@@ -305,6 +316,7 @@ final class backup_smoothlingua_activity_structure_step extends backup_activity_
         if ($userinfo) {
             $this->add_history($lessonxml, $lessonid);
             $this->add_conversations($lessonxml);
+            $this->add_reviews($lessonxml, $reviews);
         }
         return $assets;
     }
@@ -418,6 +430,7 @@ final class backup_smoothlingua_activity_structure_step extends backup_activity_
         global $DB;
 
         $withhistory = $userinfo ? "OR EXISTS (SELECT 1 FROM {smoothlingua_attempt} a WHERE a.nodeid = n.id)
+                                    OR EXISTS (SELECT 1 FROM {smoothlingua_reviewwork} w WHERE w.nodeid = n.id)
                                     OR EXISTS (SELECT 1 FROM {smoothlingua_response} r WHERE r.nodeid = n.id)
                                     OR EXISTS (SELECT 1 FROM {smoothlingua_spchat} c WHERE c.nodeid = n.id)
                                     OR EXISTS (SELECT 1 FROM {smoothlingua_grprole} r
@@ -524,7 +537,7 @@ final class backup_smoothlingua_activity_structure_step extends backup_activity_
         $owner = self::ASSIGNMENT_OWNER . ' WHERE n.lessonid = ?';
         $assignment = $this->add_collection($lesson, 'groupassignments', 'groupassignment', [
             'cfgid', 'groupid', 'groupname', 'mode', 'swaproles', 'passcount', 'currentpass', 'confirmversion',
-            'timecreated', 'timeclosed',
+            'timecreated', 'timeclosed', 'reviewepoch',
         ]);
         $assignment->set_source_sql("SELECT a.* FROM {smoothlingua_grpassign} a $owner ORDER BY a.id", [backup::VAR_PARENTID]);
         $assignment->annotate_ids('group', 'groupid');
@@ -552,33 +565,33 @@ final class backup_smoothlingua_activity_structure_step extends backup_activity_
      */
     private function add_history(backup_nested_element $lesson, int $lessonid): void {
         $this->require_history_owners($lessonid);
-        $attempt = $this->add_collection($lesson, 'attempts', 'attempt', [
-            'nodeid', 'userid', 'attemptno', 'iscomplete', 'ispeerreviewed', 'isteacherreviewed',
-            'timecreated', 'timemodified', 'timesubmitted', 'contentversion', 'steps', 'workkind', 'assignmentid', 'passno',
-        ], ['steps']);
+        $attempt = $this->add_collection($lesson, 'attempts', 'attempt', review_archive::FIELDS['attempt'],
+            ['steps', 'reviewsnapshot']);
         $owner = self::ATTEMPT_OWNER;
         $attempt->set_source_sql("SELECT a.id,a.nodeid,a.userid,a.attemptno,a.iscomplete,a.ispeerreviewed,
                                          a.isteacherreviewed,a.timecreated,a.timemodified,a.timesubmitted,a.contentversion,a.steps,
                                          CASE WHEN w.id IS NULL THEN 'personal' ELSE 'joint' END AS workkind,
-                                         w.assignmentid,w.passno
+                                         w.assignmentid,w.passno,a.reviewepoch,a.reviewsnapshot
                                     FROM {smoothlingua_attempt} a
                                     $owner
                                    WHERE n.lessonid = ?
                                 ORDER BY a.id", [backup::VAR_PARENTID]);
         $attempt->annotate_ids('user', 'userid');
-        $this->add_collection($lesson, 'responses', 'response', [
-            'attemptid', 'nodeid', 'inputkind', 'correctunits', 'totalunits', 'timechecked', 'timecreated', 'timemodified',
-            'feedback',
-        ], ['feedback'])->set_source_sql("SELECT r.id,r.attemptid,r.nodeid,r.inputkind,r.correctunits,r.totalunits,r.timechecked,
+        $this->add_collection($attempt, 'attemptparts', 'part', review_archive::FIELDS['part'], ['payload'])
+            ->set_source_sql(
+                'SELECT id,attemptid,partno,payload FROM {smoothlingua_attemptpart} WHERE attemptid = ? ORDER BY partno',
+                [backup::VAR_PARENTID],
+            );
+        $this->add_collection($lesson, 'responses', 'response', review_archive::FIELDS['response'], ['feedback'])->set_source_sql("SELECT r.id,r.attemptid,r.nodeid,r.inputkind,r.correctunits,r.totalunits,r.timechecked,
                                    r.timecreated,r.timemodified,r.feedback
                               FROM {smoothlingua_response} r
                               JOIN {smoothlingua_attempt} a ON a.id = r.attemptid
                               JOIN {smoothlingua_node} n ON n.id = a.nodeid
                              WHERE n.lessonid = ?
                           ORDER BY r.id", [backup::VAR_PARENTID]);
-        $this->add_collection($lesson, 'responsevalues', 'responsevalue', [
-            'responseid', 'sortindex', 'inputindex', 'choiceindex', 'placeindex', 'textvalue', 'itemlabel', 'choicelabel', 'iscorrect',
-        ], ['textvalue', 'itemlabel', 'choicelabel'])->set_source_sql(
+        $this->add_collection(
+            $lesson, 'responsevalues', 'responsevalue', review_archive::FIELDS['responsevalue'], ['textvalue', 'itemlabel', 'choicelabel'],
+        )->set_source_sql(
             "SELECT v.id,v.responseid,v.sortindex,v.inputindex,v.choiceindex,v.placeindex,v.textvalue,v.itemlabel,v.choicelabel,v.iscorrect
                FROM {smoothlingua_responsevalue} v
                JOIN {smoothlingua_response} r ON r.id = v.responseid
@@ -586,6 +599,44 @@ final class backup_smoothlingua_activity_structure_step extends backup_activity_
                JOIN {smoothlingua_node} n ON n.id = a.nodeid
               WHERE n.lessonid = ?
            ORDER BY v.responseid,v.sortindex,v.id", [backup::VAR_PARENTID]);
+    }
+
+    /**
+     * Читает архивную опись и переводит нарушение источника в диагностику Backup.
+     *
+     * @param stdClass $snapshot Постоянные координаты под блокировками курса и урока.
+     * @return array Замкнутый граф.
+     */
+    private function read_review_graph(stdClass $snapshot): array {
+        try {
+            return review_archive::live(
+                (int) $snapshot->courseid, (int) $snapshot->cmid, (int) $snapshot->lessonid, (int) $snapshot->contextid,
+            );
+        } catch (moodle_exception $failure) {
+            if (in_array($failure->errorcode, ['invalidcontentlink', 'restoreinvalidarchive'], true)) {
+                throw new moodle_exception('backupinvalidsnapshot', 'mod_smoothlingua');
+            }
+            throw $failure;
+        }
+    }
+
+    /**
+     * Передаёт writer проверенные версии, связи и отзывы с точным содержимым.
+     *
+     * @param backup_nested_element $lesson Элемент урока.
+     * @param array $reviews Проверенная опись.
+     */
+    private function add_reviews(backup_nested_element $lesson, array $reviews): void {
+        $this->add_collection($lesson, 'reviewworks', 'reviewwork', review_archive::FIELDS['reviewwork'])
+            ->set_source_array($reviews['works']);
+        $this->add_collection($lesson, 'reviewattempts', 'reviewattempt', review_archive::FIELDS['reviewattempt'])
+            ->set_source_array($reviews['links']);
+        $decisions = $this->add_collection(
+            $lesson, 'reviewdecisions', 'reviewdecision', review_archive::FIELDS['reviewdecision'], ['comment'],
+        );
+        $decisions->set_source_array($reviews['decisions']);
+        $decisions->annotate_ids('user', 'reviewerid');
+        $decisions->annotate_ids('user', 'peerrecipientid');
     }
 
     /** Передаёт штатному writer отдельные потоки чатов, сообщений, медиа и работ. */
@@ -894,10 +945,11 @@ final class backup_smoothlingua_activity_structure_step extends backup_activity_
      *
      * @param stdClass $snapshot Проверенные владельцы под блокировками задачи.
      * @param array<int,stdClass> $assets Текущие медиа по ID вложения.
+     * @param array|null $reviews Опись файлов сохранённых попыток.
      * @return list<array> Отсортированная опись тех же исходных записей File API.
      */
-    private function export_files(stdClass $snapshot, array $assets): array {
-        $files = $this->read_files((int) $snapshot->contextid, $assets);
+    private function export_files(stdClass $snapshot, array $assets, ?array $reviews): array {
+        $files = $this->read_files((int) $snapshot->contextid, $assets) + ($reviews['files'] ?? []);
         $backupid = $this->get_backupid();
         $includefiles = $files !== [] && backup_controller_dbops::backup_includes_files($backupid);
         $verified = [];
@@ -915,7 +967,12 @@ final class backup_smoothlingua_activity_structure_step extends backup_activity_
                 $this->require_asset_file($tuple, $assets[$tuple['itemid']]);
             }
             if ($includefiles && $tuple['kind'] === 'internal') {
-                $this->verify_file_bytes($file, $tuple, $assets, $verified);
+                $media = match ($tuple['filearea']) {
+                    'lessonasset' => $assets[$tuple['itemid']],
+                    'attemptasset' => review_archive::media($reviews['snapshots'][$tuple['itemid']]['files'][$tuple['filename']]),
+                    default => null,
+                };
+                $this->verify_file_bytes($file, $tuple, $media, $verified);
             }
             $manifest[] = $tuple;
         }
@@ -974,7 +1031,7 @@ final class backup_smoothlingua_activity_structure_step extends backup_activity_
         $name = $tuple['filename'];
         $directory = $tuple['kind'] === 'directory';
         if ($tuple['fileid'] <= 0 || $tuple['contextid'] !== $contextid || $tuple['component'] !== 'mod_smoothlingua'
-                || !in_array($tuple['filearea'], ['intro', 'lessonasset'], true)
+                || !in_array($tuple['filearea'], ['intro', 'lessonasset', 'attemptasset'], true)
                 || ($tuple['filearea'] === 'intro' && $tuple['itemid'] !== 0)
                 || ($tuple['filearea'] === 'lessonasset' && ($tuple['itemid'] <= 0 || $tuple['kind'] === 'alias'))
                 || !str_starts_with($path, '/') || !str_ends_with($path, '/') || param::PATH->clean($path) !== $path
@@ -1006,10 +1063,10 @@ final class backup_smoothlingua_activity_structure_step extends backup_activity_
      *
      * @param stored_file $file Точная исходная запись.
      * @param array $tuple Метаданные этой записи.
-     * @param array<int,stdClass> $assets Текущие медиа по ID вложения.
+     * @param stdClass|null $media Вложение с ожидаемым типом медиа.
      * @param array<string,int> $verified Уже проверенные в этой активности хеши и размеры.
      */
-    private function verify_file_bytes(stored_file $file, array $tuple, array $assets, array &$verified): void {
+    private function verify_file_bytes(stored_file $file, array $tuple, ?stdClass $media, array &$verified): void {
         $hash = $tuple['contenthash'];
         if (!isset($verified[$hash])) {
             $this->verify_backup_copy($file);
@@ -1018,11 +1075,11 @@ final class backup_smoothlingua_activity_structure_step extends backup_activity_
         if ($verified[$hash] !== $tuple['filesize']) {
             throw new moodle_exception('backupinvalidsnapshot', 'mod_smoothlingua');
         }
-        if ($tuple['filearea'] === 'lessonasset') {
+        if ($media !== null) {
             $path = backup_file_manager::get_backup_storage_base_dir($this->get_backupid()) . '/'
                 . backup_file_manager::get_backup_content_file_location($hash);
             try {
-                $mimetype = staging::safe_mimetype($assets[$tuple['itemid']], $path);
+                $mimetype = staging::safe_mimetype($media, $path);
             } catch (UnexpectedValueException) {
                 throw new moodle_exception('backupinvalidsnapshot', 'mod_smoothlingua');
             }

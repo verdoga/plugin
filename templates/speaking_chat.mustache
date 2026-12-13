@@ -33,6 +33,7 @@
         <p class="mb-1" data-speaking-state="swapstatus" {{^state.swapstatus}}hidden{{/state.swapstatus}}>{{state.swapstatus}}</p>
         <p class="mb-1" data-speaking-state="submission" {{^state.submission}}hidden{{/state.submission}}>{{state.submission}}</p>
     </div>
+    <div data-speaking-review>{{{reviewhtml}}}</div>
     <p class="mt-2"><a data-speaking-work href="{{workurl}}">{{#str}} speakingcurrentwork, mod_smoothlingua {{/str}}</a></p>
     <p role="status" data-speaking-status tabindex="-1"></p>
     <p class="text-danger" role="alert" data-speaking-errors tabindex="-1"></p>

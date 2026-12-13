@@ -15,7 +15,7 @@
 // along with Moodle.  If not, see <http://www.gnu.org/licenses/>.
 
 /**
- * Регистрирует импорт и настройку проверки голосовых записей SmoothLingua.
+ * Регистрирует административные страницы и настройки SmoothLingua.
  *
  * @package    mod_smoothlingua
  * @copyright  2026 SmoothLingua
@@ -33,6 +33,12 @@ $ADMIN->add('modsmoothlingua', new admin_externalpage(
     get_string('imports', 'mod_smoothlingua'),
     new moodle_url('/mod/smoothlingua/imports.php'),
     'mod/smoothlingua:import',
+));
+$ADMIN->add('modsmoothlingua', new admin_externalpage(
+    'modsmoothlinguareviewoverview',
+    get_string('reviewoverview', 'mod_smoothlingua'),
+    new moodle_url('/mod/smoothlingua/reviewoverview.php'),
+    'mod/smoothlingua:viewreviewoverview',
 ));
 
 if ($ADMIN->fulltree) {

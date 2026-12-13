@@ -27,6 +27,7 @@ use mod_smoothlingua\local\speaking\conversation;
 use mod_smoothlingua\local\speaking\roles;
 use mod_smoothlingua\local\speaking\submission;
 use moodle_url;
+use mod_smoothlingua\local\review\result as review_projection;
 use stdClass;
 
 /**
@@ -62,12 +63,28 @@ final class speaking_chat {
     public static function browser(renderer_base $output, array $scope, ?int $after, ?int $before): array {
         $chaturl = access::chat_url($scope);
         $history = self::history_page($output, $scope, $chaturl->params(), $after, $before);
+        $state = self::state($scope);
+        $review = self::review($scope, $state['acceptedid'] ?: null);
         return [
             'chaturl' => $chaturl->out(false),
             'workurl' => access::work_url($scope)->out(false),
-            'state' => self::state($scope),
+            'state' => $state,
             'history' => $history,
+            'reviewhtml' => $review === null ? '' : $output->render_from_template(
+                'mod_smoothlingua/review_result', review_result::export($review),
+            ),
         ];
+    }
+
+    /** Читает состояния ручной проверки только для принятой работы самого зрителя в показанном проходе. */
+    public static function review(array $scope, ?int $attemptid): ?array {
+        if ($scope['readtier'] === 'common') {
+            return null;
+        }
+        if ($attemptid === null && !$scope['cansubmit']) {
+            $attemptid = submission::history_attemptid($scope);
+        }
+        return $attemptid === null ? null : review_projection::for_attempt($scope['cm'], $scope['userid'], $attemptid);
     }
 
     /**
@@ -83,7 +100,8 @@ final class speaking_chat {
         if (!is_int($scope['through'] ?? null) || $scope['through'] < 0 || $attemptid < 1) {
             throw new coding_exception('Accepted speaking history requires a verified attempt and boundary.');
         }
-        $voiceparams = access::chat_url($scope)->params() + ['attemptid' => $attemptid];
+        $voiceparams = access::chat_url($scope)->params() + ['attemptid' => $attemptid]
+            + array_intersect_key($scope, ['reviewid' => true, 'stage' => true]);
         return self::history_page($output, $scope, $voiceparams, null, $before);
     }
 

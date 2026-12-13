@@ -19,6 +19,8 @@ declare(strict_types=1);
 namespace mod_smoothlingua\local\speaking;
 
 use cm_info;
+use mod_smoothlingua\local\player\review_source;
+use mod_smoothlingua\local\review\access as review_access;
 use core\exception\moodle_exception;
 use mod_smoothlingua\local\assignment\context;
 use mod_smoothlingua\local\assignment\targets;
@@ -52,6 +54,42 @@ final class access {
             self::deny();
         }
         return $scope;
+    }
+
+    /** Разрешает только неизменяемую границу конкретной речевой сдачи текущему проверяющему. */
+    public static function review_scope(cm_info $cm, int $userid, int $attemptid, int $reviewid, string $stage): ?array {
+        return self::read_primary(static function () use ($cm, $userid, $attemptid, $reviewid, $stage): ?array {
+            global $DB;
+            $member = review_access::for_source($cm, $userid, $reviewid, $stage, $attemptid);
+            if ($member === null || !$member['speaking'] || $member['chatid'] < 1 || $member['throughmessageid'] < 1) {
+                return null;
+            }
+            $attempt = review_source::attempt_row($attemptid);
+            if ($attempt === null || (int) $attempt->cmid !== (int) $cm->id || (int) $attempt->courseid !== (int) $cm->course
+                    || (int) $attempt->nodeid !== $member['nodeid'] || (int) $attempt->userid !== $member['userid']
+                    || (int) $attempt->speakingchatid !== $member['chatid']
+                    || ($attempt->assignmentid === null ? null : (int) $attempt->assignmentid) !== $member['assignmentid']
+                    || ($attempt->passno === null ? null : (int) $attempt->passno) !== $member['passno']) {
+                return null;
+            }
+            $through = submission::accepted_boundary(
+                $cm, (int) $attempt->lessonid, $member['nodeid'], $member['userid'], $attemptid, $member['chatid'],
+                $member['assignmentid'], $member['passno'],
+            );
+            if ($through !== $member['throughmessageid']) {
+                return null;
+            }
+            $identity = [
+                'nodeid' => $member['nodeid'], 'ownertype' => $member['assignmentid'] === null ? 'individual' : 'joint',
+                'ownerid' => $member['assignmentid'] ?? $member['userid'],
+            ];
+            $chat = $DB->get_record('smoothlingua_spchat', $identity + ['id' => $member['chatid']]);
+            return $chat === false ? null : [
+                'cm' => $cm, 'lessonid' => (int) $attempt->lessonid, 'userid' => $userid, 'identity' => $identity,
+                'chat' => $chat, 'readtier' => 'review', 'through' => $through, 'canwrite' => false,
+                'cansubmit' => false, 'assignment' => null, 'role' => null, 'reviewid' => $reviewid, 'stage' => $stage,
+            ];
+        });
     }
 
     /**
@@ -302,7 +340,7 @@ final class access {
      * @param callable():array $read Чтение допуска или маршрута без мутаций.
      * @return array Проверенный допуск или маршрут.
      */
-    private static function read_primary(callable $read): array {
+    private static function read_primary(callable $read): ?array {
         global $DB;
         if (!$DB->want_read_replica() || $DB->is_transaction_started()) {
             return $read();

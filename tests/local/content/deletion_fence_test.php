@@ -357,6 +357,7 @@ final class deletion_fence_test extends \advanced_testcase {
             'courseid' => $courseid, 'cmid' => $activity->cmid, 'instanceid' => $activity->instanceid,
             'contextid' => (int) $activity->context->id, 'name' => 'Stamped', 'intro' => '',
             'introformat' => (int) FORMAT_HTML, 'files' => [],
+            'historyincluded' => false, 'reviewepoch' => 1, 'reviewdigest' => null,
         ];
         $transaction = $DB->start_delegated_transaction();
         try {

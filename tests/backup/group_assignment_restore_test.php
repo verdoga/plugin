@@ -30,6 +30,12 @@ use mod_smoothlingua\local\assignment\reconcile;
 use mod_smoothlingua\local\content\deletion_fence;
 use mod_smoothlingua\local\content\reader;
 use mod_smoothlingua\local\content\text_storage;
+use mod_smoothlingua\local\player\snapshot;
+use mod_smoothlingua\local\player\submission;
+use mod_smoothlingua\local\review\confirmation;
+use mod_smoothlingua\local\review\course_settings;
+use mod_smoothlingua\local\review\intake;
+use mod_smoothlingua\local\review\result;
 use mod_smoothlingua\local\speaking\access;
 use mod_smoothlingua\local\speaking\conversation;
 use mod_smoothlingua\local\speaking\roles;
@@ -50,11 +56,11 @@ require_once($CFG->dirroot . '/backup/util/includes/restore_includes.php');
 require_once(__DIR__ . '/../local/speaking/speaking_fixture.php');
 
 /**
- * Проверяет восстановление совместной истории и обязательное переназначение группы в архиве v3.
+ * Проверяет восстановление совместной истории и обязательное переназначение группы в архиве v4.
  *
  * @package    mod_smoothlingua
  * @copyright  2026 SmoothLingua
- * @license    https://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
+ * @license    https://www.gnu.org/copyleft/gpl.html GNU GPL v4 or later
  */
 #[CoversClass(\backup_smoothlingua_activity_structure_step::class)]
 #[CoversClass(\restore_smoothlingua_activity_structure_step::class)]
@@ -68,6 +74,9 @@ final class group_assignment_restore_test extends \advanced_testcase {
     private const string MOVED_PROOF = 'Моя сдача в исходной ветви';
     /** @var string Более поздняя реплика участника прежнего состава. */
     private const string MOVED_LATER = 'Реплика после общей границы';
+
+    /** @var string Отзыв преподавателя, сопоставление которого сохраняется. */
+    private const string RETAINED_RECEIPT = 'Отзыв по отдельной личной сдаче.';
 
     /** Переносит архив с userinfo при наличии и при отсутствии сопоставления автора Moodle. */
     public function test_joint_attempt_restores_only_with_mapped_author_and_requires_reassignment(): void {
@@ -118,9 +127,9 @@ final class group_assignment_restore_test extends \advanced_testcase {
         ];
     }
 
-    /** Штатный перенос v3 использует новые ID и действующие настройки включения истории. */
+    /** Штатный перенос v4 использует новые ID и действующие настройки включения истории. */
     #[DataProvider('speaking_history_options')]
-    public function test_native_v3_speaking_text_history(
+    public function test_native_v4_speaking_text_history(
         bool $users,
         bool $backupuserinfo,
         bool $restoreuserinfo,
@@ -133,7 +142,7 @@ final class group_assignment_restore_test extends \advanced_testcase {
         $directory = $this->extract_course_archive($archive, $targetid);
         $xml = $this->speaking_archive_xml($directory);
         $historyincluded = $users && $backupuserinfo;
-        self::assertSame('3', (string) $xml->smoothlingua->archiveversion);
+        self::assertSame('4', (string) $xml->smoothlingua->archiveversion);
         self::assertSame((string) (int) $historyincluded, (string) $xml->smoothlingua->historyincluded);
         self::assertSame([], $xml->xpath('//spnotify | //spnotifications'));
         if (!$historyincluded) {
@@ -156,7 +165,529 @@ final class group_assignment_restore_test extends \advanced_testcase {
         $this->assert_restored_speaking($targetid, $source, $omitpartner);
     }
 
-    /** @return array<string,array{string}> Порча ссылки или заголовка истории архива v3. */
+    /** @return array<string,array{bool,bool,bool}> Условия восстановления персонального графа. */
+    public static function review_history_options(): array {
+        return [
+            'перенос всех записей' => [true, false, false],
+            'отзыв без сопоставленного преподавателя' => [true, true, false],
+            'цель исключает историю' => [false, false, false],
+            'связь цикла подменена личной попыткой' => [false, false, true],
+        ];
+    }
+
+    /** Совместные версии сохраняют историю, а активная личная очередь получает новый ключ. */
+    #[DataProvider('review_history_options')]
+    public function test_native_review_history_rebases_exact_mapped_versions(
+        bool $userinfo,
+        bool $omitreviewer,
+        bool $wrongmember,
+    ): void {
+        global $DB, $USER;
+        $this->resetAfterTest();
+        $this->preventResetByRollback();
+        set_config('coursebinenable', 0, 'tool_recyclebin');
+        $this->create_assignment_activity();
+        $nodes = $this->publish_assignment_revision([
+            ['cycle', 'task', null, true], ['joint', 'task', null, true],
+            ['personal', 'task', null, true], ['personal-history', 'task', null, true],
+        ]);
+        [$author, $partner] = $this->assignment_users(2);
+        $retainedteacher = (int) $this->getDataGenerator()->create_user()->id;
+        self::assertTrue($this->getDataGenerator()->enrol_user($retainedteacher, $this->courseid, 'editingteacher'));
+        $this->enable_teacher_review($this->courseid, $this->teacherid);
+        $receipt = "Строка из архива\n<совместная проверка>";
+        $cycleid = $this->review_completed_cycle($nodes['cycle'], [$author, $partner], $receipt);
+        $jointid = $this->review_pending_joint($nodes['joint'], $author, $partner);
+        $personalid = $this->review_pending_personal($nodes['personal'], $author);
+        $retainedid = $this->review_pending_personal($nodes['personal-history'], $author);
+        $this->confirm_as_teacher($retainedteacher, $retainedid, self::RETAINED_RECEIPT);
+        $pending = $this->review_teacher_decision($personalid);
+        self::assertNotNull($pending->queuekey);
+        $targetid = (int) $this->getDataGenerator()->create_course(['format' => 'topics'])->id;
+        $targetteacher = $this->getDataGenerator()->create_user();
+        $this->getDataGenerator()->enrol_user($targetteacher->id, $targetid, 'editingteacher');
+        $this->setAdminUser();
+        $this->enable_teacher_review($targetid, (int) $USER->id);
+        $directory = $this->extract_course_archive($this->backup_course_with_history(), $targetid);
+        $xml = $this->speaking_archive_xml($directory);
+        self::assertCount(4, $xml->xpath('//reviewwork'));
+        self::assertSame([], $xml->xpath('//queuekey'));
+        $comment = $xml->xpath("//reviewdecision[workid='$cycleid' and state='reviewed']/comment");
+        self::assertCount(1, $comment);
+        self::assertSame('b64:' . base64_encode($receipt), (string) $comment[0]);
+
+        formatactions::cm($this->courseid)->delete($this->cmid);
+        $this->assert_deleted_review_graph([$cycleid, $jointid, $personalid, $retainedid]);
+        if ($wrongmember) {
+            $this->replace_archived_review_member($directory, $cycleid, $personalid);
+            $this->assert_personal_archive_rejected($directory, $targetid);
+            return;
+        }
+        $this->restore_course_directory($directory, $targetid, $omitreviewer ? $this->teacherid : null, $userinfo);
+        if (!$userinfo) {
+            self::assertFalse($DB->record_exists('smoothlingua_reviewwork', ['courseid' => $targetid]));
+            self::assertFalse($DB->record_exists('smoothlingua_reviewattempt', []));
+            self::assertFalse($DB->record_exists('smoothlingua_reviewdecision', []));
+            return;
+        }
+        $this->assert_restored_review($targetid, $nodes, $pending, $omitreviewer ? null : $receipt, $retainedteacher);
+    }
+
+    /** Включает учительскую проверку в курсе, в котором оба режима выключены. */
+    private function enable_teacher_review(int $courseid, int $userid): void {
+        self::assertTrue(course_settings::save($courseid, false, true, $userid, [
+            'peerreviewenabled' => false, 'teacherreviewenabled' => false,
+        ]));
+    }
+
+    /** Подменяет участника цикла существующей личной попыткой из того же архива. */
+    private function replace_archived_review_member(string $directory, int $cycleid, int $personalid): void {
+        $file = make_backup_temp_directory($directory) . "/activities/smoothlingua_{$this->cmid}/smoothlingua.xml";
+        $xml = new \DOMDocument();
+        self::assertTrue($xml->load($file, LIBXML_NONET));
+        $xpath = new \DOMXPath($xml);
+        $cycle = $xpath->query("//reviewattempt[workid='$cycleid']/attemptid")->item(0);
+        $personal = $xpath->query("//reviewattempt[workid='$personalid']/attemptid")->item(0);
+        self::assertInstanceOf(\DOMElement::class, $cycle);
+        self::assertInstanceOf(\DOMElement::class, $personal);
+        self::assertNotSame($personal->textContent, $cycle->textContent);
+        $cycle->textContent = $personal->textContent;
+        self::assertNotFalse($xml->save($file));
+    }
+
+    /** Завершает два прохода пары и подтверждает общий результат обычным входом рецензента. */
+    private function review_completed_cycle(int $nodeid, array $members, string $receipt): int {
+        $assignment = $this->make_assignment($nodeid, $members, true);
+        foreach ($members as $member) {
+            $this->submit_joint($member, $nodeid, $assignment, 1);
+        }
+        $version = $this->scope($members[0], $nodeid, $assignment)['role']['confirmversion'];
+        foreach ($members as $index => $member) {
+            $this->setUser($member);
+            $advance = cycle::confirm($this->cmid, $nodeid, $member, $assignment, 1, $version, $nodeid);
+            self::assertSame($index === 1, $advance['advanced']);
+        }
+        foreach ($members as $member) {
+            $this->submit_joint($member, $nodeid, $assignment, 2);
+        }
+        $reviewid = $this->accepted_review_id(intake::accept_cycle($this->cmid, $assignment));
+        $this->confirm_as_teacher($this->teacherid, $reviewid, $receipt);
+        return $reviewid;
+    }
+
+    /** Подтверждает выданную общую позицию под выбранным преподавателем. */
+    private function confirm_as_teacher(int $userid, int $reviewid, string $receipt): void {
+        $this->setUser($userid);
+        $cm = $this->assignment_cm($userid);
+        $detail = result::for_review($cm, $userid, $reviewid, 'teacher');
+        self::assertNotNull($detail);
+        $result = confirmation::confirm($cm, $userid, $reviewid, 'teacher', $receipt, $detail['operationkey']);
+        self::assertSame('accepted', $result['status']);
+    }
+
+    /** Открывает учительскую позицию однопроходной совместной сдачи. */
+    private function review_pending_joint(int $nodeid, int $author, int $partner): int {
+        $assignment = $this->make_assignment($nodeid, [$author, $partner]);
+        $done = $this->submit_joint($author, $nodeid, $assignment, 1);
+        return $this->accepted_review_id(intake::accept_attempt($done['recordid']));
+    }
+
+    /** Открывает учительскую позицию личной сдачи вне назначения. */
+    private function review_pending_personal(int $nodeid, int $author): int {
+        $sent = $this->send($author, $nodeid, 'The individual submission.');
+        $done = $this->act($author, $nodeid, $this->done_command(), chatid: (int) $sent['scope']['chat']->id);
+        self::assertSame('applied', $done['status']);
+        return $this->accepted_review_id(intake::accept_attempt($done['recordid']));
+    }
+
+    /** Возвращает ID зарегистрированной вручную проверки. */
+    private function accepted_review_id(array $result): int {
+        self::assertContains($result['status'], ['accepted', 'replayed']);
+        self::assertIsInt($result['reviewid']);
+        return $result['reviewid'];
+    }
+
+    /** Одна общая учительская позиция принадлежит только проверяемой версии. */
+    private function review_teacher_decision(int $reviewid): \stdClass {
+        global $DB;
+        return $DB->get_record('smoothlingua_reviewdecision', [
+            'workid' => $reviewid, 'kind' => 'teacher', 'recipientid' => 0,
+        ], '*', MUST_EXIST);
+    }
+
+    /** Проверяет исчезновение исходного графа после удаления через Moodle. */
+    private function assert_deleted_review_graph(array $reviewids): void {
+        global $DB;
+        foreach ($reviewids as $reviewid) {
+            self::assertFalse($DB->record_exists('smoothlingua_reviewwork', ['id' => $reviewid]));
+            self::assertFalse($DB->record_exists('smoothlingua_reviewattempt', ['workid' => $reviewid]));
+            self::assertFalse($DB->record_exists('smoothlingua_reviewdecision', ['workid' => $reviewid]));
+        }
+    }
+
+    /** Сверяет активную очередь, закрытую совместную позицию и подтверждённую историю. */
+    private function assert_restored_review(
+        int $courseid,
+        array $oldnodes,
+        \stdClass $pending,
+        ?string $receipt,
+        int $retainedteacher,
+    ): void {
+        global $DB;
+        $lessonid = (int) $DB->get_field('smoothlingua_lesson', 'id', ['courseid' => $courseid], MUST_EXIST);
+        $works = [];
+        foreach ($oldnodes as $sourceid => $oldnodeid) {
+            $nodeid = $this->restored_node_id($lessonid, $sourceid);
+            self::assertNotSame($oldnodeid, $nodeid);
+            $works[$sourceid] = $DB->get_record('smoothlingua_reviewwork', [
+                'nodeid' => $nodeid, 'courseid' => $courseid,
+            ], '*', MUST_EXIST);
+            self::assertNotSame($this->cmid, (int) $works[$sourceid]->cmid);
+        }
+        $personal = $works['personal'];
+        self::assertSame('open', $personal->state);
+        $fresh = $this->review_teacher_decision((int) $personal->id);
+        self::assertSame('pending', $fresh->state);
+        self::assertNotNull($fresh->queuekey);
+        self::assertNotSame($pending->queuekey, $fresh->queuekey);
+        self::assertEquals($pending->timequeued, $fresh->timequeued);
+        $joint = $works['joint'];
+        self::assertSame(['closed', 'assignment_reassigned'], [$joint->state, $joint->reason]);
+        self::assertFalse($DB->record_exists('smoothlingua_reviewdecision', ['workid' => $joint->id, 'state' => 'pending']));
+        $this->assert_restored_cycle($works['cycle'], $receipt);
+        $this->assert_retained_receipt($works['personal-history'], $retainedteacher);
+    }
+
+    /** Сопоставленное независимое подтверждение и его отметка остаются действительными. */
+    private function assert_retained_receipt(\stdClass $work, int $reviewerid): void {
+        global $DB;
+        self::assertSame(['reviewed', 'reviewed'], [$work->state, $work->teacherstate]);
+        $decision = $this->review_teacher_decision((int) $work->id);
+        self::assertSame(self::RETAINED_RECEIPT, $decision->comment);
+        self::assertSame($reviewerid, (int) $decision->reviewerid);
+        self::assertSame(1, (int) $decision->counted);
+        $link = $DB->get_record('smoothlingua_reviewattempt', ['workid' => $work->id], '*', MUST_EXIST);
+        self::assertSame(1, (int) $link->teachercovered);
+        self::assertSame(1, (int) $DB->get_field('smoothlingua_attempt', 'isteacherreviewed', ['id' => $link->attemptid], MUST_EXIST));
+    }
+
+    /** Групповой граф замкнут на новые попытки, а действующая привязка назначения сброшена. */
+    private function assert_restored_cycle(\stdClass $cycle, ?string $receipt): void {
+        global $DB;
+        self::assertSame('cycle', $cycle->sourcekind);
+        $assignment = $DB->get_record('smoothlingua_grpassign', ['id' => $cycle->assignmentid], '*', MUST_EXIST);
+        self::assertNotNull($assignment->timeclosed);
+        self::assertSame(0, (int) $assignment->reviewepoch);
+        self::assertNull($assignment->reviewproofkey);
+        self::assertFalse($DB->record_exists('smoothlingua_groupbind', ['assignmentid' => $assignment->id]));
+        $links = $DB->get_records('smoothlingua_reviewattempt', ['workid' => $cycle->id]);
+        self::assertCount(4, $links);
+        foreach ($links as $link) {
+            $attempt = $DB->get_record('smoothlingua_attempt', ['id' => $link->attemptid], '*', MUST_EXIST);
+            self::assertEquals($cycle->nodeid, $attempt->nodeid);
+            self::assertSame((int) ($receipt !== null), (int) $attempt->isteacherreviewed);
+            self::assertSame((int) ($receipt !== null), (int) $link->teachercovered);
+        }
+        if ($receipt === null) {
+            self::assertSame('closed', $cycle->state);
+            self::assertSame(['unavailable', 'reviewer_unmapped'], [$cycle->teacherstate, $cycle->teacherreason]);
+            self::assertFalse($DB->record_exists('smoothlingua_reviewdecision', ['workid' => $cycle->id]));
+            return;
+        }
+        self::assertSame('reviewed', $cycle->state);
+        $decision = $this->review_teacher_decision((int) $cycle->id);
+        self::assertSame(['reviewed', $receipt, 1], [$cycle->teacherstate, $decision->comment, (int) $decision->counted]);
+        self::assertEquals($this->teacherid, $decision->reviewerid);
+    }
+
+    /** @return array<string,array{?string}> Независимые нарушения закрытой описи снимка. */
+    public static function snapshot_archive_options(): array {
+        return [
+            'точный снимок' => [null],
+            'нет части' => ['missing'],
+            'дублируется часть' => ['duplicate'],
+            'часть ссылается на чужую попытку' => ['wrongowner'],
+            'заголовок превышает 160 байтов' => ['oversized'],
+        ];
+    }
+
+    /** Штатный Restore принимает только точный снимок принятой попытки и её локальный файл. */
+    #[DataProvider('snapshot_archive_options')]
+    public function test_native_restore_checks_attempt_snapshot_before_publication(?string $damage): void {
+        global $DB;
+        $this->resetAfterTest();
+        $this->preventResetByRollback();
+        set_config('coursebinenable', 0, 'tool_recyclebin');
+        $this->create_assignment_activity(NOGROUPS);
+        [$author] = $this->assignment_users(1);
+        $nodes = $this->publish_assignment_revision([
+            ['exercise', 'task', null], ['prompt', 'question', 'exercise'], ['figure', 'media', 'exercise'],
+        ]);
+        $this->add_unchecked_prompt($nodes['prompt']);
+        $bytes = $this->add_snapshot_figure($nodes['figure']);
+        $attemptid = $this->submit_unchecked_attempt($nodes['exercise'], $author);
+        $attempt = $DB->get_record('smoothlingua_attempt', ['id' => $attemptid], '*', MUST_EXIST);
+        self::assertIsString($attempt->reviewsnapshot);
+        self::assertLessThanOrEqual(160, strlen($attempt->reviewsnapshot));
+        $original = $DB->get_record('smoothlingua_attemptpart', ['attemptid' => $attemptid, 'partno' => 1], '*', MUST_EXIST);
+        $contextid = \context_module::instance($this->cmid)->id;
+        self::assertSame($bytes, $this->snapshot_file($contextid, $attemptid, $author)->get_content());
+
+        $this->setAdminUser();
+        $targetid = (int) $this->getDataGenerator()->create_course(['format' => 'topics'])->id;
+        $directory = $this->extract_course_archive($this->backup_course_with_history(), $targetid);
+        formatactions::cm($this->courseid)->delete($this->cmid);
+        self::assertFalse($DB->record_exists('smoothlingua_attemptpart', ['attemptid' => $attemptid]));
+        self::assertSame([], get_file_storage()->get_area_files($contextid, 'mod_smoothlingua', 'attemptasset', $attemptid));
+        if ($damage !== null) {
+            $this->damage_attempt_snapshot($directory, $damage);
+            $this->assert_personal_archive_rejected($directory, $targetid);
+            return;
+        }
+        $this->restore_course_directory($directory, $targetid);
+        $this->assert_restored_snapshot($targetid, $attemptid, $author, $attempt->reviewsnapshot, $original->payload, $bytes);
+    }
+
+    /** @return array<string,array{?string,bool}> Полные доказательства ручной работы и их независимые нарушения. */
+    public static function manual_evidence_options(): array {
+        return [
+            'снимок и признак ожидающей проверки согласованы' => [null, false],
+            'целиком удалён снимок ожидающей проверки' => ['snapshot', false],
+            'снимок сохранён, необходимость проверки скрыта' => ['requiresreview', false],
+            'подтверждённая проверка и отметка согласованы' => [null, true],
+            'подтверждение сохранено, покрытие и отметка сняты' => ['teachercoverage', true],
+        ];
+    }
+
+    /** До публикации проверяет полное доказательство ручной попытки даже без вложений. */
+    #[DataProvider('manual_evidence_options')]
+    public function test_native_restore_validates_linked_manual_evidence(?string $damage, bool $reviewed): void {
+        global $USER;
+        $this->resetAfterTest();
+        $this->preventResetByRollback();
+        set_config('coursebinenable', 0, 'tool_recyclebin');
+        $this->create_assignment_activity(NOGROUPS);
+        [$author] = $this->assignment_users(1);
+        $nodes = $this->publish_assignment_revision([['exercise', 'task', null], ['prompt', 'question', 'exercise']]);
+        $this->add_unchecked_prompt($nodes['prompt'], 'Describe your reasoning.');
+        $this->enable_teacher_review($this->courseid, $this->teacherid);
+        $attemptid = $this->submit_unchecked_attempt($nodes['exercise'], $author);
+        $reviewid = $this->accepted_review_id(intake::accept_attempt($attemptid));
+        self::assertSame('pending', $this->review_teacher_decision($reviewid)->state);
+        if ($reviewed) {
+            $this->confirm_as_teacher($this->teacherid, $reviewid, self::RETAINED_RECEIPT);
+        }
+
+        $this->setAdminUser();
+        $targetid = (int) $this->getDataGenerator()->create_course(['format' => 'topics'])->id;
+        self::assertTrue($this->getDataGenerator()->enrol_user($this->teacherid, $targetid, 'editingteacher'));
+        $this->enable_teacher_review($targetid, (int) $USER->id);
+        $directory = $this->extract_course_archive($this->backup_course_with_history(), $targetid);
+        $this->assert_archived_manual_evidence($directory, $reviewed);
+        formatactions::cm($this->courseid)->delete($this->cmid);
+        if ($damage !== null) {
+            $this->damage_manual_evidence($directory, $damage);
+            $this->assert_personal_archive_rejected($directory, $targetid, userinfo: true);
+            return;
+        }
+
+        $this->restore_course_directory($directory, $targetid);
+        $this->assert_restored_manual_evidence($targetid, $attemptid, $reviewed);
+    }
+
+    /** Проверяет входное доказательство и отсутствие файлов до порчи рабочей копии. */
+    private function assert_archived_manual_evidence(string $directory, bool $reviewed): void {
+        $xml = $this->speaking_archive_xml($directory);
+        self::assertSame('1', (string) $xml->smoothlingua->historyincluded);
+        self::assertCount(1, $xml->xpath('//attempt/attemptparts/part'));
+        self::assertSame('1', (string) $xml->xpath('//reviewattempt/requiresreview')[0]);
+        $decision = $xml->xpath('//reviewdecision[kind="teacher"]');
+        self::assertCount(1, $decision);
+        $stage = $reviewed ? 'reviewed' : 'pending';
+        $proof = $reviewed ? '1' : '0';
+        self::assertSame($reviewed ? 'reviewed' : 'open', (string) $xml->xpath('//reviewwork/state')[0]);
+        self::assertSame($stage, (string) $xml->xpath('//reviewwork/teacherstate')[0]);
+        self::assertSame($stage, (string) $decision[0]->state);
+        self::assertSame($proof, (string) $decision[0]->counted);
+        self::assertSame($proof, (string) $xml->xpath('//reviewattempt/teachercovered')[0]);
+        self::assertSame($proof, (string) $xml->xpath('//attempt/isteacherreviewed')[0]);
+        self::assertSame([], $xml->xpath('//file[filearea="attemptasset"]'));
+    }
+
+    /** Искажает доказательство без изменения набора ID и подтверждения проверяющего. */
+    private function damage_manual_evidence(string $directory, string $damage): void {
+        $file = make_backup_temp_directory($directory) . "/activities/smoothlingua_{$this->cmid}/smoothlingua.xml";
+        $xml = new \DOMDocument();
+        self::assertTrue($xml->load($file, LIBXML_NONET));
+        $xpath = new \DOMXPath($xml);
+        if ($damage === 'snapshot') {
+            $xpath->query('//attempt/reviewsnapshot')->item(0)->textContent = '$@NULL@$';
+            foreach ($xpath->query('//attempt/attemptparts/part') as $part) {
+                $part->parentNode->removeChild($part);
+            }
+        } else if ($damage === 'requiresreview') {
+            $requiresreview = $xpath->query('//reviewattempt/requiresreview')->item(0);
+            self::assertSame('1', $requiresreview->textContent);
+            $requiresreview->textContent = '0';
+        } else {
+            foreach (['//reviewattempt/teachercovered', '//attempt/isteacherreviewed'] as $field) {
+                $mark = $xpath->query($field)->item(0);
+                self::assertSame('1', $mark->textContent);
+                $mark->textContent = '0';
+            }
+        }
+        self::assertNotFalse($xml->save($file));
+    }
+
+    /** Целое текстовое доказательство сохраняет позицию и фактическое подтверждение при его наличии. */
+    private function assert_restored_manual_evidence(int $courseid, int $oldattemptid, bool $reviewed): void {
+        global $DB;
+        $work = $DB->get_record('smoothlingua_reviewwork', ['courseid' => $courseid], '*', MUST_EXIST);
+        $decision = $this->review_teacher_decision((int) $work->id);
+        $stage = $reviewed ? 'reviewed' : 'pending';
+        self::assertSame($reviewed ? 'reviewed' : 'open', $work->state);
+        self::assertSame($stage, $work->teacherstate);
+        self::assertSame($stage, $decision->state);
+        self::assertSame((int) $reviewed, (int) $decision->counted);
+        self::assertSame($reviewed ? self::RETAINED_RECEIPT : null, $decision->comment);
+        $link = $DB->get_record('smoothlingua_reviewattempt', ['workid' => $work->id], '*', MUST_EXIST);
+        self::assertSame(1, (int) $link->requiresreview);
+        self::assertSame((int) $reviewed, (int) $link->teachercovered);
+        self::assertNotSame($oldattemptid, (int) $link->attemptid);
+        self::assertTrue($DB->record_exists('smoothlingua_attemptpart', ['attemptid' => $link->attemptid]));
+        $marked = $DB->get_field('smoothlingua_attempt', 'isteacherreviewed', ['id' => $link->attemptid], MUST_EXIST);
+        self::assertSame((int) $reviewed, (int) $marked);
+    }
+
+    /** Добавляет видимый вопрос без эталонного ответа в опубликованное задание. */
+    private function add_unchecked_prompt(int $nodeid, string $prompt = 'Describe the figure.'): void {
+        global $DB;
+        $placement = ['nodeid' => $nodeid, 'contentid' => $this->contentid];
+        $DB->set_field('smoothlingua_nodecontent', 'checkable', 0, $placement);
+        $DB->insert_record('smoothlingua_data', [
+            'nodecontentid' => $DB->get_field('smoothlingua_nodecontent', 'id', $placement, MUST_EXIST),
+            'sortindex' => 0, 'datatype' => 'text', 'datarole' => 'body', 'textvalue' => $prompt, 'hint' => '',
+        ]);
+    }
+
+    /** Публикует минимальное изображение через File API с фактическим размером и SHA-1. */
+    private function add_snapshot_figure(int $nodeid): string {
+        global $DB;
+        $bytes = base64_decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1sAAAAASUVORK5CYII=', true);
+        self::assertIsString($bytes);
+        $placement = $DB->get_field('smoothlingua_nodecontent', 'id', [
+            'nodeid' => $nodeid, 'contentid' => $this->contentid,
+        ], MUST_EXIST);
+        $dataid = $DB->insert_record('smoothlingua_data', [
+            'nodecontentid' => $placement, 'sortindex' => 0, 'datatype' => 'media', 'datarole' => 'body', 'hint' => '',
+        ]);
+        $file = ['filename' => 'asset.png', 'mimetype' => 'image/png'];
+        $assetid = $DB->insert_record('smoothlingua_asset', $file + [
+            'dataid' => $dataid, 'sourcefilename' => 'figure.png', 'filesize' => strlen($bytes), 'contenthash' => sha1($bytes),
+        ]);
+        get_file_storage()->create_file_from_string($file + [
+            'contextid' => \context_module::instance($this->cmid)->id, 'component' => 'mod_smoothlingua',
+            'filearea' => 'lessonasset', 'itemid' => $assetid, 'filepath' => '/',
+        ], $bytes);
+        return $bytes;
+    }
+
+    /** Сохраняет обычный ответ через открытый учебный просмотр и штатную команду сдачи. */
+    private function submit_unchecked_attempt(int $nodeid, int $author): int {
+        $this->setUser($author);
+        $view = snapshot::read($this->assignment_cm($author), \context_module::instance($this->cmid), $author, true);
+        $page = $view->page('Page')['locator'];
+        $nonce = $view->open_view($page);
+        self::assertNotNull($nonce);
+        $accepted = submission::execute($view, [
+            'operation' => 'submit', 'page' => $page, 'contentid' => $this->contentid, 'ownerid' => $nodeid,
+            'managedchoices' => [], 'freechoices' => [], 'viewnonce' => $nonce, 'workversion' => 0,
+            'requestid' => bin2hex(random_bytes(16)),
+            'input' => [['nodeid' => 'prompt', 'values' => [['inputindex' => 1, 'textvalue' => 'One pixel.']]]],
+        ]);
+        self::assertSame('accepted', $accepted['state']);
+        $attemptid = (int) $accepted['attemptid'];
+        self::assertGreaterThan(0, $attemptid);
+        self::assertSame((string) $attemptid, $accepted['attemptid']);
+        return $attemptid;
+    }
+
+    /** Сверяет владельца и единственное разрешённое вложение нужной попытки. */
+    private function snapshot_file(int $contextid, int $attemptid, int $author): stored_file {
+        $files = array_values(get_file_storage()->get_area_files(
+            $contextid, 'mod_smoothlingua', 'attemptasset', $attemptid, includedirs: false,
+        ));
+        self::assertCount(1, $files);
+        self::assertSame('a1.png', $files[0]->get_filename());
+        self::assertSame($author, (int) $files[0]->get_userid());
+        self::assertSame('image/png', $files[0]->get_mimetype());
+        return $files[0];
+    }
+
+    /** Искажает только конкретное поле или часть в рабочей копии нативного архива. */
+    private function damage_attempt_snapshot(string $directory, string $damage): void {
+        $file = make_backup_temp_directory($directory) . "/activities/smoothlingua_{$this->cmid}/smoothlingua.xml";
+        $xml = new \DOMDocument();
+        self::assertTrue($xml->load($file, LIBXML_NONET));
+        $xpath = new \DOMXPath($xml);
+        $part = $xpath->query('//attempt/attemptparts/part')->item(0);
+        self::assertInstanceOf(\DOMElement::class, $part);
+        if ($damage === 'missing') {
+            $part->parentNode->removeChild($part);
+        } else if ($damage === 'duplicate') {
+            $duplicate = $part->cloneNode(true);
+            $duplicate->setAttribute('id', (string) ((int) $part->getAttribute('id') + 1));
+            $part->parentNode->appendChild($duplicate);
+        } else if ($damage === 'wrongowner') {
+            $attempt = $part->getElementsByTagName('attemptid')->item(0);
+            $attempt->textContent = (string) ((int) $attempt->textContent + 1);
+        } else {
+            $xpath->query('//attempt/reviewsnapshot')->item(0)->textContent = 'b64:' . base64_encode(str_repeat('x', 161));
+        }
+        self::assertNotFalse($xml->save($file));
+    }
+
+    /** Отклонённая опись не создаёт урок или неполные записи ни при одном режиме переноса истории. */
+    private function assert_personal_archive_rejected(string $directory, int $targetid, bool $userinfo = false): void {
+        global $DB;
+        try {
+            $this->restore_course_directory($directory, $targetid, userinfo: $userinfo);
+            self::fail('Restore принял повреждённый персональный граф.');
+        } catch (moodle_exception $exception) {
+            self::assertSame('restoreinvalidarchive', $exception->errorcode);
+        }
+        self::assertFalse($DB->record_exists('smoothlingua_lesson', ['courseid' => $targetid]));
+        self::assertFalse($DB->record_exists('smoothlingua_attemptpart', []));
+        self::assertFalse($DB->record_exists('smoothlingua_reviewwork', ['courseid' => $targetid]));
+        self::assertFalse($DB->record_exists('smoothlingua_reviewattempt', []));
+        self::assertFalse($DB->record_exists('smoothlingua_reviewdecision', []));
+    }
+
+    /** Сравнивает точные байты полезной нагрузки, дескриптора и File API после переадресации. */
+    private function assert_restored_snapshot(
+        int $courseid,
+        int $oldattemptid,
+        int $author,
+        string $descriptor,
+        string $payload,
+        string $bytes,
+    ): void {
+        global $DB;
+        $lessonid = (int) $DB->get_field('smoothlingua_lesson', 'id', ['courseid' => $courseid], MUST_EXIST);
+        $nodeid = $this->restored_node_id($lessonid, 'exercise');
+        $attempt = $DB->get_record('smoothlingua_attempt', ['nodeid' => $nodeid, 'userid' => $author], '*', MUST_EXIST);
+        $attemptid = (int) $attempt->id;
+        self::assertNotSame($oldattemptid, $attemptid);
+        self::assertSame($descriptor, $attempt->reviewsnapshot);
+        $part = $DB->get_record('smoothlingua_attemptpart', ['attemptid' => $attemptid, 'partno' => 1], '*', MUST_EXIST);
+        self::assertSame($payload, $part->payload);
+        $instance = $DB->get_field('smoothlingua', 'id', ['lessonid' => $lessonid], MUST_EXIST);
+        $cm = get_coursemodule_from_instance('smoothlingua', $instance, $courseid, false, MUST_EXIST);
+        $file = $this->snapshot_file(\context_module::instance((int) $cm->id)->id, $attemptid, $author);
+        self::assertSame($bytes, $file->get_content());
+    }
+
+    /** @return array<string,array{string}> Порча ссылки или заголовка истории архива v4. */
     public static function malformed_speaking_history(): array {
         return [
             'доказательство из другого чата' => ['foreignproof'],
@@ -785,7 +1316,7 @@ final class group_assignment_restore_test extends \advanced_testcase {
         formatactions::cm($courseid)->delete((int) $cm->id);
     }
 
-    /** Убирает только Moodle mapping автора после precheck, сохраняя исходный XML v3 целым. */
+    /** Убирает только Moodle mapping автора после precheck, сохраняя исходный XML v4 целым. */
     private function omit_author_mapping(string $restoreid, int $author): void {
         global $DB;
 

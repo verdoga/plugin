@@ -25,7 +25,7 @@
 defined('MOODLE_INTERNAL') || die();
 
 $plugin->component = 'mod_smoothlingua';
-$plugin->version = 2026121201;
+$plugin->version = 2026121300;
 $plugin->requires = 2026100500;
-$plugin->release = '0.3';
+$plugin->release = '0.4';
 $plugin->maturity = MATURITY_BETA;

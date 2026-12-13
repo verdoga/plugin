@@ -31,11 +31,14 @@ use context_module;
 use core\exception\moodle_exception;
 use core\exception\require_login_exception;
 use core\session\manager;
+use mod_smoothlingua\local\content\asset_file;
 use mod_smoothlingua\local\content\reader;
 use mod_smoothlingua\local\content\revision_format;
 use mod_smoothlingua\local\content\work_tree;
 use mod_smoothlingua\local\assignment\context as assignment_context;
 use mod_smoothlingua\local\speaking\submission as speaking_submission;
+use mod_smoothlingua\local\review\result as review_result;
+use UnexpectedValueException;
 
 /**
  * Привязывает разрешённые ноды, варианты и подтверждения работы к одной выдаче.
@@ -1566,6 +1569,197 @@ final class snapshot {
         ];
     }
 
+    /** Сохраняет авторский порядок и реальные допуски подтверждённого маршрута сдачи. */
+    public function review_records(int $ownerid, array $proof, int $attemptid, int $userid): iterable {
+        $owner = $this->nodeplacements[$ownerid] ?? 0;
+        if (!$this->is_action_owner($owner) || $this->userid !== $userid || isset($this->answerancestors[$owner])) {
+            throw new UnexpectedValueException('Invalid SmoothLingua review owner.');
+        }
+        $node = $this->placements[$owner];
+        $ownerdata = $this->review_data($owner);
+        yield [
+            'record' => 'owner', 'sourceid' => $node['sourceid'], 'nodetype' => $node['nodetype'],
+            'title' => self::review_title($ownerdata['data']),
+        ];
+        $steps = $proof['steps'] === [] ? [['stepid' => null, 'route' => $proof['route']]] : $proof['steps'];
+        $byid = [];
+        foreach ($this->placements as $id => $placement) {
+            $byid[':' . $placement['sourceid']] = $id;
+        }
+        $overall = $this->review_choices($owner, $proof['route'], $byid);
+        $positions = $this->review_sections($owner, $steps, $byid);
+        $files = $byasset = [];
+        foreach ($steps as $index => $section) {
+            $step = $positions[$index];
+            $choices = $this->review_choices($owner, $section['route'], $byid);
+            if (array_diff_assoc($choices, $overall) !== []
+                    || ($step !== null && array_diff_assoc($this->branchpaths[$step], $choices) !== [])) {
+                throw new UnexpectedValueException('Invalid SmoothLingua review step.');
+            }
+            yield [
+                'record' => 'section', 'stepid' => $section['stepid'],
+                'title' => $step === null ? null : self::review_title($this->review_data($step)['data']),
+            ];
+            foreach ($section['route'] as $pair) {
+                yield ['record' => 'route', 'blocksourceid' => $pair['blockid'], 'branchsourceid' => $pair['branchid']];
+            }
+            $from = $index === 0 ? 0 : $this->placements[$step]['sortindex'];
+            $until = isset($positions[$index + 1]) ? $this->placements[$positions[$index + 1]]['sortindex'] : PHP_INT_MAX;
+            foreach ($this->review_placements($owner, $step, $from, $until, $choices) as $id) {
+                $display = $id === $owner ? $ownerdata : $this->review_data($id);
+                yield from $this->review_item($id, $display, $attemptid, $userid, $files, $byasset);
+            }
+        }
+        $this->assert_current();
+        ksort($files, SORT_STRING);
+        foreach ($files as $file) {
+            yield ['record' => 'file'] + $file;
+        }
+    }
+
+    /** Сверяет количество и авторский порядок принятых разделов с точным владельцем. */
+    private function review_sections(int $owner, array $steps, array $byid): array {
+        if ($steps[0]['stepid'] === null) {
+            if ($this->placements[$owner]['stepped'] === true) {
+                throw new UnexpectedValueException('Missing SmoothLingua review steps.');
+            }
+            return [null];
+        }
+        $positions = [];
+        $previous = 0;
+        $allowed = array_fill_keys($this->ownersteps[$owner] ?? [], true);
+        foreach ($steps as $step) {
+            $id = $byid[':' . $step['stepid']] ?? 0;
+            if (!isset($allowed[$id]) || $this->placements[$id]['sortindex'] <= $previous) {
+                throw new UnexpectedValueException('Invalid SmoothLingua review step order.');
+            }
+            $positions[] = $id;
+            $previous = $this->placements[$id]['sortindex'];
+        }
+        return $positions;
+    }
+
+    /** Переводит утверждённые пары в текущую топологию и проверяет реальную область владельца. */
+    private function review_choices(int $owner, array $route, array $byid): array {
+        $path = $this->branchpaths[$owner];
+        $choices = [];
+        foreach ($route as $pair) {
+            $block = $byid[':' . $pair['blockid']] ?? 0;
+            $branch = $byid[':' . $pair['branchid']] ?? 0;
+            if (!isset($this->visible[$block], $this->visible[$branch]) || isset($this->answerancestors[$block])
+                    || $this->placements[$block]['nodetype'] !== 'variants' || $this->placements[$branch]['nodetype'] !== 'variant'
+                    || $this->placements[$branch]['parentplacementid'] !== $block
+                    || (!isset($path[$block]) && ($this->tasks[$block] ?? null) !== $owner)) {
+                throw new UnexpectedValueException('Invalid SmoothLingua review route.');
+            }
+            $choices[$block] = $branch;
+        }
+        $this->require_owner_path($owner, $choices);
+        foreach ($choices as $block => $branch) {
+            if (array_diff_assoc($this->branchpaths[$block], $choices) !== []
+                    || !in_array($this->placements[$branch]['nodeid'], $this->scope($block)['branches'], true)) {
+                throw new UnexpectedValueException('Invalid SmoothLingua review branch.');
+            }
+        }
+        return $choices;
+    }
+
+    /** Выбирает только открытые элементы владельца в принятых ветвях нужного шага. */
+    private function review_placements(int $owner, ?int $step, int $from, int $until, array $choices): iterable {
+        foreach ($this->placements as $id => $node) {
+            if (($id !== $owner && ($this->tasks[$id] ?? null) !== $owner)
+                    || !isset($this->visible[$id]) || isset($this->answerancestors[$id])
+                    || array_diff_assoc($this->branchpaths[$id], $choices) !== []
+                    || $this->work_context($id) === null) {
+                continue;
+            }
+            $scopedstep = $this->steps[$id] ?? null;
+            if ($scopedstep === $step || ($scopedstep === null && $node['sortindex'] >= $from && $node['sortindex'] < $until)) {
+                yield $id;
+            }
+        }
+    }
+
+    /** Читает только нормализованные публичные поля одного элемента текущего владельца. */
+    private function review_data(int $id): array {
+        $display = reader::read_display_data($this->publication, [$id], (int) $this->context->id)[$id] ?? null;
+        if ($display === null || $display['widgeterror']) {
+            throw new UnexpectedValueException('Invalid SmoothLingua review content.');
+        }
+        return $display;
+    }
+
+    /** Извлекает первую собственную авторскую подпись. */
+    private static function review_title(array $data): ?string {
+        foreach ($data as $entry) {
+            if ($entry['datatype'] === 'text' && $entry['datarole'] === 'title') {
+                return $entry['value'];
+            }
+        }
+        return null;
+    }
+
+    /** Записывает материал и те же адреса, которые были допущены для сохранения ответа. */
+    private function review_item(int $id, array $display, int $attemptid, int $userid, array &$files, array &$byasset): iterable {
+        $node = $this->placements[$id];
+        $type = $node['nodetype'];
+        $widget = in_array($type, self::WIDGETS, true);
+        if (!$widget && ($display['data'] === [] || !in_array($type, review_snapshot::MATERIAL, true))) {
+            return;
+        }
+        $item = [
+            'record' => 'item', 'kind' => $widget ? 'widget' : 'material', 'sourceid' => $node['sourceid'], 'nodetype' => $type,
+        ];
+        $form = $widget ? submission::widget_form(['displaydata' => $display] + $node) : null;
+        yield $widget ? $item + ['checkable' => $node['checkable'] === true, 'initial' => $form['initial']] : $item;
+        yield from $this->review_parts($id, $display['data'], 0, $attemptid, $userid, $files, $byasset);
+        foreach ($form['items'] ?? [] as $index => $label) {
+            yield ['record' => 'input', 'inputindex' => $index, 'label' => $label];
+        }
+        foreach ($form['options'] ?? [] as $index => $label) {
+            yield ['record' => 'choice', 'choiceindex' => $index, 'label' => $label];
+        }
+    }
+
+    /** Преобразует допущенное дерево данных в плоские записи без URL и ключей. */
+    private function review_parts(
+        int $placement,
+        array $data,
+        int $depth,
+        int $attemptid,
+        int $userid,
+        array &$files,
+        array &$byasset,
+    ): iterable {
+        foreach ($data as $entry) {
+            $type = $entry['datatype'];
+            $name = $type === 'media' ? $this->review_asset($placement, $entry, $attemptid, $userid, $files, $byasset) : null;
+            yield [
+                'record' => 'part', 'depth' => $depth, 'datatype' => $type,
+                'role' => $name === null ? $entry['datarole'] : $files[$name]['role'], 'hint' => $entry['hint'],
+                'text' => $type === 'text' ? $entry['value'] : null, 'filename' => $name,
+            ];
+            if ($type === 'collection') {
+                yield from $this->review_parts($placement, $entry['value'], $depth + 1, $attemptid, $userid, $files, $byasset);
+            }
+        }
+    }
+
+    /** Закрепляет медиа, принадлежащее конкретному допущенному размещению этой публикации. */
+    private function review_asset(int $placement, array $entry, int $attemptid, int $userid, array &$files, array &$byasset): string {
+        $assetid = $entry['value']['assetid'] ?? 0;
+        $asset = $assetid > 0 ? reader::read_display_asset($this->publication, $assetid) : null;
+        if ($asset === null || $asset['placementid'] !== $placement || $asset['datarole'] !== $entry['datarole']) {
+            throw new UnexpectedValueException('Invalid SmoothLingua review asset placement.');
+        }
+        if (!isset($byasset[$assetid])) {
+            $file = asset_file::copy_to_attempt((int) $this->context->id, $attemptid, $userid, count($files) + 1, $asset);
+            $files[$file['filename']] = $file;
+            $byasset[$assetid] = $file['filename'];
+        }
+        return $byasset[$assetid];
+    }
+
     /**
      * Находит метаданные вложения допущенной цепочки до обращения к File API.
      *
@@ -2984,6 +3178,15 @@ final class snapshot {
             if (isset($display['work']['status'])) {
                 $display['work']['status']['completed'] = $display['completed'];
             }
+        }
+        if (!empty($display['assignmentrows']) && $this->action_mode() === 'learner') {
+            foreach ($display['assignmentrows'] as &$assignment) {
+                if ($assignment['passcount'] > 1) {
+                    $result = review_result::for_assignment($this->cm, $this->userid, $assignment['assignmentid']);
+                    $assignment['detailsurl'] = $result['detailsurl'] ?? null;
+                }
+            }
+            unset($assignment);
         }
         return $display;
     }

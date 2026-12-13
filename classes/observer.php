@@ -28,6 +28,9 @@ use core\event\course_section_deleted;
 use mod_smoothlingua\local\content\cleanup;
 use mod_smoothlingua\local\content\deletion_fence;
 use mod_smoothlingua\local\import\workflow;
+use mod_smoothlingua\local\review\course_settings;
+use mod_smoothlingua\local\review\review_erasure;
+use mod_smoothlingua\task\reconcile_reviews;
 use moodle_exception;
 use Throwable;
 
@@ -81,11 +84,59 @@ final class observer {
         };
         $categoryid = $level === CONTEXT_COURSECAT ? self::positive_id($event->contextinstanceid) : 0;
         $actorid = self::positive_id($event->userid);
+        self::review_sources_changed($event);
         reconcile_assignments::queue($courseid, $groupid, $userid, $categoryid, $actorid, cmid: $cmid);
         if ($courseid > 0 && in_array($shortname, ['course_updated', 'course_module_updated'], true)) {
             // Смена группового режима затрагивает и цели без действующего состава.
             reconcile_assignments::queue($courseid, 0, 0, 0, $actorid, cmid: $cmid, refresh: true);
         }
+    }
+
+    /**
+     * Ставит сверку ручной очереди по фактической области события.
+     *
+     * @param base $event Подтверждённое событие Moodle или SmoothLingua.
+     */
+    public static function review_sources_changed(base $event): void {
+        global $DB;
+        if ($event->is_restored() || $DB->is_transaction_started()) {
+            return;
+        }
+        $actorid = self::positive_id($event->userid) ?: null;
+        $level = (int) $event->contextlevel;
+        $courseid = $level >= CONTEXT_COURSE ? self::positive_id($event->courseid) : 0;
+        $cmid = $level === CONTEXT_MODULE ? self::positive_id($event->contextinstanceid) : null;
+        if ($cmid !== null && !$DB->record_exists_sql(
+            "SELECT 1 FROM {course_modules} cm JOIN {modules} m ON m.id = cm.module
+              WHERE cm.id = :cmid AND cm.course = :courseid AND m.name = 'smoothlingua'",
+            ['cmid' => $cmid, 'courseid' => $courseid],
+        )) {
+            return;
+        }
+        if ($event instanceof \core\event\role_unassigned) {
+            course_settings::role_removed($event);
+        }
+        if ($event instanceof \core\event\user_enrolment_deleted) {
+            course_settings::enrolment_removed($event);
+        }
+        $conditions = "state IN ('open', 'blocked')";
+        $params = [];
+        if ($courseid > 0) {
+            $conditions .= ' AND courseid = :courseid';
+            $params['courseid'] = $courseid;
+        }
+        if ($cmid !== null) {
+            $conditions .= ' AND cmid = :cmid';
+            $params['cmid'] = $cmid;
+        }
+        if (!$DB->record_exists_select('smoothlingua_reviewwork', $conditions, $params)) {
+            return;
+        }
+        if ($level === CONTEXT_COURSECAT) {
+            reconcile_reviews::queue_category((int) $event->contextinstanceid, $actorid);
+            return;
+        }
+        reconcile_reviews::queue($courseid, $cmid, $actorid);
     }
 
     /**
@@ -294,13 +345,16 @@ final class observer {
 
         $transaction = $DB->start_delegated_transaction();
         try {
+            $reviewsfinished = true;
             if (!$DB->record_exists('course', ['id' => $courseid])) {
+                $reviewsfinished = review_erasure::orphaned_course_fenced($courseid, $rowlimit);
                 peer_rules::delete_course($courseid);
                 $DB->delete_records('smoothlingua_coursecfg', ['courseid' => $courseid]);
                 $peerfinished = true;
             } else {
                 if ($sectionid !== null && !$DB->record_exists('course_sections', ['id' => $sectionid])) {
                     peer_rules::delete_section($courseid, $sectionid);
+                    reconcile_reviews::queue($courseid, null, null);
                 }
                 $peerfinished = self::remove_dangling_peer_sections($courseid, $rowlimit);
             }
@@ -310,7 +364,7 @@ final class observer {
             $transaction->rollback($exception);
         }
         $transaction->allow_commit();
-        return $peerfinished && $scopesfinished && $plansfinished;
+        return $reviewsfinished && $peerfinished && $scopesfinished && $plansfinished;
     }
 
     /**
@@ -330,6 +384,9 @@ final class observer {
         $sections = $DB->get_records_sql("$sql ORDER BY p.scopeid", $params, 0, $rowlimit);
         foreach (array_keys($sections) as $sectionid) {
             peer_rules::delete_section($courseid, (int) $sectionid);
+        }
+        if ($sections !== []) {
+            reconcile_reviews::queue($courseid, null, null);
         }
         return count($sections) < $rowlimit || !$DB->record_exists_sql($sql, $params);
     }

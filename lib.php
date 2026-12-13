@@ -55,13 +55,15 @@ function smoothlingua_supports($feature) {
 }
 
 /**
- * Добавляет назначение и речевую практику в навигацию обычного курса.
+ * Добавляет назначения, речевую практику и ручную проверку в навигацию курса.
  *
  * @param navigation_node $navigation Узел настроек курса.
  * @param stdClass $course Запись курса Moodle.
  * @param context_course $context Контекст курса.
  */
 function mod_smoothlingua_extend_navigation_course($navigation, $course, $context): void {
+    global $USER;
+
     if ((int) $course->id === (int) SITEID || !isloggedin() || isguestuser()) {
         return;
     }
@@ -74,21 +76,111 @@ function mod_smoothlingua_extend_navigation_course($navigation, $course, $contex
             'smoothlingua_speaking',
         );
     }
-    if (has_capability('mod/smoothlingua:manageassignments', $context)) {
-        $path = '/mod/smoothlingua/assignments.php';
-    } else if (has_capability('mod/smoothlingua:managepeerassignments', $context)) {
-        $path = '/mod/smoothlingua/peerassignments.php';
-    } else {
-        // Пока владелец ручной проверки не предоставляет API списка работ.
-        return;
+    $path = match (true) {
+        has_capability('mod/smoothlingua:manageassignments', $context) => '/mod/smoothlingua/assignments.php',
+        has_capability('mod/smoothlingua:managepeerassignments', $context) => '/mod/smoothlingua/peerassignments.php',
+        default => null,
+    };
+    if ($path !== null) {
+        $navigation->add(
+            get_string('courseassignments', 'mod_smoothlingua'),
+            new url($path, ['id' => $course->id]),
+            navigation_node::TYPE_SETTING,
+            null,
+            'smoothlingua_assignments',
+        );
     }
-    $navigation->add(
-        get_string('courseassignments', 'mod_smoothlingua'),
-        new url($path, ['id' => $course->id]),
-        navigation_node::TYPE_SETTING,
-        null,
-        'smoothlingua_assignments',
-    );
+    $links = smoothlingua_review_course_links($course, (int) $USER->id);
+    foreach ($links as $key => $link) {
+        $navigation->add($link['label'], $link['url'], navigation_node::TYPE_SETTING, null, $key);
+    }
+}
+
+/**
+ * Собирает разрешённые ссылки на ручную проверку для навигации курса и пар.
+ *
+ * @param stdClass $course Курс Moodle.
+ * @param int $userid Пользователь Moodle.
+ * @return array<string,array{label:string,url:url}> Ссылки в разрешённых областях.
+ */
+function smoothlingua_review_course_links(stdClass $course, int $userid): array {
+    $links = [];
+    if ($course->deletioninprogress) {
+        return $links;
+    }
+    foreach (['peer', 'teacher'] as $stage) {
+        if (smoothlingua_review_queue_scope($course, $userid, $stage)['allowed']) {
+            $links['smoothlingua_' . $stage . '_review'] = [
+                'label' => get_string('review' . $stage . 'queue', 'mod_smoothlingua'),
+                'url' => new url('/mod/smoothlingua/reviewqueue.php', ['id' => $course->id, 'stage' => $stage]),
+            ];
+        }
+    }
+    if (has_capability('mod/smoothlingua:managereviewsettings', context_course::instance($course->id), $userid)) {
+        $links['smoothlingua_review_settings'] = [
+            'label' => get_string('reviewsettings', 'mod_smoothlingua'),
+            'url' => new url('/mod/smoothlingua/reviewsettings.php', ['id' => $course->id]),
+        ];
+    }
+    return $links;
+}
+
+/**
+ * Ограничивает вход в очередь курса и фильтр её уроков по действующим правам Moodle.
+ *
+ * @param stdClass $course Курс Moodle.
+ * @param int $userid Текущий пользователь.
+ * @param string $stage Стадия peer или teacher.
+ * @return array{allowed:bool,modules:array<int,cm_info>} Допуск к списку и видимые уроки для фильтра.
+ */
+function smoothlingua_review_queue_scope(stdClass $course, int $userid, string $stage): array {
+    global $DB;
+
+    $courseid = (int) $course->id;
+    $empty = ['allowed' => false, 'modules' => []];
+    if ($courseid === (int) SITEID || $course->deletioninprogress || $userid <= 0 || isguestuser($userid)) {
+        return $empty;
+    }
+    $context = context_course::instance($courseid);
+    if (!$DB->record_exists('user', ['id' => $userid, 'deleted' => 0, 'suspended' => 0])
+            || !is_enrolled($context, $userid, '', true) || !can_access_course($course, $userid, '', true)) {
+        return $empty;
+    }
+    $capability = 'mod/smoothlingua:' . $stage . 'review';
+    $modules = [];
+    foreach (get_fast_modinfo($course, $userid)->get_instances_of('smoothlingua') as $cm) {
+        if ($cm->uservisible && !$cm->deletioninprogress && has_capability($capability, $cm->context, $userid)
+                && has_capability('mod/smoothlingua:view', $cm->context, $userid)) {
+            $modules[$cm->id] = $cm;
+        }
+    }
+    return ['allowed' => $modules !== [] || has_capability($capability, $context, $userid), 'modules' => $modules];
+}
+
+/**
+ * Читает канонический числовой параметр маршрута ручной проверки.
+ *
+ * @param mixed $raw Неочищенное значение параметра GET.
+ * @param int $minimum Минимальное значение.
+ * @param int $maximum Максимальное значение.
+ * @return int|null Число, прошедшее проверку формы и диапазона.
+ */
+function smoothlingua_review_route_number(mixed $raw, int $minimum = 1, int $maximum = PHP_INT_MAX): ?int {
+    if (!is_string($raw)) {
+        return null;
+    }
+    $value = clean_param($raw, PARAM_INT);
+    return (string) $value === $raw && $value >= $minimum && $value <= $maximum ? $value : null;
+}
+
+/**
+ * Устанавливает приватный режим для страниц с сохранёнными работами и результатами.
+ */
+function smoothlingua_review_private_page(): void {
+    global $PAGE;
+
+    $PAGE->set_cacheable(false);
+    header('Cache-Control: private, no-store, max-age=0, no-transform');
 }
 
 /**
@@ -376,7 +468,7 @@ function smoothlingua_delete_instance($id) {
 }
 
 /**
- * Выдаёт файл текущей публикации через Moodle File API.
+ * Передаёт выдачу файла урока или принятой сдачи владельцу файлов.
  *
  * @param stdClass $course Курс элемента.
  * @param cm_info|stdClass|null $cm Элемент курса, разрешённый Moodle.
@@ -388,7 +480,7 @@ function smoothlingua_delete_instance($id) {
  * @return bool Возвращает false при отказе. Успешная выдача завершает HTTP-ответ.
  */
 function smoothlingua_pluginfile($course, $cm, $context, $filearea, $args, $forcedownload, array $options = []) {
-    if ($filearea !== 'lessonasset' || $context->contextlevel !== CONTEXT_MODULE || !$cm) {
+    if (!in_array($filearea, ['lessonasset', 'attemptasset'], true) || $context->contextlevel !== CONTEXT_MODULE || !$cm) {
         return false;
     }
 

@@ -32,6 +32,7 @@
         {{#members}}<div class="text-break">{{.}}</div>{{/members}}
         <div>{{progress}}</div>
         {{#state}}<div role="status">{{.}}</div>{{/state}}
+        {{#detailsurl}}<a href="{{.}}">{{#str}}reviewresultdetails, mod_smoothlingua{{/str}}</a>{{/detailsurl}}
         {{#swapform}}
             {{> mod_smoothlingua/lesson_assignment_form }}
         {{/swapform}}

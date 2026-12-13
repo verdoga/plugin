@@ -36,6 +36,8 @@ use core\task\manager as task_manager;
 use mod_smoothlingua\completion\custom_completion;
 use mod_smoothlingua\local\assignment\cycle;
 use mod_smoothlingua\local\content\deletion_fence;
+use mod_smoothlingua\local\review\course_settings;
+use mod_smoothlingua\task\process_review_source;
 use mod_smoothlingua\task\refresh_assignment_completion;
 use mod_smoothlingua\local\content\identity;
 use mod_smoothlingua\local\content\reader;
@@ -289,6 +291,7 @@ final class submission {
                 || ($history['passno'] ?? null) !== ($request['passno'] ?? null)) {
             return self::error('conflict', 'requestconflict', $url);
         }
+        process_review_source::after_acceptance((int) $attempt->id);
         $response = self::success($owner, $request, null, null, (int) $attempt->id, [], 'replayed', $url);
         if ($owner['contentid'] !== $request['contentid']) {
             return $response;
@@ -705,7 +708,7 @@ final class submission {
             $values[$address] = $rows;
             foreach ($rows as $row) {
                 $text = $row['textvalue'];
-                $actual = $actual || $text === null || preg_match('/[^\s\p{Z}]/u', $text) === 1;
+                $actual = $actual || $text === null || self::has_nonblank_text($text);
                 if ($form['initial'] !== null && $text !== null) {
                     $initial = $form['initial'];
                     $changed = self::normalize_lines($text) !== self::normalize_lines($initial);
@@ -718,13 +721,18 @@ final class submission {
         return self::error('requesterror', 'emptyinput');
     }
 
+    /** Определяет, есть ли в поле содержательный текст по правилу плеера. */
+    public static function has_nonblank_text(string $text): bool {
+        return preg_match('/[^\s\p{Z}]/u', $text) === 1;
+    }
+
     /**
      * Сверяет авторские поля и подписи с проекцией допущенного виджета.
      *
      * @param array $widget Виджет с исходным типом и плеерными данными.
      * @return array Контракт координат и подписей конкретной формы.
      */
-    private static function widget_form(array $widget): array {
+    public static function widget_form(array $widget): array {
         $display = $widget['displaydata'];
         $data = $display['data'];
         if ($display['widgeterror']) {
@@ -818,7 +826,7 @@ final class submission {
      * @param list<array> $input Ввод в исходном порядке.
      * @return array Подтверждённые значения либо адресная ошибка.
      */
-    private static function widget_values(string $type, array $form, array $input): array {
+    public static function widget_values(string $type, array $form, array $input): array {
         $rows = [];
         $seen = [];
         $placements = [];
@@ -882,7 +890,7 @@ final class submission {
      * @param string $text Исходный или присланный текст.
      * @return string Строка с переносами LF.
      */
-    private static function normalize_lines(string $text): string {
+    public static function normalize_lines(string $text): string {
         return str_replace(["\r\n", "\r"], "\n", $text);
     }
 
@@ -1011,6 +1019,7 @@ final class submission {
         $transition['state']['baselineattemptid'] = $stored;
         $transition['state']['attemptid'] = $stored;
         self::refresh_after_commit($owner);
+        process_review_source::after_acceptance($stored);
         try {
             return self::save_result($snapshot, $owner, $request, $hash, $transition);
         } catch (moodle_exception) {
@@ -1159,7 +1168,13 @@ final class submission {
                 'submissionhash' => $hash,
                 'contentversion' => $owner['contentversion'],
                 'steps' => $proof,
+                'reviewepoch' => ($assignment['passcount'] ?? 1) === 1 ? course_settings::epoch($owner['courseid']) : 0,
             ]));
+            $descriptor = review_snapshot::store(
+                $id,
+                $snapshot->review_records($request['ownerid'], $transition['proof'], $id, $owner['userid']),
+            );
+            $DB->set_field('smoothlingua_attempt', 'reviewsnapshot', $descriptor, ['id' => $id]);
             foreach ($transition['state']['responses'] as $response) {
                 self::insert_response($id, $response, $now);
             }
@@ -1171,10 +1186,11 @@ final class submission {
                 ]);
                 $complete = $snapshot->accepted_pass($assignment);
                 if ($complete !== null) {
-                    cycle::record_completion($assignment, $complete, $now);
+                    cycle::record_completion($assignment, $complete, $now, $id);
                 }
             }
             self::queue_completion($owner);
+            process_review_source::queue_attempt($id);
             $transaction->allow_commit();
             return $id;
         } catch (Throwable $exception) {

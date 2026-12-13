@@ -24,6 +24,12 @@ use context_module;
 use core\exception\moodle_exception;
 use mod_smoothlingua\local\content\identity;
 use mod_smoothlingua\local\content\text_storage;
+use mod_smoothlingua\local\review\access;
+use mod_smoothlingua\local\review\confirmation;
+use mod_smoothlingua\local\review\course_settings;
+use mod_smoothlingua\local\review\intake;
+use mod_smoothlingua\local\review\result;
+use mod_smoothlingua\task\process_review_source;
 use PHPUnit\Framework\Attributes\CoversClass;
 use stdClass;
 
@@ -748,5 +754,261 @@ final class submission_test extends advanced_testcase {
             'responseid' => $responseid, 'sortindex' => 1, 'inputindex' => 1, 'textvalue' => text_storage::encode('prior'),
         ]);
         return [$attempt, $this->response($attempt, $widget)];
+    }
+
+    /** Ручная отметка не изменяет исходные счётчики и не даёт Completed при ровно половине. */
+    public function test_teacher_confirmation_preserves_scores_and_exact_history_across_publication(): void {
+        $teacher = $this->review_teacher();
+        $this->set_review_mode($teacher, true, false);
+        $task = $this->node('mixed-review', 'task');
+        $this->text($task, 'Original exercise title', 'title');
+        $first = $this->question('mixed-one', 'one', $task);
+        $second = $this->question('mixed-two', 'two', $task);
+        $third = $this->question('mixed-three', 'three', $task);
+        $fourth = $this->question('mixed-four', 'four', $task);
+        $manual = $this->question('mixed-free', null, $task);
+        $blank = $this->question('mixed-blank', null, $task);
+        $manualinput = 'My original written answer.';
+        $inputs = [$this->answer($first, 'one'), $this->answer($second, 'two'), $this->answer($manual, $manualinput)];
+        $request = $this->request($task, $inputs);
+        $half = $this->execute($request);
+        $this->assert_checked($half, 2, 4);
+        $old = (int) $half['attemptid'];
+        self::assertSame(50.0, $half['outcome']['percent']);
+        $this->assert_review_mark($old, 0, 0);
+        $workid = $this->admit_review($old);
+        $this->confirm_teacher($teacher, $workid, 'Original feedback.');
+        $this->assert_review_mark($old, 0, 1);
+        self::assertSame(COMPLETION_INCOMPLETE, $this->activity_completion());
+
+        $redo = $this->request($task, []);
+        $redo['operation'] = 'redo';
+        $draft = $this->execute($redo);
+        self::assertSame('accepted', $draft['state']);
+        $above = $this->execute($this->next_request($redo, $draft, 'submit', [
+            ...$inputs, $this->answer($third, 'three'), $this->answer($blank, ''),
+        ]));
+        $this->assert_checked($above, 3, 4);
+        $new = (int) $above['attemptid'];
+        $this->assert_review_mark($new, 1, 0);
+        self::assertSame(COMPLETION_COMPLETE, $this->activity_completion());
+        self::assertNotSame($workid, $this->admit_review($new));
+        self::assertSame('stale', intake::accept_attempt($old)['status']);
+
+        $this->publish(2);
+        $current = $this->node('mixed-review', 'task');
+        $this->text($current, 'New publication title', 'title');
+        $this->question('different-question', null, $current);
+        $this->assert_original_history($old, $workid, $manualinput);
+        self::assertSame([0, 1], [(int) $this->response($this->attempt($half), $fourth)->correctunits,
+            (int) $this->response($this->attempt($half), $fourth)->totalunits]);
+    }
+
+    /** Автоматические ответы, подтверждение действия и пропуски не создают очередь. */
+    public function test_automatic_blank_and_action_only_finals_create_no_review(): void {
+        global $DB;
+        $teacher = $this->review_teacher();
+        $this->set_review_mode($teacher, true, false);
+        $automatic = $this->question('only-automatic', 'expected');
+        $blank = $this->question('only-blank', null);
+        $noinput = $this->execute($this->request($blank, []));
+        self::assertSame(['error', 'emptyinput'], [$noinput['state'], $noinput['reason']]);
+        self::assertFalse($DB->record_exists('smoothlingua_attempt', ['nodeid' => $blank['nodeid']]));
+
+        $mixed = $this->node('automatic-with-unused-manual-field', 'task');
+        $graded = $this->question('graded', 'correct', $mixed);
+        $this->question('unused-manual', null, $mixed);
+        $action = $this->node('action-only', 'task');
+        $this->text($this->node('action-instruction', 'text', $action), 'Read and select Done.');
+        $cases = [
+            [$automatic, [$this->answer($automatic, 'incorrect')]],
+            [$mixed, [$this->answer($graded, 'correct')]],
+            [$action, []],
+        ];
+        foreach ($cases as [$owner, $input]) {
+            $final = $this->execute($this->request($owner, $input));
+            self::assertSame('accepted', $final['state'], $owner['sourceid']);
+            $attemptid = (int) $final['attemptid'];
+            self::assertGreaterThan(0, $attemptid);
+            self::assertSame(['status' => 'inapplicable', 'reviewid' => null], intake::accept_attempt($attemptid));
+            self::assertNotNull($this->attempt($final)->reviewsnapshot);
+            $cm = $this->review_cm((int) $this->learner->id);
+            $result = result::for_attempt($cm, (int) $this->learner->id, $attemptid);
+            self::assertSame('none', $result['state']);
+            self::assertNull($result['workid']);
+        }
+        self::assertSame(0, $DB->count_records('smoothlingua_reviewwork', ['cmid' => $this->cmid]));
+    }
+
+    /** Отключение отделяет старые и новые принятые попытки даже при задержке задач. */
+    public function test_delayed_intake_cannot_reopen_an_old_or_disabled_epoch(): void {
+        $teacher = $this->review_teacher();
+        $this->set_review_mode($teacher, true, false);
+        $epoch = course_settings::epoch((int) $this->course->id);
+        self::assertGreaterThan(0, $epoch);
+        $live = $this->question('already-in-queue', null);
+        $delayed = $this->question('waiting-for-worker', null);
+        $off = $this->question('sent-without-review', null);
+        $fresh = $this->question('fresh-epoch', null);
+        $old = $this->accept_unchecked($live);
+        $workid = $this->admit_review($old);
+        $queued = $this->accept_before_review_worker($delayed);
+        self::assertSame($epoch, (int) $this->attempt(['attemptid' => $queued])->reviewepoch);
+        $this->assert_attempt_task($queued);
+
+        $this->set_review_mode($teacher, false, true);
+        $noepoch = $this->accept_unchecked($off);
+        self::assertSame(0, (int) $this->attempt(['attemptid' => $noepoch])->reviewepoch);
+        $this->set_review_mode($teacher, true, false);
+        $currentepoch = course_settings::epoch((int) $this->course->id);
+        self::assertGreaterThan($epoch, $currentepoch);
+        $this->setUser($teacher);
+        self::assertNull(access::for_source($this->review_cm($teacher), $teacher, $workid, 'teacher', $old));
+        $this->setUser($this->learner);
+        $this->assert_author_closed($old, $workid);
+        $this->assert_late_task_cannot_admit($queued);
+        $this->assert_late_task_cannot_admit($noepoch);
+
+        $attemptid = $this->accept_unchecked($fresh);
+        self::assertSame($currentepoch, (int) $this->attempt(['attemptid' => $attemptid])->reviewepoch);
+        $this->assert_attempt_task($attemptid);
+        $this->execute_review_task($attemptid);
+        self::assertNotSame($workid, $this->admit_review($attemptid));
+    }
+
+    /** Создаёт штатное преподавательское зачисление для ручной очереди. */
+    private function review_teacher(): int {
+        $generator = $this->getDataGenerator();
+        $teacher = (int) $generator->create_user()->id;
+        self::assertTrue($generator->enrol_user($teacher, $this->course->id, 'editingteacher'));
+        return $teacher;
+    }
+
+    /** Меняет только учительский режим через сравнение настроек курса. */
+    private function set_review_mode(int $teacher, bool $enable, bool $expected): void {
+        $this->setUser($teacher);
+        self::assertTrue(course_settings::save((int) $this->course->id, false, $enable, $teacher, [
+            'peerreviewenabled' => false, 'teacherreviewenabled' => $expected,
+        ]));
+        $this->setUser($this->learner);
+    }
+
+    /** Читает элемент от лица реального участника курса. */
+    private function review_cm(int $userid): \cm_info {
+        return get_fast_modinfo($this->course->id, $userid)->get_cm($this->cmid);
+    }
+
+    /** Возвращает версию, доказанную для маршрутизации штатным приёмом. */
+    private function admit_review(int $attemptid): int {
+        $accepted = intake::accept_attempt($attemptid);
+        self::assertContains($accepted['status'], ['accepted', 'replayed']);
+        self::assertIsInt($accepted['reviewid']);
+        return $accepted['reviewid'];
+    }
+
+    /** Сверяет независимые проекции учебного и ручного завершения. */
+    private function assert_review_mark(int $attemptid, int $completed, int $teacher): void {
+        $actual = $this->attempt(['attemptid' => $attemptid]);
+        self::assertSame([$completed, 0, $teacher], [
+            (int) $actual->iscomplete, (int) $actual->ispeerreviewed, (int) $actual->isteacherreviewed,
+        ]);
+    }
+
+    /** Подтверждает общую учительскую позицию с её настоящим ключом. */
+    private function confirm_teacher(int $teacher, int $reviewid, string $comment): void {
+        $this->setUser($teacher);
+        $cm = $this->review_cm($teacher);
+        $detail = result::for_review($cm, $teacher, $reviewid, 'teacher');
+        self::assertNotNull($detail);
+        self::assertSame('accepted', confirmation::confirm(
+            $cm, $teacher, $reviewid, 'teacher', $comment, $detail['operationkey'],
+        )['status']);
+        $this->setUser($this->learner);
+    }
+
+    /** Читает старую версию работы по её точному идентификатору после смены публикации. */
+    private function assert_original_history(int $attemptid, int $workid, string $answer): void {
+        $author = (int) $this->learner->id;
+        $cm = $this->review_cm($author);
+        $result = result::for_attempt($cm, $author, $attemptid, $workid);
+        self::assertSame('superseded', $result['state']);
+        self::assertSame('reviewed', $result['stages']['teacher']['state']);
+        self::assertSame(['Original feedback.'], array_column($result['stages']['teacher']['confirmations'], 'comment'));
+        $history = work::read_history_attempt($cm, $author, $attemptid);
+        self::assertNotNull($history);
+        $answers = array_merge(...array_column($history['answers'], 'values'));
+        self::assertContains($answer, array_column($answers, 'textvalue'));
+
+        $saved = iterator_to_array(review_snapshot::display($attemptid), preserve_keys: false);
+        $encoded = json_encode($saved, JSON_THROW_ON_ERROR);
+        self::assertStringContainsString('Original exercise title', $encoded);
+        self::assertStringContainsString('Question mixed-blank', $encoded);
+        self::assertStringNotContainsString('New publication title', $encoded);
+    }
+
+    /** Сохраняет непустой ответ без автопроверки. */
+    private function accept_unchecked(array $question): int {
+        $request = $this->request($question, [$this->answer($question, 'Saved answer.')]);
+        $accepted = $this->execute($request);
+        self::assertSame('accepted', $accepted['state']);
+        $replayed = $this->execute($request);
+        self::assertSame(['replayed', $accepted['attemptid']], [$replayed['state'], $replayed['attemptid']]);
+        $attemptid = (int) $accepted['attemptid'];
+        self::assertGreaterThan(0, $attemptid);
+        return $attemptid;
+    }
+
+    /** Завершает внешний коммит после принятого источника, оставляя обработку нативной задаче. */
+    private function accept_before_review_worker(array $question): int {
+        global $DB;
+        $transaction = $DB->start_delegated_transaction();
+        try {
+            $attemptid = $this->accept_unchecked($question);
+            $transaction->allow_commit();
+        } catch (\Throwable $exception) {
+            $transaction->rollback($exception);
+        }
+        self::assertFalse($DB->record_exists('smoothlingua_reviewattempt', ['attemptid' => $attemptid]));
+        return $attemptid;
+    }
+
+    /** Убеждается, что приём сохранил единственное задание с каноническими аргументами. */
+    private function assert_attempt_task(int $attemptid): void {
+        global $DB;
+        $rows = $DB->get_records('task_adhoc', ['classname' => '\\' . process_review_source::class]);
+        $signals = [];
+        foreach ($rows as $row) {
+            $data = json_decode($row->customdata, true, flags: JSON_THROW_ON_ERROR);
+            if (($data['attemptid'] ?? null) === $attemptid) {
+                $signals[] = $data;
+            }
+        }
+        self::assertSame([['attemptid' => $attemptid]], $signals);
+    }
+
+    /** Выполняет повторяемый источник задачи без учебной Moodle-сессии. */
+    private function execute_review_task(int $attemptid): void {
+        $this->setUser(0);
+        $task = new process_review_source();
+        $task->set_custom_data(['attemptid' => $attemptid]);
+        $task->execute();
+        $this->setUser($this->learner);
+    }
+
+    /** Предъявляет старый источник после повторного включения и проверяет отсутствие связи. */
+    private function assert_late_task_cannot_admit(int $attemptid): void {
+        global $DB;
+        $this->execute_review_task($attemptid);
+        self::assertFalse($DB->record_exists('smoothlingua_reviewattempt', ['attemptid' => $attemptid]));
+        self::assertNotNull($this->attempt(['attemptid' => $attemptid])->timesubmitted);
+    }
+
+    /** Проверяет немедленное закрытие в проекции автора до фоновой сверки. */
+    private function assert_author_closed(int $attemptid, int $workid): void {
+        $author = (int) $this->learner->id;
+        $result = result::for_attempt($this->review_cm($author), $author, $attemptid);
+        self::assertSame($workid, $result['workid']);
+        self::assertSame('closed', $result['state']);
+        self::assertSame('review_disabled', $result['reason']);
     }
 }

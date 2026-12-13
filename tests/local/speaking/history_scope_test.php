@@ -19,10 +19,13 @@ declare(strict_types=1);
 namespace mod_smoothlingua\local\speaking;
 
 use cm_info;
-use mod_smoothlingua\integration\review_provider;
 use mod_smoothlingua\local\assignment\cycle;
-use mod_smoothlingua\local\content\text_storage;
 use mod_smoothlingua\local\player\work;
+use mod_smoothlingua\local\review\access as review_access;
+use mod_smoothlingua\local\review\confirmation;
+use mod_smoothlingua\local\review\course_settings;
+use mod_smoothlingua\local\review\intake;
+use mod_smoothlingua\local\review\result;
 use PHPUnit\Framework\Attributes\CoversClass;
 
 require_once(__DIR__ . '/speaking_fixture.php');
@@ -158,75 +161,96 @@ final class history_scope_test extends \advanced_testcase {
         }
     }
 
-    /** Сохраняет обычного поставщика проверок при чтении истории без вызова для речевой работы. */
-    public function test_manual_review_provider_receives_only_the_ordinary_history_request(): void {
+    /** Нативная проверка отдельного автора использует ту же принятую границу в общем чате. */
+    public function test_native_review_binds_single_pass_speech_and_preserves_author_history(): void {
         global $DB;
         $this->resetAfterTest();
-        $this->create_assignment_activity(NOGROUPS);
-        [$author] = $this->assignment_users(1);
-        $nodes = $this->publish_assignment_revision([['speech', 'task', null, true], ['ordinary', 'task', null]]);
-        $sent = $this->send($author, $nodes['speech'], 'A text answer for speaking.');
-        $chatid = (int) $sent['scope']['chat']->id;
-        $done = $this->act($author, $nodes['speech'], $this->done_command(), chatid: $chatid);
+        $this->preventResetByRollback();
+        $this->create_assignment_activity();
+        [$author, $partner] = $this->assignment_users(2);
+        $nodeid = $this->publish_assignment_revision([['review-speech', 'task', null, true]])['review-speech'];
+        $assignmentid = $this->make_assignment($nodeid, [$author, $partner]);
+        self::assertTrue(course_settings::save($this->courseid, false, true, $this->teacherid, [
+            'peerreviewenabled' => false, 'teacherreviewenabled' => false,
+        ]));
+
+        $first = $this->send($author, $nodeid, 'First accepted reply.', $assignmentid, 1);
+        $chatid = (int) $first['scope']['chat']->id;
+        $done = $this->act($author, $nodeid, $this->done_command(1), $assignmentid, $chatid);
         self::assertSame('applied', $done['status']);
-        $savedanswer = $this->store_ordinary_attempt($author, $nodes['ordinary']);
-        $DB->insert_record('smoothlingua_coursecfg', [
-            'courseid' => $this->courseid, 'peerreviewenabled' => 1, 'teacherreviewenabled' => 1,
-        ]);
+        $attemptid = $done['recordid'];
+        $reviewid = $this->accept_review_attempt($attemptid);
+        $row = $DB->get_record('smoothlingua_reviewwork', ['id' => $reviewid], '*', MUST_EXIST);
+        self::assertSame('attempt', $row->sourcekind);
+        self::assertNull($row->assignmentid);
 
-        $this->bind_review_provider();
-        try {
-            $cm = $this->assignment_cm($author);
-            $speech = work::read_history_attempt($cm, $author, $done['recordid']);
-            self::assertNotNull($speech);
-            self::assertSame([], $speech['reviews'] ?? []);
-            self::assertSame([], history_scope_review_provider::$requests);
-            self::assertSame($sent['recordid'], $speech['speaking']['through']);
-            $this->assert_ordinary_history($cm, $author, $savedanswer);
-        } finally {
-            history_scope_review_provider::$requests = [];
-        }
+        $redo = $this->act($author, $nodeid, $this->redo_command($attemptid, 1), $assignmentid, $chatid);
+        self::assertSame('applied', $redo['status']);
+        $latest = $this->send($author, $nodeid, 'Reply after reopening the work.', $assignmentid, 1);
+        $this->assert_saved_history($this->assignment_cm($author), $author, $attemptid, $chatid, 'assignment', $first['recordid']);
+        $this->assert_review_boundary($reviewid, $attemptid, $redo['recordid'], $assignmentid, $chatid, $first['recordid']);
+
+        $repeat = $this->act($author, $nodeid, $this->done_command(1, $redo['recordid']), $assignmentid, $chatid);
+        self::assertSame(['applied', $redo['recordid']], [$repeat['status'], $repeat['recordid']]);
+        $newreview = $this->accept_review_attempt($repeat['recordid']);
+        self::assertNotSame($reviewid, $newreview);
+        $cm = $this->assignment_cm($author);
+        $this->assert_saved_history($cm, $author, $repeat['recordid'], $chatid, 'assignment', $latest['recordid']);
+        $this->assert_review_history($author, $attemptid, $reviewid, $repeat['recordid'], $newreview);
     }
 
-    /** Подключает наблюдаемый внешний контракт без подмены владельца речевой работы. */
-    private function bind_review_provider(): void {
-        $class = 'mod_page\\smoothlingua\\review_provider';
-        if (!class_exists($class, false)) {
-            class_alias(history_scope_review_provider::class, $class);
-        }
-        history_scope_review_provider::$requests = [];
-        set_config('reviewprovider', 'mod_page', 'mod_smoothlingua');
+    /** Выполняет повторяемый приём уже принятого источника. */
+    private function accept_review_attempt(int $attemptid): int {
+        $accepted = intake::accept_attempt($attemptid);
+        self::assertContains($accepted['status'], ['accepted', 'replayed']);
+        self::assertIsInt($accepted['reviewid']);
+        return $accepted['reviewid'];
     }
 
-    /** Создаёт принятый обычный ответ, чтобы проверить прежний формат результата. */
-    private function store_ordinary_attempt(int $author, int $nodeid): int {
-        global $DB;
-        $attemptid = (int) $DB->insert_record('smoothlingua_attempt', [
-            'nodeid' => $nodeid, 'userid' => $author, 'attemptno' => 1, 'iscomplete' => 1,
-            'timesubmitted' => 200, 'timecreated' => 100, 'timemodified' => 200,
-        ]);
-        $responseid = (int) $DB->insert_record('smoothlingua_response', [
-            'attemptid' => $attemptid, 'nodeid' => $nodeid, 'inputkind' => 'question',
-            'timecreated' => 100, 'timemodified' => 200,
-        ]);
-        $DB->insert_record('smoothlingua_responsevalue', [
-            'responseid' => $responseid, 'sortindex' => 0, 'inputindex' => 1,
-            'textvalue' => text_storage::encode('An ordinary saved answer.'),
-        ]);
-        return $attemptid;
+    /** Преподаватель получает только точную принятую попытку и её сохранённый срез. */
+    private function assert_review_boundary(
+        int $reviewid,
+        int $attemptid,
+        int $draftid,
+        int $assignmentid,
+        int $chatid,
+        int $through,
+    ): void {
+        $this->setUser($this->teacherid);
+        $teacher = $this->teacherid;
+        $cm = $this->assignment_cm($teacher);
+        $grant = review_access::for_source($cm, $teacher, $reviewid, 'teacher', $attemptid);
+        self::assertNotNull($grant);
+        self::assertSame($attemptid, $grant['attemptid']);
+        self::assertSame($assignmentid, $grant['assignmentid']);
+        self::assertSame(1, $grant['passno']);
+        self::assertTrue($grant['speaking']);
+        self::assertSame($chatid, $grant['chatid']);
+        self::assertSame($through, $grant['throughmessageid']);
+        self::assertNull(review_access::for_source($cm, $teacher, $reviewid, 'teacher', $draftid));
+        self::assertNull(review_access::for_source($cm, $teacher, $reviewid, 'peer', $attemptid));
+        self::assertNull(work::speaking_history_scope($cm, $teacher, $attemptid));
+        $detail = result::for_review($cm, $teacher, $reviewid, 'teacher');
+        self::assertSame([$attemptid], array_column($detail['members'], 'attemptid'));
+        self::assertSame('accepted', confirmation::confirm(
+            $cm, $teacher, $reviewid, 'teacher', 'Feedback for the first reply.', $detail['operationkey'],
+        )['status']);
     }
 
-    /** Обычный ответ и его проверки остаются в истории по прежнему контракту. */
-    private function assert_ordinary_history(cm_info $cm, int $author, int $attemptid): void {
-        self::assertNull(work::speaking_history_scope($cm, $author, $attemptid));
-        $ordinary = work::read_history_attempt($cm, $author, $attemptid);
-        self::assertNotNull($ordinary);
-        self::assertNull($ordinary['speaking'] ?? null);
-        self::assertSame('An ordinary saved answer.', $ordinary['answers'][0]['values'][0]['textvalue']);
-        self::assertSame('reviewed', $ordinary['reviews']['peer']['state']);
-        self::assertSame('reviewed', $ordinary['reviews']['teacher']['state']);
-        self::assertCount(1, history_scope_review_provider::$requests);
-        self::assertSame([$attemptid, $attemptid], array_column(history_scope_review_provider::$requests[0], 'attemptid'));
+    /** После новой сдачи личная история удерживает отзыв только у первой записи. */
+    private function assert_review_history(int $author, int $attemptid, int $reviewid, int $latest, int $newreview): void {
+        $old = result::for_attempt($this->assignment_cm($author), $author, $attemptid, $reviewid);
+        self::assertSame('superseded', $old['state']);
+        self::assertSame(['Feedback for the first reply.'], array_column($old['stages']['teacher']['confirmations'], 'comment'));
+        $current = result::for_attempt($this->assignment_cm($author), $author, $latest);
+        self::assertSame($newreview, $current['workid']);
+        self::assertSame('pending', $current['stages']['teacher']['state']);
+        self::assertSame([], $current['stages']['teacher']['confirmations']);
+        $this->setUser($this->teacherid);
+        $cm = $this->assignment_cm($this->teacherid);
+        self::assertNull(review_access::for_source($cm, $this->teacherid, $reviewid, 'teacher', $attemptid));
+        self::assertNull(review_access::for_source($cm, $this->teacherid, $newreview, 'teacher', $attemptid));
+        self::assertNotNull(review_access::for_source($cm, $this->teacherid, $newreview, 'teacher', $latest));
     }
 
     /** Оба входа читают тот же чат только до сохранённой границы и без учебных действий. */
@@ -253,23 +277,5 @@ final class history_scope_test extends \advanced_testcase {
     private function assert_unavailable(cm_info $cm, int $userid, int $attemptid, string $message = ''): void {
         self::assertNull(work::speaking_history_scope($cm, $userid, $attemptid), $message);
         self::assertNull(work::read_history_attempt($cm, $userid, $attemptid), $message);
-    }
-}
-
-/**
- * Наблюдает обращения к действующему порту ручных проверок.
- *
- * @package    mod_smoothlingua
- * @copyright  2026 SmoothLingua
- * @license    https://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
- */
-final class history_scope_review_provider implements review_provider {
-    /** @var list<list<array>> Пакеты действительно запрошенных проверок. */
-    public static array $requests = [];
-
-    /** Записывает вход и возвращает подходящий результат для каждого запрошенного ключа. */
-    public function outcomes(array $context, array $works): array {
-        self::$requests[] = $works;
-        return array_map(static fn(array $work): array => $context + $work + ['state' => 'reviewed', 'url' => null], $works);
     }
 }

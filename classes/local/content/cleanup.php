@@ -26,6 +26,7 @@ use core_course\modinfo;
 use mod_smoothlingua\local\assignment\cycle;
 use mod_smoothlingua\local\assignment\peer_rules;
 use mod_smoothlingua\local\assignment\reconcile;
+use mod_smoothlingua\local\review\review_erasure;
 use moodle_exception;
 use stdClass;
 use Throwable;
@@ -538,6 +539,9 @@ final class cleanup {
         $nodes = 'SELECT id FROM {smoothlingua_node} WHERE lessonid = :lessonid';
         $params = ['lessonid' => $lessonid];
         return $DB->record_exists_select('smoothlingua_attempt', "nodeid IN ($nodes)", $params)
+            || $DB->record_exists_select('smoothlingua_reviewwork', "nodeid IN ($nodes)", $params)
+            || $DB->record_exists_sql("SELECT 1 FROM {smoothlingua_attemptpart} p
+                JOIN {smoothlingua_attempt} a ON a.id = p.attemptid WHERE a.nodeid IN ($nodes)", $params)
             || $DB->record_exists_select('smoothlingua_response', "nodeid IN ($nodes)", $params)
             || $DB->record_exists_select('smoothlingua_spchat', "nodeid IN ($nodes)", $params)
             || $DB->record_exists_select('smoothlingua_nodecontent', "nodeid IN ($nodes)", $params);
@@ -722,7 +726,9 @@ final class cleanup {
 
         $lesson = ['lessonid' => $instance->lessonid];
         if ($instance->currentcontentid !== null || $DB->record_exists('smoothlingua_content', $lesson)
-                || $DB->record_exists('smoothlingua_node', $lesson)) {
+                || $DB->record_exists('smoothlingua_node', $lesson)
+                || ($instance->deletioncmid !== null
+                    && $DB->record_exists('smoothlingua_reviewwork', ['cmid' => $instance->deletioncmid]))) {
             throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');
         }
     }
@@ -752,6 +758,11 @@ final class cleanup {
         try {
             if ($instance->deletioncmid === null) {
                 self::require_speaking_scope($lessonid);
+                $context = $cmid === null ? false : module::instance($cmid, IGNORE_MISSING);
+                $auditcontext = $context ?: \core\context\course::instance($courseid, IGNORE_MISSING);
+                $course = $DB->get_record('course', ['id' => $courseid], 'id,deletioninprogress');
+                $reason = $course === false || !empty($course->deletioninprogress) ? 'course_deleted' : 'lesson_deleted';
+                review_erasure::module_fenced($courseid, $cmid, $lessonid, $auditcontext, null, $reason);
                 $DB->set_field('smoothlingua_lesson', 'currentcontentid', null, ['id' => $lessonid]);
                 self::discard_lesson_trees($lessonid);
                 self::discard_history($lessonid);
@@ -787,6 +798,7 @@ final class cleanup {
             $storage = get_file_storage();
             $storage->delete_area_files($contextid, 'mod_smoothlingua', 'intro', 0);
             $storage->delete_area_files($contextid, 'mod_smoothlingua', self::PERMANENT);
+            $storage->delete_area_files($contextid, 'mod_smoothlingua', 'attemptasset');
         }
         $DB->update_record('smoothlingua', [
             'id' => $instance->id,

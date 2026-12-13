@@ -47,6 +47,8 @@
                 <p class="mb-1">{{lesson}} · {{context}}</p>
                 {{#members}}<p class="text-break mb-1">{{.}}</p>{{/members}}
                 <p class="mb-0">{{submission}}{{#progress}} · {{.}}{{/progress}}{{#swapstatus}} · {{.}}{{/swapstatus}}</p>
+                {{#reviews}}<p class="mb-0">{{label}} · {{status}}</p>{{/reviews}}
+                {{#reviewurl}}<a href="{{.}}">{{#str}}reviewresultdetails, mod_smoothlingua{{/str}}</a>{{/reviewurl}}
             </li>
         {{/rows}}
     </ul>

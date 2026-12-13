@@ -18,6 +18,7 @@ declare(strict_types=1);
 
 namespace mod_smoothlingua\local\speaking;
 
+use cm_info;
 use core\exception\moodle_exception;
 use mod_smoothlingua\local\assignment\cycle;
 use stdClass;
@@ -40,7 +41,7 @@ final class submission {
         $results = [];
         foreach ($keys as $key) {
             if (self::valid_key($key)) {
-                $results[] = $key + ['submitted' => self::has_accepted($key)];
+                $results[] = $key + ['submitted' => self::accepted_record($key) !== null];
             }
         }
         return $results;
@@ -69,12 +70,40 @@ final class submission {
         return ($key['assignmentid'] === null) === ($key['passno'] === null);
     }
 
-    /** Проверяет автора, роль, границы и доказательство работы в точном ключе. */
-    private static function has_accepted(array $key): bool {
+    /** Возвращает точную принятую границу авторской переписки. */
+    public static function accepted_boundary(
+        cm_info $cm,
+        int $lessonid,
+        int $nodeid,
+        int $userid,
+        int $attemptid,
+        int $chatid,
+        ?int $assignmentid,
+        ?int $passno,
+    ): ?int {
+        $key = [
+            'cmid' => (int) $cm->id, 'courseid' => (int) $cm->course, 'lessonid' => $lessonid,
+            'nodeid' => $nodeid, 'userid' => $userid, 'assignmentid' => $assignmentid, 'passno' => $passno,
+        ];
+        $record = self::boundary_record($key, $attemptid, $chatid);
+        return $record === null ? null : (int) $record->throughmessageid;
+    }
+
+    /** Находит принятую запись проверенного ключа плеера. */
+    public static function accepted_record(array $key): ?stdClass {
+        if (!self::valid_key($key) || ($key['assignmentid'] !== null && !self::matches_joint_role($key))) {
+            return null;
+        }
+        return self::boundary_record($key);
+    }
+
+    /** Сверяет точный чат, владельца, проход и включительную границу сохранённого источника. */
+    private static function boundary_record(array $key, ?int $attemptid = null, ?int $chatid = null): ?stdClass {
         global $DB;
+        $DB->mark_tables_for_primary('smoothlingua_spwork', 'smoothlingua_spchat', 'smoothlingua_spmsg', 'smoothlingua_spvoice');
         $joint = $key['assignmentid'] !== null;
-        if ($joint && !self::matches_joint_role($key)) {
-            return false;
+        if ($joint !== ($key['passno'] !== null) || ($joint && $key['passno'] < 1)) {
+            return null;
         }
         $params = [
             'nodeid' => $key['nodeid'], 'userid' => $key['userid'], 'lessonid' => $key['lessonid'],
@@ -83,10 +112,17 @@ final class submission {
         ];
         $pass = 'gw.id IS NULL AND proof.passno IS NULL';
         if ($joint) {
-            $pass = 'gw.assignmentid = c.ownerid AND gw.passno = :passno AND proof.passno = gw.passno';
+            $pass = 'gw.assignmentid = c.ownerid AND gw.passno = :passno AND proof.passno = gw.passno AND EXISTS (
+                SELECT 1 FROM {smoothlingua_grppass} p
+                 WHERE p.assignmentid = gw.assignmentid AND p.passno = gw.passno AND p.userid = a.userid)';
             $params['passno'] = $key['passno'];
         }
-        $sql = "SELECT 1
+        $specific = '';
+        if ($attemptid !== null) {
+            $specific = 'AND a.id = :attemptid AND c.id = :chatid';
+            $params += compact('attemptid', 'chatid');
+        }
+        $sql = "SELECT a.id, sw.chatid, sw.throughmessageid
                   FROM {smoothlingua_attempt} a
                   JOIN {smoothlingua_node} n ON n.id = a.nodeid
                   JOIN {smoothlingua_lesson} l ON l.id = n.lessonid
@@ -102,13 +138,42 @@ final class submission {
              LEFT JOIN {smoothlingua_spvoice} v ON v.messageid = proof.id
              LEFT JOIN {smoothlingua_grpwork} gw ON gw.attemptid = a.id
                  WHERE a.nodeid = :nodeid AND a.userid = :userid AND a.iscomplete = 1 AND a.timesubmitted IS NOT NULL
-                   AND l.id = :lessonid AND l.courseid = :courseid AND cm.id = :cmid
+                   AND l.id = :lessonid AND l.courseid = :courseid AND cm.id = :cmid AND cm.deletioninprogress = 0
                    AND c.ownertype = :ownertype AND c.ownerid = :ownerid
                    AND (proof.kind = 'text' OR (proof.kind = 'voice' AND v.id IS NOT NULL))
-                   AND proof.id <= boundary.id
+                   AND boundary.id > 0 AND proof.id <= boundary.id
                    AND (sw.aftermessageid IS NULL OR proof.id > baseline.id)
-                   AND $pass";
-        return $DB->record_exists_sql($sql, $params);
+                   AND $pass $specific
+              ORDER BY a.timesubmitted DESC, a.id DESC";
+        return array_values($DB->get_records_sql($sql, $params, 0, 1))[0] ?? null;
+    }
+
+    /** Находит последнюю принятую работу автора из закрытого собственного чата. */
+    public static function history_attemptid(array $scope): ?int {
+        global $DB;
+        if ($scope['chat'] === null || !in_array($scope['readtier'], ['assignment', 'individual'], true)) {
+            return null;
+        }
+        $sql = "SELECT a.id, gw.passno
+                  FROM {smoothlingua_spwork} sw
+                  JOIN {smoothlingua_attempt} a ON a.id = sw.attemptid
+             LEFT JOIN {smoothlingua_grpwork} gw ON gw.attemptid = a.id
+                 WHERE a.nodeid = :nodeid AND a.userid = :userid AND a.timesubmitted IS NOT NULL AND sw.chatid = :chatid
+              ORDER BY a.timesubmitted DESC, a.id DESC";
+        $nodeid = $scope['identity']['nodeid'];
+        $userid = $scope['userid'];
+        $chatid = (int) $scope['chat']->id;
+        $DB->mark_tables_for_primary('smoothlingua_attempt', 'smoothlingua_spwork', 'smoothlingua_grpwork');
+        $row = array_values($DB->get_records_sql($sql, compact('nodeid', 'userid', 'chatid'), 0, 1))[0] ?? null;
+        if ($row === null) {
+            return null;
+        }
+        $attemptid = (int) $row->id;
+        $through = self::accepted_boundary(
+            $scope['cm'], (int) $scope['lessonid'], $nodeid, $userid, $attemptid, $chatid,
+            $scope['assignment']['assignmentid'] ?? null, $row->passno === null ? null : (int) $row->passno,
+        );
+        return $through === null ? null : $attemptid;
     }
 
     /** Сверяет сохранённое назначение, позицию автора и ветвь данного прохода. */
@@ -265,6 +330,7 @@ final class submission {
         string $operation,
         int $workid,
         int $now,
+        int $reviewepoch = 0,
     ): ?int {
         global $DB;
         $state = self::state($chat, $userid, $passno);
@@ -288,7 +354,7 @@ final class submission {
         }
         $DB->update_record('smoothlingua_attempt', [
             'id' => $id, 'contentversion' => $contentversion, 'iscomplete' => 1, 'timesubmitted' => $now,
-            'timemodified' => $now, 'submissionkey' => $operation, 'submissionhash' => self::done_hash($workid),
+            'reviewepoch' => $reviewepoch, 'timemodified' => $now, 'submissionkey' => $operation, 'submissionhash' => self::done_hash($workid),
         ]);
         return $id;
     }

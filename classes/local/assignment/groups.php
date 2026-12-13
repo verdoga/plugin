@@ -123,17 +123,67 @@ final class groups {
     }
 
     /**
+     * Проверяет доступ явного субъекта к точной участвующей группе модуля.
+     *
+     * @param cm_info $cm Элемент курса.
+     * @param int $userid Субъект.
+     * @param int $groupid Проверенная исходная группа.
+     * @param bool $seemembers Нужен доступ к полному составу для разрешения пары.
+     * @return bool Группа находится в допустимой области субъекта.
+     */
+    public static function permits_explicit_group(cm_info $cm, int $userid, int $groupid, bool $seemembers = false): bool {
+        global $DB;
+        $group = groups_get_group($groupid, 'id, courseid, participation, visibility');
+        if ($group === false || (int) $group->courseid !== (int) $cm->course || !(bool) $group->participation) {
+            return false;
+        }
+        if ((int) $cm->groupingid > 0 && !$DB->record_exists('groupings_groups', [
+            'groupingid' => $cm->groupingid, 'groupid' => $groupid,
+        ])) {
+            return false;
+        }
+        $memberships = groups_get_user_groups((int) $cm->course, $userid, true);
+        $belongs = in_array($groupid, array_map('intval', $memberships[0]), true);
+        if ((int) groups_get_activity_groupmode($cm) === SEPARATEGROUPS
+                && !$belongs && !has_capability('moodle/site:accessallgroups', $cm->context, $userid)) {
+            return false;
+        }
+
+        $visibility = (int) $group->visibility;
+        return $visibility === GROUPS_VISIBILITY_ALL
+            || has_capability('moodle/course:viewhiddengroups', $cm->context->get_course_context(), $userid)
+            || ($belongs && ($visibility === GROUPS_VISIBILITY_MEMBERS
+                || (!$seemembers && $visibility === GROUPS_VISIBILITY_OWN)));
+    }
+
+    /**
      * Возвращает полный состав допущенных участников с учётом видимости текущего актора.
      *
      * @param context $context Контекст курса или элемента.
      * @param int $groupid ID Moodle.
+     * @param int|null $subject Явный субъект для разрешения пары в модуле.
      * @return list<int> Допущенные активные пользователи, по возрастанию ID.
      */
-    public static function eligible_members(context $context, int $groupid): array {
+    public static function eligible_members(context $context, int $groupid, ?int $subject = null): array {
         global $DB, $USER;
         $coursecontext = $context->get_course_context(false);
         if ($coursecontext === false) {
             return [];
+        }
+        if ($subject !== null && $context instanceof context_module) {
+            $cm = get_fast_modinfo((int) $coursecontext->instanceid, -1)->get_cm((int) $context->instanceid);
+            if (!self::permits_explicit_group($cm, $subject, $groupid, true)) {
+                return [];
+            }
+            [$enrolled, $params] = get_enrolled_sql($context, 'mod/smoothlingua:submit', 0, true);
+            $sql = "SELECT u.id
+                      FROM {user} u
+                      JOIN {groups_members} gm ON gm.userid = u.id
+                      JOIN ($enrolled) e ON e.id = u.id
+                     WHERE gm.groupid = :pairgroup AND u.deleted = 0 AND u.suspended = 0
+                  ORDER BY u.id";
+            $members = $DB->get_fieldset_sql($sql, $params + ['pairgroup' => $groupid]);
+            return array_values(array_filter(array_map('intval', $members), static fn(int $id): bool => !isguestuser($id)));
         }
         $group = $DB->get_record('groups', ['id' => $groupid, 'courseid' => $coursecontext->instanceid]);
         if ($group === false || !(int) $group->participation || !self::sees_members($group, (int) $USER->id)) {
