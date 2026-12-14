@@ -1,0 +1,54 @@
+{
+    "first": [
+        " Ж\u0000 \\_____ ",
+        "_____{A}",
+        [
+            "A",
+            "",
+            "A"
+        ],
+        "first\u0000hint"
+    ],
+    "media": [
+        null,
+        [
+            "old media"
+        ],
+        "media hint"
+    ],
+    "collection": [
+        null,
+        [
+            "old collection"
+        ],
+        "collection hint"
+    ],
+    "inside": [
+        "_____{INNER}",
+        [
+            "inner one",
+            "inner two"
+        ],
+        "inner hint"
+    ],
+    "hint": [
+        "_____{non-body",
+        [
+            "old hint"
+        ]
+    ],
+    "empty": [
+        "",
+        [
+            "empty part"
+        ]
+    ],
+    "later": [
+        "β\r\n_____{ X }{two}_____{X}{X}{a\\}b}",
+        [
+            "~smoothlingua:b64~orig",
+            "x\u0000y"
+        ],
+        "late hint"
+    ]
+}

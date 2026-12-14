@@ -1,0 +1,137 @@
+{
+  "id": "SLP1",
+  "subtitle": null,
+  "pages": [
+    {
+      "id": "main",
+      "title": "Partial",
+      "nodes": [
+        {
+          "id": "partial-owner",
+          "type": "task",
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Partial",
+              "hint": "",
+              "answers": []
+            }
+          ],
+          "nodes": [
+            {
+              "id": "partial-1",
+              "type": "multifill",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "Tree 1: _____{cedar}",
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "nodes": [],
+              "flags": {}
+            },
+            {
+              "id": "partial-2",
+              "type": "multifill",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "Tree 2: _____{cedar}",
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "nodes": [],
+              "flags": {}
+            },
+            {
+              "id": "partial-3",
+              "type": "multifill",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "Tree 3: _____{cedar}",
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "nodes": [],
+              "flags": {}
+            },
+            {
+              "id": "partial-4",
+              "type": "multifill",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "Tree 4: _____{cedar}",
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "nodes": [],
+              "flags": {}
+            },
+            {
+              "id": "partial-5",
+              "type": "multifill",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "Tree 5: _____{cedar}",
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "nodes": [],
+              "flags": {}
+            },
+            {
+              "id": "partial-free",
+              "type": "question",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "Partial free",
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "nodes": [],
+              "flags": {
+                "checkable": false
+              }
+            },
+            {
+              "id": "partial-key",
+              "type": "answerKey",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "Partial author explanation",
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "nodes": [],
+              "flags": {}
+            }
+          ],
+          "flags": {
+            "stepped": false
+          }
+        }
+      ]
+    }
+  ]
+}

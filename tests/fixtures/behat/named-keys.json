@@ -1,0 +1,34 @@
+[
+  {
+    "control": "Leaf (item 1)",
+    "key": "Enter"
+  },
+  {
+    "control": "Move to 2",
+    "key": "Space"
+  },
+  {
+    "control": "Leaf (item 2)",
+    "key": "Space"
+  },
+  {
+    "control": "Move to 2",
+    "key": "Enter"
+  },
+  {
+    "control": "Leaf (item 2)",
+    "key": "Enter"
+  },
+  {
+    "control": "Move to 1",
+    "key": "Enter"
+  },
+  {
+    "control": "Leaf (item 2)",
+    "key": "Enter"
+  },
+  {
+    "control": "Return to Unassigned",
+    "key": "Enter"
+  }
+]

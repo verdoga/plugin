@@ -1,0 +1,682 @@
+{
+  "id": "materials",
+  "pages": [
+    {
+      "id": "materials-page",
+      "title": "Materials",
+      "nodes": [
+        {
+          "id": "table",
+          "type": "table",
+          "flags": {},
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Unit &#65; / &#x42; / <em>Name</em>",
+              "answers": [],
+              "hint": ""
+            },
+            {
+              "type": "text",
+              "role": "body",
+              "value": "| H1 || H2 |\n| A || B |\n---\n| x\\|y || <first|second> |",
+              "answers": [],
+              "hint": ""
+            }
+          ],
+          "nodes": []
+        },
+        {
+          "id": "headerless",
+          "type": "table",
+          "flags": {},
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Everyday words",
+              "answers": [],
+              "hint": ""
+            },
+            {
+              "type": "text",
+              "role": "body",
+              "value": "\\---\n0",
+              "answers": [],
+              "hint": ""
+            }
+          ],
+          "nodes": []
+        },
+        {
+          "id": "prose",
+          "type": "text",
+          "flags": {},
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Unit &#65; / &#x42; / <em>Name</em>",
+              "answers": [],
+              "hint": ""
+            },
+            {
+              "type": "text",
+              "role": "body",
+              "value": "<STRONG>Дом <em>и <u>сад</u></em></STRONG> & дом\n\n<BR>\n<br>\n\\<em\\>буквально\\</em\\>\nФинал.",
+              "answers": [],
+              "hint": ""
+            }
+          ],
+          "nodes": []
+        },
+        {
+          "id": "numeric",
+          "type": "text",
+          "flags": {},
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "0",
+              "answers": [],
+              "hint": ""
+            },
+            {
+              "type": "text",
+              "role": "body",
+              "value": "0",
+              "answers": [],
+              "hint": "0"
+            }
+          ],
+          "nodes": []
+        },
+        {
+          "id": "collection",
+          "type": "text",
+          "flags": {},
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "A small collection",
+              "answers": [],
+              "hint": ""
+            },
+            {
+              "role": "body",
+              "type": "collection",
+              "answers": [],
+              "hint": "Outer hint",
+              "value": [
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "A",
+                  "answers": [],
+                  "hint": "First hint"
+                },
+                {
+                  "type": "collection",
+                  "answers": [],
+                  "hint": "Inner collection hint",
+                  "value": [
+                    {
+                      "type": "text",
+                      "value": "B",
+                      "answers": [],
+                      "hint": "Inner hint"
+                    }
+                  ]
+                },
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "C",
+                  "answers": [],
+                  "hint": ""
+                }
+              ]
+            }
+          ],
+          "nodes": []
+        },
+        {
+          "id": "leaf-file",
+          "type": "media",
+          "flags": {},
+          "data": [
+            {
+              "type": "media",
+              "role": "body",
+              "value": {
+                "fileName": "Leaf &#65;.bin",
+                "mimeType": "application/octet-stream",
+                "source": "leaf-file-body"
+              },
+              "answers": [],
+              "hint": ""
+            }
+          ],
+          "nodes": []
+        },
+        {
+          "id": "zero-file",
+          "type": "media",
+          "flags": {},
+          "data": [
+            {
+              "type": "media",
+              "role": "body",
+              "value": {
+                "fileName": "0",
+                "mimeType": "application/octet-stream",
+                "source": "zero-file-body"
+              },
+              "answers": [],
+              "hint": ""
+            }
+          ],
+          "nodes": []
+        },
+        {
+          "id": "unequal-table",
+          "type": "table",
+          "flags": {},
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Unequal columns",
+              "answers": [],
+              "hint": ""
+            },
+            {
+              "type": "text",
+              "role": "body",
+              "value": "A|B\nC",
+              "answers": [],
+              "hint": ""
+            }
+          ],
+          "nodes": []
+        },
+        {
+          "id": "broken-script",
+          "type": "media",
+          "flags": {},
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Transcript unavailable",
+              "answers": [],
+              "hint": ""
+            },
+            {
+              "type": "media",
+              "role": "body",
+              "value": {
+                "fileName": "quiet.wav",
+                "mimeType": "audio/wav",
+                "source": "pcm"
+              },
+              "answers": [],
+              "hint": ""
+            },
+            {
+              "type": "media",
+              "role": "script",
+              "value": {
+                "fileName": "missing.txt",
+                "mimeType": "text/plain",
+                "source": "broken-script-script"
+              },
+              "answers": [],
+              "hint": ""
+            }
+          ],
+          "nodes": []
+        },
+        {
+          "id": "damaged-audio",
+          "type": "media",
+          "flags": {},
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Damaged sound",
+              "answers": [],
+              "hint": ""
+            },
+            {
+              "type": "media",
+              "role": "body",
+              "value": {
+                "fileName": "Damaged sound.wav",
+                "mimeType": "audio/wav",
+                "source": "truncated-pcm"
+              },
+              "answers": [],
+              "hint": ""
+            }
+          ],
+          "nodes": []
+        },
+        {
+          "id": "listening-practice",
+          "type": "task",
+          "flags": {},
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Listening practice",
+              "answers": [],
+              "hint": ""
+            }
+          ],
+          "nodes": [
+            {
+              "id": "listen",
+              "type": "media",
+              "flags": {},
+              "data": [
+                {
+                  "type": "text",
+                  "role": "title",
+                  "value": "Bell recording",
+                  "answers": [],
+                  "hint": ""
+                },
+                {
+                  "type": "media",
+                  "role": "body",
+                  "value": {
+                    "fileName": "Bell recording.wav",
+                    "mimeType": "audio/wav",
+                    "source": "pcm"
+                  },
+                  "answers": [],
+                  "hint": ""
+                },
+                {
+                  "type": "media",
+                  "role": "script",
+                  "value": {
+                    "fileName": "lines.txt",
+                    "mimeType": "text/plain",
+                    "source": "listen-script"
+                  },
+                  "answers": [],
+                  "hint": ""
+                },
+                {
+                  "type": "media",
+                  "role": "subtitles",
+                  "value": {
+                    "fileName": "cues.vtt",
+                    "mimeType": "text/vtt",
+                    "source": "listen-subtitles"
+                  },
+                  "answers": [],
+                  "hint": ""
+                }
+              ],
+              "nodes": []
+            },
+            {
+              "id": "listen-observation",
+              "type": "question",
+              "flags": {},
+              "data": [
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "Observation",
+                  "answers": [],
+                  "hint": ""
+                }
+              ],
+              "nodes": []
+            }
+          ]
+        },
+        {
+          "id": "video",
+          "type": "media",
+          "flags": {},
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Leaf film",
+              "answers": [],
+              "hint": ""
+            },
+            {
+              "type": "media",
+              "role": "body",
+              "value": {
+                "fileName": "Эпизод \"А\" 01.mp4",
+                "mimeType": "video/mp4",
+                "source": "video-body"
+              },
+              "answers": [],
+              "hint": ""
+            },
+            {
+              "type": "media",
+              "role": "script",
+              "value": {
+                "fileName": "lines.txt",
+                "mimeType": "text/plain",
+                "source": "video-script"
+              },
+              "answers": [],
+              "hint": ""
+            },
+            {
+              "type": "media",
+              "role": "subtitles",
+              "value": {
+                "fileName": "cues.vtt",
+                "mimeType": "text/vtt",
+                "source": "video-subtitles"
+              },
+              "answers": [],
+              "hint": ""
+            }
+          ],
+          "nodes": []
+        },
+        {
+          "id": "written",
+          "type": "media",
+          "flags": {},
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Written recording",
+              "answers": [],
+              "hint": ""
+            },
+            {
+              "type": "media",
+              "role": "body",
+              "value": {
+                "fileName": "written.wav",
+                "mimeType": "audio/wav",
+                "source": "pcm"
+              },
+              "answers": [],
+              "hint": ""
+            },
+            {
+              "type": "text",
+              "role": "script",
+              "value": "Written directly on this card.",
+              "answers": [],
+              "hint": ""
+            }
+          ],
+          "nodes": []
+        },
+        {
+          "id": "bare-audio",
+          "type": "media",
+          "flags": {},
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Bare audio",
+              "answers": [],
+              "hint": ""
+            },
+            {
+              "type": "media",
+              "role": "body",
+              "value": {
+                "fileName": "bare.wav",
+                "mimeType": "audio/wav",
+                "source": "pcm"
+              },
+              "answers": [],
+              "hint": ""
+            }
+          ],
+          "nodes": []
+        },
+        {
+          "id": "script-audio",
+          "type": "media",
+          "flags": {},
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Audio with script",
+              "answers": [],
+              "hint": ""
+            },
+            {
+              "type": "media",
+              "role": "body",
+              "value": {
+                "fileName": "script.wav",
+                "mimeType": "audio/wav",
+                "source": "pcm"
+              },
+              "answers": [],
+              "hint": ""
+            },
+            {
+              "type": "media",
+              "role": "script",
+              "value": {
+                "fileName": "lines.txt",
+                "mimeType": "text/plain",
+                "source": "script-audio-script"
+              },
+              "answers": [],
+              "hint": ""
+            }
+          ],
+          "nodes": []
+        },
+        {
+          "id": "track-audio",
+          "type": "media",
+          "flags": {},
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Audio with subtitles",
+              "answers": [],
+              "hint": ""
+            },
+            {
+              "type": "media",
+              "role": "body",
+              "value": {
+                "fileName": "track.wav",
+                "mimeType": "audio/wav",
+                "source": "pcm"
+              },
+              "answers": [],
+              "hint": ""
+            },
+            {
+              "type": "media",
+              "role": "subtitles",
+              "value": {
+                "fileName": "cues.vtt",
+                "mimeType": "text/vtt",
+                "source": "track-audio-subtitles"
+              },
+              "answers": [],
+              "hint": ""
+            }
+          ],
+          "nodes": []
+        },
+        {
+          "id": "directions",
+          "type": "variants",
+          "flags": {},
+          "data": [],
+          "nodes": [
+            {
+              "id": "north",
+              "type": "variant",
+              "flags": {},
+              "data": [
+                {
+                  "type": "text",
+                  "role": "title",
+                  "value": "North",
+                  "answers": [],
+                  "hint": ""
+                }
+              ],
+              "nodes": [
+                {
+                  "id": "north-audio",
+                  "type": "media",
+                  "flags": {},
+                  "data": [
+                    {
+                      "type": "text",
+                      "role": "title",
+                      "value": "Northern audio",
+                      "answers": [],
+                      "hint": ""
+                    },
+                    {
+                      "type": "media",
+                      "role": "body",
+                      "value": {
+                        "fileName": "north.wav",
+                        "mimeType": "audio/wav",
+                        "source": "pcm"
+                      },
+                      "answers": [],
+                      "hint": ""
+                    },
+                    {
+                      "type": "media",
+                      "role": "script",
+                      "value": {
+                        "fileName": "lines.txt",
+                        "mimeType": "text/plain",
+                        "source": "north-audio-script"
+                      },
+                      "answers": [],
+                      "hint": ""
+                    }
+                  ],
+                  "nodes": []
+                }
+              ]
+            },
+            {
+              "id": "south",
+              "type": "variant",
+              "flags": {},
+              "data": [
+                {
+                  "type": "text",
+                  "role": "title",
+                  "value": "South",
+                  "answers": [],
+                  "hint": ""
+                }
+              ],
+              "nodes": [
+                {
+                  "id": "southern-text",
+                  "type": "text",
+                  "flags": {},
+                  "data": [
+                    {
+                      "type": "text",
+                      "role": "body",
+                      "value": "Southern view.",
+                      "answers": [],
+                      "hint": ""
+                    }
+                  ],
+                  "nodes": []
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "neighbour",
+          "type": "text",
+          "flags": {},
+          "data": [
+            {
+              "type": "text",
+              "role": "body",
+              "value": "Neighbour marker",
+              "answers": [],
+              "hint": ""
+            }
+          ],
+          "nodes": []
+        },
+        {
+          "id": "protected",
+          "type": "task",
+          "flags": {},
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Private practice",
+              "answers": [],
+              "hint": ""
+            }
+          ],
+          "nodes": [
+            {
+              "id": "private-key",
+              "type": "answerKey",
+              "flags": {},
+              "data": [
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "Unreleased answer text",
+                  "answers": [],
+                  "hint": ""
+                },
+                {
+                  "type": "media",
+                  "role": "body",
+                  "value": {
+                    "fileName": "Private key file.txt",
+                    "mimeType": "text/plain",
+                    "source": "private-key-body"
+                  },
+                  "answers": [],
+                  "hint": ""
+                }
+              ],
+              "nodes": []
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "subtitle": null
+}

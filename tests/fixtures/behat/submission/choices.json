@@ -1,0 +1,210 @@
+{
+  "id": "SLC1",
+  "subtitle": null,
+  "pages": [
+    {
+      "id": "main",
+      "title": "Choices",
+      "nodes": [
+        {
+          "id": "single-owner",
+          "type": "task",
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Single",
+              "hint": "",
+              "answers": []
+            }
+          ],
+          "nodes": [
+            {
+              "id": "single-widget",
+              "type": "singleChoice",
+              "data": [
+                {
+                  "type": "collection",
+                  "role": "options",
+                  "value": [
+                    {
+                      "type": "text",
+                      "role": "option",
+                      "value": "Leaf",
+                      "hint": "",
+                      "answers": [
+                        "Leaf"
+                      ]
+                    },
+                    {
+                      "type": "text",
+                      "role": "option",
+                      "value": "Leaf",
+                      "hint": "",
+                      "answers": []
+                    }
+                  ],
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "nodes": [],
+              "flags": {
+                "checkable": true
+              }
+            }
+          ],
+          "flags": {
+            "stepped": false
+          }
+        },
+        {
+          "id": "multiple-owner",
+          "type": "task",
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Multiple",
+              "hint": "",
+              "answers": []
+            }
+          ],
+          "nodes": [
+            {
+              "id": "multiple-widget",
+              "type": "multipleChoice",
+              "data": [
+                {
+                  "type": "collection",
+                  "role": "options",
+                  "value": [
+                    {
+                      "type": "text",
+                      "role": "option",
+                      "value": "Leaf",
+                      "hint": "",
+                      "answers": [
+                        "Leaf"
+                      ]
+                    },
+                    {
+                      "type": "text",
+                      "role": "option",
+                      "value": "Stem",
+                      "hint": "",
+                      "answers": [
+                        "Stem"
+                      ]
+                    },
+                    {
+                      "type": "text",
+                      "role": "option",
+                      "value": "Leaf",
+                      "hint": "",
+                      "answers": []
+                    }
+                  ],
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "nodes": [],
+              "flags": {
+                "checkable": true
+              }
+            }
+          ],
+          "flags": {
+            "stepped": false
+          }
+        },
+        {
+          "id": "matching-owner",
+          "type": "task",
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Matching",
+              "hint": "",
+              "answers": []
+            }
+          ],
+          "nodes": [
+            {
+              "id": "matching-widget",
+              "type": "matching",
+              "data": [
+                {
+                  "type": "collection",
+                  "role": "items",
+                  "value": [
+                    {
+                      "type": "text",
+                      "role": "item",
+                      "value": "North",
+                      "hint": "",
+                      "answers": [
+                        "Shared"
+                      ]
+                    },
+                    {
+                      "type": "text",
+                      "role": "item",
+                      "value": "South",
+                      "hint": "",
+                      "answers": [
+                        "Shared"
+                      ]
+                    },
+                    {
+                      "type": "text",
+                      "role": "item",
+                      "value": "East",
+                      "hint": "",
+                      "answers": [
+                        "Alternate"
+                      ]
+                    }
+                  ],
+                  "hint": "",
+                  "answers": []
+                },
+                {
+                  "type": "collection",
+                  "role": "options",
+                  "value": [
+                    {
+                      "type": "text",
+                      "role": "option",
+                      "value": "Shared",
+                      "hint": "",
+                      "answers": []
+                    },
+                    {
+                      "type": "text",
+                      "role": "option",
+                      "value": "Alternate",
+                      "hint": "",
+                      "answers": []
+                    }
+                  ],
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "nodes": [],
+              "flags": {
+                "checkable": true
+              }
+            }
+          ],
+          "flags": {
+            "stepped": false
+          }
+        }
+      ]
+    }
+  ]
+}

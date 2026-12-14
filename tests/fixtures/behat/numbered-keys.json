@@ -1,0 +1,82 @@
+[
+  {
+    "control": "Oak",
+    "key": "Enter"
+  },
+  {
+    "control": "Oak",
+    "key": "Space"
+  },
+  {
+    "control": "Ash",
+    "key": "Space"
+  },
+  {
+    "control": "Move to Position 1",
+    "key": "Escape"
+  },
+  {
+    "control": "Oak",
+    "key": "Space"
+  },
+  {
+    "control": "Ash",
+    "key": "Enter"
+  },
+  {
+    "control": "Move to Position 2",
+    "key": "Enter"
+  },
+  {
+    "control": "Oak",
+    "key": "Space"
+  },
+  {
+    "control": "Move to Position 2",
+    "key": "Space"
+  },
+  {
+    "control": "Ash",
+    "key": "Space"
+  },
+  {
+    "control": "Move to Position 1",
+    "key": "Enter"
+  },
+  {
+    "control": "Ash",
+    "key": "Enter"
+  },
+  {
+    "control": "Move to Position 2",
+    "key": "Space"
+  },
+  {
+    "control": "Ash",
+    "key": "Space"
+  },
+  {
+    "control": "Move to Position 2",
+    "key": "Enter"
+  },
+  {
+    "control": "Ash",
+    "key": "Enter"
+  },
+  {
+    "control": "Return to Unassigned",
+    "key": "Space"
+  },
+  {
+    "control": "Oak",
+    "key": "Space"
+  },
+  {
+    "control": "Reset positions",
+    "key": "Enter"
+  },
+  {
+    "control": "Reset positions",
+    "key": "Space"
+  }
+]

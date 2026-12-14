@@ -1,0 +1,142 @@
+{
+  "id": "SLT1",
+  "subtitle": null,
+  "pages": [
+    {
+      "id": "main",
+      "title": "Threshold practice",
+      "nodes": [
+        {
+          "id": "threshold-owner",
+          "type": "task",
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Threshold",
+              "hint": "",
+              "answers": []
+            }
+          ],
+          "nodes": [
+            {
+              "id": "threshold-1",
+              "type": "question",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "Threshold 1",
+                  "hint": "",
+                  "answers": [
+                    "cedar"
+                  ]
+                }
+              ],
+              "nodes": [],
+              "flags": {
+                "checkable": true
+              }
+            },
+            {
+              "id": "threshold-2",
+              "type": "question",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "Threshold 2",
+                  "hint": "",
+                  "answers": [
+                    "cedar"
+                  ]
+                }
+              ],
+              "nodes": [],
+              "flags": {
+                "checkable": true
+              }
+            },
+            {
+              "id": "threshold-3",
+              "type": "question",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "Threshold 3",
+                  "hint": "",
+                  "answers": [
+                    "cedar"
+                  ]
+                }
+              ],
+              "nodes": [],
+              "flags": {
+                "checkable": true
+              }
+            },
+            {
+              "id": "threshold-4",
+              "type": "question",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "Threshold 4",
+                  "hint": "",
+                  "answers": [
+                    "cedar"
+                  ]
+                }
+              ],
+              "nodes": [],
+              "flags": {
+                "checkable": true
+              }
+            },
+            {
+              "id": "threshold-key",
+              "type": "answerKey",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "Threshold author key",
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "nodes": [],
+              "flags": {}
+            }
+          ],
+          "flags": {
+            "stepped": false
+          }
+        }
+      ]
+    },
+    {
+      "id": "notes",
+      "title": "Notes",
+      "nodes": [
+        {
+          "id": "reading",
+          "type": "text",
+          "data": [
+            {
+              "type": "text",
+              "role": "body",
+              "value": "Notes for practice.",
+              "hint": "",
+              "answers": []
+            }
+          ],
+          "nodes": [],
+          "flags": {}
+        }
+      ]
+    }
+  ]
+}

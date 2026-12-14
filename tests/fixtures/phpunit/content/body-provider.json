@@ -1,0 +1,35 @@
+{
+    "empty": [
+        ""
+    ],
+    "single underscore": [
+        "a_b"
+    ],
+    "separated braces": [
+        " \t _____ {A}\r\n_____\t{B}\n_____\n{C}\n\n "
+    ],
+    "ordinary without spaces": [
+        "_____x_____"
+    ],
+    "escaped runs": [
+        "\\__ \\____ \\_____ \\______ \\__________ \\_____\\{A\\}"
+    ],
+    "escaped opening brace": [
+        "_____\\{A\\}"
+    ],
+    "unattached braces": [
+        "_____{a} {b}{c}\n{d}"
+    ],
+    "alternative chains": [
+        "_____{a}_____{a}{b}_____{a}{b}{c}_"
+    ],
+    "ordinary then marked": [
+        "_____\r\n_____{A}{B}"
+    ],
+    "marked then ordinary": [
+        "_____{A} + _____"
+    ],
+    "backslash parity": [
+        "\\\\_____{a}\\\\\\_____{b}"
+    ]
+}

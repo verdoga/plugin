@@ -1,0 +1,46 @@
+[
+    {
+        "sortindex": 2,
+        "datatype": "text",
+        "datarole": "body",
+        "hint": "Hint A",
+        "value": "A & &#65;"
+    },
+    {
+        "sortindex": 4,
+        "datatype": "collection",
+        "datarole": "body",
+        "hint": "Outer hint",
+        "value": [
+            {
+                "sortindex": 0,
+                "datatype": "collection",
+                "datarole": null,
+                "hint": "Inner hint",
+                "value": [
+                    {
+                        "sortindex": 0,
+                        "datatype": "text",
+                        "datarole": null,
+                        "hint": "Same hint",
+                        "value": "B <em>literal</em>"
+                    }
+                ]
+            },
+            {
+                "sortindex": 1,
+                "datatype": "text",
+                "datarole": null,
+                "hint": "0",
+                "value": "D"
+            }
+        ]
+    },
+    {
+        "sortindex": 9,
+        "datatype": "text",
+        "datarole": "body",
+        "hint": "Same hint",
+        "value": "0"
+    }
+]

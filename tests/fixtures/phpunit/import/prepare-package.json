@@ -1,0 +1,22 @@
+{
+    "original": [
+        [
+            "first",
+            "_____{A}"
+        ],
+        [
+            "second",
+            "_____{B}"
+        ]
+    ],
+    "replacement": [
+        [
+            "first",
+            "_____{replacement}"
+        ],
+        [
+            "последняя",
+            "ok\nЖ _____{C}{}"
+        ]
+    ]
+}

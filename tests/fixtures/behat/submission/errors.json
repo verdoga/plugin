@@ -1,0 +1,169 @@
+{
+  "id": "SLE1",
+  "subtitle": null,
+  "pages": [
+    {
+      "id": "main",
+      "title": "Errors",
+      "nodes": [
+        {
+          "id": "valid-owner",
+          "type": "task",
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Valid",
+              "hint": "",
+              "answers": []
+            }
+          ],
+          "nodes": [
+            {
+              "id": "valid-question",
+              "type": "question",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "Valid question",
+                  "hint": "",
+                  "answers": [
+                    "cedar"
+                  ]
+                }
+              ],
+              "nodes": [],
+              "flags": {
+                "checkable": true
+              }
+            }
+          ],
+          "flags": {
+            "stepped": false
+          }
+        },
+        {
+          "id": "bad-question-owner",
+          "type": "task",
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Bad question",
+              "hint": "",
+              "answers": []
+            }
+          ],
+          "nodes": [
+            {
+              "id": "bad-question",
+              "type": "question",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "Bad question",
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "nodes": [],
+              "flags": {
+                "checkable": true
+              }
+            }
+          ],
+          "flags": {
+            "stepped": false
+          }
+        },
+        {
+          "id": "bad-matching-owner",
+          "type": "task",
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Bad matching",
+              "hint": "",
+              "answers": []
+            }
+          ],
+          "nodes": [
+            {
+              "id": "bad-matching",
+              "type": "matching",
+              "data": [
+                {
+                  "type": "collection",
+                  "role": "items",
+                  "value": [
+                    {
+                      "type": "text",
+                      "role": "item",
+                      "value": "North",
+                      "hint": "",
+                      "answers": [
+                        "Unknown"
+                      ]
+                    },
+                    {
+                      "type": "text",
+                      "role": "item",
+                      "value": "South",
+                      "hint": "",
+                      "answers": [
+                        "Shared"
+                      ]
+                    },
+                    {
+                      "type": "text",
+                      "role": "item",
+                      "value": "East",
+                      "hint": "",
+                      "answers": [
+                        "Alternate"
+                      ]
+                    }
+                  ],
+                  "hint": "",
+                  "answers": []
+                },
+                {
+                  "type": "collection",
+                  "role": "options",
+                  "value": [
+                    {
+                      "type": "text",
+                      "role": "option",
+                      "value": "Shared",
+                      "hint": "",
+                      "answers": []
+                    },
+                    {
+                      "type": "text",
+                      "role": "option",
+                      "value": "Alternate",
+                      "hint": "",
+                      "answers": []
+                    }
+                  ],
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "nodes": [],
+              "flags": {
+                "checkable": true
+              }
+            }
+          ],
+          "flags": {
+            "stepped": false
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,32 @@
+{
+  "text_case": [
+    {
+      "node": "norm-unicode",
+      "value": "  ЗЕЛЁНЫЙ   Лес  "
+    },
+    {
+      "node": "norm-punct",
+      "value": "Hello, world!"
+    },
+    {
+      "node": "norm-exact",
+      "value": "!!!"
+    },
+    {
+      "node": "norm-other",
+      "value": "willow"
+    },
+    {
+      "node": "norm-accent",
+      "value": "cafe"
+    },
+    {
+      "node": "norm-digit",
+      "value": "Unit 3"
+    },
+    {
+      "node": "norm-symbol",
+      "value": "AB"
+    }
+  ]
+}

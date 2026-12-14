@@ -1,0 +1,79 @@
+[
+  {
+    "learner": "robin",
+    "exercise": "Recorded sounds",
+    "attempt": "older accepted",
+    "input": "2",
+    "text": "Old answer marker",
+    "mark": "true",
+    "correct": "1",
+    "total": "2",
+    "completed": "1"
+  },
+  {
+    "learner": "robin",
+    "exercise": "Recorded sounds",
+    "attempt": "last accepted",
+    "input": "1",
+    "text": "First saved",
+    "mark": "true",
+    "correct": "1",
+    "total": "2",
+    "completed": "1"
+  },
+  {
+    "learner": "robin",
+    "exercise": "Recorded sounds",
+    "attempt": "last accepted",
+    "input": "3",
+    "text": "Third saved",
+    "mark": "false",
+    "correct": "1",
+    "total": "2",
+    "completed": "1"
+  },
+  {
+    "learner": "robin",
+    "exercise": "Recorded sounds",
+    "attempt": "newer draft",
+    "input": "2",
+    "text": "Unsubmitted marker",
+    "mark": "NULL",
+    "correct": "NULL",
+    "total": "NULL",
+    "completed": "0"
+  },
+  {
+    "learner": "wren",
+    "exercise": "Recorded sounds",
+    "attempt": "last accepted",
+    "input": "2",
+    "text": "Other owner marker",
+    "mark": "true",
+    "correct": "1",
+    "total": "1",
+    "completed": "1"
+  },
+  {
+    "learner": "robin",
+    "exercise": "Manual report",
+    "attempt": "last accepted",
+    "input": "1",
+    "text": "Manual observation",
+    "mark": "NULL",
+    "correct": "0",
+    "total": "0",
+    "completed": "0"
+  },
+  {
+    "learner": "robin",
+    "exercise": "Unknown report",
+    "attempt": "last accepted",
+    "input": "1",
+    "text": "Unchecked note",
+    "mark": "NULL",
+    "correct": "NULL",
+    "total": "NULL",
+    "completed": "0"
+  }
+]

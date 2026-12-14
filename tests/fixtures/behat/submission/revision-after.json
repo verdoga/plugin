@@ -1,0 +1,49 @@
+{
+  "id": "SLR1",
+  "subtitle": null,
+  "pages": [
+    {
+      "id": "main",
+      "title": "Revision work",
+      "nodes": [
+        {
+          "id": "revision-owner",
+          "type": "task",
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Revision",
+              "hint": "",
+              "answers": []
+            }
+          ],
+          "nodes": [
+            {
+              "id": "revision-question",
+              "type": "question",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "Revision question",
+                  "hint": "",
+                  "answers": [
+                    "willow"
+                  ]
+                }
+              ],
+              "nodes": [],
+              "flags": {
+                "checkable": true
+              }
+            }
+          ],
+          "flags": {
+            "stepped": false
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,104 @@
+{
+    "formatVersion": "1.0",
+    "document": {
+        "id": "Straße-Übung",
+        "title": "Restore graph",
+        "subtitle": "~smoothlingua:b64~\r\nПример\u0000\u0001\tEnd\r",
+        "createdAt": "2026-01-02T03:04:05Z",
+        "version": 1,
+        "lineCount": 8,
+        "pages": [
+            {
+                "id": "Page",
+                "title": "$@NULL@$",
+                "nodes": [
+                    {
+                        "id": "task",
+                        "type": "task",
+                        "flags": {
+                            "speaking": true
+                        },
+                        "data": [
+                            {
+                                "type": "text",
+                                "role": "title",
+                                "value": "~smoothlingua:b64~\r\nПример\u0000\u0001\tEnd\r",
+                                "answers": [],
+                                "hint": "$@NULL@$"
+                            },
+                            {
+                                "type": "collection",
+                                "role": "body",
+                                "answers": [],
+                                "hint": "",
+                                "value": [
+                                    {
+                                        "type": "text",
+                                        "value": "Nested",
+                                        "answers": [],
+                                        "hint": ""
+                                    }
+                                ]
+                            }
+                        ],
+                        "nodes": [
+                            {
+                                "id": "Fill",
+                                "type": "multifill",
+                                "flags": {
+                                    "checkable": true
+                                },
+                                "data": [
+                                    {
+                                        "type": "text",
+                                        "role": "body",
+                                        "value": "Sky _____{blue}{azure}.",
+                                        "answers": [],
+                                        "hint": ""
+                                    }
+                                ],
+                                "nodes": []
+                            },
+                            {
+                                "id": "fill",
+                                "type": "media",
+                                "flags": {},
+                                "data": [
+                                    {
+                                        "type": "media",
+                                        "role": "body",
+                                        "value": {
+                                            "fileName": "pixel.png",
+                                            "mimeType": "image/png",
+                                            "content": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNQSFgAAAHEASFiX4r9AAAAAElFTkSuQmCC"
+                                        },
+                                        "answers": [],
+                                        "hint": ""
+                                    }
+                                ],
+                                "nodes": []
+                            },
+                            {
+                                "id": "removed",
+                                "type": "multifill",
+                                "flags": {
+                                    "checkable": true
+                                },
+                                "data": [
+                                    {
+                                        "type": "text",
+                                        "role": "body",
+                                        "value": "Sky _____{blue}{azure}.",
+                                        "answers": [],
+                                        "hint": ""
+                                    }
+                                ],
+                                "nodes": []
+                            }
+                        ]
+                    }
+                ]
+            }
+        ]
+    }
+}

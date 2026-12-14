@@ -1,0 +1,97 @@
+{
+  "unit2": {
+    "archive": "Cambridge Empower A1 - Unit 2.zip",
+    "course": "Cambridge Empower A1",
+    "sha256": "14fd926cd818a2af25b5a1ce45cd3d01deef2982115e21635cfabb48afe41724",
+    "entry": "l004.json",
+    "lesson": "U7IN",
+    "page": "u7in-p002",
+    "owner": "u7in-n049",
+    "node": "u7in-n053",
+    "phrase_parts": [
+      "1. (day) J, ",
+      ", A, K\n2. (hi) I, ",
+      "\n3. (we) T, ",
+      ", B, D, E, G, P, V\n4. (ten) N, L, ",
+      ", M, S, X, ",
+      "\n5. (car) ",
+      "\n6. (no) ",
+      ""
+    ],
+    "cases": {
+      "ff": [
+        "H",
+        "Y",
+        "C",
+        "F",
+        "F",
+        "R",
+        "O"
+      ],
+      "fz": [
+        "H",
+        "Y",
+        "C",
+        "F",
+        "Z",
+        "R",
+        "O"
+      ],
+      "zf": [
+        "H",
+        "Y",
+        "C",
+        "Z",
+        "F",
+        "R",
+        "O"
+      ],
+      "zz": [
+        "H",
+        "Y",
+        "C",
+        "Z",
+        "Z",
+        "R",
+        "O"
+      ],
+      "missing": [
+        "H",
+        "Y",
+        "C",
+        null,
+        "Z",
+        "R",
+        "O"
+      ],
+      "incorrect": [
+        "H",
+        "Y",
+        "C",
+        "X",
+        "Z",
+        "R",
+        "O"
+      ]
+    }
+  },
+  "unit10": {
+    "archive": "Cambridge Empower A1 - Unit 10.zip",
+    "course": "Cambridge Empower A1",
+    "sha256": "7a634b3ebe36b2434a54d5b74b7b0f91329a506e9a7d990a6b384d569fbd0313",
+    "entry": "l003.json",
+    "lesson": "0U4W",
+    "page": "0u4w-p002",
+    "owner": "0u4w-n026",
+    "node": "0u4w-n029",
+    "positions": [
+      "in",
+      "on",
+      "at"
+    ],
+    "placements": "1:1,2:3,3:1,4:3,5:1,6:2,7:3,8:2,9:1,10:3,11:2",
+    "layout": "1,3,5,9/6,8,11/2,4,7,10",
+    "stepowner": "0u4w-n046",
+    "step": "0u4w-n047"
+  }
+}

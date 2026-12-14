@@ -1,0 +1,49 @@
+{
+  "id": "SLI1",
+  "subtitle": null,
+  "pages": [
+    {
+      "id": "main",
+      "title": "Retry",
+      "nodes": [
+        {
+          "id": "retry-owner",
+          "type": "task",
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Retry",
+              "hint": "",
+              "answers": []
+            }
+          ],
+          "nodes": [
+            {
+              "id": "retry-value",
+              "type": "question",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "Retry value",
+                  "hint": "",
+                  "answers": [
+                    "cedar"
+                  ]
+                }
+              ],
+              "nodes": [],
+              "flags": {
+                "checkable": true
+              }
+            }
+          ],
+          "flags": {
+            "stepped": false
+          }
+        }
+      ]
+    }
+  ]
+}

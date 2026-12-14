@@ -1,0 +1,149 @@
+[
+    {
+        "id": " +/%2F &\u0000Лист￾￿ ",
+        "title": "Current v3",
+        "nodes": [
+            {
+                "id": "shared",
+                "type": "text",
+                "flags": {},
+                "data": [
+                    {
+                        "type": "text",
+                        "role": "body",
+                        "value": "Shared v3",
+                        "answers": [],
+                        "hint": ""
+                    }
+                ],
+                "nodes": []
+            },
+            {
+                "id": "scope",
+                "type": "variants",
+                "flags": {},
+                "data": [],
+                "nodes": [
+                    {
+                        "id": "alpha",
+                        "type": "variant",
+                        "flags": {},
+                        "data": [
+                            {
+                                "type": "text",
+                                "role": "title",
+                                "value": "Label alpha",
+                                "answers": [],
+                                "hint": ""
+                            }
+                        ],
+                        "nodes": [
+                            {
+                                "id": "body-alpha",
+                                "type": "text",
+                                "flags": {},
+                                "data": [
+                                    {
+                                        "type": "text",
+                                        "role": "body",
+                                        "value": "Body alpha v3",
+                                        "answers": [],
+                                        "hint": ""
+                                    }
+                                ],
+                                "nodes": []
+                            }
+                        ]
+                    },
+                    {
+                        "id": "beta",
+                        "type": "variant",
+                        "flags": {},
+                        "data": [
+                            {
+                                "type": "text",
+                                "role": "title",
+                                "value": "Label beta",
+                                "answers": [],
+                                "hint": ""
+                            }
+                        ],
+                        "nodes": [
+                            {
+                                "id": "body-beta",
+                                "type": "text",
+                                "flags": {},
+                                "data": [
+                                    {
+                                        "type": "text",
+                                        "role": "body",
+                                        "value": "Body beta v3",
+                                        "answers": [],
+                                        "hint": ""
+                                    }
+                                ],
+                                "nodes": []
+                            }
+                        ]
+                    },
+                    {
+                        "id": "scope-common",
+                        "type": "text",
+                        "flags": {},
+                        "data": [
+                            {
+                                "type": "text",
+                                "role": "body",
+                                "value": "Common directions v3",
+                                "answers": [],
+                                "hint": ""
+                            }
+                        ],
+                        "nodes": []
+                    }
+                ]
+            },
+            {
+                "id": "common-question",
+                "type": "question",
+                "flags": {},
+                "data": [
+                    {
+                        "type": "text",
+                        "role": "body",
+                        "value": "Shared question",
+                        "answers": [],
+                        "hint": ""
+                    }
+                ],
+                "nodes": []
+            }
+        ]
+    },
+    {
+        "id": "",
+        "title": "Navigation v3",
+        "nodes": [
+            {
+                "id": "practice",
+                "type": "question",
+                "flags": {},
+                "data": [
+                    {
+                        "type": "text",
+                        "role": "body",
+                        "value": "Question",
+                        "answers": [],
+                        "hint": ""
+                    }
+                ],
+                "nodes": []
+            }
+        ]
+    },
+    {
+        "id": "6485474d4b33326e21c158db676a70a6172476115e7023ae05fa81092b41ef9f",
+        "title": "Literal locator",
+        "nodes": []
+    }
+]

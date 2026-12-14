@@ -1,0 +1,624 @@
+{
+  "id": "SLA1",
+  "subtitle": null,
+  "pages": [
+    {
+      "id": "main",
+      "title": "Score coverage",
+      "nodes": [
+        {
+          "id": "alt-question",
+          "type": "question",
+          "data": [
+            {
+              "type": "text",
+              "role": "body",
+              "value": "Alt question",
+              "hint": "",
+              "answers": [
+                "Café noir",
+                "Thé vert"
+              ]
+            }
+          ],
+          "nodes": [],
+          "flags": {
+            "checkable": true
+          }
+        },
+        {
+          "id": "empty-single-owner",
+          "type": "task",
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Empty single",
+              "hint": "",
+              "answers": []
+            }
+          ],
+          "nodes": [
+            {
+              "id": "empty-single",
+              "type": "singleChoice",
+              "data": [
+                {
+                  "type": "collection",
+                  "role": "options",
+                  "value": [
+                    {
+                      "type": "text",
+                      "role": "option",
+                      "value": "Leaf",
+                      "hint": "",
+                      "answers": [
+                        "Leaf"
+                      ]
+                    },
+                    {
+                      "type": "text",
+                      "role": "option",
+                      "value": "Leaf",
+                      "hint": "",
+                      "answers": []
+                    }
+                  ],
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "nodes": [],
+              "flags": {
+                "checkable": true
+              }
+            },
+            {
+              "id": "empty-single-note",
+              "type": "question",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "Empty single note",
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "nodes": [],
+              "flags": {
+                "checkable": false
+              }
+            }
+          ],
+          "flags": {
+            "stepped": false
+          }
+        },
+        {
+          "id": "empty-multiple-owner",
+          "type": "task",
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Empty multiple",
+              "hint": "",
+              "answers": []
+            }
+          ],
+          "nodes": [
+            {
+              "id": "empty-multiple",
+              "type": "multipleChoice",
+              "data": [
+                {
+                  "type": "collection",
+                  "role": "options",
+                  "value": [
+                    {
+                      "type": "text",
+                      "role": "option",
+                      "value": "Leaf",
+                      "hint": "",
+                      "answers": [
+                        "Leaf"
+                      ]
+                    },
+                    {
+                      "type": "text",
+                      "role": "option",
+                      "value": "Stem",
+                      "hint": "",
+                      "answers": [
+                        "Stem"
+                      ]
+                    },
+                    {
+                      "type": "text",
+                      "role": "option",
+                      "value": "Leaf",
+                      "hint": "",
+                      "answers": []
+                    }
+                  ],
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "nodes": [],
+              "flags": {
+                "checkable": true
+              }
+            },
+            {
+              "id": "empty-multiple-note",
+              "type": "question",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "Empty multiple note",
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "nodes": [],
+              "flags": {
+                "checkable": false
+              }
+            }
+          ],
+          "flags": {
+            "stepped": false
+          }
+        },
+        {
+          "id": "distinct-numbered-owner",
+          "type": "task",
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Distinct numbered",
+              "hint": "",
+              "answers": []
+            }
+          ],
+          "nodes": [
+            {
+              "id": "distinct-numbered",
+              "type": "ordering",
+              "data": [
+                {
+                  "type": "collection",
+                  "role": "items",
+                  "value": [
+                    {
+                      "type": "text",
+                      "role": "item",
+                      "value": "Cedar",
+                      "hint": "",
+                      "answers": [
+                        "1"
+                      ]
+                    },
+                    {
+                      "type": "text",
+                      "role": "item",
+                      "value": "Birch",
+                      "hint": "",
+                      "answers": [
+                        "2"
+                      ]
+                    },
+                    {
+                      "type": "text",
+                      "role": "item",
+                      "value": "Willow",
+                      "hint": "",
+                      "answers": [
+                        "3"
+                      ]
+                    }
+                  ],
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "nodes": [],
+              "flags": {
+                "checkable": true
+              }
+            }
+          ],
+          "flags": {
+            "stepped": false
+          }
+        },
+        {
+          "id": "distinct-named-owner",
+          "type": "task",
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Distinct named",
+              "hint": "",
+              "answers": []
+            }
+          ],
+          "nodes": [
+            {
+              "id": "distinct-named",
+              "type": "ordering",
+              "data": [
+                {
+                  "type": "collection",
+                  "role": "items",
+                  "value": [
+                    {
+                      "type": "text",
+                      "role": "item",
+                      "value": "Cedar",
+                      "hint": "",
+                      "answers": [
+                        "Grove"
+                      ]
+                    },
+                    {
+                      "type": "text",
+                      "role": "item",
+                      "value": "Birch",
+                      "hint": "",
+                      "answers": [
+                        "Brook"
+                      ]
+                    },
+                    {
+                      "type": "text",
+                      "role": "item",
+                      "value": "Willow",
+                      "hint": "",
+                      "answers": [
+                        "Brook"
+                      ]
+                    }
+                  ],
+                  "hint": "",
+                  "answers": []
+                },
+                {
+                  "type": "collection",
+                  "role": "positions",
+                  "value": [
+                    {
+                      "type": "text",
+                      "role": "position",
+                      "value": "Grove",
+                      "hint": "",
+                      "answers": []
+                    },
+                    {
+                      "type": "text",
+                      "role": "position",
+                      "value": "Brook",
+                      "hint": "",
+                      "answers": []
+                    }
+                  ],
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "nodes": [],
+              "flags": {
+                "checkable": true
+              }
+            }
+          ],
+          "flags": {
+            "stepped": false
+          }
+        },
+        {
+          "id": "free-controls-owner",
+          "type": "task",
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Free controls",
+              "hint": "",
+              "answers": []
+            }
+          ],
+          "nodes": [
+            {
+              "id": "free-question",
+              "type": "question",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "Free question",
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "nodes": [],
+              "flags": {
+                "checkable": false
+              }
+            },
+            {
+              "id": "free-textarea",
+              "type": "multifill",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "Start here: _____",
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "nodes": [],
+              "flags": {}
+            },
+            {
+              "id": "free-single",
+              "type": "singleChoice",
+              "data": [
+                {
+                  "type": "collection",
+                  "role": "options",
+                  "value": [
+                    {
+                      "type": "text",
+                      "role": "option",
+                      "value": "Leaf",
+                      "hint": "",
+                      "answers": []
+                    },
+                    {
+                      "type": "text",
+                      "role": "option",
+                      "value": "Leaf",
+                      "hint": "",
+                      "answers": []
+                    }
+                  ],
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "nodes": [],
+              "flags": {
+                "checkable": false
+              }
+            },
+            {
+              "id": "free-multiple",
+              "type": "multipleChoice",
+              "data": [
+                {
+                  "type": "collection",
+                  "role": "options",
+                  "value": [
+                    {
+                      "type": "text",
+                      "role": "option",
+                      "value": "Leaf",
+                      "hint": "",
+                      "answers": []
+                    },
+                    {
+                      "type": "text",
+                      "role": "option",
+                      "value": "Stem",
+                      "hint": "",
+                      "answers": []
+                    },
+                    {
+                      "type": "text",
+                      "role": "option",
+                      "value": "Leaf",
+                      "hint": "",
+                      "answers": []
+                    }
+                  ],
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "nodes": [],
+              "flags": {
+                "checkable": false
+              }
+            },
+            {
+              "id": "free-matching",
+              "type": "matching",
+              "data": [
+                {
+                  "type": "collection",
+                  "role": "items",
+                  "value": [
+                    {
+                      "type": "text",
+                      "role": "item",
+                      "value": "North",
+                      "hint": "",
+                      "answers": []
+                    },
+                    {
+                      "type": "text",
+                      "role": "item",
+                      "value": "South",
+                      "hint": "",
+                      "answers": []
+                    },
+                    {
+                      "type": "text",
+                      "role": "item",
+                      "value": "East",
+                      "hint": "",
+                      "answers": []
+                    }
+                  ],
+                  "hint": "",
+                  "answers": []
+                },
+                {
+                  "type": "collection",
+                  "role": "options",
+                  "value": [
+                    {
+                      "type": "text",
+                      "role": "option",
+                      "value": "Shared",
+                      "hint": "",
+                      "answers": []
+                    },
+                    {
+                      "type": "text",
+                      "role": "option",
+                      "value": "Alternate",
+                      "hint": "",
+                      "answers": []
+                    }
+                  ],
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "nodes": [],
+              "flags": {
+                "checkable": false
+              }
+            },
+            {
+              "id": "free-numbered",
+              "type": "ordering",
+              "data": [
+                {
+                  "type": "collection",
+                  "role": "items",
+                  "value": [
+                    {
+                      "type": "text",
+                      "role": "item",
+                      "value": "Cedar",
+                      "hint": "",
+                      "answers": []
+                    },
+                    {
+                      "type": "text",
+                      "role": "item",
+                      "value": "Birch",
+                      "hint": "",
+                      "answers": []
+                    },
+                    {
+                      "type": "text",
+                      "role": "item",
+                      "value": "Willow",
+                      "hint": "",
+                      "answers": []
+                    }
+                  ],
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "nodes": [],
+              "flags": {
+                "checkable": false
+              }
+            },
+            {
+              "id": "free-named",
+              "type": "ordering",
+              "data": [
+                {
+                  "type": "collection",
+                  "role": "items",
+                  "value": [
+                    {
+                      "type": "text",
+                      "role": "item",
+                      "value": "Cedar",
+                      "hint": "",
+                      "answers": []
+                    },
+                    {
+                      "type": "text",
+                      "role": "item",
+                      "value": "Birch",
+                      "hint": "",
+                      "answers": []
+                    },
+                    {
+                      "type": "text",
+                      "role": "item",
+                      "value": "Willow",
+                      "hint": "",
+                      "answers": []
+                    }
+                  ],
+                  "hint": "",
+                  "answers": []
+                },
+                {
+                  "type": "collection",
+                  "role": "positions",
+                  "value": [
+                    {
+                      "type": "text",
+                      "role": "position",
+                      "value": "Grove",
+                      "hint": "",
+                      "answers": []
+                    },
+                    {
+                      "type": "text",
+                      "role": "position",
+                      "value": "Brook",
+                      "hint": "",
+                      "answers": []
+                    }
+                  ],
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "nodes": [],
+              "flags": {
+                "checkable": false
+              }
+            }
+          ],
+          "flags": {
+            "stepped": false
+          }
+        },
+        {
+          "id": "standalone-textarea",
+          "type": "multifill",
+          "data": [
+            {
+              "type": "text",
+              "role": "body",
+              "value": "First line\n\nLast line\n",
+              "hint": "",
+              "answers": []
+            }
+          ],
+          "nodes": [],
+          "flags": {}
+        }
+      ]
+    }
+  ]
+}
