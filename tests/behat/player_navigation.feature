@@ -28,7 +28,7 @@ Feature: Read and navigate a published SmoothLingua lesson
     And "//h3[@tabindex='-1' and normalize-space(.)='Page Birch']" "xpath_element" should be visible
     And the field "Lesson pages" matches value "Page Birch"
     And "//select[@name='jump']/ancestor::form[@method='post' and contains(@action,'/course/jumpto.php')]" "xpath_element" should exist
-    And "Go" "button" should be visible
+    And "form[action$='/course/jumpto.php'] input[type='submit'][value='Go']" "css_element" should be visible
     And I should see "0 of 2 practice pages completed" in the "[role='main']" "css_element"
     And I click on "Close block drawer" "button"
     And "Open block drawer" "button" should be visible
@@ -54,7 +54,7 @@ Feature: Read and navigate a published SmoothLingua lesson
     Then "//h2[normalize-space(.)='<heading>']" "xpath_element" should be visible
     And "//h3[normalize-space(.)='Page Birch']" "xpath_element" should be visible
     And I set the field "Lesson pages" to "0"
-    And I press "Go"
+    And I click on "form[action$='/course/jumpto.php'] input[type='submit'][value='Go']" "css_element"
     And "//h3[normalize-space(.)='0']" "xpath_element" should be visible
     And the field "Lesson pages" matches value "0"
     And "//h2[normalize-space(.)='<heading>']" "xpath_element" should be visible
@@ -79,7 +79,7 @@ Feature: Read and navigate a published SmoothLingua lesson
     And the browser accessibility tree should expose the heading "<title>" at level "2"
     And the browser accessibility tree should expose the heading "Page Birch" at level "3"
     And I set the field "Lesson pages" to "0"
-    And I press "Go"
+    And I click on "form[action$='/course/jumpto.php'] input[type='submit'][value='Go']" "css_element"
     And the browser accessibility tree should expose the heading "<title>" at level "2"
     And the browser accessibility tree should expose the heading "0" at level "3"
 
@@ -99,7 +99,7 @@ Feature: Read and navigate a published SmoothLingua lesson
     And "[role='main'] .nav-pills" "css_element" should not exist
     And "[role='main'] pre" "css_element" should not exist
     And I set the field "Lesson pages" to "Quiet page"
-    And I press "Go"
+    And I click on "form[action$='/course/jumpto.php'] input[type='submit'][value='Go']" "css_element"
     And "//h3[normalize-space(.)='Quiet page']" "xpath_element" should be visible
     And I should see "This page has no content."
     And I should not see "The current filter hides all materials on this page."
@@ -173,7 +173,7 @@ Feature: Read and navigate a published SmoothLingua lesson
     And I activate "Done exercise" in SmoothLingua work "oak"
     And SmoothLingua work "oak" should be completed
     And I set the field "Lesson pages" to "Page 2"
-    And I press "Go"
+    And I click on "form[action$='/course/jumpto.php'] input[type='submit'][value='Go']" "css_element"
     And I open SmoothLingua work "elm"
     And I enter "Elm" in input "1" of SmoothLingua node "elm-question"
     And I activate "Done" in SmoothLingua work "elm"
@@ -206,7 +206,7 @@ Feature: Read and navigate a published SmoothLingua lesson
     And I should not see "After both exercises."
     And the focused element is "Hide completed" "checkbox"
     And I set the field "Lesson pages" to "Page 2 (Completed)"
-    And I press "Go"
+    And I click on "form[action$='/course/jumpto.php'] input[type='submit'][value='Go']" "css_element"
     And the field "Hide completed" matches value "1"
     And I should see "The current filter hides all materials on this page."
     And "Exercise Elm" "button" should not be visible
@@ -230,7 +230,7 @@ Feature: Read and navigate a published SmoothLingua lesson
     When I set the field "Automatically expand cards" to "1"
     And I set the field "Hide completed" to "1"
     And I set the field "Lesson pages" to "0"
-    And I press "Go"
+    And I click on "form[action$='/course/jumpto.php'] input[type='submit'][value='Go']" "css_element"
     Then I should see "Only theory on this page."
     And I click on "Go to contents" "link" in the "[role='main']" "css_element"
     And I log out
@@ -257,7 +257,7 @@ Feature: Read and navigate a published SmoothLingua lesson
     And I close block drawer if open
     And I should see "0 of 2 practice pages completed" in the "[role='main']" "css_element"
     When I set the field "Lesson pages" to "Routes"
-    And I press "Go"
+    And I click on "form[action$='/course/jumpto.php'] input[type='submit'][value='Go']" "css_element"
     Then "//h3[normalize-space(.)='Routes']" "xpath_element" should be visible
     And I should not see "Walk east."
     And I should not see "Walk west."
@@ -282,7 +282,7 @@ Feature: Read and navigate a published SmoothLingua lesson
     And I am on the "maple" "activity" page logged in as "robin"
     And the field "Lesson pages" matches value "Page Birch"
     When I set the field "Lesson pages" to "Page 2"
-    And I press "Go"
+    And I click on "form[action$='/course/jumpto.php'] input[type='submit'][value='Go']" "css_element"
     Then "//h3[normalize-space(.)='Page 2']" "xpath_element" should exist
     And the field "Lesson pages" matches value "Page 2"
     And the url should match "/mod/smoothlingua/view\.php\?.*page=b496b00c86dd77e7b77bf8751d706f30109b2e6b927fd0d23151df72e9729ff7"

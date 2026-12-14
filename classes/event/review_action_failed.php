@@ -28,6 +28,12 @@ use core\event\base;
  * @license https://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
  */
 final class review_action_failed extends base {
+    /** @var list<string> Операции, фиксируемые в журнале проверки. */
+    private const array OPERATIONS = ['accept', 'read', 'reconcile', 'confirm', 'settings'];
+
+    /** @var list<string> Причины отказа без пользовательских данных. */
+    private const array REASONS = ['denied', 'stale', 'conflict', 'invalid_input', 'busy', 'technical_failure'];
+
     /** Задаёт классификацию события Moodle. */
     protected function init(): void {
         $this->data['crud'] = 'r';
@@ -41,9 +47,15 @@ final class review_action_failed extends base {
 
     /** Возвращает локализованное описание без персонального ввода. */
     public function get_description(): string {
-        return get_string('review_action_failed_description', 'mod_smoothlingua', (object) ($this->other + [
-            'userid' => $this->userid, 'objectid' => $this->objectid,
-        ]));
+        $component = 'mod_smoothlingua';
+        $operation = $this->other['operation'] ?? null;
+        $reason = $this->other['reason'] ?? null;
+        return get_string('review_action_failed_description', $component, (object) [
+            'operation' => in_array($operation, self::OPERATIONS, true)
+                ? get_string('revieweventoperation_' . $operation, $component) : get_string('statusunknown'),
+            'reason' => in_array($reason, self::REASONS, true)
+                ? get_string('revieweventfailure_' . $reason, $component) : get_string('statusunknown'),
+        ]);
     }
 
     /** Проверяет точную форму безопасных данных журнала. */
@@ -54,9 +66,9 @@ final class review_action_failed extends base {
                 || !is_array($other) || count($other) !== 3
                 || array_diff(['operation', 'kind', 'reason'], array_keys($other)) !== []
                 || $this->objectid !== null || $this->relateduserid !== null
-                || !in_array($other['operation'], ['accept', 'read', 'reconcile', 'confirm', 'settings'], true)
+                || !in_array($other['operation'], self::OPERATIONS, true)
                 || !in_array($other['kind'], ['peer', 'teacher', 'work'], true)
-                || !in_array($other['reason'], ['denied', 'stale', 'conflict', 'invalid_input', 'busy', 'technical_failure'], true)) {
+                || !in_array($other['reason'], self::REASONS, true)) {
             throw new \coding_exception('Invalid manual review event data.');
         }
     }

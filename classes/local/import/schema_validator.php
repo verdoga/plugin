@@ -55,6 +55,9 @@ final class schema_validator {
     /** @var array<string, string> Точные числа текущего ограниченного манифеста. */
     private array $manifestnumbers = [];
 
+    /** @var int Абсолютная граница hrtime для текущей проверки манифеста. */
+    private int $manifestdeadline = PHP_INT_MAX;
+
     /**
      * Принимает неизменяемые пределы задания.
      *
@@ -68,22 +71,28 @@ final class schema_validator {
      *
      * @param \stdClass $manifest Разобранный манифест
      * @param array<string, string> $numbers Числовые лексемы по JSON Pointer
+     * @param int $deadline Абсолютная граница hrtime
      * @throws \moodle_exception при несоответствии данных схеме
      */
-    public function validate_manifest(\stdClass $manifest, array $numbers): void {
-        $nodes = $this->load_schema('manifest')['nodes'];
+    public function validate_manifest(\stdClass $manifest, array $numbers, int $deadline = PHP_INT_MAX): void {
         $this->manifestnumbers = $numbers;
+        $this->manifestdeadline = $deadline;
         try {
+            $this->check_manifest_deadline();
+            $nodes = $this->load_schema('manifest')['nodes'];
             $frames = [$this->frame(['value' => $manifest, 'pointer' => ''], 0, null)];
             $result = null;
             while ($frames !== []) {
+                $this->check_manifest_deadline();
                 $this->step(null, $nodes, $frames, $result);
             }
+            $this->check_manifest_deadline();
             if ($result !== true) {
                 $this->invalid('buildplan', 'manifest.json', $result);
             }
         } finally {
             $this->manifestnumbers = [];
+            $this->manifestdeadline = PHP_INT_MAX;
         }
     }
 
@@ -153,7 +162,7 @@ final class schema_validator {
         int $minimum,
     ): array {
         $steps = 0;
-        $maxsteps = $this->profile['maxslicerecords'] ?? PHP_INT_MAX;
+        $maxsteps = $this->profile['maxschemasteps'] ?? $this->profile['maxslicerecords'] ?? PHP_INT_MAX;
         while ($frames !== [] && $steps < $maxsteps && hrtime(true) < $deadline - $minimum) {
             $this->step($document, $nodes, $frames, $result);
             $this->check_deadline($deadline);
@@ -543,8 +552,26 @@ final class schema_validator {
             case 'contains':
                 if ($matched) {
                     $frame['matches']++;
+                } else if ($op[0] === 'oneOf' && is_array($frame['instance'])) {
+                    $this->remember_manifest_failure($frame, $childresult);
                 }
                 break;
+        }
+    }
+
+    /**
+     * Запоминает самый глубокий однозначный отказ среди ветвей манифеста.
+     *
+     * @param array $frame Кадр oneOf в памяти.
+     * @param array{keyword:string,pointer:string} $failure Диагностика завершённой ветви.
+     */
+    private function remember_manifest_failure(array &$frame, array $failure): void {
+        $depth = substr_count($failure['pointer'], '/');
+        $previous = $frame['branchfailure'] ?? null;
+        if ($previous === null || $depth > $previous['depth']) {
+            $frame['branchfailure'] = ['depth' => $depth, 'failure' => $failure];
+        } else if ($depth === $previous['depth'] && $failure !== $previous['failure']) {
+            $frame['branchfailure']['failure'] = null;
         }
     }
 
@@ -562,16 +589,30 @@ final class schema_validator {
             return;
         }
         $branch = $op[1][$frame['position']] ?? null;
-        if ($branch === null) {
-            if ($frame['matches'] === 1) {
-                $this->advance($frame);
-            } else {
-                $result = $this->fail($frames, $op[0]);
-            }
+        if ($branch !== null) {
+            $frame['position']++;
+            $frames[] = $this->frame($frame['instance'], $branch, null);
             return;
         }
-        $frame['position']++;
-        $frames[] = $this->frame($frame['instance'], $branch, null);
+        if ($frame['matches'] === 1) {
+            $this->advance($frame);
+            return;
+        }
+
+        $result = $this->fail($frames, $op[0]);
+        $candidate = $frame['branchfailure']['failure'] ?? null;
+        if ($candidate === null || !str_starts_with($candidate['pointer'], $result['pointer'] . '/')) {
+            return;
+        }
+        $course = $frame['instance']['value'];
+        if (!$course instanceof \stdClass) {
+            return;
+        }
+        // Смешение известных полей двух форм курса относится к oneOf целиком.
+        $mixed = property_exists($course, 'unit') && (property_exists($course, 'lessons') || property_exists($course, 'sections'));
+        if (!$mixed) {
+            $result = $candidate;
+        }
     }
 
     /**
@@ -715,6 +756,7 @@ final class schema_validator {
         $frame['matches'] = 0;
         $frame['missing'] = [];
         $frame['keys'] = null;
+        unset($frame['branchfailure']);
     }
 
     /**
@@ -937,6 +979,7 @@ final class schema_validator {
      * @return string Каноническое представление одного значения
      */
     private function canonical(mixed $value, string $pointer): string {
+        $this->check_manifest_deadline();
         if (isset($this->manifestnumbers[$pointer]) || is_int($value) || is_float($value)) {
             return 'n' . serialize($this->read_number(null, ['value' => $value, 'pointer' => $pointer]));
         }
@@ -1549,6 +1592,13 @@ final class schema_validator {
     private function check_deadline(int $deadline): void {
         if (hrtime(true) >= $deadline) {
             $this->lesson_error('importprofilelimit', 'budget');
+        }
+    }
+
+    /** Проверяет дедлайн обхода и сравнения элементов манифеста. */
+    private function check_manifest_deadline(): void {
+        if (hrtime(true) >= $this->manifestdeadline) {
+            $this->error('importprofilelimit', 'buildplan', 'manifest.json', 'budget');
         }
     }
 

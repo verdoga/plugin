@@ -128,6 +128,64 @@ final class lifecycle_test extends \advanced_testcase {
         $this->assertSame([], manager::get_adhoc_tasks(process_import_piece::class));
     }
 
+    /** Возобновление сохраняет приоритет прерывания даже при исчерпанных попытках. */
+    public function test_resume_counts_interruption_at_both_limits(): void {
+        global $DB;
+
+        $author = (int) get_admin()->id;
+        $jobid = $this->create_job($author);
+        $piece = $this->queue_copy($jobid);
+        $DB->update_record('smoothlingua_imp_piece', [
+            'id' => $piece->id, 'interruptions' => 2, 'operationstarted' => 1, 'failures' => 5,
+        ]);
+        $this->assertSame('accepted', workflow::pause($jobid, $author));
+        $this->assertSame('accepted', workflow::resume($jobid, $author));
+
+        $failed = $DB->get_record('smoothlingua_imp_piece', ['id' => $piece->id], '*', MUST_EXIST);
+        $this->assertSame('operationinterrupted', $failed->errorcode);
+        $this->assertSame(3, (int) $failed->interruptions);
+        $this->assertSame(0, (int) $failed->operationstarted);
+        $this->assertSame('failed', $this->job($jobid)->terminaltarget);
+        $this->assertSame('cleantree', $this->active_piece($jobid)->phase);
+    }
+
+    /** Исчерпанная порция finish сохраняет квитанцию уборки и допускает явный повтор. */
+    public function test_exhausted_finish_keeps_cleanup_receipt_for_manual_retry(): void {
+        global $DB;
+
+        $author = (int) get_admin()->id;
+        $jobid = $this->create_job($author, [
+            'phase' => 'cleaning', 'terminaltarget' => 'failed', 'timecleaned' => 20, 'errorcode' => 'importio',
+        ]);
+        $pieceid = (int) $DB->insert_record('smoothlingua_imp_piece', [
+            'importid' => $jobid, 'sortindex' => 1, 'phase' => 'finish', 'status' => 'queued',
+            'failures' => 5, 'timemodified' => 20,
+        ]);
+        $oldtaskid = queue::enqueue($pieceid, 0, 0);
+        $DB->set_field('smoothlingua_imp_piece', 'taskid', $oldtaskid, ['id' => $pieceid]);
+        $DB->set_field('smoothlingua_import', 'activepieceid', $pieceid, ['id' => $jobid]);
+        $this->queued_task($oldtaskid)->execute();
+
+        $blocked = $this->job($jobid);
+        $this->assertSame('cleanupblocked', $blocked->status);
+        $this->assertSame(20, (int) $blocked->timecleaned);
+        $this->assertSame('importio', $blocked->errorcode);
+        $this->assertSame('importretryexhausted', $this->active_piece($jobid)->errorcode);
+        $this->assertSame('accepted', workflow::request_cleanup($jobid, $author));
+        $retry = $this->active_piece($jobid);
+        $this->assertSame($pieceid, (int) $retry->id);
+        $this->assertSame(0, (int) $retry->failures);
+        $this->assertNotEquals($oldtaskid, $retry->taskid);
+        $this->queued_task($oldtaskid)->execute();
+        $this->assertEquals($retry, $this->active_piece($jobid));
+
+        $this->with_old_request($this->queued_task((int) $retry->taskid));
+        $confirmed = $this->job($jobid);
+        $this->assertSame('purging', $confirmed->status);
+        $this->assertSame(20, (int) $confirmed->timecleaned);
+        $this->assertNull($confirmed->activepieceid);
+    }
+
     /** Владелец видит занятую блокировку, а другой оператор не узнаёт о чужом задании. */
     public function test_busy_job_preserves_owner_scope_for_operator_and_site_admin(): void {
         set_config('lock_factory', db_record_lock_factory::class);

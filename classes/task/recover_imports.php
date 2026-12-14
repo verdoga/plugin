@@ -58,7 +58,8 @@ final class recover_imports extends scheduled_task {
                 if ($DB->is_transaction_started()) {
                     throw $exception;
                 }
-                mtrace(get_string('storedfileproblem', 'error', 'SmoothLingua restore cleanup'));
+                $label = get_string('importrestorecleanup', 'mod_smoothlingua');
+                mtrace(get_string('storedfileproblem', 'error', $label));
             }
         }
         recovery::run($deadlinens);

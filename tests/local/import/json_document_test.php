@@ -377,6 +377,43 @@ final class json_document_test extends \basic_testcase {
         ], $numbers);
     }
 
+    /** Профиль учитывает корень, контейнеры и обе escape-последовательности указателя. */
+    public function test_manifest_allocation_boundaries(): void {
+        $path = $this->workdir . '/manifest.json';
+        $source = '{"~\/":[{"\/":1.0E+0}]}';
+        self::assertSame(strlen($source), file_put_contents($path, $source));
+        $limits = ['maxmanifestpointerbytes' => 22, 'maxmanifesttokens' => 4];
+        $decoded = json_document::decode_manifest($path, $limits + self::PROFILE);
+        self::assertSame(['/~0~1/0/~1' => '1.0E+0'], $decoded['numbers']);
+
+        foreach ($limits as $reason => $limit) {
+            $profile = [$reason => $limit - 1] + $limits + self::PROFILE;
+            try {
+                json_document::decode_manifest($path, $profile);
+                self::fail('Манифест превысил предел ' . $reason);
+            } catch (moodle_exception $exception) {
+                self::assertSame('importprofilelimit', $exception->errorcode);
+                self::assertSame('buildplan', $exception->a->operation);
+                self::assertSame($reason, $exception->a->reason);
+                self::assertSame($limit - 1, $exception->a->limit);
+            }
+        }
+    }
+
+    /** Истекший срок лексического прохода имеет приоритет над незавершённым JSON. */
+    public function test_manifest_expired_before_end_of_input(): void {
+        $path = $this->workdir . '/manifest.json';
+        self::assertSame(1, file_put_contents($path, '{'));
+        try {
+            json_document::decode_manifest($path, self::PROFILE, hrtime(true) - 1);
+            self::fail('Разбор начат с просроченным дедлайном.');
+        } catch (moodle_exception $exception) {
+            self::assertSame('importprofilelimit', $exception->errorcode);
+            self::assertSame('buildplan', $exception->a->operation);
+            self::assertSame('budget', $exception->a->reason);
+        }
+    }
+
     /** @return array Синтаксические ошибки внутри объекта и на границе корня. */
     public static function malformed_provider(): array {
         $names = [

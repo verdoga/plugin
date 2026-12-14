@@ -65,6 +65,9 @@ final class snapshot {
     /** @var int Число сохранённых исходных ключей навигации для сетевых повторов. */
     private const int NAVIGATION_REPLAY_LIMIT = 12;
 
+    /** @var int Число размещений, чьи данные одновременно читаются для истории работы. */
+    private const int REVIEW_BATCH_SIZE = 8;
+
     /** @var array<int,array> Размещения по ID в исходном порядке. */
     private array $placements = [];
 
@@ -1139,7 +1142,8 @@ final class snapshot {
             throw new moodle_exception('workchanged', 'mod_smoothlingua');
         }
         $state['guards'] = $scope['guards'] + ($scope['state']['guards'] ?? []);
-        $state['routing'] = $scope['stepped'] ? $state['route'] : $scope['route'];
+        // Сброс шага удаляет его доказательство, сохраняя выбор ветви этого состояния.
+        $state['routing'] = $scope['route'];
         $view = & $SESSION->smoothlinguaviews[$this->viewnonce];
         $view['states'][$scope['ownerid']][$scope['statekey']] = $state;
 
@@ -1365,10 +1369,8 @@ final class snapshot {
         if ($mode === 'learner') {
             $ownerid = $request['ownerid'];
             $context = $this->work_context($this->nodeplacements[$ownerid]);
-            $proof = work::answer_proofs(
-                $this->cm, $this->publication['lessonid'], $this->userid, [$ownerid], [], contexts: [$ownerid => $context],
-            );
-            if (($proof['accepted'][$ownerid] ?? null) !== $state['baselineattemptid']) {
+            $latest = work::latest_id($this->cm, $this->publication['lessonid'], $this->userid, $ownerid, $context);
+            if ($latest !== $state['baselineattemptid']) {
                 throw new moodle_exception('workchanged', 'mod_smoothlingua');
             }
         }
@@ -1387,14 +1389,14 @@ final class snapshot {
         $ownerid = $this->placements[$owner]['nodeid'];
         $key = hash('sha256', serialize($route));
         $states = $view['states'][$ownerid] ?? [];
+        $choices = self::route_map($route);
         $known = $states[$key] ?? null;
-        if ($known !== null && $this->current_guards($known)) {
+        if ($known !== null && $this->work_state_matches($known, $choices)) {
             return [$key, $known];
         }
         if ($this->placements[$owner]['stepped'] === true) {
             foreach ($states as $statekey => $state) {
-                if ($this->current_guards($state)
-                        && self::compatible_paths(self::route_map($state['route']), self::route_map($route))) {
+                if ($this->work_state_matches($state, $choices)) {
                     return [$statekey, $state];
                 }
             }
@@ -1413,9 +1415,7 @@ final class snapshot {
      */
     private function initial_work_state(?array $baseline, int $owner, array $route, array $steps): array {
         $saved = $baseline['steps'] ?? null;
-        $matched = $baseline !== null && ($saved === null
-            ? $route === $this->source_route($this->branchpaths[$owner]) && $this->placements[$owner]['stepped'] !== true
-            : self::compatible_paths(self::route_map($saved['route']), self::route_map($route)));
+        $matched = $baseline !== null && $this->baseline_matches($saved, $owner, $route);
         $accepted = $matched ? $this->historical_step_states($saved, $steps) : [];
         return [
             'baselineattemptid' => $baseline['attemptid'] ?? null, 'workversion' => 0,
@@ -1424,6 +1424,33 @@ final class snapshot {
             'requests' => [], 'attemptid' => $matched ? $baseline['attemptid'] : null,
             'actions' => [$matched ? 'redo' : ($steps === [] ? 'submit' : 'check')], 'outcome' => null, 'responses' => [],
         ];
+    }
+
+    /**
+     * Проверяет применимость итоговой работы к выбранному авторскому маршруту.
+     *
+     * @param array|null $saved Маршрут и шаги итоговой работы, если доказательства сохранены.
+     * @param int $owner Размещение владельца.
+     * @param list<array> $route Авторские пары текущего пути владельца.
+     * @return bool Итоговая работа применима к этому пути.
+     */
+    private function baseline_matches(?array $saved, int $owner, array $route): bool {
+        if ($saved === null) {
+            return $this->placements[$owner]['stepped'] !== true && $route === $this->source_route($this->branchpaths[$owner]);
+        }
+        return self::compatible_paths(self::route_map($saved['route']), self::route_map($route));
+    }
+
+    /**
+     * Проверяет выбранный маршрут и актуальность назначений временного состояния.
+     *
+     * @param array $state Состояние из Moodle-сессии.
+     * @param array<string,string> $choices Ветви по исходному ID блока с префиксом.
+     * @return bool Состояние применимо к выбранному пути.
+     */
+    private function work_state_matches(array $state, array $choices): bool {
+        return self::compatible_paths(self::route_map($state['routing'] ?? $state['route']), $choices)
+            && $this->current_guards($state);
     }
 
     /**
@@ -2217,7 +2244,15 @@ final class snapshot {
         ];
     }
 
-    /** Сохраняет авторский порядок и реальные допуски подтверждённого маршрута сдачи. */
+    /**
+     * Выдаёт историю принятой работы в авторском порядке и копирует её файлы при итерации.
+     *
+     * @param int $ownerid Постоянный ID владельца работы.
+     * @param array $proof Подтверждённый итоговый маршрут и доказательства шагов.
+     * @param int $attemptid Новая попытка внутри транзакции приёма работы.
+     * @param int $userid ID автора попытки.
+     * @return iterable<array> Записи истории текущей сдачи.
+     */
     public function review_records(int $ownerid, array $proof, int $attemptid, int $userid): iterable {
         $owner = $this->nodeplacements[$ownerid] ?? 0;
         if (!$this->is_action_owner($owner) || $this->userid !== $userid || isset($this->answerancestors[$owner])) {
@@ -2244,18 +2279,23 @@ final class snapshot {
                     || ($step !== null && array_diff_assoc($this->branchpaths[$step], $choices) !== [])) {
                 throw new UnexpectedValueException('Invalid SmoothLingua review step.');
             }
+            $headers = [$owner => $ownerdata];
+            if ($step !== null) {
+                $headers[$step] = $this->review_data($step);
+            }
             yield [
                 'record' => 'section', 'stepid' => $section['stepid'],
-                'title' => $step === null ? null : self::review_title($this->review_data($step)['data']),
+                'title' => $step === null ? null : self::review_title($headers[$step]['data']),
             ];
             foreach ($section['route'] as $pair) {
                 yield ['record' => 'route', 'blocksourceid' => $pair['blockid'], 'branchsourceid' => $pair['branchid']];
             }
             $from = $index === 0 ? 0 : $this->placements[$step]['sortindex'];
             $until = isset($positions[$index + 1]) ? $this->placements[$positions[$index + 1]]['sortindex'] : PHP_INT_MAX;
-            foreach ($this->review_placements($owner, $step, $from, $until, $choices) as $id) {
-                $display = $id === $owner ? $ownerdata : $this->review_data($id);
+            $batches = $this->review_placement_batches($owner, $step, $from, $until, $choices);
+            foreach ($this->review_section_data($batches, $headers) as $id => $display) {
                 yield from $this->review_item($id, $display, $attemptid, $userid, $files, $byasset);
+                unset($display);
             }
         }
         $this->assert_current();
@@ -2312,8 +2352,18 @@ final class snapshot {
         return $choices;
     }
 
-    /** Выбирает только открытые элементы владельца в принятых ветвях нужного шага. */
-    private function review_placements(int $owner, ?int $step, int $from, int $until, array $choices): iterable {
+    /**
+     * Группирует только открытые элементы владельца в принятых ветвях нужного шага.
+     *
+     * @param int $owner Размещение владельца.
+     * @param int|null $step Размещение шага или отсутствие шага.
+     * @param int $from Первая позиция материала вне шагов в этой секции.
+     * @param int $until Позиция следующего шага вне этой секции.
+     * @param array<int,int> $choices Подтверждённые выбранные пары.
+     * @return iterable<list<int>> Порции размещений в авторском порядке.
+     */
+    private function review_placement_batches(int $owner, ?int $step, int $from, int $until, array $choices): iterable {
+        $batch = [];
         foreach ($this->placements as $id => $node) {
             if (($id !== $owner && ($this->tasks[$id] ?? null) !== $owner)
                     || !isset($this->visible[$id]) || isset($this->answerancestors[$id])
@@ -2323,14 +2373,44 @@ final class snapshot {
             }
             $scopedstep = $this->steps[$id] ?? null;
             if ($scopedstep === $step || ($scopedstep === null && $node['sortindex'] >= $from && $node['sortindex'] < $until)) {
-                yield $id;
+                $batch[] = $id;
+                if (count($batch) === self::REVIEW_BATCH_SIZE) {
+                    yield $batch;
+                    $batch = [];
+                }
             }
+        }
+        if ($batch !== []) {
+            yield $batch;
         }
     }
 
-    /** Читает только нормализованные публичные поля одного элемента текущего владельца. */
+    /**
+     * Читает одну порцию допущенных полей за раз и выдаёт их по авторским позициям.
+     *
+     * @param iterable<list<int>> $batches Допущенные размещения выбранной секции.
+     * @param array<int,array> $headers Уже прочитанные данные владельца и шага.
+     * @return iterable<int,array> Проверенные отображаемые данные по ID размещения.
+     */
+    private function review_section_data(iterable $batches, array $headers): iterable {
+        foreach ($batches as $ids) {
+            $unread = array_values(array_diff($ids, array_keys($headers)));
+            $display = $headers + reader::read_display_data($this->publication, $unread, (int) $this->context->id);
+            foreach ($ids as $id) {
+                yield $id => self::require_review_data($display[$id] ?? null);
+            }
+            unset($display);
+        }
+    }
+
+    /** Читает общие данные и заголовок владельца или текущего шага. */
     private function review_data(int $id): array {
-        $display = reader::read_display_data($this->publication, [$id], (int) $this->context->id)[$id] ?? null;
+        $display = reader::read_display_data($this->publication, [$id], (int) $this->context->id);
+        return self::require_review_data($display[$id] ?? null);
+    }
+
+    /** Проверяет наличие корректных данных допущённого размещения. */
+    private static function require_review_data(?array $display): array {
         if ($display === null || $display['widgeterror']) {
             throw new UnexpectedValueException('Invalid SmoothLingua review content.');
         }
@@ -3249,18 +3329,18 @@ final class snapshot {
     }
 
     /**
-     * Строит точный speaking-маршрут из ближайшего variants или самого задания.
+     * Строит точный маршрут речевой задачи или самостоятельного блока вариантов.
      *
-     * @param int $id Размещение допущённой speaking-задачи.
+     * @param int $id Размещение допущённой speaking-задачи или блока встречи.
      * @return array{0:array,1:string} Маршрут R §2 и безопасное состояние без личных строк.
      */
     private function speaking_route(int $id): array {
-        $task = $this->placements[$id];
+        $target = $this->placements[$id];
         $scopeid = null;
         $branch = null;
         $path = [];
-        $child = $task;
-        for ($parent = $task['parentplacementid']; $parent !== null; $parent = $node['parentplacementid']) {
+        $child = $target;
+        for ($parent = $target['parentplacementid']; $parent !== null; $parent = $node['parentplacementid']) {
             $node = $this->placements[$parent];
             if (in_array($node['nodetype'], ['variants', 'variant', 'step'], true)) {
                 $path[] = $node['nodeid'];
@@ -3284,8 +3364,8 @@ final class snapshot {
             default => 'waiting',
         };
         return [[
-            'nodeid' => $task['nodeid'],
-            'sourceid' => $task['sourceid'],
+            'nodeid' => $target['nodeid'],
+            'sourceid' => $target['sourceid'],
             'scopeid' => $this->placements[$scopeid]['nodeid'],
             'branchid' => $branch,
             'ownerpath' => array_reverse($path),
@@ -3469,6 +3549,10 @@ final class snapshot {
             if ($this->saved_step_matches($id, $saved, $path)) {
                 return true;
             }
+            if (!$this->preview && $saved !== null
+                    && $this->baseline_matches($saved, $owner, $this->source_route($this->local_work_choices($owner, $path)))) {
+                return false;
+            }
         }
         return $this->is_first_step($id, $owner, $path, $this->visible);
     }
@@ -3495,9 +3579,13 @@ final class snapshot {
         }
         if ($state !== null && $state['workversion'] > 0) {
             $route = self::route_map($this->source_route($path));
-            if (self::compatible_paths(self::route_map($state['routing']), $route)) {
+            if (self::compatible_paths(self::route_map($state['routing'] ?? $state['route']), $route)) {
                 return $this->step_in_view_state($id, $state, $route);
             }
+        }
+        if ($saved !== null
+                && $this->baseline_matches($saved, $owner, $this->source_route($this->local_work_choices($owner, $path)))) {
+            return false;
         }
         return $this->is_first_step($id, $owner, $path, $admitted);
     }
@@ -3567,11 +3655,7 @@ final class snapshot {
         if (!array_key_exists($ownerid, $view['baselines'])) {
             throw new moodle_exception('lessonchanged', 'mod_smoothlingua');
         }
-        $localchoices = array_filter(
-            $path,
-            fn(int $block): bool => isset($this->branchpaths[$owner][$block]) || ($this->tasks[$block] ?? null) === $owner,
-            ARRAY_FILTER_USE_KEY,
-        );
+        $localchoices = $this->local_work_choices($owner, $path);
         $steps = [];
         foreach ($this->ownersteps[$owner] ?? [] as $id) {
             if (isset($this->visible[$id]) && self::compatible_paths($this->branchpaths[$id], $localchoices)) {
@@ -3586,13 +3670,28 @@ final class snapshot {
         }
         // Общий заголовок владельца не лежит внутри его ветвей. Проецируем подтверждённый маршрут,
         // только если показанный выбор ещё совместим с ним.
+        $choices = self::route_map($route);
         foreach ($view['states'][$ownerid] ?? [] as $candidate) {
-            if ($this->current_guards($candidate)
-                    && self::compatible_paths(self::route_map($candidate['routing']), self::route_map($route))) {
+            if ($this->work_state_matches($candidate, $choices)) {
                 return $candidate;
             }
         }
         return $state;
+    }
+
+    /**
+     * Выбирает пары предков и локальных вариантов этого владельца.
+     *
+     * @param int $owner Размещение владельца.
+     * @param array<int,int> $path Подтверждённые выбранные пары.
+     * @return array<int,int> Пары области владельца в исходном порядке.
+     */
+    private function local_work_choices(int $owner, array $path): array {
+        return array_filter(
+            $path,
+            fn(int $block): bool => isset($this->branchpaths[$owner][$block]) || ($this->tasks[$block] ?? null) === $owner,
+            ARRAY_FILTER_USE_KEY,
+        );
     }
 
     /**
@@ -3903,6 +4002,11 @@ final class snapshot {
         }
         if (isset($projection['variants'][$id])) {
             $display += $this->project_variant($projection['variants'][$id], $projection);
+            if ($projection['action'] === 'page' && $display['assignmentstate'] === 'assigned'
+                    && !isset($this->answerancestors[$id])) {
+                [$route] = $this->speaking_route($id);
+                $display['meetingurl'] = assignments::meeting_url($this->cm, $this->publication, $this->userid, $route);
+            }
             $branchid = $display['selectedbranch'];
             $branch = $this->nodeplacements[$branchid ?? 0] ?? 0;
             $selected = $this->selected_assignment($node['nodeid'], $branchid);
@@ -3917,6 +4021,9 @@ final class snapshot {
             $speaking = $this->speaking[$node['nodeid']] ?? [];
             $display['speakingstate'] = $speaking['state'] ?? null;
             $display['speakingrows'] = $speaking['rows'] ?? [];
+            if ($projection['action'] === 'page') {
+                $display['meetingurl'] = $speaking['meetingurl'] ?? null;
+            }
             $display['assignmentrows'] = $this->scopes[$node['nodeid']]['assignments'] ?? [];
             if (isset($display['work']['status'])) {
                 $display['work']['status']['completed'] = $display['completed'];

@@ -114,6 +114,16 @@ final class multifill_markup_test extends \basic_testcase {
         return $cases;
     }
 
+    /** Имя @answer в теле сохраняется целиком, а смежная пара ответа удаляется. */
+    public function test_analyse_preserves_literal_answer_text(): void {
+        $prefix = "@answer\r\nПример\r \t@AnSwEr текст\n@answering\n";
+        $analysis = multifill_markup::analyse($prefix . '_____{A}');
+        self::assertNull($analysis['error']);
+        self::assertTrue($analysis['marked']);
+        self::assertFalse($analysis['ordinary']);
+        self::assertSame($prefix . '_____', $analysis['text']);
+    }
+
     /** Пунктуация, пробелы, дубликаты и составные символы входят в собственную альтернативу поля. */
     public function test_answer_values_preserve_author_spelling(): void {
         $pairs = [
@@ -191,6 +201,31 @@ final class multifill_markup_test extends \basic_testcase {
             $cases[$name] = [...$inputs[$name], ...$result];
         }
         return $cases;
+    }
+
+    /**
+     * Считает физические строки и Unicode-символы, сохраняя исходную байтовую позицию.
+     *
+     * @param string $prefix Физические строки перед строкой с ошибкой.
+     * @param int $byteoffset Исходная байтовая позиция пропуска.
+     * @param int $line Ожидаемый номер физической строки.
+     */
+    #[DataProvider('line_break_provider')]
+    public function test_error_coordinates_after_line_breaks(string $prefix, int $byteoffset, int $line): void {
+        $error = multifill_markup::analyse($prefix . "Ж🙂e\u{301} __")['error'];
+        self::assertSame([
+            'reason' => 'underscorelength', 'byteoffset' => $byteoffset, 'line' => $line, 'column' => 6,
+        ], $error);
+    }
+
+    /** @return array<string,array{string,int,int}> Физические строки, байтовая позиция и номер строки. */
+    public static function line_break_provider(): array {
+        return [
+            'LF' => ["a\n", 12, 2],
+            'CR' => ["a\r", 12, 2],
+            'CRLF' => ["a\r\n", 13, 2],
+            'mixed' => ["a\r\nb\rc\n", 17, 4],
+        ];
     }
 
     /** Окончание элемента завершает ошибкой даже позднюю пару с экранированной закрывающей скобкой. */

@@ -80,6 +80,46 @@ final class review_cycle_test extends advanced_testcase {
         $this->assert_cycle_replacement($speaker, $writer, $nodes, $assignment, $reviewid, $ids, $speech2);
     }
 
+    /** Сдача фиксирует ключ цикла, когда точный срок зачисления исключает округлённые границы. */
+    public function test_cycle_pins_review_proof_with_enrolment_between_rounded_boundaries(): void {
+        global $DB;
+
+        $this->resetAfterTest();
+        $this->preventResetByRollback();
+        $this->create_assignment_activity();
+        $users = $this->assignment_users(2);
+        $nodes = $this->publish_mixed_cycle();
+        $assignment = $this->make_assignment($nodes['cycle'], $users, true);
+        $this->enable_teacher_review();
+        [$speaker, $writer] = $this->order_first_pass($users, $nodes, $assignment);
+        $first = $this->submit_joint($speaker, $nodes['utterance'], $assignment, 1)['recordid'];
+        $auto1 = $this->submit_automatic($writer, $nodes, $assignment, 1);
+        $this->advance_roles($users, $nodes['cycle'], $assignment);
+        $auto2 = $this->submit_automatic($speaker, $nodes, $assignment, 2);
+        $sent = $this->send($writer, $nodes['utterance'], 'My last text.', $assignment, 2);
+
+        $enrolment = $DB->get_record('user_enrolments', ['userid' => $writer], 'id,timestart,timeend', MUST_EXIST);
+        $now = time();
+        $remaining = 100 - $now % 100;
+        if ($remaining < 5) {
+            // Сдача должна успеть до конца периода даже при запуске теста на его границе.
+            sleep($remaining);
+            $now = time();
+        }
+        $start = intdiv($now, 100) * 100;
+        $end = $start + 100;
+        $DB->update_record('user_enrolments', ['id' => $enrolment->id, 'timestart' => $start, 'timeend' => $end]);
+        self::assertSame($end, enrol_get_enrolment_end($this->courseid, $writer));
+        $done = $this->act($writer, $nodes['utterance'], $this->done_command(2), $assignment, (int) $sent['scope']['chat']->id);
+        $DB->update_record('user_enrolments', $enrolment);
+        self::assertSame('applied', $done['status']);
+        $last = $done['recordid'];
+        $this->assert_cycle_pin($assignment, $nodes['cycle'], $users, [$first, $auto1, $auto2, $last]);
+        $reviewid = $this->admit_cycle($assignment);
+        self::assertSame($reviewid, $this->admit_cycle($assignment));
+        self::assertSame(1, $DB->count_records('smoothlingua_reviewwork'));
+    }
+
     /** Стирание старого подтверждения отменяет только унаследованное завершение текущего цикла. */
     public function test_erasure_reopens_current_cycle_when_only_inherited_coverage_was_lost(): void {
         $this->resetAfterTest();

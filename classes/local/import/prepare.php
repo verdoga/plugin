@@ -166,6 +166,9 @@ final class prepare {
      * @return stored_file Запись из системной файловой области.
      */
     private function archive(): stored_file {
+        global $DB;
+
+        $DB->mark_tables_for_primary('files', 'files_reference');
         $archive = get_file_storage()->get_file(
             system::instance()->id,
             'mod_smoothlingua',

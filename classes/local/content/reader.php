@@ -218,7 +218,7 @@ final class reader {
      *     altcandidate:?int}>}|null Зафиксированный набор в авторском порядке.
      */
     public static function read_display_publication(cm_info $cm, bool $foraction = false): ?array {
-        $snapshot = self::published_snapshot($cm);
+        $snapshot = self::published_snapshot($cm, primary: true);
         if ($snapshot === false || (int) $snapshot->version <= 0) {
             return null;
         }
@@ -351,6 +351,7 @@ final class reader {
                               AND $earliertype AND $earlierrole
                               AND (earlier.sortindex < d.sortindex OR (earlier.sortindex = d.sortindex AND earlier.id < d.id))
                        )";
+            $DB->mark_tables_for_primary('smoothlingua_data');
             foreach ($DB->get_records_sql($sql, $binding + $params) as $row) {
                 $id = (int) $row->nodecontentid;
                 if (self::matches_display_placement($row, $placements[$id])) {
@@ -383,6 +384,7 @@ final class reader {
                   " . self::DISPLAY_DATA_SOURCE . "
              LEFT JOIN {smoothlingua_asset} a ON a.dataid = d.id
                   " . self::DISPLAY_DATA_BINDING . " AND d.datatype = :datatype AND a.id = :assetid";
+        $DB->mark_tables_for_primary('smoothlingua_data');
         $row = $DB->get_record_sql($sql, self::display_data_params($publication) + ['datatype' => 'media', 'assetid' => $assetid]);
         if ($row === false || self::is_preparation_role($row->datarole)) {
             return null;
@@ -405,7 +407,7 @@ final class reader {
      * @return bool Активная связь указывает на тот же опубликованный набор.
      */
     public static function is_display_publication_current(cm_info $cm, int $contentid): bool {
-        $snapshot = self::published_snapshot($cm);
+        $snapshot = self::published_snapshot($cm, primary: true);
         return $snapshot !== false && (int) $snapshot->version > 0 && (int) $snapshot->contentid === $contentid;
     }
 
@@ -459,9 +461,10 @@ final class reader {
      * Читает опубликованный набор по действующей связи CM, экземпляра, курса и урока.
      *
      * @param cm_info $cm Авторизованный элемент курса.
+     * @param bool $primary Прочитать указатель с основного подключения для плеера.
      * @return stdClass|false Публикация этого элемента курса или её отсутствие.
      */
-    private static function published_snapshot(cm_info $cm): stdClass|false {
+    private static function published_snapshot(cm_info $cm, bool $primary = false): stdClass|false {
         global $DB;
 
         $sql = "SELECT l.id AS lessonid, l.courseid, l.sourceid, l.sourcekey, s.name AS instancename, c.id AS contentid, c.version,
@@ -473,6 +476,10 @@ final class reader {
                   JOIN {smoothlingua_content} c ON c.id = l.currentcontentid AND c.lessonid = l.id
                  WHERE cm.id = :cmid AND cm.course = :courseid AND cm.instance = :instanceid
                    AND cm.deletioninprogress = 0 AND m.name = :modname AND c.status = :status";
+        if ($primary) {
+            // Указатель мог измениться на основном подключении после предыдущего чтения.
+            $DB->mark_tables_for_primary('smoothlingua_lesson');
+        }
         return $DB->get_record_sql($sql, [
             'cmid' => $cm->id,
             'courseid' => $cm->course,
@@ -486,11 +493,15 @@ final class reader {
      * Читает записи страниц в авторском порядке одного набора.
      *
      * @param int $contentid ID опубликованного набора.
+     * @param bool $primary Продолжить чтение публикации с основного подключения.
      * @return array<int,stdClass> Записи страниц по ID.
      */
-    private static function page_records(int $contentid): array {
+    private static function page_records(int $contentid, bool $primary = false): array {
         global $DB;
 
+        if ($primary) {
+            $DB->mark_tables_for_primary('smoothlingua_page');
+        }
         return $DB->get_records(
             'smoothlingua_page',
             ['contentid' => $contentid],
@@ -507,7 +518,7 @@ final class reader {
      */
     private static function read_display_pages(int $contentid): array {
         $pages = [];
-        foreach (self::page_records($contentid) as $row) {
+        foreach (self::page_records($contentid, primary: true) as $row) {
             $sourceid = self::page_source_id($row);
             if (!mb_check_encoding($sourceid, 'UTF-8')) {
                 throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');
@@ -544,6 +555,7 @@ final class reader {
              LEFT JOIN {smoothlingua_speaking} s ON s.nodeid = n.id
                  WHERE nc.contentid = :contentid
               ORDER BY p.sortindex, nc.sortindex";
+        $DB->mark_tables_for_primary('smoothlingua_nodecontent');
         $records = $DB->get_records_sql($sql, [
             'lessonid' => $lessonid, 'contentid' => $contentid,
         ]);
@@ -566,6 +578,7 @@ final class reader {
                   JOIN {smoothlingua_asset} a ON a.dataid = d.id
                  WHERE nc.contentid = :contentid AND nc.nodetype = :medianode
                    AND d.parentid IS NULL AND d.datatype = :mediadata AND d.datarole = :bodyrole";
+        $DB->mark_tables_for_primary('smoothlingua_nodecontent');
         $records = $DB->get_recordset_sql($sql, [
             'contentid' => $contentid, 'medianode' => 'media', 'mediadata' => 'media', 'bodyrole' => 'body',
         ]);
@@ -700,6 +713,7 @@ final class reader {
                  LEFT JOIN {smoothlingua_asset} a ON a.dataid = d.id
                       " . self::DISPLAY_DATA_BINDING . " AND nc.id $insql
                   ORDER BY nc.id, d.sortindex DESC";
+            $DB->mark_tables_for_primary('smoothlingua_data');
             foreach ($DB->get_records_sql($sql, $binding + $params) as $row) {
                 $id = (int) $row->nodecontentid;
                 if (self::matches_display_placement($row, $placements[$id])) {
@@ -764,6 +778,7 @@ final class reader {
         global $DB;
 
         $ownership = ['nodecontentid' => $row->nodecontentid];
+        $DB->mark_tables_for_primary('smoothlingua_data');
         if ($DB->record_exists('smoothlingua_data', $ownership + ['parentid' => $row->id])) {
             return false;
         }
@@ -771,6 +786,7 @@ final class reader {
             return true;
         }
 
+        $DB->mark_tables_for_primary('smoothlingua_data');
         $parents = $DB->get_records('smoothlingua_data', $ownership, '', 'id, parentid, sortindex, datatype, datarole');
         while ($row->parentid !== null) {
             $parent = $parents[(int) $row->parentid] ?? null;
@@ -1238,6 +1254,7 @@ final class reader {
                           " . self::DISPLAY_DATA_SOURCE . "
                           $where
                       ORDER BY nc.id, d.sortindex, d.id";
+            $DB->mark_tables_for_primary('smoothlingua_data');
             foreach ($DB->get_records_sql($datasql, $binding + $params) as $row) {
                 $data[(int) $row->nodecontentid][(int) $row->id] = $row;
             }
@@ -1246,6 +1263,7 @@ final class reader {
                             JOIN {smoothlingua_answerkey} a ON a.dataid = d.id
                             $where
                         ORDER BY nc.id, d.sortindex, d.id, a.sortindex, a.id";
+            $DB->mark_tables_for_primary('smoothlingua_data');
             foreach ($DB->get_records_sql($answersql, $binding + $params) as $row) {
                 $answers[(int) $row->nodecontentid][] = $row;
             }

@@ -272,6 +272,58 @@ final class schema_validator_test extends \advanced_testcase {
         $this->assert_validity($valid, fn() => $validator->validate_manifest($decoded['document'], $decoded['numbers']));
     }
 
+    /** Дедлайн проверки манифеста не переносится на следующий вызов того же валидатора. */
+    public function test_manifest_deadline(): void {
+        $profile = self::profile();
+        $validator = new schema_validator($profile);
+        $manifest = self::manifest(['title' => 'Курс', 'lessons' => [self::listing()], 'sections' => []]);
+        $path = make_request_directory() . '/manifest.json';
+        $this->assertNotFalse(file_put_contents($path, self::json($manifest)));
+        $decoded = json_document::decode_manifest($path, $profile);
+        try {
+            $validator->validate_manifest($decoded['document'], $decoded['numbers'], hrtime(true) - 1);
+            $this->fail('Проверка начата с просроченным дедлайном.');
+        } catch (moodle_exception $exception) {
+            $this->assertSame('importprofilelimit', $exception->errorcode);
+            $this->assertSame('buildplan', $exception->a->operation);
+            $this->assertSame('budget', $exception->a->reason);
+        }
+        $validator->validate_manifest($decoded['document'], $decoded['numbers']);
+    }
+
+    /** Ошибка выбранной формы указывает на известное поле, а смешанная форма на сам oneOf. */
+    #[DataProvider('manifest_choice_diagnostics')]
+    public function test_manifest_choice_diagnostic(array $course, string $reason, string $pointer): void {
+        $profile = self::profile();
+        $path = make_request_directory() . '/manifest.json';
+        $this->assertNotFalse(file_put_contents($path, self::json(self::manifest($course))));
+        $decoded = json_document::decode_manifest($path, $profile);
+        try {
+            (new schema_validator($profile))->validate_manifest($decoded['document'], $decoded['numbers']);
+            $this->fail('Некорректная форма манифеста принята.');
+        } catch (moodle_exception $exception) {
+            $this->assertSame('jsonschemainvalid', $exception->errorcode);
+            $this->assertSame('buildplan', $exception->a->operation);
+            $this->assertSame($reason, $exception->a->reason);
+            $this->assertSame($pointer, $exception->a->pointer);
+            $this->assertStringNotContainsString('secret-value', json_encode($exception->a, JSON_THROW_ON_ERROR));
+        }
+    }
+
+    /** @return iterable<string,array{array,string,string}> Ошибки обеих форм и смешанного курса. */
+    public static function manifest_choice_diagnostics(): iterable {
+        $valid = ['title' => 'Курс', 'lessons' => [self::listing()], 'sections' => []];
+        $invalid = $valid;
+        $invalid['lessons'][0]['version'] = 'secret-value';
+        yield 'урок плоского курса' => [$invalid, 'type', '/course/lessons/0/version'];
+        $unit = ['title' => 'Курс', 'unit' => $invalid];
+        yield 'урок юнита' => [$unit, 'type', '/course/unit/lessons/0/version'];
+        yield 'смешанный курс' => [$unit + $valid, 'oneOf', '/course'];
+        $invalid = $valid;
+        $invalid['lessons'][0]['secret-key'] = 'secret-value';
+        yield 'неизвестное поле урока' => [$invalid, 'false', '/course/lessons/0'];
+    }
+
     /** @param array<string,mixed> $profile Ограничения индексирования и последующей проверки. */
     private function seal(string $json, array $profile): string {
         $this->resetAfterTest();
@@ -296,8 +348,9 @@ final class schema_validator_test extends \advanced_testcase {
     /**
      * @param array<string,mixed> $profile Ограничения обхода
      * @param array<string,mixed> $cursor Подтверждённая точка
+     * @return array Подтверждённая точка конца проверки
      */
-    private function finish(string $path, array $profile, array $cursor, int $piece): void {
+    private function finish(string $path, array $profile, array $cursor, int $piece): array {
         $limit = $piece + 10000;
         while ($piece < $limit) {
             $document = new json_document($path, $profile);
@@ -305,7 +358,7 @@ final class schema_validator_test extends \advanced_testcase {
             $next = $validator->validate($document, 'lesson', $cursor, $piece, hrtime(true) + $profile['maxfreshworkns']);
             if ($next['status'] === 'done') {
                 $this->assertTrue($next['done']);
-                return;
+                return $next;
             }
             $this->assertSame('advanced', $next['status']);
             $this->assertFalse($next['done']);
@@ -383,6 +436,22 @@ final class schema_validator_test extends \advanced_testcase {
             unset($validator, $document);
             $this->assert_validity($valid, fn() => $this->finish($path, $profile, $deferred, 1001));
         }
+    }
+
+    /** Увеличение квоты переходов уменьшает число снимков, сохраняя конечную позицию урока. */
+    public function test_schema_step_budget_is_independent_of_record_budget(): void {
+        $profile = ['maxslicerecords' => 256] + self::profile();
+        $lesson = self::lesson(self::node('text', [self::data('text', 'body', 'A')]));
+        $lesson['document']['pages'][0]['nodes'] = array_fill(0, 10, $lesson['document']['pages'][0]['nodes'][0]);
+        $path = $this->seal(self::json($lesson), $profile);
+        $small = $this->finish($path, $profile, self::START, 1_000);
+        $workingprofile = ['maxschemasteps' => deadline::profile()['maxschemasteps']] + $profile;
+        $working = $this->finish($path, $workingprofile, self::START, 10_000);
+
+        $this->assertGreaterThan(1_000, $small['snapshotpieceid']);
+        $this->assertSame(10_000, $working['snapshotpieceid']);
+        $this->assertSame($small['inputoffset'], $working['inputoffset']);
+        $this->assertSame($small['outputoffset'], $working['outputoffset']);
     }
 
     /** Минимальный шаг, превышающий полный бюджет, получает окончательный диагноз профиля. */

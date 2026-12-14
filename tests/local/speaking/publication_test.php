@@ -127,6 +127,116 @@ final class publication_test extends \advanced_testcase {
         );
     }
 
+    /** Сверка после импорта выпускает только подтверждённые границы сохранённых работ. */
+    public function test_import_excludes_removed_chat_and_messages_after_another_chat_was_accepted(): void {
+        global $DB;
+        $this->resetAfterTest();
+        $this->preventResetByRollback();
+        $this->create_assignment_activity();
+        [$a, $b, $outsider] = $this->assignment_users(3);
+        $tree = $this->tree();
+        $nodes = $this->publish_assignment_revision([...$tree, ['removed', 'task', 'left', true]]);
+        $assignment = $this->make_assignment($nodes['choices'], [$a, $b]);
+        [$left, $right] = $this->left_and_right($a, $b, $nodes, $assignment);
+        $DB->insert_record('smoothlingua_coursecfg', ['courseid' => $this->courseid, 'commonresultsenabled' => 1]);
+        $done = $this->submit_joint($left, $nodes['left-a'], $assignment, 1);
+        $chatid = (int) $done['scope']['chat']->id;
+        $accepted = $this->last_message($chatid);
+        $late = $this->send($right, $nodes['left-a'], 'Late conversation outside an accepted work.', $assignment, 1);
+        $removed = $this->send($left, $nodes['removed'], 'Message in a task about to be removed.', $assignment, 1);
+        $removedchat = (int) $removed['scope']['chat']->id;
+        $this->submit_joint($right, $nodes['right-a'], $assignment, 1);
+
+        $this->republish($tree, $assignment, 2);
+        $common = $this->scope($outsider, $nodes['left-a'], $assignment, $chatid);
+        $this->assert_common_through($common, $accepted);
+        $earlier = conversation::history($common, before: $late['recordid'] + 1);
+        self::assertNotContains($late['recordid'], $this->message_ids($earlier));
+        self::assertNull($this->published_through($removedchat));
+        $this->assert_rejected(fn(): array => $this->scope($outsider, $nodes['removed'], $assignment, $removedchat));
+        $history = $this->scope($left, $nodes['removed'], $assignment, $removedchat);
+        self::assertContains($removed['recordid'], $this->message_ids(conversation::history($history)));
+
+        $DB->set_field('smoothlingua_spchat', 'publishedthroughid', $late['recordid'], ['id' => $chatid]);
+        $this->assert_common_through($this->scope($outsider, $nodes['left-a'], $assignment, $chatid), $accepted);
+        $DB->set_field('smoothlingua_spchat', 'publishedthroughid', $removed['recordid'], ['id' => $removedchat]);
+        $this->assert_rejected(fn(): array => $this->scope($outsider, $nodes['removed'], $assignment, $removedchat));
+    }
+
+    /** Повтор другой работы не меняет подтверждённый архив выпавшей задачи. */
+    public function test_accepted_repeat_keeps_previously_published_removed_chat_at_its_original_boundary(): void {
+        global $DB;
+        $this->resetAfterTest();
+        $this->preventResetByRollback();
+        $this->create_assignment_activity();
+        [$a, $b, $outsider] = $this->assignment_users(3);
+        $tree = $this->tree();
+        $nodes = $this->publish_assignment_revision([...$tree, ['removed', 'task', 'left', true]]);
+        $assignment = $this->make_assignment($nodes['choices'], [$a, $b]);
+        [$left, $right] = $this->left_and_right($a, $b, $nodes, $assignment);
+        $DB->insert_record('smoothlingua_coursecfg', ['courseid' => $this->courseid, 'commonresultsenabled' => 1]);
+        $done = $this->submit_joint($left, $nodes['left-a'], $assignment, 1);
+        $removed = $this->submit_joint($left, $nodes['removed'], $assignment, 1);
+        $removedchat = (int) $removed['scope']['chat']->id;
+        $this->submit_joint($right, $nodes['right-a'], $assignment, 1);
+        $boundary = $this->published_through($removedchat);
+        self::assertNotNull($boundary);
+        $late = $this->send($right, $nodes['removed'], 'Late message in the published chat.', $assignment, 1);
+        $this->republish($tree, $assignment, 2);
+
+        $redo = $this->act($left, $nodes['left-a'], $this->redo_command($done['recordid'], 1), $assignment);
+        $sent = $this->send($left, $nodes['left-a'], 'New accepted work in the other chat.', $assignment, 1);
+        $accepted = $this->act($left, $nodes['left-a'], $this->done_command(1, $redo['recordid']), $assignment);
+        self::assertSame('applied', $accepted['status']);
+        self::assertSame($sent['recordid'], $this->published_through((int) $done['scope']['chat']->id));
+        self::assertSame($boundary, $this->published_through($removedchat));
+        $this->assert_common_through($this->scope($outsider, $nodes['removed'], $assignment, $removedchat), $boundary);
+        $history = $this->scope($left, $nodes['removed'], $assignment, $removedchat);
+        self::assertContains($late['recordid'], $this->message_ids(conversation::history($history)));
+    }
+
+    /** Старый незавершённый повтор снятой задачи не мешает обмену, но блокирует новый выпуск. */
+    public function test_removed_repeat_from_prior_pass_prevents_freeze_and_is_capped_on_legacy_read(): void {
+        global $DB;
+        $this->resetAfterTest();
+        $this->preventResetByRollback();
+        $this->create_assignment_activity();
+        [$a, $b, $outsider] = $this->assignment_users(3);
+        $tree = $this->tree();
+        $nodes = $this->publish_assignment_revision([...$tree, ['removed', 'task', 'left', true]]);
+        $assignment = $this->make_assignment($nodes['choices'], [$a, $b], true);
+        [$left, $right] = $this->left_and_right($a, $b, $nodes, $assignment);
+        $DB->insert_record('smoothlingua_coursecfg', ['courseid' => $this->courseid, 'commonresultsenabled' => 1]);
+        $this->submit_joint($left, $nodes['left-a'], $assignment, 1);
+        $this->submit_joint($right, $nodes['right-a'], $assignment, 1);
+        $removed = $this->submit_joint($left, $nodes['removed'], $assignment, 1);
+        $removedchat = (int) $removed['scope']['chat']->id;
+        $boundary = $this->last_message($removedchat);
+        $redo = $this->act($left, $nodes['removed'], $this->redo_command($removed['recordid'], 1), $assignment);
+        self::assertSame('applied', $redo['status']);
+        $draft = $this->send($left, $nodes['removed'], 'Unaccepted text in the old repeat.', $assignment, 1);
+        $this->republish($tree, $assignment, 2);
+
+        foreach ([$left, $right] as $actor) {
+            $role = $this->scope($actor, $nodes['left-a'], $assignment)['role'];
+            self::assertSame('available', $role['swapstate']);
+            $expected = $actor === $left ? 'confirmed' : 'advanced';
+            $swap = cycle::confirm($this->cmid, $nodes['choices'], $actor, $assignment, 1, $role['confirmversion']);
+            self::assertSame($expected, $swap['status']);
+        }
+        $this->submit_joint($right, $nodes['left-a'], $assignment, 2);
+        $final = $this->submit_joint($left, $nodes['right-a'], $assignment, 2);
+        self::assertTrue($final['scope']['role']['cyclecomplete']);
+        self::assertNull($this->published_through((int) $final['scope']['chat']->id));
+        self::assertNull($this->published_through($removedchat));
+
+        $DB->set_field('smoothlingua_spchat', 'publishedthroughid', $draft['recordid'], ['id' => $removedchat]);
+        $this->assert_common_through($this->scope($outsider, $nodes['removed'], $assignment, $removedchat), $boundary);
+        $history = $this->scope($left, $nodes['removed'], $assignment, $removedchat);
+        self::assertContains($draft['recordid'], $this->message_ids(conversation::history($history)));
+        self::assertSame($draft['recordid'], $this->published_through($removedchat));
+    }
+
     /** Подтверждённый просмотр второй ветви завершает назначение со speaking в первой. */
     public function test_material_view_can_finish_and_publish_a_completed_speaking_branch(): void {
         global $DB;

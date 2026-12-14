@@ -343,10 +343,11 @@ final class deletion_fence_test extends \advanced_testcase {
         return [
             'текст вступления' => ['intro'],
             'новый файл вступления' => ['file'],
+            'новая публикация' => ['publication'],
         ];
     }
 
-    /** Проверяет текст и файлы подтверждённого снимка при неизменном currentcontentid. */
+    /** Изменившиеся поля, файлы и указатель не подтверждаются прежним архивом. */
     #[DataProvider('source_changes')]
     public function test_source_changed_after_archive_blocks_destructive_callback(string $change): void {
         global $DB;
@@ -367,16 +368,31 @@ final class deletion_fence_test extends \advanced_testcase {
             deletion_fence::require_current_revision(
                 $courseid, $activity->cmid, $activity->instanceid, $activity->sourcekey, $activity->contentid,
             );
+            $currentid = $activity->contentid;
             if ($change === 'intro') {
                 $DB->set_field('smoothlingua', 'intro', 'Changed', ['id' => $activity->instanceid]);
-            } else {
-                get_file_storage()->create_file_from_string([
+            } else if ($change === 'file') {
+                $file = get_file_storage()->create_file_from_string([
                     'contextid' => $activity->context->id, 'component' => 'mod_smoothlingua', 'filearea' => 'intro',
                     'itemid' => 0, 'filepath' => '/', 'filename' => 'new.txt',
                 ], 'Changed');
+            } else {
+                $next = $DB->get_record('smoothlingua_content', ['id' => $currentid], '*', MUST_EXIST);
+                unset($next->id);
+                $next->version = 2;
+                $currentid = (int) $DB->insert_record('smoothlingua_content', $next);
+                $DB->set_field('smoothlingua_lesson', 'currentcontentid', $currentid, ['id' => $activity->lessonid]);
             }
             $this->assert_deferred(fn() => smoothlingua_delete_instance($activity->instanceid));
             $this->assertTrue($DB->record_exists('smoothlingua_content', ['id' => $activity->contentid]));
+            $this->assertTrue($DB->record_exists('smoothlingua_lesson', [
+                'id' => $activity->lessonid, 'currentcontentid' => $currentid,
+            ]));
+            if (isset($file)) {
+                $survivor = get_file_storage()->get_file_by_id($file->get_id());
+                $this->assertInstanceOf(\stored_file::class, $survivor);
+                $this->assertSame('Changed', $survivor->get_content());
+            }
         } finally {
             $this->rollback($transaction);
         }

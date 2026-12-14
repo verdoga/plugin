@@ -37,12 +37,14 @@ use PHPUnit\Framework\Attributes\DataProvider;
  * @license    https://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
  */
 #[CoversClass(recovery::class)]
+#[CoversClass(worker::class)]
 final class recovery_test extends \advanced_testcase {
-    /** Готовит изолированное окружение с настоящими API курса и событий. */
+    /** Запускает Moodle API и наблюдатели без внешней тестовой транзакции. */
     protected function setUp(): void {
         global $CFG;
         parent::setUp();
         $this->resetAfterTest();
+        $this->preventResetByRollback();
         $this->setAdminUser();
         require_once($CFG->dirroot . '/course/lib.php');
     }
@@ -50,7 +52,6 @@ final class recovery_test extends \advanced_testcase {
     /** До ухода CM сохраняется ключ. После пропущенного события ключ освобождает следующий запуск. */
     public function test_missed_module_event_releases_exact_clean_marker(): void {
         global $DB;
-        $this->preventResetByRollback();
         set_config('coursebinenable', 0, 'tool_recyclebin');
         $courseid = (int) $this->getDataGenerator()->create_course()->id;
         $sourceid = 'Recovery-Урок';
@@ -176,7 +177,6 @@ final class recovery_test extends \advanced_testcase {
     /** Занятый первый курс сохраняет свои ссылки, а независимая уборка и очередь порций успевают продолжиться. */
     public function test_busy_first_course_allows_other_repairs_and_due_piece(): void {
         global $DB;
-        $this->preventResetByRollback();
         set_config('categorybinenable', 0, 'tool_recyclebin');
         $generator = $this->getDataGenerator();
         $busy = (int) $generator->create_course()->id;
@@ -281,6 +281,104 @@ final class recovery_test extends \advanced_testcase {
         $this->assertCount(1, manager::get_adhoc_tasks(process_import_piece::class));
     }
 
+    /** @return array<string, array{bool, int}> Очерёдность проверки и исходный лимит Core. */
+    public static function same_task_retry_provider(): array {
+        return [
+            'сначала исполнитель' => [false, 4],
+            'сначала восстановитель' => [true, 4],
+            'исполнитель при обоих пределах' => [false, 1],
+            'восстановитель при обоих пределах' => [true, 1],
+        ];
+    }
+
+    /** После возврата того же ID в очередь третье прерывание закрывает порцию без повторной операции. */
+    #[DataProvider('same_task_retry_provider')]
+    public function test_core_retry_counts_third_interruption(bool $recoverfirst, int $attemptsavailable): void {
+        global $DB;
+
+        $jobid = $this->job(null, ['phase' => 'checking', 'status' => 'running', 'nextcheck' => 1]);
+        $pieceid = $this->copy_piece($jobid, ['operationstarted' => 1, 'interruptions' => 2, 'attempts' => 2]);
+        $taskid = $this->authorize_task($pieceid, $attemptsavailable);
+        $this->simulate_core_retry($pieceid, $taskid, $attemptsavailable - 1);
+        if ($recoverfirst) {
+            $this->run_recovery();
+        }
+
+        $this->run_core_task($taskid);
+        $this->run_recovery();
+
+        $piece = $DB->get_record('smoothlingua_imp_piece', ['id' => $pieceid], '*', MUST_EXIST);
+        $this->assertSame('failed', $piece->status);
+        $this->assertSame('operationinterrupted', $piece->errorcode);
+        $this->assertSame(3, (int) $piece->interruptions);
+        $this->assertSame(0, (int) $piece->operationstarted);
+        $this->assertSame(2, (int) $piece->attempts);
+        $this->assertSame(32, (int) $piece->inputoffset);
+        $this->assertNull($piece->taskid);
+        $this->assertSame(1, $DB->count_records('smoothlingua_imp_piece', ['importid' => $jobid, 'phase' => 'cleantree']));
+    }
+
+    /** @return array<string, array{bool}> Порядок проверок перед штатной отсрочкой. */
+    public static function deferral_after_core_retry_provider(): array {
+        return ['сначала исполнитель' => [false], 'сначала восстановитель' => [true]];
+    }
+
+    /** Штатная отсрочка сохраняет учтённое прерывание и остаток попыток Core. */
+    #[DataProvider('deferral_after_core_retry_provider')]
+    public function test_deferral_after_core_retry_preserves_remaining_attempts(bool $recoverfirst): void {
+        global $DB;
+
+        $jobid = $this->job(null, ['phase' => 'checking', 'status' => 'running', 'nextcheck' => 1]);
+        $pieceid = $this->copy_piece($jobid, ['operationstarted' => 1, 'attempts' => 1]);
+        $taskid = $this->authorize_task($pieceid, 3);
+        $this->simulate_core_retry($pieceid, $taskid, 2);
+        if ($recoverfirst) {
+            $this->run_recovery();
+            $queued = queue::find($pieceid, $taskid);
+            $this->assertNotNull($queued);
+            $nextcheck = $DB->get_field('smoothlingua_import', 'nextcheck', ['id' => $jobid]);
+            $this->assertSame((int) $queued->nextruntime, (int) $nextcheck);
+            $this->assertSame(1, (int) $DB->get_field('smoothlingua_imp_piece', 'interruptions', ['id' => $pieceid]));
+        }
+
+        worker::run($pieceid, $taskid, 0);
+
+        $piece = $DB->get_record('smoothlingua_imp_piece', ['id' => $pieceid], '*', MUST_EXIST);
+        $this->assertSame('retrying', $piece->status);
+        $this->assertSame('importdefer_budget', $piece->errorcode);
+        $this->assertSame(1, (int) $piece->interruptions);
+        $this->assertSame(0, (int) $piece->operationstarted);
+        $this->assertSame(1, (int) $piece->attempts);
+        $this->assertSame(0, (int) $piece->failures);
+        $this->assertSame(32, (int) $piece->inputoffset);
+        $this->assertNotEquals($taskid, $piece->taskid);
+        $replacement = queue::find($pieceid, (int) $piece->taskid);
+        $this->assertNotNull($replacement);
+        $this->assertSame(2, (int) $replacement->attemptsavailable);
+    }
+
+    /** @return array<string, array{int, int}> Независимые причины исчерпания попыток. */
+    public static function exhausted_attempts_provider(): array {
+        return ['предел плагина' => [5, 1], 'предел Core' => [1, 0]];
+    }
+
+    /** Ручной запуск точного ID с исчерпанным лимитом не повторяет операцию. */
+    #[DataProvider('exhausted_attempts_provider')]
+    public function test_manual_run_cannot_exceed_attempt_limit(int $failures, int $attemptsavailable): void {
+        global $DB;
+
+        $jobid = $this->job(null, ['phase' => 'checking', 'status' => 'retrying', 'nextcheck' => 1]);
+        $pieceid = $this->copy_piece($jobid, ['failures' => $failures, 'attempts' => $failures]);
+        $taskid = $this->authorize_task($pieceid, $attemptsavailable);
+        $this->run_core_task($taskid);
+
+        $piece = $DB->get_record('smoothlingua_imp_piece', ['id' => $pieceid], '*', MUST_EXIST);
+        $this->assertSame('importretryexhausted', $piece->errorcode);
+        $this->assertSame('failed', $piece->status);
+        $this->assertSame($failures, (int) $piece->attempts);
+        $this->assertSame(0, (int) $piece->interruptions);
+    }
+
     /** @return array<string, array{string}> Причины недействительности указателя. */
     public static function damaged_pointer_provider(): array {
         return [
@@ -357,6 +455,39 @@ final class recovery_test extends \advanced_testcase {
         ]);
         $DB->set_field('smoothlingua_import', 'activepieceid', $pieceid, ['id' => $jobid]);
         return $pieceid;
+    }
+
+    /** Сохраняет ID настоящей задачи с заданным остатком попыток. */
+    private function authorize_task(int $pieceid, int $attemptsavailable): int {
+        global $DB;
+        $taskid = queue::enqueue($pieceid, 0, $attemptsavailable);
+        $DB->set_field('smoothlingua_imp_piece', 'taskid', $taskid, ['id' => $pieceid]);
+        return $taskid;
+    }
+
+    /** Воспроизводит штатный возврат выполнявшейся задачи Core в очередь. */
+    private function simulate_core_retry(int $pieceid, int $taskid, int $remaining): void {
+        $task = manager::get_adhoc_task($taskid);
+        $this->assertInstanceOf(process_import_piece::class, $task);
+        manager::adhoc_task_starting($task);
+        manager::adhoc_task_failed($task, false);
+        $queued = queue::find($pieceid, $taskid);
+        $this->assertNotNull($queued);
+        $this->assertNull($queued->timestarted);
+        $this->assertSame($remaining, (int) $queued->attemptsavailable);
+        $this->assertGreaterThan(time(), (int) $queued->nextruntime);
+    }
+
+    /** Запускает точный ID напрямую, как при ручном запуске Moodle. */
+    private function run_core_task(int $taskid): void {
+        $task = manager::get_adhoc_task($taskid);
+        $this->assertInstanceOf(process_import_piece::class, $task);
+        manager::adhoc_task_starting($task);
+        try {
+            $task->execute();
+        } finally {
+            manager::adhoc_task_complete($task);
+        }
     }
 
     /** Запускает рабочую проверку с новым абсолютным дедлайном. */

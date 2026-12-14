@@ -127,7 +127,7 @@ final class access {
         if ($stored === null || !reviewer::eligible($cm, $userid, $kind, $stored)) {
             return null;
         }
-        $proof = work::proof($row, $links);
+        $proof = work::read_proof($row, $links);
         $modes = work::modes((int) $cm->course);
         $route = route::inspect($cm, $row, $links, $proof, $modes, $decisions);
         if (!self::has_allocation($route, $kind, $position)) {

@@ -23,6 +23,7 @@ use mod_smoothlingua\local\player\review_source;
 use mod_smoothlingua\local\review\access as review_access;
 use core\exception\moodle_exception;
 use mod_smoothlingua\local\assignment\context;
+use mod_smoothlingua\local\assignment\groups;
 use mod_smoothlingua\local\assignment\targets;
 use mod_smoothlingua\local\content\reader;
 use mod_smoothlingua\local\player\page_view;
@@ -192,7 +193,7 @@ final class access {
         }
 
         $assignment = $assignmentid === null ? null : self::assignment($assignmentid, $lessonid);
-        [$readtier, $through] = self::read_permission($cm, $userid, $assignment, $chat);
+        [$readtier, $through] = self::read_permission($cm, $lessonid, $userid, $assignment, $chat);
         $publication = reader::read_display_publication($cm, true);
         $placement = array_column($publication['placements'] ?? [], null, 'nodeid')[$nodeid] ?? null;
         $area = ($placement['speaking'] ?? false) === true ? (targets::areas($publication)[$nodeid] ?? null) : null;
@@ -244,6 +245,7 @@ final class access {
     /** Сверяет неизменяемую роль либо действующую настройку общих результатов. */
     private static function read_permission(
         cm_info $cm,
+        int $lessonid,
         int $userid,
         ?array $assignment,
         stdClass|false $chat,
@@ -255,9 +257,13 @@ final class access {
         if ($DB->record_exists('smoothlingua_grprole', ['assignmentid' => $assignment['assignmentid'], 'userid' => $userid])) {
             return ['assignment', null];
         }
-        $through = $chat === false ? 0 : (int) $chat->publishedthroughid;
-        if ($through < 1 || !$DB->get_field('smoothlingua_coursecfg', 'commonresultsenabled', ['courseid' => $cm->course])
-                || !$DB->record_exists('smoothlingua_spmsg', ['id' => $through, 'chatid' => $chat->id])) {
+        if ($chat === false || $chat->publishedthroughid === null
+                || !$DB->get_field('smoothlingua_coursecfg', 'commonresultsenabled', ['courseid' => $cm->course])
+                || !groups::permits_explicit_group($cm, $userid, $assignment['groupid'], true)) {
+            self::deny();
+        }
+        $through = publication::read_through($cm, $lessonid, $chat);
+        if ($through === null) {
             self::deny();
         }
         return ['common', $through];

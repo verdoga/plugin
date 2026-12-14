@@ -154,7 +154,7 @@ final class reconcile_reviews extends adhoc_task {
             $sql .= ' AND cmid = :cmid';
             $params['cmid'] = $cmid;
         }
-        return $DB->get_fieldset_sql($sql . ' ORDER BY id', $params, 0, self::BATCH_SIZE);
+        return array_keys($DB->get_records_sql($sql . ' ORDER BY id', $params, 0, self::BATCH_SIZE));
     }
 
     /**
@@ -180,6 +180,6 @@ final class reconcile_reviews extends adhoc_task {
                 . $DB->sql_like('cx.path', ':path') . ')';
             $params += ['level' => CONTEXT_COURSE, 'path' => $DB->sql_like_escape($context->path . '/') . '%'];
         }
-        return $DB->get_fieldset_sql($sql . ' ORDER BY c.id', $params, 0, self::BATCH_SIZE);
+        return array_keys($DB->get_records_sql($sql . ' ORDER BY c.id', $params, 0, self::BATCH_SIZE));
     }
 }

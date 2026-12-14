@@ -65,7 +65,7 @@ final class context {
                 $decisions[$id] = self::decision('individual', null);
                 continue;
             }
-            $resolved[$targetid] ??= self::target_context($freshcm, $targets[$targetid], $userid);
+            $resolved[$targetid] ??= self::target_context($freshcm, $publication, $targets[$targetid], $userid);
             $decisions[$id] = self::restrict_to_branch($resolved[$targetid], $area['branchnodeid']);
         }
         return $decisions;
@@ -199,6 +199,251 @@ final class context {
     }
 
     /**
+     * Читает доказательства состава для точной цели встречи без учёта видимости для отдельного пользователя.
+     *
+     * @param int $courseid Курс встречи.
+     * @param int $cmid Элемент курса.
+     * @param int $nodeid Постоянный ID цели встречи.
+     * @param int $groupid Группа встречи.
+     * @param int|null $previousassignmentid Последнее проверенное назначение.
+     * @return array|null Текущий и прежний снимки или утрата совместной области.
+     */
+    public static function meeting_facts(int $courseid, int $cmid, int $nodeid, int $groupid, ?int $previousassignmentid): ?array {
+        global $DB;
+        $course = $DB->get_record('course', ['id' => $courseid]);
+        if ($course === false || $courseid === SITEID || (int) $course->deletioninprogress !== 0) {
+            return null;
+        }
+        $cm = get_fast_modinfo($course, -1)->get_cms()[$cmid] ?? null;
+        if ($cm === null || $cm->modname !== 'smoothlingua' || $cm->deletioninprogress
+                || groups::joint_group_reason($cm, $groupid) !== null) {
+            return null;
+        }
+        $publication = reader::read_display_publication($cm, true);
+        $target = $publication === null ? null : self::meeting_target($cm, $publication, $nodeid);
+        $cfg = $target === null ? null : self::meeting_setting($cm, $target);
+        if ($cfg === null) {
+            return null;
+        }
+        return self::meeting_binding_facts($cm, $target, $cfg, $groupid, $previousassignmentid);
+    }
+
+    /**
+     * Возвращает подтверждённые назначения субъекта в области цели встречи, независимо от его текущей ветви.
+     *
+     * @internal Вызывающая сторона предварительно проверяет активное зачисление и доступ к элементу.
+     * @param cm_info $cm Элемент курса, допущенный для субъекта.
+     * @param array $publication Актуальная опубликованная ревизия.
+     * @param int $nodeid Постоянный ID цели встречи.
+     * @param int $userid Субъект.
+     * @param int|null $groupid Точная группа либо поиск всех собственных групп.
+     * @return array|null Область и допущенные назначения либо неизвестная совместная цель.
+     */
+    public static function meeting_assignments(cm_info $cm, array $publication, int $nodeid, int $userid, ?int $groupid = null): ?array {
+        $target = self::meeting_target($cm, $publication, $nodeid);
+        if ($target === null) {
+            return null;
+        }
+        $result = ['targetnodeid' => $target['nodeid'], 'assignments' => []];
+        $cfg = self::meeting_setting($cm, $target);
+        if ($cfg === null) {
+            return $result;
+        }
+        foreach (self::participant_assignments((int) $cfg->id, $userid, $groupid) as $assignment) {
+            $id = (int) $assignment->groupid;
+            // Точный состав сверяется с Moodle после выборки по собственной сохранённой роли.
+            if (!groups::permits_explicit_group($cm, $userid, $id, true)
+                    || self::meeting_assignment_reason($cm, $target, $cfg, $assignment) !== null) {
+                continue;
+            }
+            $name = groups::binding_name($cm, $userid, $id);
+            if ($name !== null) {
+                $result['assignments'][] = [
+                    'assignmentid' => (int) $assignment->id, 'groupid' => $id, 'groupname' => $name,
+                    'members' => self::assignment_member_ids((int) $assignment->id),
+                ];
+            }
+        }
+        return $result;
+    }
+
+    /**
+     * Разрешает именно говорение или блок вариантов, исключая остальные вложенные работы.
+     *
+     * @param cm_info $cm Элемент курса.
+     * @param array $publication Проверяемая публикация.
+     * @param int $nodeid Постоянный ID цели встречи.
+     * @return array|null Область назначения либо недопустимая цель.
+     */
+    private static function meeting_target(cm_info $cm, array $publication, int $nodeid): ?array {
+        if ($publication['format'] === null || !self::publication_matches($cm, $publication)) {
+            return null;
+        }
+        $placement = array_column($publication['placements'], null, 'nodeid')[$nodeid] ?? null;
+        $area = targets::areas($publication)[$nodeid] ?? null;
+        $targetid = $area['targetnodeid'] ?? null;
+        if ($placement === null || $targetid === null) {
+            return null;
+        }
+        $block = $placement['nodetype'] === 'variants' && $targetid === $nodeid;
+        $speaking = $placement['nodetype'] === 'task' && $placement['speaking'] === true
+            && ($targetid === $nodeid || $area['branchnodeid'] !== null);
+        if (!$block && !$speaking) {
+            return null;
+        }
+        return targets::from_publication($publication, false)[$targetid] ?? null;
+    }
+
+    /**
+     * Привязывает действующий совместный режим к опубликованной цели.
+     *
+     * @param cm_info $cm Элемент курса.
+     * @param array $target Область назначения.
+     * @return stdClass|null Точная совместная настройка.
+     */
+    private static function meeting_setting(cm_info $cm, array $target): ?stdClass {
+        global $DB;
+        if (!$target['compatible'] || (int) groups_get_activity_groupmode($cm) === NOGROUPS) {
+            return null;
+        }
+        $cfg = $DB->get_record('smoothlingua_groupcfg', ['nodeid' => $target['nodeid'], 'targetkind' => $target['kind']]);
+        if ($cfg === false || $cfg->reason !== null || !in_array($cfg->variantmode ?? $target['mode'], ['pair', 'group'], true)) {
+            return null;
+        }
+        return $cfg;
+    }
+
+    /**
+     * Проверяет точную связь группы и неизменяемые факты двух версий назначения.
+     *
+     * @param cm_info $cm Элемент курса.
+     * @param array $target Область назначения.
+     * @param stdClass $cfg Совместная настройка.
+     * @param int $groupid Группа.
+     * @param int|null $previousassignmentid Последнее проверенное назначение.
+     * @return array|null Снимки назначения либо отсутствующая связь.
+     */
+    private static function meeting_binding_facts(
+        cm_info $cm,
+        array $target,
+        stdClass $cfg,
+        int $groupid,
+        ?int $previousassignmentid,
+    ): ?array {
+        global $DB;
+        $key = ['cfgid' => $cfg->id, 'groupid' => $groupid];
+        $binding = $DB->get_record('smoothlingua_groupbind', $key);
+        if ($binding === false || ($binding->assignmentid === null && $binding->reason !== 'membership_changed')) {
+            return null;
+        }
+        $old = $previousassignmentid === null ? false : $DB->get_record('smoothlingua_grpassign', $key + ['id' => $previousassignmentid]);
+        $boundid = $binding->assignmentid === null ? null : (int) $binding->assignmentid;
+        $predecessor = $old === false ? false : self::role_handoff_tail($old, $boundid);
+        $previous = self::previous_meeting_assignment($cm, $target, $cfg, $predecessor);
+        $current = null;
+        if ($boundid !== null && $binding->reason === null) {
+            $assignment = $DB->get_record('smoothlingua_grpassign', $key + ['id' => $boundid, 'timeclosed' => null]);
+            if ($assignment !== false && self::meeting_assignment_reason($cm, $target, $cfg, $assignment) === null) {
+                $current = [
+                    'assignmentid' => $boundid, 'members' => self::assignment_member_ids($boundid),
+                    'timecreated' => (int) $assignment->timecreated,
+                    'rolehandoff' => $old !== false && (int) $old->id < $boundid && $previous['assignmentid'] === $boundid,
+                ];
+            }
+        }
+        return ['targetnodeid' => $target['nodeid'], 'groupid' => $groupid, 'previous' => $previous, 'current' => $current];
+    }
+
+    /**
+     * Находит последнюю доказанную версию прежнего состава после изменений обмена ролями.
+     *
+     * @param stdClass $assignment Последнее проверенное назначение этой группы.
+     * @param int|null $boundid Текущая привязка назначения группы, если имеется.
+     * @return stdClass Фактический источник причины и момента прекращения всего прежнего состава.
+     */
+    private static function role_handoff_tail(stdClass $assignment, ?int $boundid): stdClass {
+        global $DB;
+        if (($assignment->closereason ?? null) !== 'roles_changed') {
+            return $assignment;
+        }
+        $members = self::assignment_member_ids((int) $assignment->id);
+        if ($members === []) {
+            return $assignment;
+        }
+        $key = ['cfgid' => $assignment->cfgid, 'groupid' => $assignment->groupid];
+        while (($assignment->closereason ?? null) === 'roles_changed' && $assignment->timeclosed !== null
+                && ($boundid === null || (int) $assignment->id < $boundid)) {
+            $rows = $DB->get_records_select(
+                'smoothlingua_grpassign', 'cfgid = :cfgid AND groupid = :groupid AND id > :afterid',
+                $key + ['afterid' => $assignment->id], 'id', '*', 0, 1,
+            );
+            $next = reset($rows);
+            if ($next === false || ($boundid !== null && (int) $next->id > $boundid)
+                    || $next->mode !== $assignment->mode || (bool) $next->swaproles === (bool) $assignment->swaproles
+                    || (int) $next->timecreated < (int) $assignment->timeclosed
+                    || self::assignment_member_ids((int) $next->id) !== $members) {
+                break;
+            }
+            $assignment = $next;
+        }
+        return $assignment;
+    }
+
+    /**
+     * Проецирует неизменяемый снимок и причину завершения последнего проверенного назначения.
+     *
+     * @param cm_info $cm Элемент курса.
+     * @param array $target Область назначения.
+     * @param stdClass $cfg Совместная настройка.
+     * @param stdClass|false $assignment Точная сохранённая версия.
+     * @return array|null Прежний снимок.
+     */
+    private static function previous_meeting_assignment(cm_info $cm, array $target, stdClass $cfg, stdClass|false $assignment): ?array {
+        if ($assignment === false) {
+            return null;
+        }
+        $closed = $assignment->timeclosed !== null;
+        return [
+            'assignmentid' => (int) $assignment->id,
+            'members' => self::assignment_member_ids((int) $assignment->id),
+            'closed' => $closed,
+            'closereason' => $closed ? ($assignment->closereason ?? null) : null,
+            'invalidreason' => $closed ? null : self::meeting_assignment_reason($cm, $target, $cfg, $assignment),
+            'timeclosed' => $closed ? (int) $assignment->timeclosed : null,
+        ];
+    }
+
+    /**
+     * Проверяет точный режим, снимок участников и авторские ветви назначения.
+     *
+     * @param cm_info $cm Элемент курса.
+     * @param array $target Область назначения.
+     * @param stdClass $cfg Совместная настройка.
+     * @param stdClass $assignment Проверяемое назначение.
+     * @return string|null Причина устаревания.
+     */
+    private static function meeting_assignment_reason(cm_info $cm, array $target, stdClass $cfg, stdClass $assignment): ?string {
+        if ($assignment->mode !== ($cfg->variantmode ?? $target['mode']) || (int) $assignment->swaproles !== (int) $cfg->swaproles) {
+            return 'stale_settings';
+        }
+        return reconcile::assignment_reason($cm, $target, $assignment);
+    }
+
+    /**
+     * Читает сохранённых участников версии в устойчивом порядке.
+     *
+     * @param int $assignmentid Точное назначение.
+     * @return list<int> ID участников.
+     */
+    private static function assignment_member_ids(int $assignmentid): array {
+        global $DB;
+        return array_map('intval', $DB->get_fieldset_sql(
+            'SELECT userid FROM {smoothlingua_grprole} WHERE assignmentid = :assignmentid ORDER BY userid',
+            ['assignmentid' => $assignmentid],
+        ));
+    }
+
+    /**
      * Проверяет привязку и текущий указатель публикации.
      *
      * @param cm_info $cm Элемент курса.
@@ -222,11 +467,12 @@ final class context {
      * Разрешает состояние цели перед ограничением конкретной ветвью.
      *
      * @param cm_info $cm Элемент курса.
+     * @param array $publication Зафиксированная публикация.
      * @param array $target Цель опубликованного дерева.
      * @param int $userid Субъект.
      * @return array Решение цели.
      */
-    private static function target_context(cm_info $cm, array $target, int $userid): array {
+    private static function target_context(cm_info $cm, array $publication, array $target, int $userid): array {
         global $DB;
         $id = $target['nodeid'];
         $branches = array_column($target['branches'], 'nodeid');
@@ -247,12 +493,11 @@ final class context {
         foreach (self::participant_assignments((int) $cfg->id, $userid) as $assignment) {
             $groupid = (int) $assignment->groupid;
             $groupname = groups::binding_name($cm, $userid, $groupid);
-            if ($assignment->mode !== $mode || (int) $assignment->swaproles !== (int) $cfg->swaproles
-                    || $groupname === null || !groups_is_member($groupid, $userid)
-                    || reconcile::assignment_reason($cm, $target, $assignment) !== null) {
+            if ($groupname === null || !groups::permits_explicit_group($cm, $userid, $groupid, true)
+                    || self::meeting_assignment_reason($cm, $target, $cfg, $assignment) !== null) {
                 continue;
             }
-            $assignments[] = cycle::present($assignment, $id, $userid, $groupname);
+            $assignments[] = cycle::present($cm, $publication, $assignment, $id, $userid, $groupname);
         }
         $accessible = array_values(array_unique(array_filter(array_column($assignments, 'branchnodeid'), 'is_int')));
         return $assignments === []
@@ -285,18 +530,24 @@ final class context {
      *
      * @param int $cfgid Настройка цели.
      * @param int $userid Субъект.
+     * @param int|null $groupid Необязательная точная группа.
      * @return array<int,stdClass> Назначения.
      */
-    private static function participant_assignments(int $cfgid, int $userid): array {
+    private static function participant_assignments(int $cfgid, int $userid, ?int $groupid = null): array {
         global $DB;
+        $groupcondition = $groupid === null ? '' : 'AND a.groupid = :groupid';
+        $params = ['cfgid' => $cfgid, 'userid' => $userid];
+        if ($groupid !== null) {
+            $params['groupid'] = $groupid;
+        }
         return $DB->get_records_sql(
             "SELECT a.*
                FROM {smoothlingua_grpassign} a
                JOIN {smoothlingua_groupbind} b ON b.assignmentid = a.id AND b.cfgid = a.cfgid AND b.groupid = a.groupid
                JOIN {smoothlingua_grprole} r ON r.assignmentid = a.id
-              WHERE a.cfgid = :cfgid AND a.timeclosed IS NULL AND r.userid = :userid
+              WHERE a.cfgid = :cfgid AND a.timeclosed IS NULL AND r.userid = :userid AND b.reason IS NULL $groupcondition
            ORDER BY a.id",
-            ['cfgid' => $cfgid, 'userid' => $userid],
+            $params,
         );
     }
 

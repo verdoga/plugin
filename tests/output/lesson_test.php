@@ -511,6 +511,29 @@ final class lesson_test extends \advanced_testcase {
         self::assertSame(1.0, $dom->evaluate('count(//*[@data-sl-entry="exercise"])'));
     }
 
+    /** Сохраняет разные авторские адреса полей и точное имя кнопки работы в DOM. */
+    public function test_answer_addresses_and_action_name_are_literal(): void {
+        $sources = [61 => 'Field &#65;', 62 => 'Field A', 63 => 'Поле "Б" & <tag>', 64 => '0'];
+        $widgets = [];
+        foreach ($sources as $id => $source) {
+            $widget = $this->node($id, 'question', 'Field');
+            $widget['sourceid'] = $source;
+            $widgets[] = $widget;
+        }
+        $title = 'Title &#65; "Б" & <tag>';
+        $task = $this->node(60, 'task', $title, $widgets);
+        $task['workstate'] = ['workversion' => 'current', 'actions' => ['submit']];
+        $prepared = $this->prepared([$this->page('p', 'P', 0, true, false)], [$task]);
+        $dom = $this->dom('lesson', $this->export($prepared));
+        foreach ($sources as $id => $source) {
+            self::assertSame($source, $this->element($dom, $this->at($id))->getAttribute('data-sl-node-source'));
+        }
+        $button = $this->element($dom, $this->at(60) . '//button[@data-sl-work-action="submit"]');
+        self::assertSame(get_string('playerworkactionname', 'mod_smoothlingua', (object) [
+            'action' => get_string('playerdone', 'mod_smoothlingua'), 'title' => $title,
+        ]), $button->getAttribute('aria-label'));
+    }
+
     /** @return array<string,array{bool,bool}> Все комбинации двух независимых подтверждений. */
     public static function completions(): array {
         return [
@@ -589,6 +612,67 @@ final class lesson_test extends \advanced_testcase {
             'reason' => $selected ? null : ($outcome === 'denied' ? 'lessonvariantunavailable' : 'lessonchanged'),
         ];
         return $prepared;
+    }
+
+    /** @return array Два состава одной ветви, другой состав и свободный выбор внутри текущей ветви. */
+    private function assignment_page(): array {
+        $prepared = $this->managed_page(true);
+        $page = &$prepared['page'];
+        $page['selectedchoices'] += [50 => 51, 24 => 25];
+        $page['assignmentchoices'] = [10 => 80, 50 => 90];
+        $page['viewnonce'] = hash('sha256', 'confirmed-composition');
+        $inner = $this->node(24, 'variants', 'Free choice', [
+            $this->node(25, 'variant', 'First option'), $this->node(26, 'variant', 'Second option'),
+        ]) + [
+            'variantmode' => 'free', 'assignmentstate' => 'free', 'selectedbranch' => 25,
+            'choices' => [['nodeid' => 25, 'title' => 'First option'], ['nodeid' => 26, 'title' => 'Second option']],
+        ];
+        $block = &$page['nodes'][1];
+        $block['nodes'][1]['nodes'][] = $inner;
+        $block['materialassignment'] = 80;
+        $block['materialmarker'] = hash('sha256', 'branch-material');
+        foreach ([80 => 20, 81 => 20, 82 => 30] as $assignment => $branch) {
+            $block['assignmentrows'][] = [
+                'targetnodeid' => 10, 'assignmentid' => $assignment, 'branchnodeid' => $branch,
+                'passno' => 1, 'passcount' => 2, 'groupname' => "Group $assignment", 'members' => [],
+                'roleindex' => 1, 'complete' => false, 'swapstate' => 'waiting_completion',
+            ];
+        }
+        return $prepared;
+    }
+
+    /** Согласует назначение со своей ветвью в GET, сохраняя соседний выбор. */
+    public function test_assignment_links_use_each_groups_branch(): void {
+        $dom = $this->dom('lesson', $this->export($this->assignment_page()));
+        foreach ([80 => 20, 81 => 20, 82 => 30] as $id => $branch) {
+            $link = $this->element($dom, "//a[@data-sl-assignment-id='$id']");
+            $url = new moodle_url($link->getAttribute('href'));
+            self::assertSame("10.$branch,50.51", $url->get_param('variant'));
+            self::assertSame("10.$id,50.90", $url->get_param('assignment'));
+        }
+    }
+
+    /** Форма показа относится только к выбранному составу и не переходит во вложенные панели. */
+    public function test_nested_free_panels_have_own_role_without_assignment_form(): void {
+        $prepared = $this->assignment_page();
+        $fragment = $this->fragment($prepared, 'selected');
+        foreach (['lesson' => $prepared, 'lesson_managed_fragment' => $fragment] as $template => $model) {
+            $dom = $this->dom($template, $this->export($model));
+            $link = $this->element($dom, '//a[@data-sl-assignment-id="80" and @aria-current="true"]');
+            $panel = $this->element($dom, "//*[@id='{$link->getAttribute('aria-controls')}' and @role='region']");
+            self::assertSame('0', $panel->getAttribute('tabindex'));
+            self::assertSame($link->getAttribute('id'), $panel->getAttribute('aria-labelledby'));
+            $this->element($dom, "//*[@id='{$panel->getAttribute('id')}']/form[@data-sl-material-view]");
+            self::assertSame(1.0, $dom->evaluate('count(//form[@data-sl-material-view])'));
+            foreach ([25, 26] as $branch) {
+                $tab = $this->element($dom, "//button[@data-sl-tab and @data-sl-branch='$branch']");
+                $free = $this->element($dom, "//*[@id='{$tab->getAttribute('aria-controls')}' and @role='tabpanel']");
+                self::assertSame('0', $free->getAttribute('tabindex'));
+                self::assertSame($tab->getAttribute('id'), $free->getAttribute('aria-labelledby'));
+            }
+            $inactive = $this->element($dom, '//*[@data-sl-variant-panel and @data-sl-branch="30" and @hidden]');
+            self::assertFalse($inactive->hasAttribute('aria-labelledby'));
+        }
     }
 
     /** Соседняя невыполненная задача не делает видимым хвост выбранной завершённой ветви. */

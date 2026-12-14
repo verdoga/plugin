@@ -21,8 +21,10 @@ namespace mod_smoothlingua\local\review;
 use cm_info;
 use invalid_parameter_exception;
 use mod_smoothlingua\local\player\review_source;
+use moodle_exception;
 use stdClass;
 use Throwable;
+use UnexpectedValueException;
 
 /**
  * Принимает только подтверждённые владельцем версии и изменяет их маршрут под общей блокировкой.
@@ -254,18 +256,38 @@ final class intake {
                 static function () use ($reviewid, $cm, $row, $scope, $actorid): void {
                     $fresh = work::record($reviewid);
                     if ($fresh === null || $fresh->scopekey !== $row->scopekey
-                            || $fresh->lessonsourcekey !== $row->lessonsourcekey
-                            || work::stored_scope($fresh, work::links($fresh)) !== $scope) {
+                            || !in_array($fresh->state, ['open', 'blocked'], true)
+                            || $fresh->lessonsourcekey !== $row->lessonsourcekey) {
                         return;
                     }
-                    self::apply_current(
-                        $cm, $fresh, work::proof($fresh, work::links($fresh)), work::modes((int) $cm->course), $actorid ?? 0,
-                    );
+                    $links = work::links($fresh);
+                    if (work::stored_scope($fresh, $links) !== $scope) {
+                        return;
+                    }
+                    $proof = self::reconcile_proof($fresh, $links);
+                    self::apply_current($cm, $fresh, $proof, work::modes((int) $cm->course), $actorid ?? 0);
                 },
             );
         } catch (Throwable $exception) {
             audit::failed($cm, $actorid ?? 0, 'reconcile', 'work', fences::is_busy($exception) ? 'busy' : 'technical_failure');
-            throw $exception;
+            if (!$exception instanceof moodle_exception || $exception->module !== 'mod_smoothlingua'
+                    || $exception->errorcode !== 'reviewsourceunavailable') {
+                throw $exception;
+            }
+        }
+    }
+
+    /**
+     * @param stdClass $row Действующая версия под блокировкой.
+     * @param array<int,stdClass> $links Точные связи этой версии.
+     * @return array Повторное доказательство источника.
+     * @throws moodle_exception При нарушении целостности сохранённого источника.
+     */
+    private static function reconcile_proof(stdClass $row, array $links): array {
+        try {
+            return work::proof($row, $links);
+        } catch (UnexpectedValueException $exception) {
+            throw new moodle_exception('reviewsourceunavailable', 'mod_smoothlingua', previous: $exception);
         }
     }
 

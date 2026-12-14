@@ -33,10 +33,11 @@ use stored_file;
  */
 #[CoversClass(recover_imports::class)]
 final class recover_imports_test extends \advanced_testcase {
-    /** Готовит изолированные записи импорта и файловые области. */
+    /** Готовит изолированные данные для запуска задачи вне транзакции. */
     protected function setUp(): void {
         parent::setUp();
         $this->resetAfterTest();
+        $this->preventResetByRollback();
     }
 
     /** Проверяет регистрацию и ежеминутное расписание через Task API. */

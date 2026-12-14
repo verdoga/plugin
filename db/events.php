@@ -56,14 +56,15 @@ $observers[] = [
     'priority' => 1000,
 ];
 
-foreach ([
+$assignmentsources = [
     'group_member_added', 'group_member_removed', 'group_deleted', 'group_updated',
     'grouping_group_assigned', 'grouping_group_unassigned', 'grouping_deleted',
     'user_enrolment_created', 'user_enrolment_updated', 'user_enrolment_deleted',
     'enrol_instance_updated', 'enrol_instance_deleted', 'role_assigned', 'role_unassigned',
     'capability_assigned', 'capability_unassigned', 'role_capabilities_updated',
     'course_module_updated', 'course_updated', 'user_updated', 'user_deleted',
-] as $eventname) {
+];
+foreach ($assignmentsources as $eventname) {
     $observers[] = [
         'eventname' => '\core\event\\' . $eventname,
         'callback' => '\mod_smoothlingua\observer::assignment_sources_changed',
@@ -84,6 +85,28 @@ foreach (['peer_rule_changed', 'assignment_settings_changed', 'group_assignment_
         'eventname' => '\mod_smoothlingua\event\\' . $eventname,
         'callback' => '\mod_smoothlingua\observer::review_sources_changed',
         'internal' => false,
+    ];
+}
+
+foreach (['assignment_settings_changed', 'group_assignment_closed'] as $eventname) {
+    $observers[] = [
+        'eventname' => '\mod_smoothlingua\event\\' . $eventname,
+        'callback' => '\mod_smoothlingua\observer::meeting_assignment_changed',
+        'internal' => false,
+    ];
+}
+
+foreach ([
+    ...$assignmentsources,
+    'context_locked', 'context_unlocked', 'course_section_updated', 'course_category_updated', 'course_reset_ended',
+    'grouping_updated', 'enrol_instance_created',
+] as $eventname) {
+    $observers[] = [
+        'eventname' => '\core\event\\' . $eventname,
+        'callback' => '\mod_smoothlingua\observer::meeting_sources_changed',
+        'internal' => false,
+        // Сначала существующие обработчики сохраняют свои задачи, затем сверяется календарь.
+        'priority' => -1,
     ];
 }
 

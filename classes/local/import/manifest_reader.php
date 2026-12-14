@@ -80,9 +80,8 @@ final class manifest_reader {
             $this->fail('importworkspacemissing', $operation, 'catalogdirectory');
         }
         $names = $this->catalog_names($indexpath, $deadline);
-        $manifest = json_document::decode_manifest($manifestpath, $this->profile);
-        $this->check_deadline($operation, $deadline);
-        $this->validator->validate_manifest($manifest['document'], $manifest['numbers']);
+        $manifest = json_document::decode_manifest($manifestpath, $this->profile, $deadline);
+        $this->validator->validate_manifest($manifest['document'], $manifest['numbers'], $deadline);
         $this->check_deadline($operation, $deadline);
 
         $plan = rtrim($workdir, '/') . '/' . self::PLAN;

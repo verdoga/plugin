@@ -59,12 +59,6 @@ final class recovery {
     /** @var int Окно запуска Core при ограничении процесса пятью секундами. */
     private const int START_GRACE = 10;
 
-    /** @var int Число аварийных попыток одной серии. */
-    private const int ATTEMPTS = 5;
-
-    /** @var int Число жёстких остановок у одной подтверждённой позиции. */
-    private const int INTERRUPTION_LIMIT = 3;
-
     /** @var array Состояния с правом на продолжение. */
     private const array ACTIVE = ['queued', 'running', 'retrying'];
 
@@ -695,9 +689,11 @@ final class recovery {
             $DB->set_field('smoothlingua_import', 'nextcheck', $started + self::START_GRACE, ['id' => $importid]);
             return;
         }
-        $remaining = isset($task->attemptsavailable) ? (int) $task->attemptsavailable : self::ATTEMPTS;
-        $remaining = min($remaining, self::ATTEMPTS - (int) $piece->failures);
-        if ($remaining > 0 && $task !== null && $started === 0) {
+        $remaining = workflow::reconcile_retry($job, $piece, $task);
+        if ($remaining === 0) {
+            return;
+        }
+        if ($task !== null && $started === 0) {
             $nextruntime = (int) $task->nextruntime;
             $nextcheck = $nextruntime > $now ? $nextruntime : $now + self::START_GRACE;
             $DB->set_field('smoothlingua_import', 'nextcheck', $nextcheck, ['id' => $importid]);
@@ -708,7 +704,7 @@ final class recovery {
     }
 
     /**
-     * Атомарно учитывает жёсткое прерывание и меняет исполнителя или состояние.
+     * Перепроверяет автора и выдаёт исполнителя для допущенного повтора.
      *
      * @param stdClass $job Задание под блокировкой.
      * @param stdClass $piece Действующая порция с неизменным курсором.
@@ -718,26 +714,14 @@ final class recovery {
     private static function recover_piece(stdClass $job, stdClass $piece, int $remaining, int $now): void {
         global $DB;
 
-        $interrupted = (int) $piece->operationstarted === 1;
-        $interruptions = (int) $piece->interruptions + (int) $interrupted;
-        $code = match (true) {
-            $interruptions >= self::INTERRUPTION_LIMIT => 'operationinterrupted',
-            $remaining <= 0 => 'importretryexhausted',
-            default => self::actor_failure($job, $piece->phase),
-        };
-        $diagnostic = $code === null ? [] : self::diagnostic($job, $piece);
+        $code = self::actor_failure($job, $piece->phase);
+        if ($code !== null) {
+            workflow::fail((int) $piece->id, $code, self::diagnostic($job, $piece));
+            return;
+        }
         $transaction = $DB->start_delegated_transaction();
         try {
-            if ($interrupted) {
-                $DB->update_record('smoothlingua_imp_piece', [
-                    'id' => $piece->id, 'operationstarted' => 0, 'interruptions' => $interruptions,
-                ]);
-            }
-            if ($code !== null) {
-                workflow::fail((int) $piece->id, $code, $diagnostic);
-            } else {
-                self::replace_task((int) $job->id, (int) $piece->id, $remaining, $now);
-            }
+            self::replace_task((int) $job->id, (int) $piece->id, $remaining, $now);
         } catch (Throwable $exception) {
             $transaction->rollback($exception);
         }
@@ -778,10 +762,13 @@ final class recovery {
      * @return string|null Диагноз либо допуск к повторной постановке.
      */
     private static function actor_failure(stdClass $job, string $operation): ?string {
+        global $DB;
+
         if ($job->phase === 'cleaning' && ($operation !== 'finish' || $job->terminaltarget !== 'done')) {
             return null;
         }
         $userid = (int) $job->userid;
+        $DB->mark_tables_for_primary('user');
         $actor = $userid > 0 ? core_user::get_user($userid, 'id, username, deleted, confirmed, suspended, auth') : false;
         if ($actor === false) {
             return 'importactorunavailable';

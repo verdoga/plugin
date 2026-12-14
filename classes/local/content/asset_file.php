@@ -37,6 +37,7 @@ use mod_smoothlingua\local\review\result as review_result;
 use moodle_url;
 use stdClass;
 use stored_file;
+use Throwable;
 use UnexpectedValueException;
 
 /**
@@ -87,6 +88,8 @@ final class asset_file {
      * @return stored_file|null Подтверждённый файл.
      */
     public static function resolve(int $contextid, array $asset): ?stored_file {
+        global $DB;
+
         $assetid = $asset['assetid'] ?? null;
         $filename = $asset['filename'] ?? null;
         $sourcefilename = $asset['sourcefilename'] ?? null;
@@ -101,7 +104,9 @@ final class asset_file {
             return null;
         }
 
-        $file = get_file_storage()->get_file($contextid, 'mod_smoothlingua', self::FILEAREA, $assetid, '/', $filename);
+        $storage = get_file_storage();
+        $DB->mark_tables_for_primary('files');
+        $file = $storage->get_file($contextid, 'mod_smoothlingua', self::FILEAREA, $assetid, '/', $filename);
         if ($file === false || !self::matches_asset($file, $contextid, $asset)) {
             return null;
         }
@@ -196,7 +201,8 @@ final class asset_file {
         ], $file);
         $root = get_file_storage()->get_file($contextid, 'mod_smoothlingua', self::ATTEMPTAREA, $attemptid, '/', '.');
         if (!self::matches_attempt_asset($copy, $contextid, $attemptid, $userid, $metadata)
-                || $root === false || !$root->is_directory() || (int) $root->get_userid() !== $userid) {
+                || $root === false || !$root->is_directory() || $root->get_referencefileid() !== null
+                || (int) $root->get_status() !== 0 || (int) $root->get_userid() !== $userid) {
             throw new UnexpectedValueException('Invalid SmoothLingua attempt asset.');
         }
         return $metadata;
@@ -309,7 +315,8 @@ final class asset_file {
 
     /** Сверяет владельца, точный ключ File API и сохранённые метаданные файла. */
     private static function matches_attempt_asset(stored_file $file, int $contextid, int $attemptid, int $owner, array $asset): bool {
-        return !$file->is_directory() && !$file->is_external_file() && (int) $file->get_status() === 0
+        return !$file->is_directory() && !$file->is_external_file() && $file->get_referencefileid() === null
+            && (int) $file->get_status() === 0
             && (int) $file->get_userid() === $owner && (int) $file->get_contextid() === $contextid
             && $file->get_component() === 'mod_smoothlingua' && $file->get_filearea() === self::ATTEMPTAREA
             && (int) $file->get_itemid() === $attemptid && $file->get_filepath() === '/'
@@ -378,11 +385,7 @@ final class asset_file {
     ): ?array {
         for ($attempt = 0; $attempt < 2; $attempt++) {
             try {
-                $snapshot = snapshot::read($cm, $context, $userid);
-                if ($viewnonce !== null) {
-                    $snapshot->use_view($viewnonce);
-                }
-                return self::read_pinned_file($snapshot, $context, $assetid, $filename);
+                return self::read_primary_file($cm, $context, $userid, $assetid, $filename, $viewnonce);
             } catch (moodle_exception $exception) {
                 if (self::access_denied($exception)) {
                     return null;
@@ -405,6 +408,42 @@ final class asset_file {
             }
         }
         return null;
+    }
+
+    /**
+     * Сверяет допуск ветви и файл на основной БД до передачи байтов.
+     *
+     * @param cm_info $cm Допущенный элемент курса.
+     * @param context_module $context Проверенный контекст элемента курса.
+     * @param int $userid ID текущего пользователя Moodle.
+     * @param int $assetid ID запрошенного вложения.
+     * @param string $filename Точное каноническое имя из URL.
+     * @param string|null $viewnonce Предъявленный локатор временного просмотра.
+     * @return array{file:stored_file,sourcefilename:string}|null Подтверждённый файл и его исходное имя.
+     */
+    private static function read_primary_file(
+        cm_info $cm,
+        context_module $context,
+        int $userid,
+        int $assetid,
+        string $filename,
+        ?string $viewnonce,
+    ): ?array {
+        global $DB;
+
+        $transaction = $DB->want_read_replica() && !$DB->is_transaction_started() ? $DB->start_delegated_transaction() : null;
+        try {
+            $snapshot = snapshot::read($cm, $context, $userid);
+            if ($viewnonce !== null) {
+                $snapshot->use_view($viewnonce);
+            }
+            $result = self::read_pinned_file($snapshot, $context, $assetid, $filename);
+        } catch (Throwable $exception) {
+            $transaction?->rollback($exception);
+            throw $exception;
+        }
+        $transaction?->allow_commit();
+        return $result;
     }
 
     /**
@@ -532,7 +571,8 @@ final class asset_file {
      * @return bool Соответствие сохранённому вложению.
      */
     private static function matches_asset(stored_file $file, int $contextid, array $asset): bool {
-        return !$file->is_directory() && !$file->is_external_file() && (int) $file->get_status() === 0
+        return !$file->is_directory() && !$file->is_external_file() && $file->get_referencefileid() === null
+            && (int) $file->get_status() === 0
             && (int) $file->get_contextid() === $contextid && $file->get_component() === 'mod_smoothlingua'
             && $file->get_filearea() === self::FILEAREA && (int) $file->get_itemid() === $asset['assetid']
             && $file->get_filepath() === '/' && $file->get_filename() === $asset['filename']

@@ -26,6 +26,7 @@ use core_course\modinfo;
 use mod_smoothlingua\local\assignment\cycle;
 use mod_smoothlingua\local\assignment\peer_rules;
 use mod_smoothlingua\local\assignment\reconcile;
+use mod_smoothlingua\local\meeting\erasure;
 use mod_smoothlingua\local\review\review_erasure;
 use moodle_exception;
 use stdClass;
@@ -454,6 +455,7 @@ final class cleanup {
                   JOIN {modules} m ON m.id = cm.module
              LEFT JOIN {context} ctx ON ctx.instanceid = cm.id AND ctx.contextlevel = :contextlevel
                  WHERE cm.instance = :instanceid AND m.name = :modname";
+        $DB->mark_tables_for_primary('course_modules');
         $cms = $DB->get_records_sql($sql, [
             'contextlevel' => module::LEVEL,
             'instanceid' => $instance->id,
@@ -578,6 +580,7 @@ final class cleanup {
                   FROM {smoothlingua} s
              LEFT JOIN {smoothlingua_lesson} l ON l.id = s.lessonid AND l.courseid = s.course
                  WHERE s.id = :id";
+        $DB->mark_tables_for_primary('smoothlingua');
         $instance = $DB->get_record_sql($sql, ['id' => $instanceid]);
         if ($instance === false) {
             return false;
@@ -627,12 +630,7 @@ final class cleanup {
                 return true;
             }
             self::require_same_instance($instance, $fresh);
-            $cm = self::native_module($fresh);
-            $freshcmid = $cm === false ? null : (int) $cm->id;
-            if ($freshcmid !== $cmid || ($fresh->deletioncmid !== null && (int) $fresh->deletioncmid !== $cmid)) {
-                throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');
-            }
-            self::remove_with_assignment_locks($fresh, $cm);
+            self::remove_with_assignment_locks($fresh, $cmid);
             return true;
         } finally {
             $lessonlock->release();
@@ -643,13 +641,16 @@ final class cleanup {
      * Удерживает действующие назначения до завершения удаления под блокировками курса и урока.
      *
      * @param stdClass $instance Повторно прочитанный экземпляр урока.
-     * @param stdClass|false $cm Подтверждённая нативная запись либо её отсутствие.
+     * @param int|null $cmid Нативный элемент, на котором определили блокировку курса.
      */
-    private static function remove_with_assignment_locks(stdClass $instance, stdClass|false $cm): void {
+    private static function remove_with_assignment_locks(stdClass $instance, ?int $cmid): void {
+        global $DB;
+
         $cursor = 0;
         $locks = [];
         try {
             do {
+                $DB->mark_tables_for_primary('smoothlingua_grpassign');
                 $ids = reconcile::active_ids_for_lesson(
                     (int) $instance->course,
                     (int) $instance->lessonid,
@@ -665,7 +666,7 @@ final class cleanup {
                     $cursor = $id;
                 }
             } while (count($ids) === self::MODULE_BATCH);
-            self::remove_instance_data($instance, $cm);
+            self::remove_instance_data($instance, $cmid);
         } finally {
             foreach (array_reverse($locks) as $lock) {
                 $lock->release();
@@ -695,8 +696,12 @@ final class cleanup {
     private static function native_records_exist(int $cmid): bool {
         global $DB;
 
-        return $DB->record_exists('course_modules', ['id' => $cmid])
-            || $DB->record_exists('context', ['contextlevel' => module::LEVEL, 'instanceid' => $cmid]);
+        $DB->mark_tables_for_primary('course_modules');
+        if ($DB->record_exists('course_modules', ['id' => $cmid])) {
+            return true;
+        }
+        $DB->mark_tables_for_primary('context');
+        return $DB->record_exists('context', ['contextlevel' => module::LEVEL, 'instanceid' => $cmid]);
     }
 
     /**
@@ -709,6 +714,7 @@ final class cleanup {
     private static function require_unique_marker(int $courseid, int $cmid, int $instanceid): void {
         global $DB;
 
+        $DB->mark_tables_for_primary('smoothlingua');
         if ($DB->record_exists_select('smoothlingua', 'course = :courseid AND deletioncmid = :cmid AND id <> :instanceid', [
             'courseid' => $courseid, 'cmid' => $cmid, 'instanceid' => $instanceid,
         ])) {
@@ -737,25 +743,24 @@ final class cleanup {
      * В одной транзакции убирает содержимое и подтверждает очистку живого CM.
      *
      * @param stdClass $instance Связь экземпляра и урока под блокировками.
-     * @param stdClass|false $cm Подтверждённый нативный CM или отсутствие его обратной связи.
+     * @param int|null $cmid Нативный элемент, на котором определили блокировку курса.
      */
-    private static function remove_instance_data(stdClass $instance, stdClass|false $cm): void {
+    private static function remove_instance_data(stdClass $instance, ?int $cmid): void {
         global $DB;
 
         $courseid = (int) $instance->course;
-        $cmid = $cm === false ? null : (int) $cm->id;
         $lessonid = (int) $instance->lessonid;
-        $contentid = $instance->currentcontentid === null ? null : (int) $instance->currentcontentid;
-        $keepreservation = self::require_plan_links($instance, $cmid);
-        if ($cmid !== null) {
-            self::require_unique_marker($courseid, $cmid, (int) $instance->id);
-            deletion_fence::require_current_revision($courseid, $cmid, (int) $instance->id, $instance->sourcekey, $contentid);
-        } else if ($contentid !== null
-                && !$DB->record_exists('smoothlingua_content', ['id' => $contentid, 'lessonid' => $lessonid])) {
-            throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');
-        }
         $transaction = $DB->start_delegated_transaction();
         try {
+            $fresh = self::load_instance((int) $instance->id);
+            if ($fresh === false) {
+                throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');
+            }
+            self::require_same_instance($instance, $fresh);
+            $instance = $fresh;
+            $cm = self::native_module($instance);
+            self::require_deletion_target($instance, $cm, $cmid);
+            $keepreservation = self::require_plan_links($instance, $cmid);
             if ($instance->deletioncmid === null) {
                 self::require_speaking_scope($lessonid);
                 $context = $cmid === null ? false : module::instance($cmid, IGNORE_MISSING);
@@ -763,6 +768,7 @@ final class cleanup {
                 $course = $DB->get_record('course', ['id' => $courseid], 'id,deletioninprogress');
                 $reason = $course === false || !empty($course->deletioninprogress) ? 'course_deleted' : 'lesson_deleted';
                 review_erasure::module_fenced($courseid, $cmid, $lessonid, $auditcontext, null, $reason);
+                erasure::module_fenced($courseid, $cmid, $lessonid, 'source_deleted');
                 $DB->set_field('smoothlingua_lesson', 'currentcontentid', null, ['id' => $lessonid]);
                 self::discard_lesson_trees($lessonid);
                 self::discard_history($lessonid);
@@ -781,6 +787,32 @@ final class cleanup {
         if ($cmid !== null) {
             modinfo::purge_course_module_cache($courseid, $cmid);
             rebuild_course_cache($courseid, true);
+        }
+    }
+
+    /**
+     * Подтверждает нативного владельца и снимок в транзакции удаления.
+     *
+     * @param stdClass $instance Перечитанная связь экземпляра и урока.
+     * @param stdClass|false $cm Перечитанный нативный элемент или его отсутствие.
+     * @param int|null $cmid Элемент, на котором определили блокировку курса.
+     */
+    private static function require_deletion_target(stdClass $instance, stdClass|false $cm, ?int $cmid): void {
+        global $DB;
+
+        $freshcmid = $cm === false ? null : (int) $cm->id;
+        if ($freshcmid !== $cmid || ($instance->deletioncmid !== null && (int) $instance->deletioncmid !== $cmid)) {
+            throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');
+        }
+        $contentid = $instance->currentcontentid === null ? null : (int) $instance->currentcontentid;
+        if ($cmid !== null) {
+            $courseid = (int) $instance->course;
+            self::require_unique_marker($courseid, $cmid, (int) $instance->id);
+            deletion_fence::require_current_revision($courseid, $cmid, (int) $instance->id, $instance->sourcekey, $contentid);
+        } else if ($contentid !== null && !$DB->record_exists('smoothlingua_content', [
+            'id' => $contentid, 'lessonid' => $instance->lessonid, 'status' => 'published',
+        ])) {
+            throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');
         }
     }
 
@@ -848,21 +880,25 @@ final class cleanup {
     private static function finish_under_lesson_lock(int $courseid, int $cmid, stdClass $instance): bool {
         global $DB;
 
-        if (self::native_records_exist($cmid)) {
-            return false;
-        }
-        $fresh = self::load_instance((int) $instance->id);
-        if ($fresh === false) {
-            return true;
-        }
-        self::require_same_instance($instance, $fresh);
-        if ((int) $fresh->course !== $courseid || (int) $fresh->deletioncmid !== $cmid || self::native_module($fresh) !== false) {
-            throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');
-        }
-        self::require_empty_carrier($fresh);
-        $keepreservation = self::require_plan_links($fresh, $cmid);
         $transaction = $DB->start_delegated_transaction();
         try {
+            if (self::native_records_exist($cmid)) {
+                $transaction->allow_commit();
+                return false;
+            }
+            $fresh = self::load_instance((int) $instance->id);
+            if ($fresh === false) {
+                $transaction->allow_commit();
+                return true;
+            }
+            self::require_same_instance($instance, $fresh);
+            if ((int) $fresh->course !== $courseid || (int) $fresh->deletioncmid !== $cmid
+                    || self::native_module($fresh) !== false) {
+                throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');
+            }
+            self::require_unique_marker($courseid, $cmid, (int) $fresh->id);
+            self::require_empty_carrier($fresh);
+            $keepreservation = self::require_plan_links($fresh, $cmid);
             self::release_instance($fresh, $keepreservation);
         } catch (Throwable $exception) {
             $transaction->rollback($exception);

@@ -42,6 +42,21 @@ final class group_assignment_closed extends base {
 
     /** Возвращает описание действия для журнала Moodle. */
     public function get_description(): string {
-        return "group_assignment_closed on object {$this->objectid} by user {$this->userid}.";
+        return get_string('group_assignment_closed_description', 'mod_smoothlingua', (object) [
+            'objectid' => $this->objectid,
+            'userid' => $this->userid,
+        ]);
+    }
+
+    /** Сопоставляет объект события при восстановлении журнала. */
+    #[\Override]
+    public static function get_objectid_mapping(): array {
+        return ['db' => 'smoothlingua_grpassign', 'restore' => 'smoothlingua_grpassign'];
+    }
+
+    /** Сопоставляет постоянную ноду задания при восстановлении журнала. */
+    #[\Override]
+    public static function get_other_mapping(): array {
+        return ['nodeid' => ['db' => 'smoothlingua_node', 'restore' => 'smoothlingua_node']];
     }
 }

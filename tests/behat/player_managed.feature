@@ -194,6 +194,9 @@ Feature: Read the currently assigned SmoothLingua variant
     Given I am on the "Cedar fieldwork" "smoothlingua activity" page logged in as "robin"
     Then "//a[normalize-space(.)='Pair B' and contains(@href,'view.php') and contains(@href,'assignment=')]" "xpath_element" should exist
     When I choose the SmoothLingua composition "Pair B"
+    And I choose the SmoothLingua composition "Pair C"
+    And I choose the SmoothLingua composition "Pair A"
+    And I choose the SmoothLingua composition "Pair B"
     Then the url should match "view.php.*assignment="
     And I bookmark the current SmoothLingua branch resources
     And the bookmarked SmoothLingua branch resources should be available

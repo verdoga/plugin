@@ -353,6 +353,55 @@ final class manifest_reader_test extends \basic_testcase {
         return ['плоская' => [false], 'юнит' => [true]];
     }
 
+    /** Рабочий профиль вмещает полный каталог с отдельной секцией на каждый урок. */
+    #[DataProvider('course_forms')]
+    public function test_maximum_entries_in_separate_sections(bool $inunit): void {
+        $profile = deadline::profile();
+        $this->reader = new manifest_reader(new schema_validator($profile), $profile);
+        $sections = [];
+        $entries = [];
+        for ($index = 1; $index < $profile['maxentries']; $index++) {
+            $filename = sprintf('l%03d.json', $index);
+            $entries[] = $filename;
+            $sections[] = ['title' => 'Тема ' . $index, 'lessons' => [self::lesson('L' . $index, $filename, lines: $index)]];
+        }
+        $branch = ['title' => 'Книга', 'lessons' => [], 'sections' => $sections];
+        $this->write_inputs($inunit ? ['title' => 'Курс', 'unit' => $branch] : $branch, $entries);
+        $this->assertTrue($this->build());
+
+        $plan = $this->directory . '/manifest-plan.ndjson';
+        $offset = 0;
+        $lessons = [];
+        do {
+            $chunk = $this->reader->read_plan($plan, $offset, PHP_INT_MAX);
+            $this->assertGreaterThan($offset, $chunk['offset']);
+            $offset = $chunk['offset'];
+            $batchlessons = array_filter($chunk['records'], static fn(array $record): bool => $record['kind'] === 'lesson');
+            array_push($lessons, ...$batchlessons);
+        } while (!$chunk['done']);
+        $this->assertSame(filesize($plan), $offset);
+        $this->assertSame($entries, array_column($lessons, 'entryname'));
+        $this->assertSame(range(1, count($entries)), array_column($lessons, 'linecount'));
+        $this->assertSame(array_fill(0, count($entries), 1), array_column($lessons, 'version'));
+    }
+
+    /** Нарушение лимита указателей не оставляет ни чернового, ни запечатанного плана. */
+    public function test_manifest_pointer_limit_rejects_build_plan(): void {
+        $profile = ['maxmanifestpointerbytes' => 6] + deadline::profile();
+        $this->reader = new manifest_reader(new schema_validator($profile), $profile);
+        $this->write_inputs(['title' => 'Курс', 'lessons' => [self::lesson('A', 'l001.json')], 'sections' => []], ['l001.json']);
+        try {
+            $this->build();
+            $this->fail('План запечатан после превышения лимита манифеста.');
+        } catch (moodle_exception $exception) {
+            $this->assertSame('importprofilelimit', $exception->errorcode);
+            $this->assertSame('buildplan', $exception->a->operation);
+            $this->assertSame('maxmanifestpointerbytes', $exception->a->reason);
+            $this->assertFileDoesNotExist($this->directory . '/manifest-plan.ndjson');
+            $this->assertFileDoesNotExist($this->directory . '/manifest-plan.ndjson.part');
+        }
+    }
+
     /** Отношение весов для слияния в Moodle сохраняет точность и место null. */
     public function test_compare_orders(): void {
         $prefix = str_repeat('9', 120);

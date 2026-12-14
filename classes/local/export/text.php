@@ -46,16 +46,17 @@ final class text {
      * @return string Файл с переносами LF в UTF-8.
      */
     public static function render(string $coursetitle, string $lessontitle, array $cards): string {
-        if ($cards === []) {
-            return '';
-        }
-        $blocks = [];
+        $text = '';
         foreach ($cards as $card) {
             $titles = [$coursetitle, $lessontitle, $card['pagetitle'], $card['tasktitle']];
             $path = implode(self::PATH_SEPARATOR, array_map(self::path_component(...), $titles));
-            $blocks[] = self::block($path, $card['instructions'], $card['fields']);
+            if ($text !== '') {
+                $text .= "\n";
+            }
+            $text .= self::block($path, $card['instructions'], $card['fields']);
+            $text .= "\n";
         }
-        return implode("\n\n", $blocks) . "\n";
+        return $text;
     }
 
     /**

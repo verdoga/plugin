@@ -62,6 +62,7 @@ final class package_reader_test extends \advanced_testcase {
     /** Профиль принудительно делит копирование и перечисление даже маленького пакета. */
     private function reader(array $limits = [], ?string $workdir = null): package_reader {
         $profile = [
+            'maxzipbytes' => deadline::MAX_ZIP_BYTES,
             'maxentries' => 12,
             'maxcentralbytes' => 8192,
             'maxpackedentrybytes' => 8192,
@@ -712,7 +713,7 @@ final class package_reader_test extends \advanced_testcase {
 
     /** Фиксированный предел архива проверяется по метаданным до открытия потока. */
     public function test_absolute_archive_size_limit(): void {
-        $reader = $this->reader();
+        $reader = $this->reader(['maxzipbytes' => 268435458]);
         $file = $this->createMock(\stored_file::class);
         $file->method('get_filesize')->willReturn(268435457);
         $file->expects(self::never())->method('get_content_file_handle');
@@ -720,6 +721,32 @@ final class package_reader_test extends \advanced_testcase {
         self::assertSame('copyzip', $error->a->operation);
         self::assertSame(268435456, $error->a->limit);
         self::assertNull($error->a->entryname);
+    }
+
+    /** Профиль проверяется до открытия потока Moodle и при перечитывании запечатанного каталога. */
+    public function test_archive_size_limit_applies_to_copy_and_reindex(): void {
+        $bytes = $this->zip(['manifest.json' => '{}']);
+        $size = strlen($bytes);
+        $limit = $size - 1;
+        $restricted = $this->reader(['maxzipbytes' => $limit]);
+        $file = $this->createMock(\stored_file::class);
+        $file->method('get_filesize')->willReturn($size);
+        $file->expects(self::never())->method('get_content_file_handle');
+
+        $error = $this->reject(['importprofilelimit'], fn() => $restricted->copy_zip($file, self::START, self::deadline()));
+        self::assertSame('copyzip', $error->a->operation);
+        self::assertSame('maxzipbytes', $error->a->reason);
+        self::assertSame($limit, $error->a->limit);
+        self::assertFileDoesNotExist($this->workdir . '/package.zip.part');
+
+        $reader = $this->reader(['maxzipbytes' => $size]);
+        $this->copy($reader, $bytes);
+        $sealed = $this->finish($reader->index_zip(...));
+        $error = $this->reject(['importprofilelimit'], fn() => $restricted->index_zip($sealed, self::deadline()));
+        self::assertSame('zipindex', $error->a->operation);
+        self::assertSame('maxzipbytes', $error->a->reason);
+        self::assertSame($limit, $error->a->limit);
+        self::assertSame('done', $reader->index_zip($sealed, self::deadline())['status']);
     }
 
     /** Повреждённые байты STORE сохраняют длину записи, но исключают запечатывание урока. */
@@ -894,6 +921,17 @@ final class package_reader_test extends \advanced_testcase {
         }
     }
 
+    /** Числовое имя вне spool не даёт разрешения обойти и удалить каталог. */
+    public function test_cleanup_rejects_unmanaged_numeric_directory(): void {
+        $outside = make_request_directory() . '/' . $this->importid;
+        self::assertTrue(mkdir($outside));
+        $file = $outside . '/package.zip';
+        self::assertSame(7, file_put_contents($file, 'outside'));
+
+        $this->reject(['importworkspacemissing'], fn() => $this->reader(workdir: $outside)->cleanup(self::deadline()));
+        self::assertSame('outside', file_get_contents($file));
+    }
+
     /** Путь очистки не может содержать переходы, NUL или неполный корень Windows. */
     public function test_cleanup_rejects_invalid_workspace_paths(): void {
         $paths = [
@@ -953,6 +991,7 @@ final class package_reader_test extends \advanced_testcase {
         self::assertSame('advanced', $reader->cleanup(self::deadline()));
         $this->finish_cleanup($reopened);
         self::assertDirectoryDoesNotExist($this->workdir);
+        self::assertSame('deferred', $reader->cleanup(hrtime(true) - 1));
         self::assertSame('done', $reader->cleanup(self::deadline()));
         self::assertSame('neighbour', file_get_contents($neighbour . '/package.zip'));
     }

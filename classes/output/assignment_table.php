@@ -99,15 +99,9 @@ final class assignment_table {
         foreach (['target', 'mode', 'state', 'add', 'remove', 'keep', 'reject'] as $column) {
             $table->head[] = get_string('assignment' . $column, 'mod_smoothlingua');
         }
-        $visiblegroups = [];
-        foreach ($targets as $target) {
-            if (self::selectable($target)) {
-                $visiblegroups += self::group_names($target);
-            }
-        }
         foreach ($rows as $row) {
             $target = $targets[$row['nodeid']] ?? null;
-            $names = $target !== null && self::selectable($target) ? self::group_names($target) + $visiblegroups : [];
+            $names = $target !== null && self::selectable($target) ? self::group_names($target) : [];
             $mode = get_string('assignmentmode_' . $row['mode'], 'mod_smoothlingua');
             if ($row['swaproles']) {
                 $mode .= ' · ' . get_string('assignmentswaproles', 'mod_smoothlingua');
@@ -282,7 +276,11 @@ final class assignment_table {
     private static function group_list(array $reasons, array $names): string {
         $items = [];
         foreach ($reasons as $groupid => $reason) {
-            $name = s($names[$groupid] ?? get_string('assignmentgroupunavailable', 'mod_smoothlingua'));
+            if (!isset($names[$groupid])) {
+                $items[] = s(get_string('assignmentgroupunavailable', 'mod_smoothlingua'));
+                continue;
+            }
+            $name = s($names[$groupid]);
             $items[] = $reason === null ? $name : $name . ' · ' . self::reason($reason);
         }
         return $items ? html_writer::alist($items) : get_string('none');

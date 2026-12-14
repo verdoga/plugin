@@ -72,6 +72,8 @@ Feature: Accepted work, confirmations and exact history
     And I enter "cedar" in input "1" of SmoothLingua node "check1"
     And I enter "willow" in input "1" of SmoothLingua node "check2"
     And I activate "Done" in SmoothLingua work "mixed"
+    And "Redo" should be available in SmoothLingua work "mixed"
+    And "[data-sl-node-source='mixed'][data-sl-work-owner]:not([aria-busy='true'])" "css_element" should exist
     And I run all adhoc tasks
     And I reload the page
     And I open SmoothLingua work "mixed"

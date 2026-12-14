@@ -264,6 +264,9 @@ final class work {
      * @return int|null Последняя принятая попытка.
      */
     public static function latest_id(cm_info $cm, int $lessonid, int $userid, int $ownerid, array $context): ?int {
+        global $DB;
+
+        $DB->mark_tables_for_primary('smoothlingua_attempt');
         $attempt = self::latest_attempts($cm, $lessonid, $userid, [$ownerid], true, [$ownerid => $context])[$ownerid] ?? null;
         return $attempt === null ? null : (int) $attempt->id;
     }

@@ -48,7 +48,12 @@ final class speaking_action extends base {
     public function get_description(): string {
         $other = $this->other;
         $id = $other['messageid'] ?? $other['attemptid'];
-        return "Speaking {$other['result']} in conversation {$this->objectid} at node {$other['nodeid']}, record $id.";
+        return get_string('speaking_action_description', 'mod_smoothlingua', (object) [
+            'result' => get_string('speaking_action_result_' . $other['result'], 'mod_smoothlingua'),
+            'conversationid' => $this->objectid,
+            'nodeid' => $other['nodeid'],
+            'recordid' => $id,
+        ]);
     }
 
     /** Проверяет точный набор полей для записанного результата. */

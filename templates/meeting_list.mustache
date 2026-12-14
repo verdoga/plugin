@@ -1,0 +1,42 @@
+{{!
+    This file is part of Moodle - http://moodle.org/
+
+    Moodle is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+
+    Moodle is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with Moodle. If not, see <http://www.gnu.org/licenses/>.
+}}
+{{!
+    @template mod_smoothlingua/meeting_list
+
+    Личные встречи курса.
+
+    Example context (json):
+    {"tabs":[{"url":"#","label":"Current","active":true}],"hasrows":false}
+}}
+<nav aria-label="{{#str}} meetings, mod_smoothlingua {{/str}}" class="mb-4">
+    <ul class="nav nav-tabs">
+        {{#tabs}}
+            <li class="nav-item">
+                <a class="nav-link{{#active}} active{{/active}}" href="{{url}}"{{#active}} aria-current="page"{{/active}}>{{label}}</a>
+            </li>
+        {{/tabs}}
+    </ul>
+</nav>
+{{#hasrows}}
+    {{> mod_smoothlingua/meeting_rows }}
+{{/hasrows}}
+{{^hasrows}}
+    <p>{{#str}} meetingempty, mod_smoothlingua {{/str}}</p>
+{{/hasrows}}
+{{#next}}
+    <a class="btn btn-secondary" href="{{next}}" rel="next">{{#str}} next {{/str}}</a>
+{{/next}}

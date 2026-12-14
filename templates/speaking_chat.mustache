@@ -38,6 +38,9 @@
     <p role="status" data-speaking-status tabindex="-1"></p>
     <p class="text-danger" role="alert" data-speaking-errors tabindex="-1"></p>
     <div class="d-flex flex-wrap gap-2 mb-3">
+        {{#meetingurl}}
+            <a href="{{.}}" class="btn btn-secondary">{{#str}} meetingplan, mod_smoothlingua {{/str}}</a>
+        {{/meetingurl}}
         <button type="button" data-speaking-sound class="btn btn-secondary" aria-pressed="false" hidden>
             {{#str}} speakingnotificationsound, mod_smoothlingua {{/str}}
         </button>

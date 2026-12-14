@@ -20,7 +20,6 @@ namespace mod_smoothlingua\local\import;
 
 use core\context\course;
 use core\context\coursecat;
-use core\context\module;
 use core_course_category;
 use invalid_parameter_exception;
 use mod_smoothlingua\local\content\text_storage;
@@ -37,7 +36,7 @@ use stdClass;
  * @phpstan-type Summary array{id:int,zipname:string,zipbytes:int,courseid:?int,coursetitle:?string,
  *     mode:'add'|'replace'|null,phase:string,status:string,cleanupstate:'requested'|'blocked'|null,
  *     timecreated:int,timemodified:int,timefinished:?int}
- * @phpstan-type Option array{id:int,title:string,categorypath:?string,shortname:?string,parenttitle:?string}
+ * @phpstan-type Option array{id:int,title:string,categorypath:?string,shortname:?string,parenttitle:?string,categoryvisible?:bool}
  * @phpstan-type Pending array{type:'course'|'createcourse'|'root'|'scope',choiceversion:int,planscopeid:?int,
  *     defaultshortname:?string,defaultvisible:?bool,options:list<Option>,afterchoiceid:int,nextafterchoiceid:?int}
  * @phpstan-type Diagnostic array{code:string,params:array{operation:?string,entryname:?string,pointer:?string,
@@ -394,7 +393,9 @@ final class status_page {
                 return null;
             }
             $path = self::category_path($row, $userid);
-            return $path === null ? null : self::option((int) $row->id, $row->name, $path);
+            return $path === null ? null : self::option((int) $row->id, $row->name, $path) + [
+                'categoryvisible' => (int) $row->visible === 1,
+            ];
         });
     }
 
@@ -496,9 +497,9 @@ final class status_page {
             $params['title'] = $title;
         }
         $rows = $DB->get_records_select('course_sections', $select, $params, 'id ASC', 'id,name,section,visible', 0, $size + 1);
-        $hidden = has_capability('moodle/course:viewhiddensections', $context, $userid);
-        return self::option_page($rows, $size, static function (stdClass $row) use ($title, $hidden): ?array {
-            if (($title !== null && $row->name !== $title) || (empty($row->visible) && !$hidden)) {
+        return self::option_page($rows, $size, static function (stdClass $row) use ($title, $context, $userid): ?array {
+            if (($title !== null && $row->name !== $title)
+                    || !placement::can_view_section((bool) $row->visible, $context, $userid)) {
                 return null;
             }
             return self::option((int) $row->id, self::section_title($row));
@@ -525,22 +526,17 @@ final class status_page {
         int $size,
     ): array {
         $parent = self::subsection_parent($scope, (int) $context->instanceid);
-        $hidden = has_capability('moodle/course:viewhiddensections', $context, $userid);
-        if ($parent === false || (empty($parent->visible) && !$hidden)) {
+        if ($parent === false || !placement::can_view_section((bool) $parent->visible, $context, $userid)) {
             return [[], null];
         }
         $rows = self::subsection_rows((int) $context->instanceid, (int) $parent->id, $title, $afterid, $size);
         $sequence = array_fill_keys(explode(',', (string) $parent->sequence), true);
         $parenttitle = self::section_title($parent);
-        $tooption = static function (stdClass $row) use ($title, $hidden, $sequence, $parenttitle, $userid): ?array {
-            if ($row->name !== $title || !isset($sequence[$row->cmid]) || (empty($row->visible) && !$hidden)) {
+        $tooption = static function (stdClass $row) use ($title, $context, $sequence, $parenttitle, $userid): ?array {
+            if ($row->name !== $title || !isset($sequence[$row->cmid])
+                    || !placement::can_view_section((bool) $row->visible, $context, $userid)
+                    || !placement::can_view_subsection_module((bool) $row->cmvisible, (int) $row->cmid, $userid)) {
                 return null;
-            }
-            if (empty($row->cmvisible)) {
-                $context = module::instance((int) $row->cmid, IGNORE_MISSING);
-                if ($context === false || !has_capability('moodle/course:viewhiddenactivities', $context, $userid)) {
-                    return null;
-                }
             }
             return self::option((int) $row->id, $row->name, parenttitle: $parenttitle);
         };

@@ -32,8 +32,6 @@ use ZipArchive;
  * @phpstan-type CatalogEntry array{index:int,name:string,size:int,comp_size:int,crc:int,comp_method:int}
  */
 final class package_reader {
-    /** @var int Предельный размер входного архива в байтах. */
-    private const int ZIP_LIMIT = 268435456;
     /** @var int Размер блока чтения и записи. */
     private const int BLOCK_BYTES = 1048576;
     /** @var int Предел строки каталога с именем XMLDB C(255). */
@@ -59,7 +57,7 @@ final class package_reader {
     private const int SYMLINK = 0120000;
 
     /**
-     * Принимает проверенный B локатор задания. Вызывающая сторона удерживает блокировку задания.
+     * Принимает локатор задания внутри spool. Вызывающая сторона удерживает блокировку задания.
      *
      * @param string $workdir Абсолютный путь рабочего каталога задания.
      * @param array $profile Неизменяемые пределы и минимальные допуски для фаз импорта.
@@ -69,12 +67,8 @@ final class package_reader {
         private readonly array $profile,
     ) {
         $this->workdir = workspace_path::normalize($workdir);
-        $spool = workspace_path::spool();
-        $pluginroot = workspace_path::parent($spool);
-        if ($this->workdir === workspace_path::parent($this->workdir) ||
-                in_array($this->workdir, [$spool, $pluginroot, workspace_path::parent($pluginroot)], true) ||
-                (str_starts_with($this->workdir, $spool . '/') &&
-                    preg_match('~\A[1-9][0-9]*\z~', substr($this->workdir, strlen($spool) + 1)) !== 1)) {
+        if (workspace_path::parent($this->workdir) !== workspace_path::spool() ||
+                preg_match('/\A[1-9][0-9]*\z/', basename($this->workdir)) !== 1) {
             $this->fail('importworkspacemissing', 'workspace', 'path');
         }
     }
@@ -90,9 +84,10 @@ final class package_reader {
     public function copy_zip(\stored_file $archive, array $cursor, int $deadline): array {
         $operation = 'copyzip';
         $size = (int) $archive->get_filesize();
-        if ($size < 1 || $size > self::ZIP_LIMIT) {
-            $this->fail('zipentrysize', $operation, 'archivesize', limit: self::ZIP_LIMIT, actual: $size);
+        if ($size < 1) {
+            $this->fail('zipentrysize', $operation, 'archivesize', limit: deadline::MAX_ZIP_BYTES, actual: $size);
         }
+        $this->check_archive_size($size, $operation);
         $offset = $cursor['inputoffset'];
         if ($offset !== $cursor['outputoffset'] || $offset < 0 || $offset > $size) {
             $this->fail('importworkspacemissing', $operation, 'cursor');
@@ -248,13 +243,13 @@ final class package_reader {
      */
     public function cleanup(int $deadline): string {
         $operation = 'cleanspool';
-        $root = $this->workspace_stat($operation, $deadline);
-        if ($root === null) {
-            return 'done';
-        }
         $reserve = $this->admission($operation);
         if ($deadline - hrtime(true) < $reserve) {
             return 'deferred';
+        }
+        $root = $this->workspace_stat($operation, $deadline);
+        if ($root === null) {
+            return 'done';
         }
         $remaining = $this->limit('maxslicefileops', $operation);
         $removed = false;
@@ -537,9 +532,10 @@ final class package_reader {
      */
     private function central_directory($stream, string $operation, ?string $entryname = null): array {
         $size = $this->file_stat($stream, $operation, $entryname)['size'];
-        if ($size < 22 || $size > self::ZIP_LIMIT) {
+        if ($size < 22) {
             $this->fail('badzip', $operation, 'archivesize', $entryname);
         }
+        $this->check_archive_size($size, $operation, $entryname);
         $tailoffset = max(0, $size - 65557);
         $tail = $this->read_zip_bytes($stream, $tailoffset, $size - $tailoffset, $operation, $entryname);
         $position = $this->eocd_position($tail, $operation, $entryname);
@@ -1804,6 +1800,20 @@ final class package_reader {
             $this->fail('importprofilelimit', $operation, $key);
         }
         return $value;
+    }
+
+    /**
+     * Проверяет абсолютный и профильный пределы ZIP до чтения байтов архива.
+     *
+     * @param int $size Размер исходного ZIP.
+     * @param string $operation Фаза диагностики.
+     * @param string|null $entryname Проверенное имя записи для диагностики извлечения.
+     */
+    private function check_archive_size(int $size, string $operation, ?string $entryname = null): void {
+        if ($size > deadline::MAX_ZIP_BYTES) {
+            $this->fail('zipentrysize', $operation, 'archivesize', $entryname, deadline::MAX_ZIP_BYTES, $size);
+        }
+        $this->check_profile_value($size, 'maxzipbytes', $operation, $entryname);
     }
 
     /**

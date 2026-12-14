@@ -61,8 +61,9 @@ export default class SpeakingRecorder {
      * @param {number} maxBytes Предел полезной нагрузки.
      * @param {Function} announce Объявление состояния.
      * @param {Function} error Сообщение об ошибке.
+     * @param {Function} onDiscard Уведомление об удалении готовой записи.
      */
-    constructor(form, maxBytes, announce, error) {
+    constructor(form, maxBytes, announce, error, onDiscard) {
         this.record = form.querySelector('[data-speaking-record]');
         this.stop = form.querySelector('[data-speaking-stop]');
         this.discard = form.querySelector('[data-speaking-discard]');
@@ -70,6 +71,7 @@ export default class SpeakingRecorder {
         this.maxBytes = maxBytes;
         this.announce = announce;
         this.error = error;
+        this.onDiscard = onDiscard;
         this.version = 0;
         this.busy = false;
         this.recording = null;
@@ -243,11 +245,15 @@ export default class SpeakingRecorder {
             URL.revokeObjectURL(this.url);
         }
         this.url = null;
+        const recording = this.recording;
         this.recording = null;
         this.busy = false;
         this.record.hidden = false;
         this.stop.hidden = true;
         this.discard.hidden = true;
         this.preview.hidden = true;
+        if (recording !== null) {
+            this.onDiscard(recording);
+        }
     }
 }

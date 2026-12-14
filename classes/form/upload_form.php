@@ -19,6 +19,7 @@ declare(strict_types=1);
 namespace mod_smoothlingua\form;
 
 use core\context\user;
+use mod_smoothlingua\local\import\submissions;
 use moodleform;
 
 defined('MOODLE_INTERNAL') || die();
@@ -35,17 +36,12 @@ require_once($CFG->dirroot . '/repository/lib.php');
  * @license https://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
  */
 final class upload_form extends moodleform {
-    /** @var int Предельный размер исходного ZIP в байтах. */
-    private const int MAX_ZIP_BYTES = 268435456;
-
     /** @var int Действующий предел загрузки для исходного ZIP. */
     private int $maxbytes;
 
     /** Объявляет одно обязательное поле выбора ZIP. */
     protected function definition(): void {
-        global $CFG;
-
-        $this->maxbytes = min(self::MAX_ZIP_BYTES, get_max_upload_file_size($CFG->maxbytes));
+        $this->maxbytes = submissions::upload_limit();
         $mform = $this->_form;
         $mform->addElement('filepicker', 'zipfile', get_string('importzip', 'mod_smoothlingua'), null, [
             'accepted_types' => ['.zip'],
@@ -81,7 +77,7 @@ final class upload_form extends moodleform {
      * @return string|null Сообщение об ошибке или null при допустимом черновике.
      */
     private function validate_zip_draft(): ?string {
-        global $USER;
+        global $DB, $USER;
 
         $draftitemid = $this->_form->getSubmitValue('zipfile');
         if (!is_int($draftitemid) || $draftitemid <= 0) {
@@ -89,6 +85,7 @@ final class upload_form extends moodleform {
         }
 
         $context = user::instance($USER->id);
+        $DB->mark_tables_for_primary('files', 'files_reference');
         $files = get_file_storage()->get_area_files($context->id, 'user', 'draft', $draftitemid, '', false, 0, 0, 2);
         if (count($files) === 0) {
             return get_string('required');

@@ -90,25 +90,28 @@ final class queue {
                 if ($total % $limit === 0) {
                     $pagebuffer = [];
                 }
-                $row = self::reviewer_row(...$position);
-                $pagebuffer[] = $row;
+                $pagebuffer[] = $position;
                 if ($currentpage === 0) {
-                    $first[] = $row;
+                    $first[] = $position;
                 }
-                if ($focusid === null && [$row['timequeued'], $row['positionid']] > [$after['timequeued'], $after['positionid']]) {
-                    $focusid = $row['positionid'];
+                $timequeued = (int) $position[2]->timequeued;
+                $positionid = (int) $position[2]->id;
+                if ($focusid === null && [$timequeued, $positionid] > [$after['timequeued'], $after['positionid']]) {
+                    $focusid = $positionid;
                     $page = $currentpage;
                 }
             }
             $total++;
         }
         if ($after !== null) {
-            if ($focusid !== null) {
-                return self::listing($pagebuffer, $total, $page, $focusid);
+            if ($focusid === null) {
+                $pagebuffer = $first;
+                $page = 0;
+                $focusid = isset($first[0]) ? (int) $first[0][2]->id : null;
             }
-            return self::listing($first, $total, 0, $first[0]['positionid'] ?? null);
+            $rows = array_map(static fn(array $position): array => self::reviewer_row(...$position), $pagebuffer);
         }
-        return self::listing($rows, $total, $page);
+        return self::listing($rows, $total, $page, $focusid);
     }
 
     /**
@@ -245,7 +248,7 @@ final class queue {
         $links = work::links($row);
         $proof = work::stored_scope($row, $links) === null
             ? ['status' => 'source_unavailable', 'scope' => null, 'attempts' => []]
-            : work::proof($row, $links);
+            : work::read_proof($row, $links);
         return route::inspect($cm, $row, $links, $proof, work::modes((int) $cm->course), route::decisions($row));
     }
 

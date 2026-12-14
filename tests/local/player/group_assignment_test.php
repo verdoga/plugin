@@ -97,6 +97,7 @@ final class group_assignment_test extends advanced_testcase {
         $this->setUser($author);
         self::assertNotNull(context::history($this->cmid, $firstrequest['ownerid'], $author, $first, 1)['timeclosed']);
         self::assertNotNull(work::read_history_attempt($this->assignment_cm($author), $author, $firstattempt));
+        $this->assert_receipt($author, $firstrequest, $firstattempt);
 
         $this->setUser($outsider);
         self::assertNull(work::read_history_attempt($this->assignment_cm($outsider), $outsider, $firstattempt));

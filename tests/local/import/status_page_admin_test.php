@@ -19,12 +19,15 @@ declare(strict_types=1);
 namespace mod_smoothlingua\local\import;
 
 use advanced_testcase;
+use core\context\course;
+use core\context\module;
 use core\context\system;
 use core\exception\moodle_exception;
 use core\exception\required_capability_exception;
 use core_admin\setting\setting\configexecutable;
 use core_admin\setting\settingpage\settingpage;
 use core_admin\setting\tree\category;
+use mod_smoothlingua\form\choice_form;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\UsesClass;
@@ -208,6 +211,104 @@ final class status_page_admin_test extends advanced_testcase {
             'id' => $id, 'phase' => 'cleaning', 'status' => 'queued', 'terminaltarget' => 'purged',
         ]);
         self::assertNull(status_page::get($id, $owner)['pending']);
+    }
+
+    /** @return array<string,array{string}> Нативные объекты, от которых зависит видимость цели. */
+    public static function hidden_section_choices(): array {
+        return [
+            'обычный раздел' => ['root'],
+            'делегированный раздел' => ['delegated'],
+            'родитель подраздела' => ['parent'],
+            'CM подраздела' => ['cm'],
+        ];
+    }
+
+    /** Скрытие после показа формы не создаёт привязку и не ставит продолжение. */
+    #[DataProvider('hidden_section_choices')]
+    public function test_section_choice_rechecks_visibility(string $target): void {
+        global $DB;
+
+        $this->resetAfterTest();
+        $this->setAdminUser();
+        $generator = self::getDataGenerator();
+        $owner = $this->importer(['moodle/course:manageactivities' => 'allow']);
+        $course = $generator->create_course(['format' => 'topics', 'numsections' => 1]);
+        $parent = get_fast_modinfo($course)->get_section_info(1, MUST_EXIST);
+        $type = $target === 'root' ? 'root' : 'scope';
+        $id = $this->job($owner, [
+            'status' => 'awaitingchoice', 'courseid' => $course->id, 'pendingaction' => $type, 'choiceversion' => 3,
+        ]);
+        $DB->insert_record('smoothlingua_imp_piece', [
+            'importid' => $id, 'sortindex' => 1, 'phase' => 'copyzip', 'status' => 'done',
+            'cursorstate' => 'multifill-v1', 'timemodified' => 2,
+        ]);
+        $root = ['importid' => $id, 'kind' => 'root', 'sortindex' => 0, 'status' => 'pending'];
+        $choice = ['type' => $type, 'sectionid' => (int) $parent->id];
+        $context = course::instance((int) $course->id);
+        $capability = 'moodle/course:viewhiddensections';
+        $table = 'course_sections';
+        $hiddenid = (int) $parent->id;
+        if ($type === 'root') {
+            $scopeid = (int) $DB->insert_record('smoothlingua_imp_scope', $root);
+        } else {
+            $parentid = $DB->insert_record('smoothlingua_imp_scope', [
+                'sectionid' => $parent->id, 'status' => 'resolved',
+            ] + $root);
+            $subsection = $generator->create_module('subsection', ['course' => $course->id, 'section' => 1, 'name' => 'Dialogue']);
+            $choice['sectionid'] = (int) $DB->get_field('course_sections', 'id', [
+                'course' => $course->id, 'component' => 'mod_subsection', 'itemid' => $subsection->id,
+            ], MUST_EXIST);
+            $scopeid = (int) $DB->insert_record('smoothlingua_imp_scope', [
+                'importid' => $id, 'kind' => 'section', 'parentid' => $parentid, 'sortindex' => 1,
+                'title' => 'Dialogue', 'status' => 'pending',
+            ]);
+            $choice['planscopeid'] = $scopeid;
+            if ($target === 'delegated') {
+                $hiddenid = $choice['sectionid'];
+            } else if ($target === 'cm') {
+                $hiddenid = (int) $subsection->cmid;
+                $context = module::instance($hiddenid);
+                $capability = 'moodle/course:viewhiddenactivities';
+                $table = 'course_modules';
+            }
+        }
+        $DB->set_field('smoothlingua_import', 'choicescopeid', $scopeid, ['id' => $id]);
+        $this->setUser($owner);
+        self::assertContains($choice['sectionid'], array_column(status_page::get($id, $owner)['pending']['options'], 'id'));
+
+        $DB->set_field($table, 'visible', 0, ['id' => $hiddenid]);
+        self::assertNotContains($choice['sectionid'], array_column(status_page::get($id, $owner)['pending']['options'], 'id'));
+        self::assertSame('stale', choices::submit($id, $owner, 3, $choice));
+        self::assertNull($DB->get_field('smoothlingua_imp_scope', 'sectionid', ['id' => $scopeid], MUST_EXIST));
+        self::assertNull($DB->get_field('smoothlingua_import', 'activepieceid', ['id' => $id], MUST_EXIST));
+        self::assertCount(1, $DB->get_records('smoothlingua_imp_piece', ['importid' => $id]));
+
+        $role = $generator->create_role([$capability => 'allow']);
+        role_assign($role, $owner, $context->id);
+        self::assertContains($choice['sectionid'], array_column(status_page::get($id, $owner)['pending']['options'], 'id'));
+        self::assertSame('accepted', choices::submit($id, $owner, 3, $choice));
+        $selected = $DB->get_field('smoothlingua_imp_scope', 'sectionid', ['id' => $scopeid], MUST_EXIST);
+        self::assertEquals($choice['sectionid'], $selected);
+    }
+
+    /** В скрытой категории форма оставляет возможность создать только скрытый курс. */
+    public function test_category_visibility_controls_creation_form(): void {
+        $this->resetAfterTest();
+        $this->setAdminUser();
+        $owner = (int) get_admin()->id;
+        $generator = self::getDataGenerator();
+        $hidden = $generator->create_category(['visible' => 0]);
+        $visible = $generator->create_category(['visible' => 1]);
+        $id = $this->job($owner, ['status' => 'awaitingchoice', 'pendingaction' => 'createcourse', 'choiceversion' => 1]);
+        $url = new \moodle_url('/mod/smoothlingua/imports.php');
+        $hiddenpage = status_page::get($id, $owner, (int) $hidden->id - 1, 1)['pending'];
+        $visiblepage = status_page::get($id, $owner, (int) $hidden->id, 1)['pending'];
+        self::assertSame([(int) $hidden->id => false], array_column($hiddenpage['options'], 'categoryvisible', 'id'));
+        self::assertSame([(int) $visible->id => true], array_column($visiblepage['options'], 'categoryvisible', 'id'));
+        $hiddenform = new choice_form($url, $hiddenpage + ['importid' => $id]);
+        $visibleform = new choice_form($url, $visiblepage + ['importid' => $id]);
+        self::assertMatchesRegularExpression('/<input[^>]*name="visible"[^>]*type="hidden"/', $hiddenform->render());
+        self::assertMatchesRegularExpression('/<select[^>]*name="visible"/', $visibleform->render());
     }
 
     /** Последняя ошибка уборки видна в заблокированной карточке и без указателя на порцию. */

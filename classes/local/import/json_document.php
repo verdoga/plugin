@@ -231,18 +231,28 @@ final class json_document {
      *
      * @param string $path Путь к неизменяемому манифесту.
      * @param array $profile Пределы манифеста.
+     * @param int $deadline Абсолютная граница hrtime.
      * @return array{document:\stdClass,numbers:array<string,string>} Разобранный объект и лексемы.
      */
-    public static function decode_manifest(string $path, array $profile): array {
+    public static function decode_manifest(string $path, array $profile, int $deadline = PHP_INT_MAX): array {
+        self::check_deadline($deadline, 'buildplan');
+        $profile += [
+            'maxmanifesttokens' => deadline::MAX_MANIFEST_TOKENS,
+            'maxmanifestpointerbytes' => deadline::MAX_MANIFEST_POINTER_BYTES,
+        ];
         $path = workspace_path::normalize($path, 'buildplan');
         $input = self::open($path, 'rb', 'buildplan');
         try {
             $source = self::source($input, $path, $profile, 'buildplan');
             $state = self::initial_state();
-            self::parse($input, null, $state, $source, $source['size'], PHP_INT_MAX, PHP_INT_MAX);
+            $state['pointerbytes'] = 0;
+            self::parse($input, null, $state, $source, $source['size'], PHP_INT_MAX, $deadline);
+            self::check_deadline($deadline, 'buildplan');
             self::finish($input, null, $state, $source);
             $raw = self::read_at($input, 0, $source['size'], 'buildplan');
+            self::check_deadline($deadline, 'buildplan');
             $document = self::decode($raw, 'buildplan', min(2147483645, $profile['maxdepth'] ?? 512) + 2);
+            self::check_deadline($deadline, 'buildplan');
             if (!$document instanceof \stdClass) {
                 self::fail('jsoninvalid', 'buildplan', 'root');
             }
@@ -516,6 +526,9 @@ final class json_document {
     private static function allocate($index, array &$state, array $source, int $type): string {
         $id = $state['count'];
         self::limit($source, 'maxtokens', $id + 1);
+        if ($index === null) {
+            self::limit($source, 'maxmanifesttokens', $id + 1);
+        }
         $level = count($state['frames']) - 1;
         $key = null;
         $pointer = '';
@@ -523,8 +536,7 @@ final class json_document {
             $frame = &$state['frames'][$level];
             $key = $frame['key'];
             if ($index === null) {
-                $part = $key === null ? (string) $frame['childcount'] : $key['pointer'];
-                $pointer = $frame['pointer'] . '/' . $part;
+                $pointer = self::manifest_pointer($state['pointerbytes'], $source, $frame);
             }
             if ($index !== null && $frame['last'] !== null) {
                 self::patch($index, $frame['last'], ['nextsibling' => $id + 1], $source);
@@ -550,6 +562,22 @@ final class json_document {
         }
         $state['count']++;
         return $pointer;
+    }
+
+    /**
+     * Учитывает всю длину нового указателя до его выделения.
+     *
+     * @param int $used Уже учтённые байты всех предыдущих указателей.
+     * @param array $source Контракт источника.
+     * @param array $frame Открытый родитель.
+     * @return string Экранированный JSON Pointer потомка.
+     */
+    private static function manifest_pointer(int &$used, array $source, array $frame): string {
+        $part = $frame['key']['name'] ?? (string) $frame['childcount'];
+        $width = strlen($frame['pointer']) + 1 + strlen($part) + substr_count($part, '~') + substr_count($part, '/');
+        self::limit($source, 'maxmanifestpointerbytes', $width, $used);
+        $used += $width;
+        return $frame['pointer'] . '/' . strtr($part, ['~' => '~0', '/' => '~1']);
     }
 
     /**
@@ -733,8 +761,10 @@ final class json_document {
             }
         }
         $frame['keys'][$digest][] = [$start, $end];
-        $pointer = $source['operation'] === 'buildplan' ? str_replace(['~', '/'], ['~0', '~1'], $name) : '';
-        $frame['key'] = ['start' => $start, 'end' => $end, 'pointer' => $pointer];
+        $frame['key'] = ['start' => $start, 'end' => $end, 'pointer' => ''];
+        if ($source['operation'] === 'buildplan') {
+            $frame['key']['name'] = $name;
+        }
         $frame['mode'] = 'colon';
         $state['token'] = null;
     }
@@ -1539,10 +1569,11 @@ final class json_document {
      * Проверяет операции, полностью допущенные к выполнению.
      *
      * @param int $deadline Монотонная граница работы.
+     * @param string $operation Фаза импорта.
      */
-    private static function check_deadline(int $deadline): void {
+    private static function check_deadline(int $deadline, string $operation = 'lessonindex'): void {
         if (hrtime(true) >= $deadline) {
-            self::fail('importprofilelimit', 'lessonindex', 'budget');
+            self::fail('importprofilelimit', $operation, 'budget');
         }
     }
 

@@ -28,7 +28,8 @@
     * data-sl-variant-body, data-sl-variant-items, data-sl-variant-panel, data-sl-scope
 
     Context variables required for this template:
-    * headingid, hasheading, h4, h5, h6 — ID и уровень авторского заголовка блока.
+    * headingid, hasheading, hiddenheading, h4, h5, h6 — ID и уровень заголовка блока.
+    * hasheader, menuhtml — оболочка и штатное меню карточки.
     * titlehtml — название блока или локализованная подпись списка вкладок.
     * haschoices, free, managed — доступность и режим выбора.
     * tabs — в авторском порядке, с branchid, tabid, panelid, labelhtml, href, selected,
@@ -36,8 +37,9 @@
     * assignmentmessage — локализованное сообщение подтверждённого состояния.
     * body — собственные parts блока, если они доступны.
     * items — упорядоченные пары, каждая содержит node или panel, другое значение false.
-      У panel есть branchid, panelid, tabid, hidden, body и children. У неподтверждённой
-      управляемой панели body и children пусты.
+      У panel есть branchid, panelid, tabid, hidden, body, children, assignmentpanel и materialform.
+      У неподтверждённой управляемой панели body и children пусты.
+      Когда строки назначений заменяют вкладки, tabid задаётся только для выбранного состава.
     * titlehtml и labelhtml экранируются экспортом через
       htmlspecialchars($plain, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8', true).
 
@@ -45,6 +47,8 @@
     {
         "headingid": "smoothlingua-node-42-10-title",
         "hasheading": true,
+        "hasheader": true,
+        "hiddenheading": false,
         "h4": true,
         "h5": false,
         "h6": false,
@@ -77,15 +81,20 @@
         }]
     }
 }}
-{{#hasheading}}
-    {{#h4}}<h4 id="{{headingid}}" class="text-break" tabindex="-1" data-sl-title>{{{titlehtml}}}</h4>{{/h4}}
-    {{#h5}}<h5 id="{{headingid}}" class="text-break" tabindex="-1" data-sl-title>{{{titlehtml}}}</h5>{{/h5}}
-    {{#h6}}<h6 id="{{headingid}}" class="text-break" tabindex="-1" data-sl-title>{{{titlehtml}}}</h6>{{/h6}}
-{{/hasheading}}
+{{#hiddenheading}}
+    <span id="{{headingid}}" class="visually-hidden">{{{titlehtml}}}</span>
+{{/hiddenheading}}
+{{#hasheader}}
+    <div class="d-flex flex-wrap gap-2 align-items-center">
+        {{#hasheading}}
+            {{#h4}}<h4 id="{{headingid}}" class="text-break" tabindex="-1" data-sl-title>{{{titlehtml}}}</h4>{{/h4}}
+            {{#h5}}<h5 id="{{headingid}}" class="text-break" tabindex="-1" data-sl-title>{{{titlehtml}}}</h5>{{/h5}}
+            {{#h6}}<h6 id="{{headingid}}" class="text-break" tabindex="-1" data-sl-title>{{{titlehtml}}}</h6>{{/h6}}
+        {{/hasheading}}
+        {{{menuhtml}}}
+    </div>
+{{/hasheader}}
 {{#haschoices}}
-    {{^hasheading}}
-        <span id="{{headingid}}" class="visually-hidden">{{{titlehtml}}}</span>
-    {{/hasheading}}
     <nav class="mb-3" aria-labelledby="{{headingid}}">
         <ul class="nav nav-tabs flex-wrap" data-sl-tablist aria-labelledby="{{headingid}}"{{#free}} role="tablist"{{/free}}>
             {{#tabs}}
@@ -129,7 +138,7 @@
         {{/node}}
         {{#panel}}
             <div class="mb-3" id="{{panelid}}" data-sl-variant-panel data-sl-branch="{{branchid}}" data-sl-scope
-                aria-labelledby="{{tabid}}"{{#free}} role="tabpanel" tabindex="0"{{/free}}
+                {{#tabid}}aria-labelledby="{{.}}"{{/tabid}}{{#free}} role="tabpanel" tabindex="0"{{/free}}
                 {{#assignmentpanel}}role="region" tabindex="0"{{/assignmentpanel}}{{#hidden}} hidden{{/hidden}}>
                 {{#body}}
                     {{> mod_smoothlingua/material }}

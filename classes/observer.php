@@ -28,9 +28,12 @@ use core\event\course_section_deleted;
 use mod_smoothlingua\local\content\cleanup;
 use mod_smoothlingua\local\content\deletion_fence;
 use mod_smoothlingua\local\import\workflow;
+use mod_smoothlingua\local\meeting\erasure;
 use mod_smoothlingua\local\review\course_settings;
 use mod_smoothlingua\local\review\review_erasure;
+use mod_smoothlingua\privacy\meeting as meeting_privacy;
 use mod_smoothlingua\task\reconcile_reviews;
+use mod_smoothlingua\task\reconcile_meetings;
 use moodle_exception;
 use Throwable;
 
@@ -140,6 +143,231 @@ final class observer {
     }
 
     /**
+     * Ставит адресную сверку после подтверждённой записи владельца назначения.
+     *
+     * @param base $event Закрытие версии либо сохранение подтверждённой настройки.
+     */
+    public static function meeting_assignment_changed(base $event): void {
+        global $DB;
+
+        $courseid = self::positive_id($event->courseid);
+        $cmid = self::positive_id($event->contextinstanceid);
+        $objectid = self::positive_id($event->objectid);
+        $nodeid = self::positive_id($event->other['nodeid'] ?? null);
+        if ($event->is_restored() || $DB->is_transaction_started() || (int) $event->contextlevel !== CONTEXT_MODULE
+                || min($courseid, $cmid, $objectid, $nodeid) < 1
+                || !$DB->record_exists('smoothlingua_meet', ['courseid' => $courseid])) {
+            return;
+        }
+        $closed = $event instanceof \mod_smoothlingua\event\group_assignment_closed;
+        $source = $closed ? 'JOIN {smoothlingua_grpassign} a ON a.cfgid = cfg.id AND a.timeclosed IS NOT NULL' : '';
+        $match = $closed ? 'a.id = :objectid' : 'cfg.id = :objectid';
+        if (!$DB->record_exists_sql(
+            "SELECT 1 FROM {smoothlingua_groupcfg} cfg $source
+               JOIN {smoothlingua_node} n ON n.id = cfg.nodeid
+               JOIN {smoothlingua} s ON s.lessonid = n.lessonid
+               JOIN {course_modules} cm ON cm.instance = s.id AND cm.course = s.course
+               JOIN {modules} modname ON modname.id = cm.module AND modname.name = 'smoothlingua'
+              WHERE cm.id = :cmid AND s.course = :courseid AND n.id = :nodeid AND $match",
+            compact('cmid', 'courseid', 'nodeid', 'objectid'),
+        )) {
+            return;
+        }
+        $scope = $closed ? ['kind' => 'assignment', 'id' => $objectid] : ['kind' => 'goal', 'id' => $cmid, 'nodeid' => $nodeid];
+        $operationkey = $closed ? substr(hash('sha256', 'assignment_closed:' . $objectid), 0, 32) : null;
+        reconcile_meetings::queue($courseid, $scope, $closed ? 'assignment_closed' : 'assignment_confirmed', $operationkey);
+    }
+
+    /**
+     * Направляет изменения источников доступа к их проверенному владельцу Moodle.
+     *
+     * @param base $event Подтверждённое событие Core.
+     */
+    public static function meeting_sources_changed(base $event): void {
+        global $DB;
+
+        if ($event->is_restored() || $DB->is_transaction_started()) {
+            return;
+        }
+        $DB->mark_tables_for_primary('context', 'course', 'course_modules', 'smoothlingua_meet', 'user');
+        $level = (int) $event->contextlevel;
+        $instanceid = self::positive_id($event->contextinstanceid);
+        if (!$DB->record_exists('context', ['id' => $event->contextid, 'contextlevel' => $level, 'instanceid' => $instanceid])) {
+            return;
+        }
+        $name = $event->eventname;
+        $shortname = substr($name, strrpos($name, '\\') + 1);
+        if (in_array($shortname, ['context_locked', 'context_unlocked'], true)
+                && self::positive_id($event->objectid) !== self::positive_id($event->contextid)) {
+            return;
+        }
+        if ($level < CONTEXT_COURSE) {
+            self::queue_related_meeting_check($event, $shortname, $level, $instanceid);
+            return;
+        }
+        $courseid = self::positive_id($event->courseid);
+        if ($courseid < 1 || !$DB->record_exists_select(
+            'course',
+            'id = :courseid AND (deletioninprogress = 0 OR deletioninprogress IS NULL)',
+            ['courseid' => $courseid],
+        ) || !$DB->record_exists('smoothlingua_meet', ['courseid' => $courseid])) {
+            return;
+        }
+        $scope = self::course_meeting_scope($event, $shortname, $courseid, $level, $instanceid);
+        if ($scope !== null) {
+            self::signal_meeting_check($courseid, $scope);
+        }
+    }
+
+    /**
+     * Ставит обход живой иерархии курса или подтверждённого субъекта.
+     *
+     * @param base $event Событие доступа вне курса.
+     * @param string $name Имя события Core.
+     * @param int $level Уровень подтверждённого контекста.
+     * @param int $instanceid ID владельца контекста.
+     */
+    private static function queue_related_meeting_check(base $event, string $name, int $level, int $instanceid): void {
+        global $DB;
+
+        if (!$DB->record_exists('smoothlingua_meet', [])) {
+            return;
+        }
+        if ($level === CONTEXT_USER) {
+            $deleted = $name === 'user_deleted';
+            if (in_array($name, ['user_updated', 'user_deleted'], true) && self::positive_id($event->objectid) !== $instanceid) {
+                return;
+            }
+            if ($deleted && (self::positive_id($event->relateduserid) !== $instanceid
+                    || !$DB->record_exists('user', ['id' => $instanceid, 'deleted' => 1]))) {
+                return;
+            }
+            if (meeting_privacy::course_ids_for_user($instanceid, 0, 1) !== []) {
+                reconcile_meetings::queue_related(null, $instanceid, $deleted ? 'account_deleted' : 'visibility_changed');
+            }
+        } else if ($level === CONTEXT_COURSECAT) {
+            if ($name === 'course_category_updated' && self::positive_id($event->objectid) !== $instanceid) {
+                return;
+            }
+            reconcile_meetings::queue_related($instanceid, null, 'visibility_changed');
+        } else if ($level === CONTEXT_SYSTEM) {
+            $subject = in_array($name, ['role_assigned', 'role_unassigned'], true) ? self::positive_id($event->relateduserid) : 0;
+            reconcile_meetings::queue_related(null, $subject ?: null, 'visibility_changed');
+        }
+    }
+
+    /**
+     * Разрешает точную область курса и поддерживает вложенные разделы через иерархию курса.
+     *
+     * @param base $event Событие источника доступа.
+     * @param string $name Имя события Core.
+     * @param int $courseid Курс события.
+     * @param int $level Уровень контекста.
+     * @param int $instanceid ID владельца контекста.
+     * @return array|null Проверенная область.
+     */
+    private static function course_meeting_scope(base $event, string $name, int $courseid, int $level, int $instanceid): ?array {
+        global $DB;
+
+        if ($level === CONTEXT_MODULE) {
+            $module = $DB->get_field_sql(
+                'SELECT m.name FROM {course_modules} cm JOIN {modules} m ON m.id = cm.module WHERE cm.id = ? AND cm.course = ?',
+                [$instanceid, $courseid],
+            );
+            return match ($module) {
+                'smoothlingua' => ['kind' => 'module', 'id' => $instanceid],
+                'subsection' => ['kind' => 'course', 'id' => $courseid],
+                default => null,
+            };
+        }
+        if ($level !== CONTEXT_COURSE || $instanceid !== $courseid) {
+            return null;
+        }
+        return self::course_event_meeting_scope($event, $name, $courseid);
+    }
+
+    /**
+     * Подтверждает устойчивые ID группы, раздела или затронутого пользователя.
+     *
+     * @param base $event Событие в проверенном контексте курса.
+     * @param string $name Имя события Core.
+     * @param int $courseid Курс события.
+     * @return array|null Адресная или курсовая область.
+     */
+    private static function course_event_meeting_scope(base $event, string $name, int $courseid): ?array {
+        global $DB;
+
+        $objectid = self::positive_id($event->objectid);
+        if ($name === 'course_updated' && $objectid !== $courseid) {
+            return null;
+        }
+        if ($name === 'course_section_updated'
+                && !$DB->record_exists('course_sections', ['id' => $objectid, 'course' => $courseid])) {
+            return null;
+        }
+        $groupid = match ($name) {
+            'group_member_added', 'group_member_removed', 'group_deleted', 'group_updated' => $objectid,
+            'grouping_group_assigned', 'grouping_group_unassigned' => self::positive_id($event->other['groupid'] ?? null),
+            default => null,
+        };
+        if ($groupid !== null) {
+            $snapshot = $name === 'group_deleted' ? $event->get_record_snapshot('groups', $groupid) : null;
+            $owned = $snapshot === null ? $DB->record_exists('groups', ['id' => $groupid, 'courseid' => $courseid])
+                : self::positive_id($snapshot->id ?? null) === $groupid && self::positive_id($snapshot->courseid ?? null) === $courseid;
+            return $groupid > 0 && $owned ? ['kind' => 'group', 'id' => $groupid] : null;
+        }
+        if (in_array($name, ['user_enrolment_created', 'user_enrolment_updated', 'user_enrolment_deleted',
+                'role_assigned', 'role_unassigned'], true)) {
+            $userid = self::positive_id($event->relateduserid);
+            return $userid > 0 ? ['kind' => 'user', 'id' => $userid] : null;
+        }
+        return ['kind' => 'course', 'id' => $courseid];
+    }
+
+    /**
+     * Сразу сверяет точное изменение доступа, если владелец курса свободен.
+     *
+     * @param int $courseid Проверенный живой курс.
+     * @param array $scope Координаты встречи или источника доступа.
+     */
+    private static function signal_meeting_check(int $courseid, array $scope): void {
+        $reason = 'visibility_changed';
+        $key = bin2hex(random_bytes(16));
+        if ($scope['kind'] !== 'course' && !deletion_fence::owns_managed_course($courseid)
+                && !deletion_fence::owns_course($courseid, null)
+                && ($scope['kind'] !== 'module' || !deletion_fence::owns_course($courseid, $scope['id']))) {
+            try {
+                reconcile_meetings::run($courseid, $scope, $reason, $key);
+                return;
+            } catch (moodle_exception $exception) {
+                if ($exception->errorcode !== 'importdefer_lock') {
+                    throw $exception;
+                }
+            }
+        }
+        reconcile_meetings::queue($courseid, $scope, $reason, $key);
+    }
+
+    /**
+     * Ставит проверку осиротевших учебных связей после штатного физического удаления.
+     *
+     * @param int $courseid Проверенный курс.
+     * @param int|null $cmid Проверенный удалённый модуль.
+     */
+    private static function queue_physical_meeting_check(int $courseid, ?int $cmid = null): void {
+        global $DB;
+
+        if ($DB->record_exists_select(
+            'course',
+            'id = :courseid AND (deletioninprogress = 0 OR deletioninprogress IS NULL)',
+            ['courseid' => $courseid],
+        ) && $DB->record_exists('smoothlingua_meet', ['courseid' => $courseid])) {
+            $scope = $cmid === null ? ['kind' => 'course', 'id' => $courseid] : ['kind' => 'module', 'id' => $cmid];
+            reconcile_meetings::queue($courseid, $scope, 'source_deleted');
+        }
+    }
+
+    /**
      * Завершает удаление точного экземпляра после исчезновения модуля и его контекста.
      *
      * @param course_module_deleted $event Штатное событие удаления модуля.
@@ -171,6 +399,7 @@ final class observer {
                 && $DB->record_exists('smoothlingua', ['id' => $instanceid, 'course' => $courseid, 'deletioncmid' => $cmid])) {
             cleanup::finish_deleted_module($courseid, $cmid, $instanceid);
         }
+        self::queue_physical_meeting_check($courseid, $cmid);
     }
 
     /**
@@ -191,6 +420,7 @@ final class observer {
         }
         if ((int) $course->deletioninprogress === 0) {
             self::repair_course_links($courseid, self::EVENT_ROW_LIMIT);
+            self::queue_physical_meeting_check($courseid);
         } else if (deletion_fence::owns_course($courseid, null)) {
             // Синхронный владелец курса сохранит охват до удаления самого курса.
             self::finish_course_modules($courseid, self::EVENT_ROW_LIMIT);
@@ -221,7 +451,10 @@ final class observer {
             // Ссылка занятого задания остаётся сигналом для фонового восстановления.
         }
 
-        self::repair_course_links($courseid, self::EVENT_ROW_LIMIT);
+        if (!self::repair_course_links($courseid, self::EVENT_ROW_LIMIT)
+                && $DB->record_exists('smoothlingua_meet', ['courseid' => $courseid])) {
+            reconcile_meetings::queue($courseid, ['kind' => 'course', 'id' => $courseid], 'source_deleted');
+        }
     }
 
     /**
@@ -248,6 +481,7 @@ final class observer {
             return;
         }
         self::repair_course_links($courseid, self::EVENT_ROW_LIMIT, $sectionid);
+        self::queue_physical_meeting_check($courseid);
     }
 
     /**
@@ -346,8 +580,10 @@ final class observer {
         $transaction = $DB->start_delegated_transaction();
         try {
             $reviewsfinished = true;
+            $meetingsfinished = true;
             if (!$DB->record_exists('course', ['id' => $courseid])) {
                 $reviewsfinished = review_erasure::orphaned_course_fenced($courseid, $rowlimit);
+                $meetingsfinished = erasure::orphaned_course_fenced($courseid, $rowlimit);
                 peer_rules::delete_course($courseid);
                 $DB->delete_records('smoothlingua_coursecfg', ['courseid' => $courseid]);
                 $peerfinished = true;
@@ -364,7 +600,7 @@ final class observer {
             $transaction->rollback($exception);
         }
         $transaction->allow_commit();
-        return $reviewsfinished && $peerfinished && $scopesfinished && $plansfinished;
+        return $reviewsfinished && $meetingsfinished && $peerfinished && $scopesfinished && $plansfinished;
     }
 
     /**

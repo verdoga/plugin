@@ -18,8 +18,10 @@ declare(strict_types=1);
 
 namespace mod_smoothlingua\local\speaking;
 
+use core\exception\moodle_exception;
 use core_courseformat\formatactions;
 use mod_smoothlingua\local\player\snapshot;
+use mod_smoothlingua\output\speaking_index;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\TestWith;
 
@@ -111,6 +113,48 @@ final class access_test extends \advanced_testcase {
         $replacement = $this->send($newpeer, $nodeid, 'A line for the new pair.', $new, 1);
         self::assertNotSame($oldchat, (int) $replacement['scope']['chat']->id);
         self::assertSame(2, count(conversation::history($this->scope($author, $nodeid, $old, $oldchat))['messages']));
+    }
+
+    /** Ограничение видимости Moodle закрывает общий срез, сохраняя исходный доступ участников. */
+    #[TestWith([true])]
+    #[TestWith([false])]
+    public function test_common_results_respect_group_visibility(bool $hidden): void {
+        global $DB;
+        $this->resetAfterTest();
+        $this->create_assignment_activity();
+        [$author, $peer, $outsider] = $this->assignment_users(3);
+        $nodeid = $this->publish_assignment_revision([['speech', 'task', null, true]])['speech'];
+        $assignment = $this->make_assignment($nodeid, [$author, $peer]);
+        $this->submit_joint($author, $nodeid, $assignment, 1);
+        $done = $this->submit_joint($peer, $nodeid, $assignment, 1);
+        $chatid = (int) $done['scope']['chat']->id;
+        $groupid = $done['scope']['assignment']['groupid'];
+        $DB->insert_record('smoothlingua_coursecfg', ['courseid' => $this->courseid, 'commonresultsenabled' => 1]);
+        self::assertSame('common', $this->scope($outsider, $nodeid, $assignment, $chatid)['readtier']);
+        self::assertCount(1, speaking_index::page($this->courseid, $outsider, 'common', null)['rows']);
+
+        $this->setAdminUser();
+        if ($hidden) {
+            $group = groups_get_group($groupid, '*', MUST_EXIST);
+            $group->visibility = GROUPS_VISIBILITY_MEMBERS;
+            groups_update_group($group);
+        } else {
+            self::assertTrue(formatactions::cm($this->courseid)->set_groupmode($this->cmid, SEPARATEGROUPS));
+        }
+        $member = $this->scope($author, $nodeid, $assignment, $chatid);
+        self::assertSame('assignment', $member['readtier']);
+        self::assertNull($member['through']);
+        self::assertCount(3, conversation::history($member)['messages']);
+
+        $this->setUser($outsider);
+        self::assertSame([], speaking_index::page($this->courseid, $outsider, 'common', null)['rows']);
+        try {
+            $this->scope($outsider, $nodeid, $assignment, $chatid);
+            self::fail('Moodle открыл историю группы постороннему ученику.');
+        } catch (moodle_exception $exception) {
+            self::assertSame('mod_smoothlingua', $exception->module);
+            self::assertSame('assignmentaccessdenied', $exception->errorcode);
+        }
     }
 
     /** Нет групп на модуле или принудительно на курсе даёт личную работу и сохраняет прежний чат только для чтения. */

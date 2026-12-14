@@ -91,7 +91,7 @@ final class groups {
         }
         if ((int) groups_get_activity_groupmode($cm) === SEPARATEGROUPS
                 && !has_capability('moodle/site:accessallgroups', $cm->context, $userid)
-                && !groups_is_member($groupid, $userid)) {
+                && !self::has_member($group, $userid)) {
             return null;
         }
         return (string) $group->name;
@@ -142,8 +142,7 @@ final class groups {
         ])) {
             return false;
         }
-        $memberships = groups_get_user_groups((int) $cm->course, $userid, true);
-        $belongs = in_array($groupid, array_map('intval', $memberships[0]), true);
+        $belongs = self::has_member($group, $userid);
         if ((int) groups_get_activity_groupmode($cm) === SEPARATEGROUPS
                 && !$belongs && !has_capability('moodle/site:accessallgroups', $cm->context, $userid)) {
             return false;
@@ -154,6 +153,45 @@ final class groups {
             || has_capability('moodle/course:viewhiddengroups', $cm->context->get_course_context(), $userid)
             || ($belongs && ($visibility === GROUPS_VISIBILITY_MEMBERS
                 || (!$seemembers && $visibility === GROUPS_VISIBILITY_OWN)));
+    }
+
+    /**
+     * Читает объективный состав совместного назначения независимо от видимости группы для актора.
+     *
+     * @param cm_info $cm Элемент курса.
+     * @param int $groupid Пригодная группа этого элемента.
+     * @return list<int> ID активных участников по возрастанию.
+     */
+    public static function assignment_members(cm_info $cm, int $groupid): array {
+        global $DB;
+        if (self::joint_group_reason($cm, $groupid) !== null) {
+            return [];
+        }
+        $capability = get_with_capability_join($cm->context, 'mod/smoothlingua:submit', 'u.id');
+        if ($capability->cannotmatchanyrows) {
+            return [];
+        }
+        // Совпадает с точным допуском enrol_get_enrolment_end(), включая начало периода.
+        $now = time();
+        $sql = "SELECT DISTINCT u.id
+                  FROM {user} u
+                  JOIN {groups_members} gm ON gm.userid = u.id
+                  {$capability->joins}
+                 WHERE gm.groupid = :assignmentgroup AND u.deleted = 0 AND u.suspended = 0
+                       AND ({$capability->wheres})
+                       AND EXISTS (
+                           SELECT 1
+                             FROM {user_enrolments} ue
+                             JOIN {enrol} e ON e.id = ue.enrolid
+                            WHERE ue.userid = u.id AND e.courseid = :assignmentcourse
+                                  AND ue.status = :active AND e.status = :enabled
+                                  AND ue.timestart <= :startnow AND (ue.timeend = 0 OR ue.timeend > :endnow)
+                       )
+              ORDER BY u.id";
+        return array_map('intval', $DB->get_fieldset_sql($sql, $capability->params + [
+            'assignmentgroup' => $groupid, 'assignmentcourse' => (int) $cm->course,
+            'active' => ENROL_USER_ACTIVE, 'enabled' => ENROL_INSTANCE_ENABLED, 'startnow' => $now, 'endnow' => $now,
+        ]));
     }
 
     /**
@@ -218,7 +256,7 @@ final class groups {
      */
     private static function sees_group(\stdClass $group, int $userid): bool {
         return self::sees_members($group, $userid)
-            || ((int) $group->visibility === GROUPS_VISIBILITY_OWN && groups_is_member((int) $group->id, $userid));
+            || ((int) $group->visibility === GROUPS_VISIBILITY_OWN && self::has_member($group, $userid));
     }
 
     /**
@@ -231,6 +269,18 @@ final class groups {
     private static function sees_members(\stdClass $group, int $userid): bool {
         return (int) $group->visibility === GROUPS_VISIBILITY_ALL
             || has_capability('moodle/course:viewhiddengroups', context_course::instance((int) $group->courseid), $userid)
-            || ((int) $group->visibility === GROUPS_VISIBILITY_MEMBERS && groups_is_member((int) $group->id, $userid));
+            || ((int) $group->visibility === GROUPS_VISIBILITY_MEMBERS && self::has_member($group, $userid));
+    }
+
+    /**
+     * Проверяет членство субъекта до применения видимости группы для него самого.
+     *
+     * @param \stdClass $group Подтверждённая группа Moodle.
+     * @param int $userid Субъект допуска.
+     * @return bool Субъект входит в группу.
+     */
+    private static function has_member(\stdClass $group, int $userid): bool {
+        $memberships = groups_get_user_groups((int) $group->courseid, $userid, true);
+        return in_array((int) $group->id, array_map('intval', $memberships[0]), true);
     }
 }

@@ -23,6 +23,7 @@ use mod_smoothlingua\local\assignment\context as assignment_context;
 use mod_smoothlingua\local\content\text_storage;
 use mod_smoothlingua\local\player\review_source;
 use stdClass;
+use UnexpectedValueException;
 
 /**
  * Связывает зарегистрированную версию с точным элементом и доказательством источника.
@@ -233,6 +234,19 @@ final class work {
             return review_source::attempt((int) array_key_first($links));
         }
         return ['status' => 'source_unavailable', 'scope' => null, 'attempts' => []];
+    }
+
+    /**
+     * @param stdClass $row Работа с подтверждённым уроком.
+     * @param array<int,stdClass> $links Точные сохранённые связи.
+     * @return array Доказательство для чтения, с отказом при нарушении целостности источника.
+     */
+    public static function read_proof(stdClass $row, array $links): array {
+        try {
+            return self::proof($row, $links);
+        } catch (UnexpectedValueException) {
+            return ['status' => 'source_unavailable', 'scope' => null, 'attempts' => []];
+        }
     }
 
     /**

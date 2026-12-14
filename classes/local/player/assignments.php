@@ -28,11 +28,10 @@ namespace mod_smoothlingua\local\player;
 
 use cm_info;
 use context_module;
-use core\component;
-use core\plugin_manager;
-use mod_smoothlingua\integration\meeting_provider;
 use mod_smoothlingua\local\assignment\context as assignment_context;
+use mod_smoothlingua\local\assignment\targets;
 use mod_smoothlingua\local\content\work_tree;
+use mod_smoothlingua\local\meeting\access as meeting_access;
 use mod_smoothlingua\local\speaking\provider as speaking_provider;
 use moodle_url;
 use mod_smoothlingua\local\review\result as review_result;
@@ -44,14 +43,6 @@ use Throwable;
  * @internal Вызывается снимком после допуска к текущему элементу курса.
  */
 final class assignments {
-    /** @var string Части имени маршрута, обозначающие перенаправление или изменение. */
-    private const string UNSAFE_ACTION = 'accept|add|assign|book|cancel|change|complete|confirm|create|decline|delete|edit|'
-        . 'enqueue|enrol|execute|grant|invite|join|leave|login|logout|move|post|publish|redirect|remove|reset|reschedule|'
-        . 'restore|revoke|run|save|schedule|send|set|start|submit|toggle|unenrol|update|upload|write';
-
-    /** @var list<string> Допустимые явные команды чтения. */
-    private const array READ_ACTIONS = ['display', 'history', 'list', 'open', 'read', 'show', 'view'];
-
     /**
      * Разрешает области на всей авторской топологии до выбора экранной вкладки.
      *
@@ -203,7 +194,8 @@ final class assignments {
      * @param int $userid Текущий пользователь Moodle.
      * @param list<array> $routes Допущенные задачи и назначения снимка в действующем порядке.
      * @param string $purpose Режим page со строками или answers только с доказательствами.
-     * @return array<int,array{state:string,rows:list<array>,accepted:list<array>,completed:bool}> Результаты по ID задач.
+     * @return array<int,array{state:string,rows:list<array>,accepted:list<array>,completed:bool,meetingurl?:?moodle_url}>
+     *     Результаты по ID задач.
      */
     public static function speaking(cm_info $cm, array $publication, int $userid, array $routes, string $purpose): array {
         if (!in_array($purpose, ['page', 'answers'], true) || $routes === [] || isguestuser($userid)) {
@@ -217,11 +209,6 @@ final class assignments {
 
         $keys = self::speaking_keys($binding, $routes);
         [$state, $statuses] = self::read_statuses($binding, array_values($routes), $keys, $purpose);
-        $meetings = [];
-        $meetingdir = '';
-        if ($purpose === 'page') {
-            [$meetings, $meetingdir] = self::read_meetings($binding, $routes, $keys);
-        }
         $results = [];
         foreach ($routes as $nodeid => $route) {
             $results[$nodeid] = self::speaking_result(
@@ -230,10 +217,11 @@ final class assignments {
                 $keys[$nodeid],
                 $state,
                 $statuses[$nodeid] ?? [],
-                $meetings[$nodeid] ?? [],
-                $meetingdir,
                 $purpose,
             );
+            if ($purpose === 'page') {
+                $results[$nodeid]['meetingurl'] = self::meeting_url($cm, $publication, $userid, $route);
+            }
         }
         if ($purpose === 'page') {
             foreach ($results as &$result) {
@@ -247,6 +235,117 @@ final class assignments {
             unset($result);
         }
         return $results;
+    }
+
+    /**
+     * Читает собственные актуальные составы карточки и формирует единственное действие планирования.
+     *
+     * @param cm_info $cm Допущенный элемент курса.
+     * @param array $publication Зафиксированная публикация карточки.
+     * @param int $userid Текущий пользователь.
+     * @param array $route Серверные ключи говорения или блока вариантов со снимком ролей.
+     * @return moodle_url|null Канонический маршрут планировщика.
+     */
+    public static function meeting_url(cm_info $cm, array $publication, int $userid, array $route): ?moodle_url {
+        $binding = self::binding($cm, $cm->context, $publication, $userid);
+        if ($binding === null || !in_array($route['mode'], ['pair', 'group'], true) || $route['assignments'] === []) {
+            return null;
+        }
+        $nodeid = $route['nodeid'];
+        try {
+            $ids = self::read_meeting_assignments($binding, $publication, $route);
+        } catch (Throwable) {
+            // Ошибка чтения встреч не отменяет чат, личные факты и остальные действия страницы.
+            return null;
+        }
+        if ($ids === []) {
+            return null;
+        }
+        $params = ['courseid' => $binding['courseid'], 'cmid' => $binding['cmid'], 'nodeid' => $nodeid];
+        if (count($ids) === 1) {
+            $params['assignmentid'] = $ids[0];
+        }
+        return new moodle_url('/mod/smoothlingua/meeting.php', $params);
+    }
+
+    /**
+     * Повторно читает учебный допуск и текущие роли с одного основного подключения.
+     *
+     * @param array $binding Проверенный контекст пользователя.
+     * @param array $publication Снимок страницы.
+     * @param array $route Разрешённая карточка.
+     * @return list<int> Однозначно подтверждённые назначения.
+     */
+    private static function read_meeting_assignments(array $binding, array $publication, array $route): array {
+        global $DB;
+        $transaction = $DB->want_read_replica() && !$DB->is_transaction_started() ? $DB->start_delegated_transaction() : null;
+        $nodeid = $route['nodeid'];
+        $userid = $binding['userid'];
+        $ids = [];
+        try {
+            $plan = meeting_access::plan($binding['courseid'], $binding['cmid'], $nodeid, $userid);
+            if ($plan['status'] === 'allowed' && self::meeting_route_matches($plan, $publication, $route)) {
+                $resolved = assignment_context::resolve($plan['cm'], $plan['publication'], $userid, [$nodeid])[$nodeid];
+                $ids = self::meeting_assignment_ids($plan, $route, $resolved['assignments']);
+            }
+            $transaction?->allow_commit();
+        } catch (Throwable $exception) {
+            $transaction?->rollback($exception);
+            throw $exception;
+        }
+        return $ids;
+    }
+
+    /**
+     * Сравнивает цель и полный путь карточки с текущей авторской топологией.
+     *
+     * @param array $plan Результат предметного допуска.
+     * @param array $publication Снимок страницы.
+     * @param array $route Разрешённая карточка.
+     * @return bool У карточки тот же путь и область в текущей публикации.
+     */
+    private static function meeting_route_matches(array $plan, array $publication, array $route): bool {
+        $fresh = $plan['publication'];
+        if ($fresh['contentid'] !== $publication['contentid'] || $fresh['lessonid'] !== $publication['lessonid']
+                || $plan['courseid'] !== $publication['courseid'] || $plan['cmid'] !== $publication['cmid']
+                || $plan['nodeid'] !== $route['nodeid']
+                || $plan['targetnodeid'] !== $route['scopeid'] || $plan['placement']['sourceid'] !== $route['sourceid']) {
+            return false;
+        }
+        $area = targets::areas($fresh)[$route['nodeid']];
+        $placements = array_column($fresh['placements'], null, 'placementid');
+        $path = [];
+        for ($id = $plan['placement']['parentplacementid']; $id !== null; $id = $parent['parentplacementid']) {
+            $parent = $placements[$id];
+            if (in_array($parent['nodetype'], ['variants', 'variant', 'step'], true)) {
+                $path[] = $parent['nodeid'];
+            }
+        }
+        return $area['branchnodeid'] === $route['branchid'] && array_reverse($path) === $route['ownerpath'];
+    }
+
+    /**
+     * Оставляет только назначения того же состава, роли, ветви и прохода.
+     *
+     * @param array $plan Допущенные собственные составы планировщика.
+     * @param array $route Снимки ролей, выданных карточкой.
+     * @param list<array> $current Актуальные роли.
+     * @return list<int> Однозначно подтверждённые назначения.
+     */
+    private static function meeting_assignment_ids(array $plan, array $route, array $current): array {
+        $current = array_column($current, null, 'assignmentid');
+        $permitted = array_column($plan['assignments'], null, 'assignmentid');
+        $fields = array_fill_keys(['assignmentid', 'targetnodeid', 'groupid', 'mode', 'passno', 'roleindex', 'branchnodeid'], true);
+        $ids = [];
+        foreach ($route['assignments'] as $role) {
+            $id = $role['assignmentid'] ?? null;
+            $key = array_intersect_key($role ?? [], $fields);
+            if (isset($current[$id], $permitted[$id]) && count($key) === count($fields) && $key['mode'] === $route['mode']
+                    && self::matches($current[$id], $key)) {
+                $ids[$id] = $id;
+            }
+        }
+        return array_values($ids);
     }
 
     /**
@@ -347,39 +446,6 @@ final class assignments {
     }
 
     /**
-     * Читает собственные встречи только для допущенных совместных составов страницы.
-     *
-     * @param array $context Проверенный контекст провайдера.
-     * @param array<int,array> $routes Допущенные задачи этой страницы.
-     * @param array<int,array<string,array>> $keys Ожидаемые личные ключи.
-     * @return array{0:array,1:string} Однозначные цели и каталог владельца встречи.
-     */
-    private static function read_meetings(array $context, array $routes, array $keys): array {
-        $joint = [];
-        foreach ($routes as $nodeid => $route) {
-            if ($route['mode'] === 'pair' || $route['mode'] === 'group') {
-                $joint[$nodeid] = $route;
-            }
-        }
-        if ($joint === []) {
-            return [[], ''];
-        }
-        [$provider, $directory] = self::meeting_provider();
-        if ($provider === null) {
-            return [[], ''];
-        }
-        try {
-            $reply = $provider->targets($context, array_values($joint));
-            if (array_is_list($reply)) {
-                return [self::match_replies($reply, array_intersect_key($keys, $joint), true), $directory];
-            }
-        } catch (Throwable) {
-            // Сбой владельца встречи не отменяет проверенные факты и чат.
-        }
-        return [[], ''];
-    }
-
-    /**
      * Сопоставляет полный ключ. Повтор точного ответа делает соответствующий факт неоднозначным.
      *
      * @param list<mixed> $replies Ответы владельца.
@@ -419,8 +485,6 @@ final class assignments {
      * @param array<string,array> $keys Точные ожидаемые ключи.
      * @param string $state Состояние чтения факта сдачи.
      * @param array<string,array|null> $statuses Однозначные факты статуса и чата.
-     * @param array<string,array|null> $meetings Однозначные цели встреч.
-     * @param string $meetingdir Собственный каталог компонента встреч.
      * @param string $purpose Режим page либо answers.
      * @return array{state:string,rows:list<array>,accepted:list<array>,completed:bool} Личный результат задачи.
      */
@@ -430,8 +494,6 @@ final class assignments {
         array $keys,
         string $state,
         array $statuses,
-        array $meetings,
-        string $meetingdir,
         string $purpose,
     ): array {
         $accepted = [];
@@ -448,8 +510,7 @@ final class assignments {
                     $userid,
                     $assignment,
                     $submitted,
-                    self::local_target($status['url'] ?? null, '/mod/smoothlingua', true),
-                    self::local_target($meetings[$index]['url'] ?? null, $meetingdir),
+                    self::chat_target($status['url'] ?? null, $keys[$index]),
                 ) + ['attemptid' => $status['attemptid'] ?? null];
             }
         }
@@ -466,7 +527,6 @@ final class assignments {
      * @param array|null $assignment Действующий состав либо самостоятельная практика.
      * @param bool|null $submitted Подтверждённое состояние личной сдачи.
      * @param moodle_url|null $chat Проверенная цель чата.
-     * @param moodle_url|null $meeting Проверенная цель встречи.
      * @return array{label:?string,role:?string,submitted:?bool,links:list<array{kind:string,url:moodle_url}>} Строка задачи.
      */
     private static function speaking_row(
@@ -474,7 +534,6 @@ final class assignments {
         ?array $assignment,
         ?bool $submitted,
         ?moodle_url $chat,
-        ?moodle_url $meeting,
     ): array {
         $names = [];
         foreach ($assignment['members'] ?? [] as $member) {
@@ -486,9 +545,6 @@ final class assignments {
         if ($chat !== null) {
             $links[] = ['kind' => 'chat', 'url' => $chat];
         }
-        if ($meeting !== null) {
-            $links[] = ['kind' => 'meeting', 'url' => $meeting];
-        }
         return [
             'label' => $names !== [] ? implode(', ', $names) : null,
             'role' => isset($assignment['roleindex']) ? (string) $assignment['roleindex'] : null,
@@ -498,111 +554,26 @@ final class assignments {
     }
 
     /**
-     * Проверяет настроенного поставщика встреч перед чтением его маршрутов.
+     * Пропускает только канонический адрес штатного чата ожидаемой строки.
      *
-     * @return array{0:?meeting_provider,1:string} Поставщик и опубликованный каталог владельца.
+     * @param mixed $candidate Адрес из ответа речевой практики.
+     * @param array $key Проверенный личный ключ строки.
+     * @return moodle_url|null Проверенный маршрут чата.
      */
-    private static function meeting_provider(): array {
-        $component = get_config('mod_smoothlingua', 'meetingprovider');
-        if (!is_string($component) || preg_match('/\A[a-z][a-z0-9]*_[a-z][a-z0-9_]*\z/D', $component) !== 1) {
-            return [null, ''];
-        }
-        [$type, $name] = component::normalize_component($component);
-        if (!component::is_valid_plugin_name($type, $name) || $type . '_' . $name !== $component) {
-            return [null, ''];
-        }
-        try {
-            $info = plugin_manager::instance()->get_plugin_info($component);
-            if ($info === null || !$info->is_installed_and_upgraded() || $info->is_enabled() === false) {
-                return [null, ''];
-            }
-            $class = '\\' . $component . '\\smoothlingua\\meeting_provider';
-            if (!class_exists($class) || !is_a($class, meeting_provider::class, true)) {
-                return [null, ''];
-            }
-            return [new $class(), $info->get_dir()];
-        } catch (Throwable) {
-            return [null, ''];
-        }
-    }
-
-    /**
-     * Принимает только каноническую локальную цель чтения в опубликованном поддереве владельца.
-     *
-     * @param mixed $candidate Адрес из проверяемого ответа.
-     * @param string $directory Каталог компонента от Moodle Plugin API.
-     * @param bool $chat Разрешить параметр назначения штатного чата.
-     * @return moodle_url|null Действие чтения для выдачи.
-     */
-    private static function local_target(mixed $candidate, string $directory, bool $chat = false): ?moodle_url {
-        if (!$candidate instanceof moodle_url || $directory === '' || $directory === '/') {
+    private static function chat_target(mixed $candidate, array $key): ?moodle_url {
+        if (!$candidate instanceof moodle_url) {
             return null;
         }
-        try {
-            $url = new moodle_url($candidate);
-            // Moodle не включает пустые массивы в выведенный адрес.
-            if (!in_array($url->get_scheme(), ['http', 'https'], true) || !$url->is_local_url()
-                    || array_filter($url->params(), is_array(...)) !== []) {
-                return null;
-            }
-            $parts = parse_url($url->out_as_local_url(false));
-            $prefix = rtrim($directory, '/') . '/';
-            $path = $parts['path'] ?? '';
-            if (!str_starts_with($path, $prefix) || preg_match('#\A(?:/[a-zA-Z0-9_~-][a-zA-Z0-9._~-]*)+/?\z#D', $path) !== 1
-                    || preg_match('/\A[A-Za-z0-9._~-]*\z/D', $parts['fragment'] ?? '') !== 1
-                    || self::unsafe_action(substr($path, strlen($prefix))) || !self::safe_query($parts['query'] ?? '', $chat)) {
-                return null;
-            }
-            return $url;
-        } catch (Throwable) {
-            return null;
+        $params = ['cmid' => $key['cmid'], 'nodeid' => $key['nodeid']];
+        if ($key['assignmentid'] !== null) {
+            $params['assignmentid'] = $key['assignmentid'];
         }
-    }
-
-    /**
-     * Разрешает только канонические идентификаторы Moodle и известные команды чтения.
-     *
-     * @param string $query Каноническая строка параметров Moodle URL.
-     * @param bool $chat Разрешить параметр назначения штатного чата.
-     * @return bool Все параметры распознаны и однозначны.
-     */
-    private static function safe_query(string $query, bool $chat): bool {
-        if ($query === '') {
-            return true;
+        $chatid = $candidate->param('chatid');
+        if ((is_int($chatid) || is_string($chatid)) && (int) $chatid > 0 && (string) (int) $chatid === (string) $chatid) {
+            $params['chatid'] = (int) $chatid;
         }
-        $seen = [];
-        foreach (explode('&', $query) as $parameter) {
-            [$key, $value] = array_pad(explode('=', $parameter, 2), 2, '');
-            $key = rawurldecode($key);
-            $value = rawurldecode($value);
-            $valid = match ($key) {
-                'id', 'courseid', 'cmid', 'lessonid', 'nodeid', 'userid', 'groupid', 'groupingid', 'scopeid',
-                'branchid', 'meetingid', 'chatid', 'roomid', 'conversationid', 'chapterid' =>
-                    (int) $value > 0 && (string) (int) $value === $value,
-                'assignmentid' => $chat && (int) $value > 0 && (string) (int) $value === $value,
-                'action', 'command', 'do', 'op', 'operation', 'function', 'handler', 'method', 'mode', 'page',
-                'route', 'task' => in_array($value, self::READ_ACTIONS, true),
-                default => false,
-            };
-            if (!$valid || isset($seen[$key])) {
-                return false;
-            }
-            $seen[$key] = true;
-        }
-        return true;
-    }
-
-    /**
-     * Отбрасывает обозначения операций изменения и перенаправления в пути или действии.
-     *
-     * @param string $value Часть маршрута либо обозначение действия.
-     * @return bool Обозначение изменения или перенаправления.
-     */
-    private static function unsafe_action(string $value): bool {
-        $parts = preg_replace('/([a-z])([A-Z])/', '$1-$2', $value);
-        $pattern = '/(?:^|[^a-z0-9])(?:' . self::UNSAFE_ACTION . ')'
-            . '(?:chat|meeting|group|pair|message|room|role|work|assignment)?(?=$|[^a-z0-9])/i';
-        return preg_match($pattern, $value) === 1 || preg_match($pattern, $parts) === 1;
+        $url = new moodle_url('/mod/smoothlingua/speaking.php', $params);
+        return $candidate->out(false) === $url->out(false) ? $url : null;
     }
 
     /**

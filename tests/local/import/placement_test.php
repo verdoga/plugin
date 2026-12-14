@@ -19,6 +19,7 @@ declare(strict_types=1);
 namespace mod_smoothlingua\local\import;
 
 use advanced_testcase;
+use core\context\course;
 use core\exception\coding_exception;
 use core\exception\moodle_exception;
 use core_courseformat\formatactions;
@@ -62,6 +63,54 @@ final class placement_test extends advanced_testcase {
     public function test_scope_key_requires_physical_id(string $kind): void {
         $this->expectException(coding_exception::class);
         placement::scope_key($kind, 'Scope', null, null);
+    }
+
+    /** @return array<string,array{bool}> Поиск совпадения по имени и по постоянной привязке. */
+    public static function hidden_unit_bindings(): array {
+        return ['единственное совпадение' => [false], 'постоянная привязка' => [true]];
+    }
+
+    /** Скрытая цель сохраняет своё имя и привязку до выдачи полномочия просмотра. */
+    #[DataProvider('hidden_unit_bindings')]
+    public function test_resolve_keeps_hidden_unit_unavailable(bool $mapped): void {
+        global $DB;
+
+        $this->resetAfterTest();
+        $this->setAdminUser();
+        $generator = self::getDataGenerator();
+        $course = $generator->create_course(['format' => 'topics']);
+        $unit = $generator->create_course_section(['course' => $course->id, 'section' => 1]);
+        $sectionid = (int) $unit->id;
+        $DB->set_field('course_sections', 'name', 'Unit', ['id' => $sectionid]);
+        if ($mapped) {
+            $previous = $this->plan_scope($this->job((int) $course->id), 0, 'unit', 'Unit', $sectionid);
+            self::assertSame($sectionid, placement::materialize($previous));
+            $DB->set_field('course_sections', 'name', 'Renamed unit', ['id' => $sectionid]);
+        }
+        $DB->set_field('course_sections', 'visible', 0, ['id' => $sectionid]);
+        $actor = (int) $generator->create_user()->id;
+        $role = $generator->create_role(['moodle/course:manageactivities' => 'allow']);
+        $context = course::instance((int) $course->id);
+        role_assign($role, $actor, $context->id);
+        $this->setUser($actor);
+        $scope = $this->plan_scope($this->job((int) $course->id), 0, 'unit', 'Unit');
+        $sections = $DB->count_records('course_sections', ['course' => $course->id]);
+
+        try {
+            placement::resolve($scope);
+            self::fail('Скрытый раздел должен остаться недоступным.');
+        } catch (moodle_exception $exception) {
+            self::assertSame('importpermissiondenied', $exception->errorcode);
+        }
+        $plan = $DB->get_record('smoothlingua_imp_scope', ['id' => $scope], '*', MUST_EXIST);
+        self::assertSame('pending', $plan->status);
+        self::assertNull($plan->sectionid);
+        self::assertSame($sections, $DB->count_records('course_sections', ['course' => $course->id]));
+
+        assign_capability('moodle/course:viewhiddensections', CAP_ALLOW, $role, $context->id, true);
+        placement::resolve($scope);
+        self::assertEquals($sectionid, $DB->get_field('smoothlingua_imp_scope', 'sectionid', ['id' => $scope], MUST_EXIST));
+        self::assertSame($sectionid, placement::materialize($scope));
     }
 
     /** Новый план находит одноимённый подраздел у прежнего родителя после переноса первого подраздела. */

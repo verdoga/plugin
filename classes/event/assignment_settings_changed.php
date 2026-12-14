@@ -42,6 +42,21 @@ final class assignment_settings_changed extends base {
 
     /** Возвращает описание действия для журнала Moodle. */
     public function get_description(): string {
-        return "assignment_settings_changed on object {$this->objectid} by user {$this->userid}.";
+        return get_string('assignment_settings_changed_description', 'mod_smoothlingua', (object) [
+            'objectid' => $this->objectid,
+            'userid' => $this->userid,
+        ]);
+    }
+
+    /** Сопоставляет объект события при восстановлении журнала. */
+    #[\Override]
+    public static function get_objectid_mapping(): array {
+        return ['db' => 'smoothlingua_groupcfg', 'restore' => 'smoothlingua_groupcfg'];
+    }
+
+    /** Сопоставляет постоянную ноду задания при восстановлении журнала. */
+    #[\Override]
+    public static function get_other_mapping(): array {
+        return ['nodeid' => ['db' => 'smoothlingua_node', 'restore' => 'smoothlingua_node']];
     }
 }

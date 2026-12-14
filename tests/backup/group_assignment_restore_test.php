@@ -165,6 +165,76 @@ final class group_assignment_restore_test extends \advanced_testcase {
         $this->assert_restored_speaking($targetid, $source, $omitpartner);
     }
 
+    /** Анонимная копия сохраняет учебный материал и исключает личную историю и файлы попыток. */
+    public function test_native_anonymous_backup_omits_personal_history(): void {
+        global $DB;
+
+        $this->resetAfterTest();
+        $this->preventResetByRollback();
+        set_config('coursebinenable', 0, 'tool_recyclebin');
+        $this->create_assignment_activity(NOGROUPS);
+        [$author] = $this->assignment_users(1);
+        $nodes = $this->publish_assignment_revision([
+            ['exercise', 'task', null], ['prompt', 'question', 'exercise'], ['figure', 'media', 'exercise'],
+            ['speaking', 'task', null, true],
+        ]);
+        $this->add_unchecked_prompt($nodes['prompt']);
+        $image = $this->add_snapshot_figure($nodes['figure']);
+        $this->submit_unchecked_attempt($nodes['exercise'], $author);
+        $chatid = $this->source_chat($nodes['speaking'], 'individual', $author);
+        $this->source_text($chatid, $author, 'Вымышленная подпись к ответу.', 'a', null);
+        $nickname = fullname(\core_user::get_user($author));
+        $voice = $this->source_voice($chatid, $author, $nickname);
+
+        $this->setAdminUser();
+        $targetid = (int) $this->getDataGenerator()->create_course(['format' => 'topics'])->id;
+        $ordinary = $this->extract_course_archive($this->backup_course_with_history(), $targetid);
+        $xml = $this->speaking_archive_xml($ordinary);
+        self::assertSame('1', (string) $xml->smoothlingua->historyincluded);
+        self::assertSame('b64:' . base64_encode($nickname), (string) $xml->xpath('//spmessage/authornick')[0]);
+        self::assertSame('b64:' . base64_encode($voice), (string) $xml->xpath('//spvoice/payload')[0]);
+        self::assertCount(1, $xml->xpath('//file[filearea="attemptasset" and filename="a1.png"]'));
+
+        $anonymous = $this->extract_course_archive($this->backup_course_with_history(anonymize: true), $targetid);
+        $this->assert_anonymous_activity_archive($anonymous);
+        formatactions::cm($this->courseid)->delete($this->cmid);
+        $this->restore_course_directory($anonymous, $targetid);
+        foreach (['smoothlingua_attempt', 'smoothlingua_spchat', 'smoothlingua_spmsg', 'smoothlingua_spvoice'] as $table) {
+            self::assertFalse($DB->record_exists($table, []), $table);
+        }
+        $this->assert_restored_lesson_image($targetid, $image);
+    }
+
+    /** Проверяет собственную и штатную описи анонимного архива. */
+    private function assert_anonymous_activity_archive(string $directory): void {
+        $xml = $this->speaking_archive_xml($directory);
+        self::assertSame('0', (string) $xml->smoothlingua->historyincluded);
+        self::assertSame([], $xml->xpath(
+            '//attempt | //response | //responsevalue | //reviewwork | //reviewattempt | //reviewdecision'
+            . ' | //groupassignment | //grouprole | //grouppass | //assignedby | //usermodified'
+            . ' | //spchat | //spmessage | //spvoice | //spwork | //authornick | //file[filearea="attemptasset"]',
+        ));
+        self::assertCount(1, $xml->xpath('//file[filearea="lessonasset" and filename="asset.png"]'));
+        $files = simplexml_load_file(make_backup_temp_directory($directory) . '/files.xml', options: LIBXML_NONET);
+        self::assertInstanceOf(\SimpleXMLElement::class, $files);
+        self::assertSame([], $files->xpath('file[component="mod_smoothlingua" and filearea="attemptasset"]'));
+        self::assertCount(1, $files->xpath('file[component="mod_smoothlingua" and filearea="lessonasset" and filename="asset.png"]'));
+    }
+
+    /** Проверяет байты файла из восстановленного учебного материала. */
+    private function assert_restored_lesson_image(int $courseid, string $image): void {
+        global $DB;
+
+        $instanceid = $DB->get_field('smoothlingua', 'id', ['course' => $courseid], MUST_EXIST);
+        $cm = get_coursemodule_from_instance('smoothlingua', $instanceid, $courseid, false, MUST_EXIST);
+        $contextid = \context_module::instance($cm->id)->id;
+        $storage = get_file_storage();
+        self::assertSame([], $storage->get_area_files($contextid, 'mod_smoothlingua', 'attemptasset'));
+        $files = array_values($storage->get_area_files($contextid, 'mod_smoothlingua', 'lessonasset', includedirs: false));
+        self::assertCount(1, $files);
+        self::assertSame($image, $files[0]->get_content());
+    }
+
     /** @return array<string,array{bool,bool,bool}> Условия восстановления персонального графа. */
     public static function review_history_options(): array {
         return [
@@ -1028,6 +1098,23 @@ final class group_assignment_restore_test extends \advanced_testcase {
         ]);
     }
 
+    /** Записывает синтетические байты голосовой записи без речи и проверяемые архивные метаданные. */
+    private function source_voice(int $chatid, int $userid, string $nickname): string {
+        global $DB;
+
+        $token = str_repeat('b', 32);
+        $messageid = $DB->insert_record('smoothlingua_spmsg', [
+            'chatid' => $chatid, 'userid' => $userid, 'authornick' => $nickname, 'kind' => 'voice', 'body' => null,
+            'operationkey' => "user:$userid:$token", 'timecreated' => time(),
+        ]);
+        $bytes = "synthetic-voice\x01";
+        $DB->insert_record('smoothlingua_spvoice', [
+            'messageid' => $messageid, 'mimetype' => 'audio/webm', 'codec' => 'opus', 'durationms' => 20,
+            'sizebytes' => strlen($bytes), 'contenthash' => hash('sha256', $bytes), 'payload' => $bytes,
+        ]);
+        return $bytes;
+    }
+
     /** Записывает принятую попытку или открытый повтор с точными границами чата. */
     private function source_work(
         int $nodeid,
@@ -1203,7 +1290,7 @@ final class group_assignment_restore_test extends \advanced_testcase {
     }
 
     /** Упаковывает настоящий MBZ курса вместе с данными пользователей и группами Moodle. */
-    private function backup_course_with_history(bool $users = true, bool $userinfo = true): stored_file {
+    private function backup_course_with_history(bool $users = true, bool $userinfo = true, bool $anonymize = false): stored_file {
         global $USER;
 
         $controller = new backup_controller(
@@ -1218,6 +1305,9 @@ final class group_assignment_restore_test extends \advanced_testcase {
             $plan = $controller->get_plan();
             $plan->get_setting('users')->set_value($users);
             $plan->get_setting('groups')->set_value(true);
+            if ($anonymize) {
+                $plan->get_setting('anonymize')->set_value(true);
+            }
             $local = $plan->get_setting('smoothlingua_' . $this->cmid . '_userinfo');
             if ($users) {
                 $local->set_value($userinfo);

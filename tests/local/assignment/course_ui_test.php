@@ -25,8 +25,11 @@ use core\exception\moodle_exception;
 use core\exception\required_capability_exception;
 use core\navigation\navigation_node;
 use core\url;
+use core_courseformat\formatactions;
+use mod_smoothlingua\event\assignment_settings_changed;
 use mod_smoothlingua\local\content\identity;
 use mod_smoothlingua\local\content\text_storage;
+use mod_smoothlingua\output\assignment_table;
 use PHPUnit\Framework\Attributes\CoversNothing;
 use PHPUnit\Framework\Attributes\DataProvider;
 use stdClass;
@@ -183,6 +186,111 @@ final class course_ui_test extends advanced_testcase {
         $empty = config::list_targets($courseid, $userid, $filters, 0, 1);
         self::assertSame(0, $empty['total']);
         self::assertSame([], $empty['rows']);
+    }
+
+    /** Доступный по ссылке урок скрытого раздела не участвует в каталоге и настройке. */
+    public function test_stealth_lesson_requires_a_visible_section_for_configuration(): void {
+        global $DB;
+
+        [$course, $userid] = $this->enrol_speaking_or_peer_manager(self::SPEAKING);
+        $courseid = (int) $course->id;
+        $this->setAdminUser();
+        $this->getDataGenerator()->create_course_section(['course' => $courseid, 'section' => 1]);
+        $lesson = $this->publish_speaking_lesson($courseid, 'Stealth speaking', 1);
+        $neighbour = $this->publish_speaking_lesson($courseid, 'Visible speaking', 0);
+        $this->setUser($userid);
+        $before = config::list_targets($courseid, $userid, [], 0, 10);
+        $row = array_column($before['rows'], null, 'nodeid')[$lesson['nodeid']];
+        $lessonid = $row['lessonid'];
+        $command = [
+            'nodeid' => $lesson['nodeid'], 'expected' => $row['expected'], 'operation' => 'individual', 'groupids' => [],
+        ];
+        [$preview] = config::preview($courseid, $userid, [$command]);
+        self::assertSame('ready', $preview['status']);
+
+        $section = get_fast_modinfo($courseid)->get_section_info(1);
+        formatactions::section($courseid)->set_visibility($section, false);
+        formatactions::cm($courseid)->set_visibility($lesson['cmid'], 1, 0);
+        $cm = get_fast_modinfo($courseid, $userid)->get_cm($lesson['cmid']);
+        self::assertTrue($cm->is_stealth());
+        self::assertTrue($cm->uservisible);
+        self::assertFalse($cm->get_section_info()->uservisible);
+
+        $listed = config::list_targets($courseid, $userid, [], 0, 10);
+        self::assertSame(1, $listed['total']);
+        self::assertSame([$neighbour['nodeid']], array_column($listed['rows'], 'nodeid'));
+        $options = config::filter_options($courseid, $userid);
+        self::assertArrayNotHasKey($lessonid, $options['lessonid']);
+        self::assertArrayNotHasKey((int) $section->id, $options['sectionid']);
+        try {
+            config::list_targets($courseid, $userid, ['lessonid' => $lessonid], 0, 10);
+            self::fail('Скрытый путь принят фильтром урока.');
+        } catch (moodle_exception $exception) {
+            self::assertSame('assignmentinvalidfilter', $exception->errorcode);
+        }
+
+        [$deniedpreview] = config::preview($courseid, $userid, [$command]);
+        self::assertSame('denied', $deniedpreview['status']);
+        self::assertNull($deniedpreview['confirmtoken']);
+        $events = $this->redirectEvents();
+        try {
+            [$deniedapply] = config::apply($courseid, $userid, [[
+                'nodeid' => $lesson['nodeid'], 'confirmtoken' => $preview['confirmtoken'],
+            ]]);
+            self::assertSame('denied', $deniedapply['status']);
+            self::assertSame([], $deniedapply['bindings']);
+            self::assertFalse($DB->record_exists('smoothlingua_groupcfg', ['nodeid' => $lesson['nodeid']]));
+            self::assertEmpty(array_filter(
+                $events->get_events(),
+                static fn($event): bool => $event instanceof assignment_settings_changed,
+            ));
+        } finally {
+            $events->close();
+        }
+
+        formatactions::section($courseid)->set_visibility(get_fast_modinfo($courseid)->get_section_info(1), true);
+        $visible = config::list_targets($courseid, $userid, ['lessonid' => $lessonid], 0, 10);
+        self::assertSame([$lesson['nodeid']], array_column($visible['rows'], 'nodeid'));
+        self::assertArrayHasKey($lessonid, config::filter_options($courseid, $userid)['lessonid']);
+        [$restored] = config::preview($courseid, $userid, [$command]);
+        self::assertSame('ready', $restored['status']);
+    }
+
+    /** Старая строка preview использует текущую видимость группы только в своём модуле. */
+    public function test_saved_preview_hides_group_name_when_only_other_module_can_show_it(): void {
+        [$course, $userid] = $this->enrol_speaking_or_peer_manager(self::SPEAKING);
+        $courseid = (int) $course->id;
+        $this->setAdminUser();
+        $separate = $this->publish_speaking_lesson($courseid, 'Separate lesson', 0);
+        $visible = $this->publish_speaking_lesson($courseid, 'Visible lesson', 0);
+        formatactions::cm($courseid)->set_groupmode($separate['cmid'], SEPARATEGROUPS);
+        formatactions::cm($courseid)->set_groupmode($visible['cmid'], VISIBLEGROUPS);
+        $this->grant_to_students($course, 'moodle/site:accessallgroups');
+        $generator = $this->getDataGenerator();
+        $group = $generator->create_group(['courseid' => $courseid, 'name' => 'Pair visible in another module']);
+        for ($i = 0; $i < 2; $i++) {
+            $participant = $generator->create_user();
+            $generator->enrol_user($participant->id, $courseid, 'student');
+            groups_add_member($group, $participant);
+        }
+        $this->setUser($userid);
+        $rows = config::list_targets($courseid, $userid, [], 0, 10)['rows'];
+        $commands = array_map(static fn(array $row): array => [
+            'nodeid' => $row['nodeid'], 'expected' => $row['expected'],
+            'mode' => 'pair', 'operation' => 'add', 'groupids' => [(int) $group->id],
+        ], $rows);
+        $preview = config::preview($courseid, $userid, $commands);
+        self::assertSame([[(int) $group->id], [(int) $group->id]], array_column($preview, 'add'));
+
+        assign_capability('moodle/site:accessallgroups', CAP_PROHIBIT, $this->student_role_id(), module::instance($separate['cmid'])->id);
+        $this->setUser($userid);
+        $targets = array_column(config::list_targets($courseid, $userid, [], 0, 10)['rows'], null, 'nodeid');
+        $html = \Dom\HTMLDocument::createFromString('<!doctype html>' . assignment_table::preview($preview, $targets));
+        $restricted = $html->querySelector('tr[data-nodeid="' . $separate['nodeid'] . '"]')->textContent;
+        $unrestricted = $html->querySelector('tr[data-nodeid="' . $visible['nodeid'] . '"]')->textContent;
+        self::assertStringNotContainsString($group->name, $restricted);
+        self::assertStringContainsString(get_string('assignmentgroupunavailable', 'mod_smoothlingua'), $restricted);
+        self::assertStringContainsString($group->name, $unrestricted);
     }
 
     /** Другой курс и отсутствующий раздел неразличимы на границе фильтра. */

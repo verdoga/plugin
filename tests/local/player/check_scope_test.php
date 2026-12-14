@@ -311,19 +311,24 @@ final class check_scope_test extends advanced_testcase {
     }
 
     /** Локальный выбор обновляет одну карточку и сохраняет состояние предыдущего маршрута. */
-    public function test_native_work_variant_fragment_keeps_other_route_state(): void {
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function test_native_work_variant_fragment_keeps_other_route_state(bool $differentsteps): void {
         global $DB;
+
         $pageid = $this->page();
         $owner = $this->node($pageid, 'task', flags: ['stepped' => 1]);
-        $step = $this->node($pageid, 'step', $owner);
-        $block = $this->node($pageid, 'variants', $step);
+        $shared = $differentsteps ? null : $this->node($pageid, 'step', $owner);
+        $block = $this->node($pageid, 'variants', $shared ?? $owner);
         $left = $this->variant($pageid, $block);
-        $leftfield = $this->question($pageid, $left);
+        $leftstep = $shared ?? $this->node($pageid, 'step', $left);
+        $leftfield = $this->question($pageid, $shared === null ? $leftstep : $left);
         $right = $this->variant($pageid, $block);
-        $rightfield = $this->question($pageid, $right);
-        $key = $this->node($pageid, 'answerKey', $step);
+        $rightstep = $shared ?? $this->node($pageid, 'step', $right);
+        $rightfield = $this->question($pageid, $shared === null ? $rightstep : $right);
+        $key = $this->node($pageid, 'answerKey', $leftstep);
         $this->data($key, 0, 'text', 'body', $key->sourceid);
-        $request = $this->request($owner, $step);
+        $request = $this->request($owner, $leftstep);
         $request['freechoices'] = [['blockid' => $block->id, 'branchid' => $left->id]];
         $request['input'] = [$this->answer($leftfield, '0')];
         $checked = submission::execute($this->read(foraction: true), $request);
@@ -344,11 +349,47 @@ final class check_scope_test extends advanced_testcase {
         self::assertStringNotContainsString('aria-current="page"', $html);
         self::assertEquals($before, $this->read(foraction: true)->check_scope($redo));
         self::assertFalse($DB->record_exists('smoothlingua_attempt', ['nodeid' => $owner->id]));
+
+        $reset = submission::execute($this->read(foraction: true), $redo);
+        self::assertSame('accepted', $reset['state']);
+        $rightrequest = array_replace($request, [
+            'stepid' => $rightstep->id, 'freechoices' => [['blockid' => $block->id, 'branchid' => $right->id]], 'input' => [],
+        ]);
+        $this->assert_fresh_other_route($rightrequest, $rightfield, $key);
+        $resubmit = array_replace($request, [
+            'workversion' => $reset['workversion'], 'requestid' => $this->nonce(), 'input' => [$this->answer($leftfield)],
+        ]);
+        $finished = submission::execute($this->read(foraction: true), $resubmit);
+        self::assertSame('accepted', $finished['state']);
+        self::assertNotNull($finished['attemptid']);
+        $restart = array_replace($redo, [
+            'operation' => 'redo', 'workversion' => $finished['workversion'], 'requestid' => $this->nonce(),
+        ]);
+        unset($restart['stepid']);
+        self::assertSame('accepted', submission::execute($this->read(foraction: true), $restart)['state']);
+        $this->assert_fresh_other_route($rightrequest, $rightfield, $key);
+        $replay = submission::execute($this->read(foraction: true), $resubmit);
+        self::assertSame('replayed', $replay['state']);
+        self::assertSame($finished['attemptid'], $replay['attemptid']);
+        self::assertSame(1, $DB->count_records('smoothlingua_attempt', ['nodeid' => $owner->id]));
+    }
+
+    /** Проверяет исходный шаг и отсутствие результата соседнего маршрута после сброса. */
+    private function assert_fresh_other_route(array $request, stdClass $field, stdClass $key): void {
+        ['blockid' => $block, 'branchid' => $branch] = $request['freechoices'][0];
+        $html = $this->work_variant_fragment($request, $block, $branch);
+        self::assertStringContainsString('data-sl-node-source="' . $field->sourceid . '"', $html);
+        self::assertStringContainsString('data-sl-work-action="check"', $html);
+        self::assertStringNotContainsString($key->sourceid, $html);
+        $scope = $this->read(foraction: true)->check_scope($request);
+        self::assertSame($request['stepid'], $scope['state']['stepid']);
+        self::assertSame([], $scope['state']['steps']);
+        self::assertNull($scope['state']['outcome']);
     }
 
     /** Вызывает чтение с аргументами штатного Fragment API Moodle. */
     private function work_variant_fragment(array $request, int $blockid, int $branchid): string {
-        global $CFG;
+        global $CFG, $OUTPUT, $PAGE;
         require_once($CFG->dirroot . '/lib/external/externallib.php');
         $choices = [['blockid' => (string) $blockid, 'branchid' => (string) $branchid]];
         $args = [
@@ -360,12 +401,19 @@ final class check_scope_test extends advanced_testcase {
         foreach ($args as $name => $value) {
             $arguments[] = ['name' => $name, 'value' => $value];
         }
-        return \core_external::get_fragment(
-            'mod_smoothlingua',
-            'work_variant',
-            context_module::instance($this->cmid)->id,
-            $arguments,
-        )['html'];
+        [$originalpage, $originaloutput] = [$PAGE, $OUTPUT];
+        $PAGE = new \moodle_page();
+        $OUTPUT = new \core\output\bootstrap_renderer();
+        try {
+            return \core_external::get_fragment(
+                'mod_smoothlingua',
+                'work_variant',
+                context_module::instance($this->cmid)->id,
+                $arguments,
+            )['html'];
+        } finally {
+            [$PAGE, $OUTPUT] = [$originalpage, $originaloutput];
+        }
     }
 
     /** На исходной версии допускается только первый шаг и его поля. */
@@ -755,6 +803,45 @@ final class check_scope_test extends advanced_testcase {
         ]);
         self::assertSame('accepted', submission::execute($this->read(foraction: true), $reset)['state']);
         $this->assert_material_closed($this->view($request), $card, $assetid);
+    }
+
+    /** Новый первый шаг завершённой работы недоступен для карточки и файла без локатора просмотра. */
+    public function test_republished_first_step_material_requires_saved_step_proof(): void {
+        global $DB;
+
+        $pageid = $this->page();
+        $owner = $this->node($pageid, 'task', flags: ['stepped' => 1]);
+        $step = $this->node($pageid, 'step', $owner);
+        $question = $this->question($pageid, $step);
+        $request = $this->request($owner, $step);
+        $request['input'] = [$this->answer($question)];
+        $accepted = submission::execute($this->read(foraction: true), $request);
+        self::assertNotNull($accepted['attemptid']);
+
+        $this->publish(2);
+        $pageid = $this->page();
+        $owner = $this->node($pageid, 'task', flags: ['stepped' => 1], sourceid: $owner->sourceid);
+        $newstep = $this->node($pageid, 'step', $owner);
+        $newcard = $this->node($pageid, 'media', $newstep);
+        $newasset = $this->attachment($newcard);
+        $step = $this->node($pageid, 'step', $owner, sourceid: $step->sourceid);
+        $card = $this->node($pageid, 'media', $step);
+        $asset = $this->attachment($card);
+
+        $direct = $this->read();
+        $withview = $this->view($this->request($owner));
+        foreach ([$direct, $withview] as $snapshot) {
+            $this->assert_material_closed($snapshot, $newcard, $newasset);
+            $this->assert_material_open($snapshot, $card, $asset);
+        }
+
+        $context = context_module::instance($this->cmid);
+        $studentrole = (int) $DB->get_field('role', 'id', ['shortname' => 'student'], MUST_EXIST);
+        assign_capability('mod/smoothlingua:viewallvariants', CAP_ALLOW, $studentrole, $context->id);
+        $this->setUser($this->student);
+        $preview = $this->read();
+        self::assertSame('preview', $preview->action_mode());
+        $this->assert_material_open($preview, $newcard, $newasset);
     }
 
     /** Создаёт опубликованный файл средствами Moodle File API. */

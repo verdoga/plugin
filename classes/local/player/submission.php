@@ -120,11 +120,7 @@ final class submission {
                 $lock = null;
                 throw new moodle_exception('temporarilyunavailable', 'mod_smoothlingua');
             }
-            $context = $snapshot->reload()->material_view_context(
-                $request['viewnonce'], $request['page'], $request['nodeid'], $request['assignmentid'],
-                $request['passno'], $request['marker'],
-            );
-            $result = self::commit_material_view($owner, $context);
+            $result = self::commit_material_view($snapshot, $owner, $request);
         } finally {
             try {
                 $lock?->release();
@@ -145,15 +141,20 @@ final class submission {
     /**
      * Фиксирует изменение прохождения и необходимую задачу одной транзакцией.
      *
+     * @param snapshot $snapshot Снимок для повторного чтения под блокировками.
      * @param array $owner Контекст элемента и учащегося.
-     * @param array $context Повторно проверенная роль.
+     * @param array $request Проверенные поля POST.
      * @return array Результат записи владельца назначения.
      */
-    private static function commit_material_view(array $owner, array $context): array {
+    private static function commit_material_view(snapshot $snapshot, array $owner, array $request): array {
         global $DB;
 
         $transaction = $DB->start_delegated_transaction();
         try {
+            $context = $snapshot->reload()->material_view_context(
+                $request['viewnonce'], $request['page'], $request['nodeid'], $request['assignmentid'],
+                $request['passno'], $request['marker'],
+            );
             $result = cycle::record_completion($context, true, time());
             if ($result['changed']) {
                 self::queue_completion($owner);
@@ -249,6 +250,7 @@ final class submission {
         if ($owner['mode'] !== 'learner') {
             return null;
         }
+        $DB->mark_tables_for_primary('smoothlingua_attempt');
         $attempt = $DB->get_record('smoothlingua_attempt', [
             'nodeid' => $request['ownerid'],
             'userid' => $owner['userid'],
@@ -1095,19 +1097,7 @@ final class submission {
                 }
             }
             $worklock = self::work_lock($owner, $request['ownerid']);
-            $stored = self::stored_attempt($owner, $request);
-            if ($stored !== null) {
-                return $stored;
-            }
-            $fresh = $snapshot->reload();
-            $current = $fresh->submission_owner($request['ownerid'], $request['viewnonce']);
-            self::same_owner($owner, $current);
-            $validated = $fresh->check_scope($request);
-            self::require_version($validated, $request);
-            self::same_scope($scope, $validated);
-            $assignment = $fresh->current_assignment($current);
-            $fresh->require_baseline($current, $scope['state']['baselineattemptid']);
-            return self::insert_attempt($fresh, $current, $request, $hash, $transition, $assignment);
+            return self::commit_attempt($snapshot, $owner, $scope, $request, $hash, $transition);
         } finally {
             try {
                 $worklock?->release();
@@ -1126,7 +1116,51 @@ final class submission {
     }
 
     /**
-     * Атомарно добавляет владельца попытки, ответы и значения.
+     * Перечитывает допуск и baseline на основном подключении под блокировками до записи.
+     *
+     * @param snapshot $snapshot Снимок для повторного чтения под блокировками.
+     * @param array $owner Исходный стабильный контекст.
+     * @param array $scope Область оценки и исходный baseline.
+     * @param array $request Исходное намерение.
+     * @param string $hash Хеш исходного намерения.
+     * @param array $transition Подготовленная итоговая сдача.
+     * @return int|stdClass Новый ID или ранее принятая попытка.
+     */
+    private static function commit_attempt(
+        snapshot $snapshot,
+        array $owner,
+        array $scope,
+        array $request,
+        string $hash,
+        array $transition,
+    ): int|stdClass {
+        global $DB;
+
+        $transaction = $DB->start_delegated_transaction();
+        try {
+            $stored = self::stored_attempt($owner, $request);
+            if ($stored !== null) {
+                $transaction->allow_commit();
+                return $stored;
+            }
+            $fresh = $snapshot->reload();
+            $current = $fresh->submission_owner($request['ownerid'], $request['viewnonce']);
+            self::same_owner($owner, $current);
+            $validated = $fresh->check_scope($request);
+            self::require_version($validated, $request);
+            self::same_scope($scope, $validated);
+            $assignment = $fresh->current_assignment($current);
+            $fresh->require_baseline($current, $scope['state']['baselineattemptid']);
+            $id = self::insert_attempt($fresh, $current, $request, $hash, $transition, $assignment);
+            $transaction->allow_commit();
+            return $id;
+        } catch (Throwable $exception) {
+            $transaction->rollback($exception);
+        }
+    }
+
+    /**
+     * Добавляет владельца попытки, ответы и значения в транзакции commit_attempt().
      *
      * @param snapshot $snapshot Снимок, повторно проверенный под блокировкой.
      * @param array $owner Допущённый стабильный контекст.
@@ -1149,53 +1183,47 @@ final class submission {
         $proof = self::json($transition['proof']);
         work::decode_steps($proof);
         $now = time();
-        $transaction = $DB->start_delegated_transaction();
-        try {
-            $basis = ['nodeid' => $request['ownerid'], 'userid' => $owner['userid']];
-            $last = $DB->get_field_sql(
-                'SELECT MAX(attemptno) FROM {smoothlingua_attempt} WHERE nodeid = :nodeid AND userid = :userid',
-                $basis,
-            );
-            $id = (int) $DB->insert_record('smoothlingua_attempt', (object) ($basis + [
-                'attemptno' => (int) $last + 1,
-                'iscomplete' => (int) $transition['state']['completed'],
-                'ispeerreviewed' => 0,
-                'isteacherreviewed' => 0,
-                'timecreated' => $now,
-                'timemodified' => $now,
-                'timesubmitted' => $now,
-                'submissionkey' => $request['requestid'],
-                'submissionhash' => $hash,
-                'contentversion' => $owner['contentversion'],
-                'steps' => $proof,
-                'reviewepoch' => ($assignment['passcount'] ?? 1) === 1 ? course_settings::epoch($owner['courseid']) : 0,
-            ]));
-            $descriptor = review_snapshot::store(
-                $id,
-                $snapshot->review_records($request['ownerid'], $transition['proof'], $id, $owner['userid']),
-            );
-            $DB->set_field('smoothlingua_attempt', 'reviewsnapshot', $descriptor, ['id' => $id]);
-            foreach ($transition['state']['responses'] as $response) {
-                self::insert_response($id, $response, $now);
-            }
-            if ($assignment !== []) {
-                $DB->insert_record('smoothlingua_grpwork', (object) [
-                    'attemptid' => $id,
-                    'assignmentid' => $assignment['assignmentid'],
-                    'passno' => $assignment['passno'],
-                ]);
-                $complete = $snapshot->accepted_pass($assignment);
-                if ($complete !== null) {
-                    cycle::record_completion($assignment, $complete, $now, $id);
-                }
-            }
-            self::queue_completion($owner);
-            process_review_source::queue_attempt($id);
-            $transaction->allow_commit();
-            return $id;
-        } catch (Throwable $exception) {
-            $transaction->rollback($exception);
+        $basis = ['nodeid' => $request['ownerid'], 'userid' => $owner['userid']];
+        $last = $DB->get_field_sql(
+            'SELECT MAX(attemptno) FROM {smoothlingua_attempt} WHERE nodeid = :nodeid AND userid = :userid',
+            $basis,
+        );
+        $id = (int) $DB->insert_record('smoothlingua_attempt', (object) ($basis + [
+            'attemptno' => (int) $last + 1,
+            'iscomplete' => (int) $transition['state']['completed'],
+            'ispeerreviewed' => 0,
+            'isteacherreviewed' => 0,
+            'timecreated' => $now,
+            'timemodified' => $now,
+            'timesubmitted' => $now,
+            'submissionkey' => $request['requestid'],
+            'submissionhash' => $hash,
+            'contentversion' => $owner['contentversion'],
+            'steps' => $proof,
+            'reviewepoch' => ($assignment['passcount'] ?? 1) === 1 ? course_settings::epoch($owner['courseid']) : 0,
+        ]));
+        $descriptor = review_snapshot::store(
+            $id,
+            $snapshot->review_records($request['ownerid'], $transition['proof'], $id, $owner['userid']),
+        );
+        $DB->set_field('smoothlingua_attempt', 'reviewsnapshot', $descriptor, ['id' => $id]);
+        foreach ($transition['state']['responses'] as $response) {
+            self::insert_response($id, $response, $now);
         }
+        if ($assignment !== []) {
+            $DB->insert_record('smoothlingua_grpwork', (object) [
+                'attemptid' => $id,
+                'assignmentid' => $assignment['assignmentid'],
+                'passno' => $assignment['passno'],
+            ]);
+            $complete = $snapshot->accepted_pass($assignment);
+            if ($complete !== null) {
+                cycle::record_completion($assignment, $complete, $now, $id);
+            }
+        }
+        self::queue_completion($owner);
+        process_review_source::queue_attempt($id);
+        return $id;
     }
 
     /**

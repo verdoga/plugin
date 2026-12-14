@@ -2392,6 +2392,7 @@ final class restore_smoothlingua_activity_structure_step extends restore_activit
             return [];
         }
         $works = $this->manifest['reviews']['reviewwork'];
+        ksort($works, SORT_NUMERIC);
         $links = $decisions = [];
         foreach ($this->manifest['reviews']['reviewattempt'] as $id => $link) {
             $links[(int) $link['workid']][$id] = $link;

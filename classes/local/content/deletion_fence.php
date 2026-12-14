@@ -222,6 +222,7 @@ final class deletion_fence {
         if ($scope === null || ($scope['module']['cmid'] ?? null) !== $cmid || !self::active_native($scope)) {
             return false;
         }
+        $DB->mark_tables_for_primary('course');
         if (!$DB->record_exists('course', ['id' => $courseid, 'category' => $scope['categoryid']])) {
             return false;
         }
@@ -440,6 +441,7 @@ final class deletion_fence {
     private static function read_native_scope(int $courseid, ?stdClass $course, ?stdClass $cm): array {
         global $DB;
 
+        $DB->mark_tables_for_primary('course');
         $fresh = $DB->get_record('course', ['id' => $courseid]);
         if ($fresh === false || ($course !== null && ((int) $course->category !== (int) $fresh->category
                 || (int) $fresh->deletioninprogress !== 0))) {
@@ -457,6 +459,7 @@ final class deletion_fence {
             $scope['archive'] = self::automated_activities() && plugin_supports('mod', 'smoothlingua', FEATURE_BACKUP_MOODLE2);
             if ($scope['archive']) {
                 // Массовое удаление позднее помечает все CM. Core исключает только уже помеченные при построении плана.
+                $DB->mark_tables_for_primary('course_modules');
                 $omitted = $DB->get_fieldset_select('course_modules', 'id', 'course = ? AND deletioninprogress = 1', [$courseid]);
                 $scope['omitted'] = array_fill_keys($omitted, true);
             }
@@ -484,6 +487,7 @@ final class deletion_fence {
         }
         try {
             $fresh = self::read_target((int) $cm->course, (int) $cm->id);
+            $DB->mark_tables_for_primary('course_sections');
             if ($fresh === false || (int) $fresh->moduleid !== (int) $cm->module || (int) $fresh->instanceid !== (int) $cm->instance
                     || (int) $fresh->sectionid !== (int) $cm->section || (int) $fresh->lessonid !== (int) $target->lessonid
                     || $fresh->sourcekey !== $target->sourcekey
@@ -607,6 +611,7 @@ final class deletion_fence {
                  WHERE cm.id = :cmid AND cm.course = :courseid
                    AND NOT EXISTS (SELECT 1 FROM {course_modules} othercm
                                     WHERE othercm.module = cm.module AND othercm.instance = cm.instance AND othercm.id <> cm.id)";
+        $DB->mark_tables_for_primary('course_modules');
         $target = $DB->get_record_sql($sql, ['modulename' => 'smoothlingua', 'cmid' => $cmid, 'courseid' => $courseid]);
         if ($target === false) {
             return false;
@@ -674,6 +679,7 @@ final class deletion_fence {
         if ($target->deletioncmid !== null) {
             return false;
         }
+        $DB->mark_tables_for_primary('smoothlingua_content');
         return $DB->record_exists('smoothlingua_content', [
             'id' => $target->currentcontentid, 'lessonid' => $target->lessonid, 'status' => 'published',
         ]);
@@ -689,6 +695,7 @@ final class deletion_fence {
         global $DB;
 
         $lesson = ['lessonid' => $target->lessonid];
+        $DB->mark_tables_for_primary('smoothlingua_content', 'smoothlingua_node');
         return (int) $target->deletioncmid === (int) $target->cmid && $target->currentcontentid === null
             && !$DB->record_exists('smoothlingua_content', $lesson) && !$DB->record_exists('smoothlingua_node', $lesson);
     }
@@ -710,6 +717,7 @@ final class deletion_fence {
                   FROM {smoothlingua_imp_lesson} p
              LEFT JOIN {smoothlingua_import} j ON j.id = p.importid
                  WHERE p.cmid = :cmid";
+        $DB->mark_tables_for_primary('smoothlingua_imp_lesson');
         $plans = $DB->get_records_sql($sql, ['cmid' => $target->cmid], 0, 2);
         if (count($plans) !== 1) {
             return false;
@@ -720,6 +728,7 @@ final class deletion_fence {
         } catch (UnexpectedValueException) {
             return false;
         }
+        $DB->mark_tables_for_primary('smoothlingua_content');
         if ($sourceid === null || (int) $plan->lessonid !== (int) $target->lessonid
                 || (int) $plan->courseid !== (int) $target->courseid
                 || $plan->sourcekey !== $target->sourcekey || identity::lesson_key($sourceid) !== $target->sourcekey
@@ -786,6 +795,7 @@ final class deletion_fence {
     private static function published_source(stdClass $target, int $contentid, bool $historyincluded): array {
         global $DB;
 
+        $DB->mark_tables_for_primary('context');
         $contextid = $DB->get_field('context', 'id', ['contextlevel' => CONTEXT_MODULE, 'instanceid' => $target->cmid]);
         if ($contextid === false) {
             self::defer();
@@ -825,6 +835,7 @@ final class deletion_fence {
         global $DB;
 
         $storage = get_file_storage();
+        $DB->mark_tables_for_primary('files');
         $files = $storage->get_area_files($contextid, 'mod_smoothlingua', 'intro', false, 'itemid, filepath, filename', true);
         foreach ($files as $file) {
             if ((int) $file->get_itemid() !== 0) {
@@ -836,8 +847,10 @@ final class deletion_fence {
                   JOIN {smoothlingua_data} d ON d.nodecontentid = n.id AND d.datatype = :datatype
                   JOIN {smoothlingua_asset} a ON a.dataid = d.id
                  WHERE n.contentid = :contentid";
+        $DB->mark_tables_for_primary('smoothlingua_nodecontent');
         $assetids = $DB->get_fieldset_sql($sql, ['datatype' => 'media', 'contentid' => $contentid]);
         foreach (array_chunk($assetids, 200) as $ids) {
+            $DB->mark_tables_for_primary('files');
             $files += $storage->get_area_files($contextid, 'mod_smoothlingua', 'lessonasset', $ids);
         }
         return $files;
@@ -857,6 +870,7 @@ final class deletion_fence {
                   FROM {files} f
                   JOIN {files_reference} r ON r.id = f.referencefileid
                  WHERE f.id = :fileid AND f.referencefileid = :referenceid";
+        $DB->mark_tables_for_primary('files');
         $metadata = $DB->get_record_sql($sql, ['fileid' => $file->get_id(), 'referenceid' => $file->get_referencefileid()]);
         if ($metadata === false || $file->is_directory() || $file->get_repository_type() === null
                 || (int) $file->get_repository_id() !== (int) $metadata->repositoryid) {

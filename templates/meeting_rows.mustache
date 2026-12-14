@@ -1,0 +1,57 @@
+{{!
+    This file is part of Moodle - http://moodle.org/
+
+    Moodle is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+
+    Moodle is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with Moodle. If not, see <http://www.gnu.org/licenses/>.
+}}
+{{!
+    @template mod_smoothlingua/meeting_rows
+
+    Таблица допущенных встреч.
+
+    Example context (json):
+    {"rows":[{"group":"Group A","interval":"12:00–12:30","status":"Confirmed","lessons":["Lesson"],"url":"#","linklabel":"Details"}]}
+}}
+<div class="table-responsive">
+    <table class="table generaltable">
+        <thead>
+            <tr>
+                <th scope="col">{{#str}} meetinggroup, mod_smoothlingua {{/str}}</th>
+                <th scope="col">{{#str}} meetingtime, mod_smoothlingua {{/str}}</th>
+                <th scope="col">{{#str}} status {{/str}}</th>
+                <th scope="col">{{#str}} meetinglessons, mod_smoothlingua {{/str}}</th>
+                <th scope="col">{{#str}} actions {{/str}}</th>
+            </tr>
+        </thead>
+        <tbody>
+            {{#rows}}
+                <tr>
+                    <th scope="row">{{group}}</th>
+                    <td>{{interval}}<br>{{timezone}}</td>
+                    <td>
+                        {{status}}
+                        {{#cancellationpending}}
+                            <br>{{#str}} meetingcancellation_pending, mod_smoothlingua {{/str}}
+                        {{/cancellationpending}}
+                    </td>
+                    <td>
+                        <ul class="list-unstyled mb-0">
+                            {{#lessons}}<li>{{.}}</li>{{/lessons}}
+                        </ul>
+                    </td>
+                    <td><a href="{{url}}">{{linklabel}}</a></td>
+                </tr>
+            {{/rows}}
+        </tbody>
+    </table>
+</div>

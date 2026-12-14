@@ -22,6 +22,7 @@ use mod_smoothlingua\event\role_cycle_completed;
 use mod_smoothlingua\event\role_pass_advanced;
 use mod_smoothlingua\local\assignment\cycle;
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\TestWith;
 
 require_once(__DIR__ . '/speaking_fixture.php');
 
@@ -68,6 +69,55 @@ final class roles_test extends \advanced_testcase {
         $events->close();
         self::assertCount(1, array_keys($names, role_pass_advanced::class, true));
         self::assertCount(1, array_keys($names, role_cycle_completed::class, true));
+    }
+
+    /** Принятая работа сохраняет зачёт, но открытый повтор останавливает обмен из чата и плеера. */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function test_repeat_blocks_swap_before_and_after_first_confirmation(bool $firstconfirmed): void {
+        $this->resetAfterTest();
+        $this->create_assignment_activity();
+        $members = $this->assignment_users(2);
+        $nodes = $this->publish_pair_topology();
+        $assignment = $this->make_assignment($nodes['choices'], $members, true);
+        [$left, $right] = $this->pick_pair_by_branch($members, $nodes, $assignment);
+        $target = $nodes['choices'];
+        $leftdone = $this->submit_joint($left, $nodes['left-a'], $assignment, 1);
+        $this->submit_joint($left, $nodes['left-b'], $assignment, 1);
+        $this->submit_joint($right, $nodes['right-a'], $assignment, 1);
+        $version = $this->scope($left, $nodes['left-a'], $assignment)['role']['confirmversion'];
+        if ($firstconfirmed) {
+            self::assertSame('confirmed', $this->confirm($left, $target, $assignment, 1, $version, $nodes['left-b'])['status']);
+        }
+
+        $redo = $this->act($left, $nodes['left-a'], $this->redo_command($leftdone['recordid'], 1), $assignment);
+        self::assertSame('applied', $redo['status']);
+        $role = $this->scope($right, $nodes['right-a'], $assignment)['role'];
+        self::assertSame('waiting_completion', $role['swapstate']);
+        self::assertTrue($role['complete']);
+        foreach ([$nodes['right-a'], null] as $source) {
+            $blocked = $this->confirm($right, $target, $assignment, 1, $version, $source);
+            self::assertSame('not_ready', $blocked['status']);
+            self::assertSame(1, $blocked['context']['passno']);
+            self::assertSame($version, $blocked['context']['confirmversion']);
+            self::assertSame('waiting_completion', $blocked['context']['swapstate']);
+            $states = array_column($blocked['participants'], null, 'userid');
+            self::assertTrue($states[$left]['complete']);
+            self::assertSame($firstconfirmed, $states[$left]['confirmed']);
+            self::assertFalse($states[$right]['confirmed']);
+        }
+
+        $this->send($left, $nodes['left-a'], 'A line for the open repeat.', $assignment, 1);
+        $done = $this->act($left, $nodes['left-a'], $this->done_command(1, $redo['recordid']), $assignment);
+        self::assertSame('applied', $done['status']);
+        if (!$firstconfirmed) {
+            self::assertSame('confirmed', $this->confirm($left, $target, $assignment, 1, $version, null)['status']);
+        }
+        $advanced = $this->confirm($right, $target, $assignment, 1, $version, null);
+        self::assertTrue($advanced['advanced']);
+        self::assertSame(2, $advanced['context']['passno']);
+        $replay = $this->confirm($right, $target, $assignment, 1, $version, $nodes['right-a']);
+        self::assertSame('already_confirmed', $replay['status']);
     }
 
     /** Создаёт две независимые речевые ноды первой ветви и одну ноду второй. */
@@ -124,7 +174,7 @@ final class roles_test extends \advanced_testcase {
     }
 
     /** Вызывает существующий цикл с точной серверной целью и источником разговора. */
-    private function confirm(int $actor, int $target, int $assignment, int $passno, int $version, int $source): array {
+    private function confirm(int $actor, int $target, int $assignment, int $passno, int $version, ?int $source): array {
         $this->setUser($actor);
         return cycle::confirm($this->cmid, $target, $actor, $assignment, $passno, $version, $source);
     }

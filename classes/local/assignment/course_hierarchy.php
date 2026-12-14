@@ -47,6 +47,21 @@ final class course_hierarchy {
     }
 
     /**
+     * Возвращает опубликованный путь и данные урока для каталога и команд назначения.
+     *
+     * @param cm_info $cm Элемент курса после проверки доступа к нему.
+     * @return array{list<array>,array}|null Допущенный путь и публикация либо недоступный урок.
+     */
+    public static function assignment_lesson(cm_info $cm): ?array {
+        try {
+            return self::lesson_snapshot($cm, foraction: true);
+        } catch (moodle_exception $exception) {
+            self::rethrow_unexpected($exception);
+            return null;
+        }
+    }
+
+    /**
      * Подтверждает выбранную преподавателем область настройки.
      *
      * @param context_course $context Контекст курса.
@@ -226,9 +241,10 @@ final class course_hierarchy {
      * Читает текущий путь и публикацию живого и доступного для операции элемента.
      *
      * @param cm_info $cm Элемент курса.
+     * @param bool $foraction Пропускать неподдерживаемый формат при отборе целей назначения.
      * @return array{list<array>,array} Путь до урока и его публикация.
      */
-    private static function lesson_snapshot(cm_info $cm): array {
+    private static function lesson_snapshot(cm_info $cm, bool $foraction = false): array {
         $userid = (int) $cm->get_modinfo()->get_user_id();
         $modinfo = get_fast_modinfo((int) $cm->course, $userid);
         $current = $modinfo->get_cms()[$cm->id] ?? null;
@@ -240,8 +256,8 @@ final class course_hierarchy {
         if ($userid !== -1 && (!$current->uservisible || !has_capability('mod/smoothlingua:view', $current->context, $userid))) {
             throw new moodle_exception('peer_scope_unavailable', 'mod_smoothlingua');
         }
-        $publication = reader::read_display_publication($current);
-        if ($publication === null) {
+        $publication = reader::read_display_publication($current, $foraction);
+        if ($publication === null || $publication['format'] === null) {
             throw new moodle_exception('peer_scope_unavailable', 'mod_smoothlingua');
         }
         $path[] = self::row('lesson', $publication['lessonid'], 'lesson', $publication['title']);

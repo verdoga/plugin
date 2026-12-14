@@ -26,6 +26,15 @@ namespace mod_smoothlingua\local\import;
  * @license https://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
  */
 final class deadline {
+    /** @var int Абсолютный предел размера исходного ZIP в байтах. */
+    public const int MAX_ZIP_BYTES = 268_435_456;
+
+    /** @var int Не более 12 значений на урок с секцией и 9 значений каркаса манифеста. */
+    public const int MAX_MANIFEST_TOKENS = 16_384;
+
+    /** @var int Сумма длин указателей, до 515 707 байт для 1 023 уроков с четырёхзначными индексами на обоих уровнях. */
+    public const int MAX_MANIFEST_POINTER_BYTES = 524_288;
+
     /** @var int Полный бюджет процесса CLI в наносекундах. */
     private const int CLI_LIMIT_NS = 5_000_000_000;
 
@@ -64,7 +73,7 @@ final class deadline {
      */
     public static function profile(): array {
         return [
-            'maxzipbytes' => 268_435_456,
+            'maxzipbytes' => self::MAX_ZIP_BYTES,
             'maxentries' => 1_024,
             'maxcentralbytes' => 4_194_304,
             'maxpackedentrybytes' => 268_435_456,
@@ -72,6 +81,8 @@ final class deadline {
             'maxinflatedbytes' => 536_870_912,
             'compressionmethods' => [\ZipArchive::CM_STORE, \ZipArchive::CM_DEFLATE],
             'maxmanifestbytes' => 1_048_576,
+            'maxmanifesttokens' => self::MAX_MANIFEST_TOKENS,
+            'maxmanifestpointerbytes' => self::MAX_MANIFEST_POINTER_BYTES,
             'maxplanbytes' => 4_194_304,
             'maxdepth' => 128,
             'maxkeybytes' => 4_096,
@@ -85,6 +96,7 @@ final class deadline {
             'maxworkbytes' => 1_073_741_824,
             'maxsliceinputbytes' => 4_194_304,
             'maxslicerecords' => 256,
+            'maxschemasteps' => 8_192,
             'maxslicerecordbytes' => 2_097_152,
             'maxslicefileops' => 32,
             'maxcoursecms' => 1_000,

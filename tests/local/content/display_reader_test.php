@@ -102,7 +102,9 @@ final class display_reader_test extends \advanced_testcase {
         $prepared = revision_format::MULTIFILL;
         $first = self::part(self::GAP_BASE, '_____', 'gap');
         return [
-            'prepared raw command' => [$prepared, true, [self::part(1, "_____\n@answer PRIVATE"), $first]],
+            'prepared non-string body' => [$prepared, true, [
+                array_replace(self::part(1, ''), ['value' => []]), $first,
+            ]],
             'prepared adjacent missing second' => [$prepared, true, [self::part(1, '__________'), $first]],
             'prepared separated missing second' => [$prepared, true, [self::part(1, '_____ _____'), $first]],
             'prepared uncovered short run' => [$prepared, true, [self::part(1, '_____ ___'), $first]],
@@ -126,7 +128,7 @@ final class display_reader_test extends \advanced_testcase {
         ];
     }
 
-    /** Исключение безопасно также при повреждённой альтернативе или команде. */
+    /** Исключение не содержит текста повреждённой альтернативы. */
     #[DataProvider('corrupt_display_provider')]
     public function test_project_display_rejects_corruption(revision_format $format, ?bool $checked, array $data): void {
         try {
@@ -516,7 +518,8 @@ final class display_reader_test extends \advanced_testcase {
         [$contentid, $pageid] = $this->revision($lessonid, 1, revision_format::MULTIFILL);
         $good = $this->place($lessonid, $contentid, $pageid, 'good', 'multifill', 0, true);
         $bad = $this->place($lessonid, $contentid, $pageid, 'bad', 'multifill', 1, false);
-        $stored = 'Я \___ _____';
+        $stored = "Я \\___ _____\r \t@Answer example";
+        $visible = "Я ___ _____\r \t@Answer example";
         $this->datum($good, 0, 'body', $stored);
         $datum = $this->datum($good, self::GAP_BASE + 8, 'gap', '_____');
         $DB->insert_record('smoothlingua_answerkey', ['dataid' => $datum, 'sortindex' => 0, 'answertext' => 'OLD-KEY']);
@@ -530,16 +533,16 @@ final class display_reader_test extends \advanced_testcase {
         $this->assertSame(hash('sha256', self::PAGE), $lesson['pages'][0]['locator']);
         $original = reader::read_page((int) $cm->id, self::PAGE)['nodes'][0];
         $this->assertSame([['dataid' => $datum, 'inputindex' => 1, 'byteoffset' => 7]], $original['gaps']);
-        $this->assertSame('Я ___ _____', $original['data'][0]['value']);
+        $this->assertSame($visible, $original['data'][0]['value']);
         $this->assertSame($original['nodeid'], reader::resolve_node_id((int) $cm->id, 'good'));
         $this->assertNull(reader::read_latest_response((int) $cm->id, $original['nodeid']));
         $this->assertSame(['OLD-KEY'], reader::read_answer_keys((int) $cm->id, $original['nodeid'])[1]['answers']);
-        $this->datum($bad, 1, 'body', "visible\n\t@Answer PRIVATE");
+        $this->datum($bad, 1, 'body', "visible\n_____{PRIVATE}");
 
         $pin = reader::read_display_publication($cm);
         $rows = reader::read_display_data($pin, [$good, $bad, $passive], (int) context_module::instance($cm->id)->id);
         $this->assert_projection([
-            'data' => [self::part(0, 'Я ___ _____')], 'gaps' => [self::gap(0, 1, 7)], 'widgeterror' => false,
+            'data' => [self::part(0, $visible)], 'gaps' => [self::gap(0, 1, 7)], 'widgeterror' => false,
         ], $rows[$good]);
         $this->assert_projection(['data' => [], 'gaps' => [], 'widgeterror' => true], $rows[$bad]);
         $this->assertSame('context', $rows[$passive]['data'][0]['hint']);

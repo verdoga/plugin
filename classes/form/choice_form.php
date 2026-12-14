@@ -34,7 +34,7 @@ require_once($CFG->libdir . '/formslib.php');
  * @package mod_smoothlingua
  * @copyright 2026 SmoothLingua
  * @license https://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
- * @phpstan-type Option array{id:int,title:string,categorypath:?string,shortname:?string,parenttitle:?string}
+ * @phpstan-type Option array{id:int,title:string,categorypath:?string,shortname:?string,parenttitle:?string,categoryvisible?:bool}
  * @phpstan-type Pending array{importid:int,type:'course'|'createcourse'|'root'|'scope',choiceversion:int,
  *     planscopeid:?int,defaultshortname:?string,defaultvisible:?bool,options:list<Option>,afterchoiceid:int,
  *     nextafterchoiceid:?int}
@@ -145,7 +145,7 @@ final class choice_form extends moodleform {
 
         $hiddenonly = [];
         foreach ($pending['options'] as $option) {
-            $context = coursecat::instance($option['id'], IGNORE_MISSING);
+            $context = ($option['categoryvisible'] ?? false) ? coursecat::instance($option['id'], IGNORE_MISSING) : false;
             if ($context === false || !guess_if_creator_will_have_course_capability('moodle/course:visibility', $context)) {
                 $hiddenonly[] = $option['id'];
             }

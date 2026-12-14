@@ -317,11 +317,8 @@ final class workflow {
         $retry = $job->status === 'cleanupblocked';
         $failures = $retry ? 0 : (int) $piece->failures;
         $interruptions = $retry ? 0 : (int) $piece->interruptions + (int) ((int) $piece->operationstarted === 1);
-        $code = match (true) {
-            $failures >= self::ATTEMPTS => 'importretryexhausted',
-            $interruptions >= self::INTERRUPTION_LIMIT => 'operationinterrupted',
-            default => null,
-        };
+        $remaining = self::ATTEMPTS - $failures;
+        $code = self::retry_limit($interruptions, $remaining);
         $changes = ['failures' => $failures, 'interruptions' => $interruptions, 'operationstarted' => 0];
         if ($code !== null) {
             $DB->update_record('smoothlingua_imp_piece', ['id' => $piece->id] + $changes);
@@ -335,7 +332,7 @@ final class workflow {
         }
         $waitsince = $retry || $piece->reservationwaitsince === null ? null
             : (int) $piece->reservationwaitsince + max(0, $now - (int) $job->timemodified);
-        $taskid = queue::enqueue((int) $piece->id, 0, self::ATTEMPTS - $failures);
+        $taskid = queue::enqueue((int) $piece->id, 0, $remaining);
         $DB->update_record('smoothlingua_imp_piece', $changes + [
             'id' => $piece->id, 'status' => 'queued', 'taskid' => $taskid, 'timemodified' => $now,
             'reservationwaitsince' => $waitsince, 'budgetdeferrals' => $retry ? 0 : $piece->budgetdeferrals,
@@ -499,6 +496,68 @@ final class workflow {
     }
 
     /**
+     * Учитывает незавершённый вход и проверяет допуск к повтору под job lock.
+     *
+     * @param stdClass $job Задание с проверенной активной порцией.
+     * @param stdClass $piece Порция, разрешённая активным указателем.
+     * @param stdClass|null $task Точная запись разрешённого исполнителя в очереди.
+     * @return int Оставшиеся попытки либо 0, если отказ уже зафиксирован.
+     */
+    public static function reconcile_retry(stdClass $job, stdClass $piece, ?stdClass $task): int {
+        global $DB;
+
+        $remaining = self::remaining_attempts($piece, $task);
+        $interrupted = (int) $piece->operationstarted === 1;
+        $interruptions = (int) $piece->interruptions + (int) $interrupted;
+        $code = self::retry_limit($interruptions, $remaining);
+        if (!$interrupted && $code === null) {
+            return $remaining;
+        }
+
+        $transaction = $DB->start_delegated_transaction();
+        try {
+            if ($interrupted) {
+                $DB->update_record('smoothlingua_imp_piece', [
+                    'id' => $piece->id, 'operationstarted' => 0, 'interruptions' => $interruptions,
+                ]);
+            }
+            if ($code !== null) {
+                self::fail((int) $piece->id, $code, self::piece_diagnostic($job, $piece));
+            }
+        } catch (Throwable $exception) {
+            $transaction->rollback($exception);
+        }
+        $transaction->allow_commit();
+        return $code === null ? $remaining : 0;
+    }
+
+    /**
+     * Сохраняет оба предела при замене исполнителя.
+     *
+     * @param stdClass $piece Активная порция.
+     * @param stdClass|null $task Запись разрешённой задачи, если она существует.
+     * @return int Лимит аварийных попыток с учётом остатка в Core.
+     */
+    private static function remaining_attempts(stdClass $piece, ?stdClass $task): int {
+        return min(self::ATTEMPTS - (int) $piece->failures, (int) ($task->attemptsavailable ?? self::ATTEMPTS));
+    }
+
+    /**
+     * Прерывания одной позиции определяют диагноз при достижении обоих пределов.
+     *
+     * @param int $interruptions Учтённые жёсткие прерывания.
+     * @param int $remaining Сохранившийся предел аварийных попыток.
+     * @return string|null Диагноз или допуск к повтору.
+     */
+    private static function retry_limit(int $interruptions, int $remaining): ?string {
+        return match (true) {
+            $interruptions >= self::INTERRUPTION_LIMIT => 'operationinterrupted',
+            $remaining <= 0 => 'importretryexhausted',
+            default => null,
+        };
+    }
+
+    /**
      * Переносит ту же порцию без подтверждения нового результата.
      *
      * Вызывающий удерживает job lock и проверяет taskid.
@@ -515,9 +574,11 @@ final class workflow {
             return;
         }
         [$job, $piece] = $active;
+        $remaining = self::remaining_attempts($piece, queue::find($pieceid, (int) $piece->taskid));
         $now = time();
         $changes = self::deferral_changes($piece, $reason, $now);
-        $code = self::deferral_limit($piece, $reason, $changes['reservationwaitsince'], $now);
+        $code = self::retry_limit((int) $piece->interruptions, $remaining)
+            ?? self::deferral_limit($piece, $reason, $changes['reservationwaitsince'], $now);
         $params = self::piece_diagnostic($job, $piece, $reason);
         if ($code !== null) {
             self::fail($pieceid, $code, $params);
@@ -526,7 +587,7 @@ final class workflow {
 
         $transaction = $DB->start_delegated_transaction();
         try {
-            self::reschedule($job, $piece, 'importdefer_' . $reason, $params, $nextruntime, $changes, $now);
+            self::reschedule($job, $piece, 'importdefer_' . $reason, $params, $nextruntime, $changes, $now, $remaining);
         } catch (Throwable $exception) {
             $transaction->rollback($exception);
         }
@@ -654,6 +715,7 @@ final class workflow {
     private static function active_piece(int $pieceid): ?array {
         global $DB;
 
+        $DB->mark_tables_for_primary('smoothlingua_imp_piece', 'smoothlingua_import');
         $piece = $DB->get_record('smoothlingua_imp_piece', ['id' => $pieceid]);
         if ($piece === false || self::terminal($piece)) {
             return null;
@@ -1087,6 +1149,7 @@ final class workflow {
      * @param int $nextruntime Время запуска.
      * @param array $changes Обновляемые счётчики порции.
      * @param int $now Время записи.
+     * @param int $remaining Оставшиеся аварийные попытки.
      */
     private static function reschedule(
         stdClass $job,
@@ -1096,11 +1159,11 @@ final class workflow {
         int $nextruntime,
         array $changes,
         int $now,
+        int $remaining,
     ): void {
         global $DB;
 
-        $attemptsavailable = max(1, self::ATTEMPTS - (int) ($changes['failures'] ?? $piece->failures));
-        $taskid = queue::enqueue((int) $piece->id, $nextruntime, $attemptsavailable);
+        $taskid = queue::enqueue((int) $piece->id, $nextruntime, $remaining);
         $DB->update_record('smoothlingua_imp_piece', $changes + self::diagnostic_fields($code, $params) + [
             'id' => $piece->id,
             'status' => 'retrying',
@@ -1118,14 +1181,14 @@ final class workflow {
     }
 
     /**
-     * Находит точную операцию и связанный файл или объект курса для отсрочки.
+     * Находит операцию и связанный файл или объект курса для диагностики.
      *
      * @param stdClass $job Задание под job lock.
      * @param stdClass $piece Активная порция.
-     * @param string $reason Причина отсрочки.
+     * @param string|null $reason Причина команды или отсрочки.
      * @return array Безопасные диагностические параметры.
      */
-    private static function piece_diagnostic(stdClass $job, stdClass $piece, string $reason): array {
+    private static function piece_diagnostic(stdClass $job, stdClass $piece, ?string $reason = null): array {
         global $DB;
 
         $entryname = null;
@@ -1135,15 +1198,17 @@ final class workflow {
                 'importid' => $piece->importid,
             ]);
         }
-        if (in_array($piece->phase, ['extractmanifest', 'buildplan', 'manifest'], true)) {
-            $entryname = 'manifest.json';
-        }
+        $entryname = match ($piece->phase) {
+            'copyzip', 'zipindex' => $reason === null ? $job->zipname : $entryname,
+            'extractmanifest', 'buildplan', 'manifest' => 'manifest.json',
+            default => $entryname,
+        };
+        $scopeid = $reason === null ? $piece->planscopeid : null;
         return [
             'operation' => $piece->phase,
             'entryname' => is_string($entryname) ? $entryname : null,
-            'subjectid' => (int) ($job->courseid ?? $job->id),
-            'reason' => $reason,
-        ];
+            'subjectid' => (int) ($scopeid ?? $job->courseid ?? $job->id),
+        ] + ($reason === null ? [] : ['reason' => $reason]);
     }
 
     /**
