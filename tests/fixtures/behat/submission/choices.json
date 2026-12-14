@@ -42,6 +42,13 @@
                       "value": "Leaf",
                       "hint": "",
                       "answers": []
+                    },
+                    {
+                      "type": "text",
+                      "role": "option",
+                      "value": "Stem",
+                      "hint": "",
+                      "answers": []
                     }
                   ],
                   "hint": "",
