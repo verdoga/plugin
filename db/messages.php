@@ -16,4 +16,7 @@
 
 defined('MOODLE_INTERNAL') || die();
 
-$messageproviders = ['speakingmessage' => []];
+$messageproviders = [
+    'speakingmessage' => [],
+    'meetingnotification' => [],
+];

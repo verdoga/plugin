@@ -28,25 +28,30 @@ use core\exception\invalid_parameter_exception;
 use core\output\core_renderer;
 use core\output\html_writer;
 use core\output\notification;
+use core\output\single_button;
 use core_table\output\html_table;
 use mod_smoothlingua\form\choice_form;
 use mod_smoothlingua\form\upload_form;
 use mod_smoothlingua\local\import\choices;
 use mod_smoothlingua\local\import\status_page;
 use mod_smoothlingua\local\import\submissions;
+use mod_smoothlingua\local\import\workflow;
 
 require_once(__DIR__ . '/../../config.php');
 require_once($CFG->libdir . '/adminlib.php');
 
 $component = 'mod_smoothlingua';
 $listurl = new moodle_url('/mod/smoothlingua/imports.php');
-$importid = optional_param('id', 0, PARAM_INT);
+$importid = validate_param($_POST['id'] ?? $_GET['id'] ?? 0, PARAM_INT);
 $page = max(0, optional_param('page', 0, PARAM_INT));
 $afterchoiceid = max(0, optional_param('afterchoiceid', 0, PARAM_INT));
-$action = optional_param('action', 'view', PARAM_ALPHA);
-$ispost = ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST';
+$action = validate_param($_POST['action'] ?? $_GET['action'] ?? 'view', PARAM_ALPHA);
+$method = $_SERVER['REQUEST_METHOD'] ?? '';
 $detailurl = new moodle_url($listurl, ['id' => $importid]);
 $pageparams = $importid > 0 ? ['id' => $importid, 'afterchoiceid' => $afterchoiceid] : ['page' => $page];
+if ($action === 'confirmcleanup') {
+    $pageparams['action'] = $action;
+}
 
 admin_externalpage_setup('modsmoothlinguaimports', '', array_filter($pageparams));
 $context = context_system::instance();
@@ -54,9 +59,10 @@ require_capability('moodle/site:config', $context);
 require_capability('mod/smoothlingua:import', $context);
 
 $validroute = match ($action) {
-    'view' => !$ispost && $importid >= 0,
-    'upload' => $ispost && $importid === 0,
-    'choice' => $ispost && $importid > 0,
+    'view' => $method === 'GET' && $importid >= 0,
+    'confirmcleanup' => $method === 'GET' && $importid > 0,
+    'upload' => $method === 'POST' && $importid === 0,
+    'choice', 'pause', 'resume', 'cleanup' => $method === 'POST' && $importid > 0,
     default => false,
 };
 if (!$validroute) {
@@ -64,6 +70,11 @@ if (!$validroute) {
 }
 
 $userid = (int) $USER->id;
+if (in_array($action, ['pause', 'resume', 'cleanup'], true)) {
+    // Фоновая задача может удалить карточку до перехода браузера после запроса очистки.
+    $returnurl = $action === 'cleanup' ? $listurl : $detailurl;
+    smoothlingua_imports_apply_lifecycle_action($action, $importid, $userid, $returnurl);
+}
 if ($importid === 0) {
     $form = new upload_form(new moodle_url($listurl, ['action' => 'upload']));
     if ($action === 'upload' && ($data = $form->get_data()) !== null) {
@@ -81,6 +92,14 @@ if ($importid === 0) {
 }
 
 $detail = status_page::get($importid, $userid, $afterchoiceid, 25);
+if ($action === 'confirmcleanup') {
+    if (!in_array('cleanup', $detail['actions'], true)) {
+        redirect($detailurl, get_string('importactionstale', $component), null, notification::NOTIFY_WARNING);
+    }
+    smoothlingua_imports_render_cleanup_confirmation($OUTPUT, $detailurl, $detail['summary']);
+    return;
+}
+
 $pending = $detail['pending'];
 $choiceurl = new moodle_url($detailurl, array_filter(['action' => 'choice', 'afterchoiceid' => $afterchoiceid]));
 if ($action === 'choice') {
@@ -101,13 +120,61 @@ if ($pending !== null && $pending['options'] !== []) {
     $form = new choice_form($choiceurl, $pending + ['importid' => $importid]);
 }
 echo $OUTPUT->header();
-echo html_writer::tag('p', html_writer::link($listurl, s(get_string('imports', $component))));
+echo html_writer::tag('p', html_writer::link($listurl, s(get_string('importbacktolist', $component))));
 echo $OUTPUT->heading(get_string('importjob', $component, $importid));
+smoothlingua_imports_render_actions($OUTPUT, $detailurl, $detail['actions']);
 smoothlingua_imports_render_detail($OUTPUT, $detail);
 if ($pending !== null) {
     smoothlingua_imports_render_pending($OUTPUT, $detailurl, $pending, $form);
 }
 echo $OUTPUT->footer();
+
+/**
+ * Проверяет POST и передаёт команду службе импорта.
+ *
+ * @param 'pause'|'resume'|'cleanup' $action Разрешённая команда из маршрута.
+ * @param int $importid Идентификатор задания.
+ * @param int $userid Текущий пользователь.
+ * @param moodle_url $returnurl Адрес для уведомления о результате.
+ */
+function smoothlingua_imports_apply_lifecycle_action(string $action, int $importid, int $userid, moodle_url $returnurl): never {
+    require_sesskey();
+    if ($action === 'cleanup' && validate_param($_POST['confirm'] ?? 0, PARAM_INT) !== 1) {
+        throw new invalid_parameter_exception();
+    }
+    $result = match ($action) {
+        'pause' => workflow::pause($importid, $userid),
+        'resume' => workflow::resume($importid, $userid),
+        'cleanup' => workflow::request_cleanup($importid, $userid),
+    };
+    [$message, $type] = match ($result) {
+        'accepted' => ['import' . $action . 'accepted', notification::NOTIFY_SUCCESS],
+        'stale' => ['importactionstale', notification::NOTIFY_WARNING],
+        'busy' => ['importactionbusy', notification::NOTIFY_WARNING],
+    };
+    redirect($returnurl, get_string($message, 'mod_smoothlingua'), null, $type);
+}
+
+/**
+ * Запрашивает отдельное подтверждение удаления указанного пакета и журнала.
+ *
+ * @param core_renderer $output Текущий рендерер Moodle.
+ * @param moodle_url $detailurl Адрес карточки задания.
+ * @param array{id:int,zipname:string} $summary Идентификация пакета из разрешённой карточки.
+ */
+function smoothlingua_imports_render_cleanup_confirmation(core_renderer $output, moodle_url $detailurl, array $summary): void {
+    $component = 'mod_smoothlingua';
+    $identity = $summary['id'] . ' (' . $summary['zipname'] . ')';
+    $cleanupurl = new moodle_url($detailurl, ['action' => 'cleanup', 'confirm' => 1]);
+    echo $output->header();
+    echo $output->confirm(s(get_string('importcleanupconfirmmessage', $component, $identity)), $cleanupurl, $detailurl, [
+        'confirmtitle' => get_string('importcleanupconfirmtitle', $component),
+        'continuestr' => get_string('importcleanupconfirm', $component),
+        'headinglevel' => 2,
+        'type' => single_button::BUTTON_DANGER,
+    ]);
+    echo $output->footer();
+}
 
 /**
  * Преобразует проверенные поля формы в ответ для службы подтверждения.
@@ -143,22 +210,61 @@ function smoothlingua_imports_render_list(core_renderer $output, moodle_url $lis
         echo $output->notification(get_string('importlistempty', $component), notification::NOTIFY_INFO);
     } else {
         $table = new html_table();
-        $columns = ['importfilename', 'importcourse', 'importcreated', 'importphase', 'importstatus', 'importmodified'];
+        $columns = ['importfilename', 'importcourse', 'importcreated', 'importstatus'];
         $table->head = array_map(static fn(string $column): string => s(get_string($column, $component)), $columns);
+        $table->head[] = s(get_string('report'));
+        $reportlabel = s(get_string('viewreport', 'core_reportbuilder'));
         foreach ($listing['items'] as $entry) {
             $url = new moodle_url($listurl, ['id' => $entry['id']]);
             $table->data[] = [
-                html_writer::link($url, s($entry['zipname'])),
+                s($entry['zipname']),
                 s($entry['coursetitle'] ?? get_string('importcoursenotset', $component)),
                 s(userdate($entry['timecreated'])),
-                s(get_string('importphase_' . $entry['phase'], $component)),
-                s(get_string('importstatus_' . $entry['status'], $component)),
-                s(userdate($entry['timemodified'])),
+                s(smoothlingua_imports_status_label($entry)),
+                html_writer::link($url, $reportlabel, [
+                    'aria-label' => get_string('importviewreportname', $component, $entry['id']),
+                ]),
             ];
         }
         echo html_writer::table($table);
     }
     echo $output->paging_bar($listing['total'], $listing['page'], $listing['perpage'], $listurl);
+}
+
+/**
+ * Выбирает статус для списка и карточки с учётом запроса очистки.
+ *
+ * @param array{status:string,cleanupstate:'requested'|'blocked'|null} $summary Состояние из журнала.
+ * @return string Локализованный статус.
+ */
+function smoothlingua_imports_status_label(array $summary): string {
+    $status = match ($summary['cleanupstate']) {
+        'requested' => 'cleanuprequested',
+        'blocked' => 'cleanupblocked',
+        null => $summary['status'],
+    };
+    return get_string('importstatus_' . $status, 'mod_smoothlingua');
+}
+
+/**
+ * Показывает стандартные кнопки для разрешённых действий карточки.
+ *
+ * @param core_renderer $output Текущий рендерер Moodle.
+ * @param moodle_url $detailurl Адрес карточки задания.
+ * @param list<'pause'|'resume'|'cleanup'> $actions Действия для текущего состояния задания.
+ */
+function smoothlingua_imports_render_actions(core_renderer $output, moodle_url $detailurl, array $actions): void {
+    if ($actions === []) {
+        return;
+    }
+    $buttons = '';
+    foreach ($actions as $action) {
+        $needsconfirm = $action === 'cleanup';
+        $url = new moodle_url($detailurl, ['action' => $needsconfirm ? 'confirmcleanup' : $action]);
+        $buttons .= $output->single_button($url, get_string('import' . $action, 'mod_smoothlingua'), $needsconfirm ? 'get' : 'post');
+    }
+    echo $output->heading(get_string('actions'), 3);
+    echo html_writer::div($buttons, 'd-flex flex-wrap gap-2');
 }
 
 /**
@@ -173,10 +279,10 @@ function smoothlingua_imports_render_detail(core_renderer $output, array $detail
     $fields = [
         'importfilename' => $summary['zipname'],
         'importfilesize' => display_size($summary['zipbytes']),
-        'importcourse' => $summary['coursetitle'],
+        'importcourse' => $summary['coursetitle'] ?? get_string('importcoursenotset', $component),
         'importmode' => $summary['mode'] === null ? null : get_string('importmode_' . $summary['mode'], $component),
         'importphase' => get_string('importphase_' . $summary['phase'], $component),
-        'importstatus' => get_string('importstatus_' . $summary['status'], $component),
+        'importstatus' => smoothlingua_imports_status_label($summary),
         'importcreated' => userdate($summary['timecreated']),
         'importmodified' => userdate($summary['timemodified']),
         'importfinished' => $summary['timefinished'] === null ? null : userdate($summary['timefinished']),

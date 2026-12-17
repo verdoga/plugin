@@ -18,6 +18,7 @@ declare(strict_types=1);
 
 namespace mod_smoothlingua\local\assignment;
 
+use core\event\manager as event_manager;
 use core\exception\required_capability_exception;
 use core\plugin_manager;
 use core_courseformat\formatactions;
@@ -169,6 +170,50 @@ final class config_test extends \advanced_testcase {
         self::assertSame('assigned', $this->assignment_row($nodes['second'])['state']);
     }
 
+    /** Ранее подтверждённое снятие не закрывает связь, которую после preview добавил другой преподаватель. */
+    public function test_bulk_apply_preserves_binding_added_by_another_manager(): void {
+        global $DB, $SESSION;
+
+        $this->preventResetByRollback();
+        $this->create_assignment_activity();
+        $nodes = $this->publish_assignment_revision([['first', 'task', null, true], ['second', 'task', null, true]]);
+        [$one, $two, $three] = $this->assignment_users(3);
+        $initialgroup = $this->assignment_group([$one, $two]);
+        $addedgroup = $this->assignment_group([$one, $three]);
+        $initial = $this->apply_assignment($this->assignment_command($nodes['first'], 'pair', [$initialgroup]));
+        $confirmation = $this->confirmation_rows([
+            $this->assignment_command($nodes['first'], 'individual', operation: 'individual'),
+            $this->assignment_command($nodes['second'], 'pair', [$initialgroup]),
+        ]);
+        $tokens = $SESSION->smoothlingua_assignment_tokens;
+        $secret = $SESSION->smoothlingua_assignment_secret;
+        $generator = $this->getDataGenerator();
+        $other = $generator->create_user();
+        $generator->enrol_user($other->id, $this->courseid, 'editingteacher');
+        $this->setUser($other);
+        $targets = config::list_targets($this->courseid, (int) $other->id, [], 0, 100);
+        $first = array_column($targets['rows'], null, 'nodeid')[$nodes['first']];
+        [$preview] = config::preview($this->courseid, (int) $other->id, [[
+            'nodeid' => $nodes['first'], 'expected' => $first['expected'],
+            'mode' => 'pair', 'operation' => 'add', 'groupids' => [$addedgroup],
+        ]]);
+        [$added] = config::apply($this->courseid, (int) $other->id, [$preview]);
+        self::assertSame('saved', $added['status']);
+        $bindings = array_column($added['bindings'], 'assignmentid', 'groupid');
+        self::assertSame($initial['bindings'][0]['assignmentid'], $bindings[$initialgroup]);
+
+        $this->setUser($this->teacherid);
+        $SESSION->smoothlingua_assignment_tokens = $tokens;
+        $SESSION->smoothlingua_assignment_secret = $secret;
+        $outcomes = config::apply($this->courseid, $this->teacherid, $confirmation);
+        self::assertSame(['stale', 'saved'], array_column($outcomes, 'status'));
+        self::assertSame('stale_settings', $outcomes[0]['reason']);
+        self::assertSame($bindings, array_column($this->assignment_row($nodes['first'])['bindings'], 'assignmentid', 'groupid'));
+        foreach ($bindings as $id) {
+            self::assertNull($DB->get_field('smoothlingua_grpassign', 'timeclosed', ['id' => $id], MUST_EXIST));
+        }
+    }
+
     /** Эффективный NOGROUPS запрещает совместную команду даже при согласии на ожидание. */
     public function test_moodle_no_groups_before_and_after_preview(): void {
         $this->create_assignment_activity();
@@ -216,6 +261,42 @@ final class config_test extends \advanced_testcase {
         self::assertSame('default_individual', $this->assignment_row($nodeid)['state']);
     }
 
+    /** Ошибка необязательного чтения после фиксации не меняет итог записи. */
+    public function test_committed_row_remains_saved_if_result_projection_fails(): void {
+        global $DB;
+
+        $this->preventResetByRollback();
+        $this->create_assignment_activity();
+        $nodeid = $this->publish_assignment_revision([['speak', 'task', null, true]])['speak'];
+        $groupid = $this->assignment_group($this->assignment_users(2));
+        $confirmation = $this->confirmation_rows([$this->assignment_command($nodeid, 'pair', [$groupid])]);
+        $lesson = $DB->get_record('smoothlingua_lesson', ['id' => $this->lessonid], 'id,sourcekey', MUST_EXIST);
+        $observed = 0;
+        event_manager::phpunit_replace_observers([[
+            'eventname' => assignment_settings_changed::class,
+            'internal' => false,
+            'callback' => static function () use ($DB, $lesson, &$observed): void {
+                ++$observed;
+                $DB->set_field('smoothlingua_lesson', 'sourcekey', str_repeat('0', 64), ['id' => $lesson->id]);
+            },
+        ]]);
+        try {
+            [$result] = config::apply($this->courseid, $this->teacherid, $confirmation);
+            self::assertSame(1, $observed);
+            self::assertSame('saved', $result['status']);
+            self::assertSame('', $result['expected']);
+            self::assertSame([], $result['bindings']);
+            self::assertTrue($DB->record_exists('smoothlingua_groupbind', ['groupid' => $groupid]));
+            $DB->set_field('smoothlingua_lesson', 'sourcekey', $lesson->sourcekey, ['id' => $lesson->id]);
+            [$repeat] = config::apply($this->courseid, $this->teacherid, $confirmation);
+            self::assertSame('unchanged', $repeat['status']);
+            self::assertSame(1, $observed);
+        } finally {
+            event_manager::phpunit_reset();
+            event_manager::phpunit_reset();
+        }
+    }
+
     /** Зачисление и доступ к видимому уроку не заменяют право настройки курса. */
     public function test_student_cannot_list_course_configuration(): void {
         $this->create_assignment_activity();
@@ -257,6 +338,56 @@ final class config_test extends \advanced_testcase {
         ));
     }
 
+    /** Устаревший скрытый состав сохраняется, но не отменяет согласие на ожидание. */
+    public function test_removing_last_usable_binding_requires_wait_consent(): void {
+        global $DB;
+
+        $this->create_assignment_activity(SEPARATEGROUPS);
+        $nodeid = $this->publish_assignment_revision([['speak', 'task', null, true]])['speak'];
+        [$first, $second, $third, $fourth] = $this->assignment_users(4);
+        $hidden = $this->assignment_group([$first, $second]);
+        $visible = $this->assignment_group([$first, $third, $this->teacherid]);
+        $initial = $this->apply_assignment($this->assignment_command($nodeid, 'pair', [$hidden, $visible]));
+        self::assertSame('saved', $initial['status']);
+        $bindings = array_column($initial['bindings'], 'assignmentid', 'groupid');
+        $roleid = (int) $DB->get_field('role', 'id', ['shortname' => 'editingteacher'], MUST_EXIST);
+        assign_capability('moodle/site:accessallgroups', CAP_PROHIBIT, $roleid, $this->assignment_cm()->context->id, true);
+        $this->setUser($this->teacherid);
+        $command = $this->assignment_command($nodeid, 'pair', [$visible], operation: 'remove');
+        [$preview] = config::preview($this->courseid, $this->teacherid, [$command]);
+        self::assertSame('ready', $preview['status']);
+        self::assertFalse($preview['requireswait']);
+
+        self::assertTrue(groups_remove_member($hidden, $second));
+        self::assertTrue(groups_add_member($hidden, $fourth));
+        [$stale] = config::apply($this->courseid, $this->teacherid, [[
+            'nodeid' => $nodeid, 'confirmtoken' => $preview['confirmtoken'],
+        ]]);
+        self::assertSame('stale', $stale['status']);
+        self::assertSame([$visible], array_column($stale['bindings'], 'groupid'));
+        foreach ($bindings as $groupid => $assignmentid) {
+            self::assertSame($assignmentid, (int) $DB->get_field(
+                'smoothlingua_groupbind', 'assignmentid', ['groupid' => $groupid], MUST_EXIST,
+            ));
+        }
+
+        [$waiting] = config::preview($this->courseid, $this->teacherid, [$command]);
+        self::assertSame('skipped', $waiting['status']);
+        self::assertSame('wait_confirmation_required', $waiting['reason']);
+        self::assertTrue($waiting['requireswait']);
+        self::assertSame([$visible], $waiting['remove']);
+        self::assertSame([], $waiting['add']);
+        self::assertSame([], $waiting['keep']);
+        self::assertSame([], $waiting['rejected']);
+        $saved = $this->apply_assignment(array_replace($command, ['waitconfirmed' => true]));
+        self::assertSame('saved', $saved['status']);
+        self::assertSame([], $saved['bindings']);
+        self::assertFalse($DB->record_exists('smoothlingua_groupbind', ['groupid' => $visible]));
+        self::assertSame($bindings[$hidden], (int) $DB->get_field(
+            'smoothlingua_groupbind', 'assignmentid', ['groupid' => $hidden], MUST_EXIST,
+        ));
+    }
+
     /** Группировка ограничивает каталог, а приостановленное зачисление исключается из состава. */
     public function test_grouping_participation_and_active_enrolment_limit_candidates(): void {
         global $DB;
@@ -285,6 +416,60 @@ final class config_test extends \advanced_testcase {
         self::assertSame([$first, $second], groups::eligible_members($cm->context, $included));
         $result = $this->apply_assignment($this->assignment_command($nodeid, 'pair', [$included]));
         self::assertSame('saved', $result['status']);
+    }
+
+    /** Состав использует точный интервал Moodle для каждого пользователя, в том числе при пересечении зачислений. */
+    public function test_assignment_members_match_exact_active_enrolments(): void {
+        global $DB;
+
+        $this->create_assignment_activity();
+        $this->publish_assignment_revision([['speak', 'task', null, true]]);
+        $users = $this->assignment_users(8);
+        [$started, $ended, $future, $unlimited, $suspended, $overlap, $disabled, $account] = $users;
+        $groupid = $this->assignment_group([...$users, $this->teacherid]);
+        $cm = $this->assignment_cm();
+        $manual = enrol_get_plugin('manual');
+        $self = enrol_get_plugin('self');
+        $instance = $DB->get_record('enrol', ['courseid' => $this->courseid, 'enrol' => 'manual'], '*', MUST_EXIST);
+        $anotherid = $self->add_instance($cm->get_course(), ['status' => ENROL_INSTANCE_ENABLED]);
+        $another = $DB->get_record('enrol', ['id' => $anotherid], '*', MUST_EXIST);
+        $disabledid = $self->add_instance($cm->get_course(), ['status' => ENROL_INSTANCE_DISABLED]);
+        $disabledinstance = $DB->get_record('enrol', ['id' => $disabledid], '*', MUST_EXIST);
+        $now = time();
+        $manual->update_user_enrol($instance, $started, timestart: $now, timeend: $now + 600);
+        $manual->update_user_enrol($instance, $ended, timestart: $now - 600, timeend: $now);
+        $manual->update_user_enrol($instance, $future, timestart: $now + 600);
+        $manual->update_user_enrol($instance, $suspended, status: ENROL_USER_SUSPENDED);
+        $manual->update_user_enrol($instance, $overlap, timestart: $now - 600, timeend: $now + 600);
+        $self->enrol_user($another, $overlap, timestart: $now - 30, timeend: $now + 900);
+        $manual->update_user_enrol($instance, $disabled, status: ENROL_USER_SUSPENDED);
+        $self->enrol_user($disabledinstance, $disabled);
+        $DB->set_field('user', 'suspended', 1, ['id' => $account]);
+
+        $expected = array_values(array_filter(
+            array_diff($users, [$account]),
+            fn(int $userid): bool => enrol_get_enrolment_end($this->courseid, $userid) !== false,
+        ));
+        self::assertSame([$started, $unlimited, $overlap], $expected);
+        self::assertSame($expected, groups::assignment_members($cm, $groupid));
+        formatactions::cm($this->courseid)->set_groupmode($this->cmid, NOGROUPS);
+        self::assertSame([], groups::assignment_members($this->assignment_cm(), $groupid));
+    }
+
+    /** Групповая команда без совместного режима не может удалить существующую связь. */
+    public function test_group_operation_requires_a_joint_mode(): void {
+        $this->create_assignment_activity();
+        $nodeid = $this->publish_assignment_revision([['speak', 'task', null, true]])['speak'];
+        $groupid = $this->assignment_group($this->assignment_users(2));
+        $configured = $this->apply_assignment($this->assignment_command($nodeid, 'pair', [$groupid]));
+        self::assertSame('saved', $configured['status']);
+        $command = $this->assignment_command($nodeid, 'individual', [$groupid], operation: 'remove');
+        $missingmode = $command;
+        unset($missingmode['mode']);
+
+        $results = config::preview($this->courseid, $this->teacherid, [$command, $missingmode]);
+        self::assertSame(['skipped', 'skipped'], array_column($results, 'status'));
+        self::assertSame($configured['bindings'], $this->assignment_row($nodeid)['bindings']);
     }
 
     /** Сохраняет только поля, которые отправляет форма подтверждения. */

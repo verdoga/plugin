@@ -35,6 +35,7 @@
     * exerciseowner, completed, completedvalue — владелец и подтверждённое завершение.
     * status — локализованные строки label и разрешённые ссылки hasurl, url, linklabel.
     * resulttext, speakingmessage, speakingrows — результат и факты допустимой речевой практики.
+    * untitledmeetingmenu — показывать штатное меню планирования без авторского заголовка.
     * reviewresult — разрешённый результат ручной проверки для раскрываемой карточки.
       У строки есть haslabel, labelhtml, hasrole, rolehtml, submissionlabel и список links
       с labelhtml, url и newtab.
@@ -42,7 +43,7 @@
     * hasfields, fields — наличие и контекст собственных полей для exercise_fields.
     * children — авторский список контекстов дочерних нод.
     * isvariants, variant — блок вариантов и контекст lesson_variant.
-    * titlehtml, labelhtml и rolehtml подготовлены экспортом через
+    * titlehtml, labelhtml, rolehtml, nodeidhtml и actions[].namehtml подготовлены экспортом через
       htmlspecialchars($plain, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8', true).
 
     Example context (json):
@@ -82,7 +83,7 @@
     {{#workassignment}}data-sl-assignment-id="{{assignmentid}}" data-sl-pass-no="{{passno}}"{{/workassignment}}
     {{#workstep}}data-sl-work-step="{{.}}"{{/workstep}}
     {{#activeworkstep}}data-sl-active-work-step{{/activeworkstep}}
-    {{#hassourceid}}data-sl-node-source="{{nodeid}}"{{/hassourceid}}
+    {{#hassourceid}}data-sl-node-source="{{{nodeidhtml}}}"{{/hassourceid}}
     {{#interactivewidget}}data-sl-widget{{/interactivewidget}}
     {{#answerkey}}data-sl-answer-key{{/answerkey}}
     {{#variant}}
@@ -133,6 +134,9 @@
                 {{/exerciseowner}}
             </div>
         {{/hastitle}}
+        {{#untitledmeetingmenu}}
+            <div class="d-flex align-items-center{{#hasdisclosure}} card-header{{/hasdisclosure}}">{{{menuhtml}}}</div>
+        {{/untitledmeetingmenu}}
         {{#hasdisclosure}}
             <div class="card-body" id="{{panelid}}"{{^expanded}} hidden{{/expanded}}>
         {{/hasdisclosure}}
@@ -170,7 +174,7 @@
                 <div class="d-flex gap-2 flex-wrap">
                     {{#actions}}
                         <button type="button" class="btn btn-primary" data-sl-work-action="{{action}}"
-                            {{#collect}}data-sl-work-collect{{/collect}} aria-label="{{name}}" disabled>{{label}}</button>
+                            {{#collect}}data-sl-work-collect{{/collect}} aria-label="{{{namehtml}}}" disabled>{{label}}</button>
                     {{/actions}}
                 </div>
                 <p class="mt-2 mb-0" data-sl-work-pending hidden>{{#str}}playerworkpending, mod_smoothlingua{{/str}}</p>

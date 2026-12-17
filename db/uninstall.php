@@ -15,7 +15,7 @@
 // along with Moodle.  If not, see <https://www.gnu.org/licenses/>.
 
 /**
- * Очистка рабочей области при деинсталляции SmoothLingua.
+ * Очистка рабочих файлов и пользовательских настроек при деинсталляции SmoothLingua.
  *
  * @package    mod_smoothlingua
  * @copyright  2026 SmoothLingua
@@ -25,62 +25,67 @@
 declare(strict_types=1);
 
 use core\exception\moodle_exception;
+use mod_smoothlingua\local\import\workspace_path;
 
 defined('MOODLE_INTERNAL') || die();
 
 /**
- * Удаляет рабочие файлы импорта до общей очистки данных в Moodle.
+ * Удаляет рабочие файлы импорта и настройки показа до общей очистки данных в Moodle.
  *
  * @return bool Признак завершённой очистки.
  * @throws moodle_exception Если путь небезопасен или удаление завершилось ошибкой.
  */
 function xmldb_smoothlingua_uninstall(): bool {
-    global $CFG;
+    global $DB;
 
-    clearstatcache(true);
-    $directory = $CFG->dataroot;
-    foreach (['mod_smoothlingua', 'imports'] as $segment) {
-        // Без доступа к родителю lstat не отличает отсутствующий путь от недоступного.
-        if (@stat($directory . DIRECTORY_SEPARATOR . '.') === false) {
-            throw new moodle_exception('cannotdeletefile', 'error', '', null, 'mod_smoothlingua/imports: inaccessible parent');
+    try {
+        $directory = workspace_path::spool();
+        $stat = workspace_path::directory($directory, 'cleanspool');
+        if ($stat !== null) {
+            mod_smoothlingua_remove_import_spool($directory, $stat);
         }
-        $directory = rtrim($directory, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR . $segment;
-        if (@lstat($directory) === false) {
-            return true;
-        }
-        if (is_link($directory) || !is_dir($directory) || realpath($directory) !== $directory) {
-            throw new moodle_exception('cannotdeletefile', 'error', '', null, 'mod_smoothlingua/imports: invalid directory');
-        }
+    } catch (moodle_exception $failure) {
+        throw new moodle_exception('cannotdeletefile', 'error', '', null, 'mod_smoothlingua/imports', $failure);
     }
 
-    mod_smoothlingua_remove_import_spool($directory);
+    $preferences = ['smoothlingua_hidecompleted', 'smoothlingua_autoexpand'];
+    $DB->delete_records_list('user_preferences', 'name', $preferences);
+    // Штатный API также очищает значения, уже загруженные в текущем сеансе.
+    foreach ($preferences as $name) {
+        unset_user_preference($name);
+    }
     return true;
 }
 
 /**
  * Удаляет проверенный каталог и его содержимое, не переходя по символическим ссылкам.
  *
- * @param string $directory Канонический путь рабочего каталога импорта.
+ * @param string $path Канонический путь объекта рабочей области.
+ * @param array $stat Проверенные метаданные объекта без перехода по ссылке.
  * @throws moodle_exception Если каталог или его содержимое невозможно удалить.
  */
-function mod_smoothlingua_remove_import_spool(string $directory): void {
-    try {
-        $entries = new RecursiveIteratorIterator(
-            new RecursiveDirectoryIterator($directory, FilesystemIterator::SKIP_DOTS),
-            RecursiveIteratorIterator::CHILD_FIRST,
-        );
-        foreach ($entries as $entry) {
-            $path = $entry->getPathname();
-            $removed = !$entry->isLink() && $entry->isDir() ? @rmdir($path) : @unlink($path);
-            if (!$removed) {
-                throw new moodle_exception('cannotdeletefile', 'error', '', null, 'mod_smoothlingua/imports: entry removal failed');
-            }
+function mod_smoothlingua_remove_import_spool(string $path, array $stat): void {
+    $operation = 'cleanspool';
+    if (($stat['mode'] & workspace_path::TYPE) === workspace_path::DIRECTORY) {
+        workspace_path::check_directory($path, $stat, $operation);
+        $directory = @opendir($path);
+        if ($directory === false) {
+            throw new moodle_exception('importio', 'mod_smoothlingua');
         }
-    } catch (UnexpectedValueException $exception) {
-        throw new moodle_exception('cannotdeletefile', 'error', '', null, 'mod_smoothlingua/imports: traversal failed', $exception);
+        try {
+            while (($entry = readdir($directory)) !== false) {
+                if ($entry === '.' || $entry === '..') {
+                    continue;
+                }
+                $child = $path . '/' . $entry;
+                $info = workspace_path::entry($child, $operation);
+                if ($info !== null) {
+                    mod_smoothlingua_remove_import_spool($child, $info);
+                }
+            }
+        } finally {
+            closedir($directory);
+        }
     }
-
-    if (!@rmdir($directory)) {
-        throw new moodle_exception('cannotdeletefile', 'error', '', null, 'mod_smoothlingua/imports: directory removal failed');
-    }
+    workspace_path::remove($path, $stat, $operation);
 }

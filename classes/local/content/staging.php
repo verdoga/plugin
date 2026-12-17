@@ -19,7 +19,7 @@ declare(strict_types=1);
 namespace mod_smoothlingua\local\content;
 
 use core\context\system;
-use file_storage;
+use mod_smoothlingua\local\import\workspace_path;
 use moodle_exception;
 use stdClass;
 use stored_file;
@@ -145,7 +145,11 @@ final class staging {
 
         $DB->transactions_forbidden();
         $asset = self::building_asset($assetid);
-        $path = self::verified_asset_path((int) $asset->importid, $assetid, $decodedpath, $expectedsize);
+        $path = workspace_path::asset(workspace_path::job((int) $asset->importid), $assetid);
+        if (workspace_path::normalize($decodedpath, 'storeasset') !== $path) {
+            throw new moodle_exception('importworkspacemissing', 'mod_smoothlingua');
+        }
+        $stat = self::asset_stat($path, $expectedsize);
         $contextid = (int) system::instance()->id;
         $storage = get_file_storage();
         $file = $storage->get_file($contextid, 'mod_smoothlingua', self::FILEAREA, $assetid, '/', $asset->filename);
@@ -154,6 +158,8 @@ final class staging {
             if ($asset->filesize !== null || $asset->contenthash !== null) {
                 throw new moodle_exception('assetmismatch', 'mod_smoothlingua');
             }
+            $mimetype = self::safe_mimetype($asset, $path);
+            self::require_same_asset($path, $stat);
             $file = $storage->create_file_from_pathname([
                 'contextid' => $contextid,
                 'component' => 'mod_smoothlingua',
@@ -161,16 +167,13 @@ final class staging {
                 'itemid' => $assetid,
                 'filepath' => '/',
                 'filename' => $asset->filename,
-                'mimetype' => self::safe_mimetype($asset, $path),
+                'mimetype' => $mimetype,
             ], $path);
+            self::require_same_asset($path, $stat);
         }
         $hash = self::verify_stored_file($file, $contextid, $asset, $expectedsize);
         if ($replaying) {
-            $incominghash = file_storage::hash_from_path($path);
-            if ($incominghash === false) {
-                throw new moodle_exception('importio', 'mod_smoothlingua');
-            }
-            if ($incominghash !== $hash) {
+            if (self::hash_asset($path, $stat) !== $hash) {
                 throw new moodle_exception('assetmismatch', 'mod_smoothlingua');
             }
         }
@@ -785,32 +788,62 @@ final class staging {
     }
 
     /**
-     * Проверяет канонический spool-путь, обычный файл и его подтверждённую длину.
+     * Проверяет тип, принадлежность и подтверждённую длину файла перед локальным чтением.
      *
-     * @param int $importid Владелец рабочей области.
-     * @param int $assetid ID вложения.
-     * @param string $decodedpath Путь из результата декодирования.
+     * @param string $path Ожидаемый путь в spool задания.
      * @param int $expectedsize Подтверждённое число байтов.
-     * @return string Проверенный локальный путь.
+     * @return array Проверенные метаданные файла.
      */
-    private static function verified_asset_path(int $importid, int $assetid, string $decodedpath, int $expectedsize): string {
-        global $CFG;
-
-        $dataroot = rtrim($CFG->dataroot, '/');
-        $relative = "/mod_smoothlingua/imports/{$importid}/assets/{$assetid}.bin";
-        if ($decodedpath !== $dataroot . $relative) {
+    private static function asset_stat(string $path, int $expectedsize): array {
+        $stat = workspace_path::file($path, 'storeasset');
+        if ($stat === false) {
             throw new moodle_exception('importworkspacemissing', 'mod_smoothlingua');
         }
-        clearstatcache(true);
-        $root = realpath($dataroot);
-        $path = realpath($decodedpath);
-        if ($root === false || $path !== rtrim($root, '/') . $relative || !is_file($decodedpath) || is_link($decodedpath)) {
-            throw new moodle_exception('importworkspacemissing', 'mod_smoothlingua');
-        }
-        if ($expectedsize < 0 || filesize($decodedpath) !== $expectedsize) {
+        if ($expectedsize < 0 || $stat['size'] !== $expectedsize) {
             throw new moodle_exception('assetmismatch', 'mod_smoothlingua');
         }
-        return $path;
+        return $stat;
+    }
+
+    /**
+     * Повторно проверяет имя локального файла при вызове API, принимающего путь.
+     *
+     * @param string $path Канонический путь файла.
+     * @param array $expected Метаданные до чтения.
+     */
+    private static function require_same_asset(string $path, array $expected): void {
+        $current = self::asset_stat($path, $expected['size']);
+        if (!workspace_path::same_file($expected, $current) || $expected['mtime'] !== $current['mtime']) {
+            throw new moodle_exception('importworkspacemissing', 'mod_smoothlingua');
+        }
+    }
+
+    /**
+     * При повторе сверяет байты подтверждённого локального файла с хешем File API.
+     *
+     * @param string $path Канонический путь файла.
+     * @param array $expected Метаданные до чтения.
+     * @return string SHA-1 результата декодирования.
+     */
+    private static function hash_asset(string $path, array $expected): string {
+        $stream = workspace_path::open($path, 'rb', 'storeasset');
+        try {
+            $opened = fstat($stream);
+            if ($opened === false) {
+                throw new moodle_exception('importio', 'mod_smoothlingua');
+            }
+            if (!workspace_path::same_file($expected, $opened) || $opened['size'] !== $expected['size']) {
+                throw new moodle_exception('importworkspacemissing', 'mod_smoothlingua');
+            }
+            $context = hash_init('sha1');
+            if (@hash_update_stream($context, $stream, $expected['size']) !== $expected['size']) {
+                throw new moodle_exception('importio', 'mod_smoothlingua');
+            }
+            self::require_same_asset($path, $expected);
+            return hash_final($context);
+        } finally {
+            fclose($stream);
+        }
     }
 
     /**

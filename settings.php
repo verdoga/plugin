@@ -23,6 +23,7 @@
  */
 
 use core_admin\setting\setting\configexecutable;
+use core_admin\setting\setting\configselect;
 use mod_smoothlingua\local\speaking\voice;
 
 defined('MOODLE_INTERNAL') || die();
@@ -48,6 +49,25 @@ if ($ADMIN->fulltree) {
         get_string('speakingffprobepathdesc', 'mod_smoothlingua'),
         voice::DEFAULT_PROBE_PATH,
     ));
+    $meetinglanguage = new configselect(
+        'mod_smoothlingua/meetingemaillanguage',
+        get_string('meetingemaillanguage', 'mod_smoothlingua'),
+        get_string('meetingemaillanguagedesc', 'mod_smoothlingua'),
+        'recipient',
+        [
+            'recipient' => get_string('meetingemaillanguage_recipient', 'mod_smoothlingua'),
+            'en' => get_string('meetingemaillanguage_en', 'mod_smoothlingua'),
+            'ru' => get_string('meetingemaillanguage_ru', 'mod_smoothlingua'),
+        ],
+    );
+    $meetinglanguage->set_validate_function(static function (string $language): string {
+        if ($language === 'ru' && !get_string_manager()->translation_exists('ru', true)) {
+            return get_string('meetingemaillanguage_ruunavailable', 'mod_smoothlingua');
+        }
+        return '';
+    });
+    $settings->add($meetinglanguage);
 }
+$settings->visiblename = get_string('settings');
 $ADMIN->add('modsmoothlingua', $settings);
 $settings = null;

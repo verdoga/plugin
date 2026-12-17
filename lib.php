@@ -24,6 +24,8 @@
 
 declare(strict_types=1);
 
+use core\clock;
+use core\di;
 use core\lock\lock_config;
 use core\navigation\navigation_node;
 use core\url;
@@ -34,6 +36,8 @@ use mod_smoothlingua\local\content\cleanup;
 use mod_smoothlingua\local\content\deletion_fence;
 use mod_smoothlingua\local\content\identity;
 use mod_smoothlingua\local\content\text_storage;
+use mod_smoothlingua\local\meeting\access as meeting_access;
+use mod_smoothlingua\local\meeting\calendar as meeting_calendar;
 use mod_smoothlingua\local\player\page_view;
 use mod_smoothlingua\output\lesson;
 
@@ -55,7 +59,7 @@ function smoothlingua_supports($feature) {
 }
 
 /**
- * Добавляет назначения, речевую практику и ручную проверку в навигацию курса.
+ * Добавляет учебные страницы SmoothLingua в навигацию курса.
  *
  * @param navigation_node $navigation Узел настроек курса.
  * @param stdClass $course Запись курса Moodle.
@@ -66,6 +70,15 @@ function mod_smoothlingua_extend_navigation_course($navigation, $course, $contex
 
     if ((int) $course->id === (int) SITEID || !isloggedin() || isguestuser()) {
         return;
+    }
+    if (meeting_access::can_list($course, (int) $USER->id)) {
+        $navigation->add(
+            get_string('meetings', 'mod_smoothlingua'),
+            new url('/mod/smoothlingua/meetings.php', ['id' => $course->id]),
+            navigation_node::TYPE_SETTING,
+            null,
+            'smoothlingua_meetings',
+        );
     }
     if (is_enrolled($context, null, '', true) || has_capability('mod/smoothlingua:manageassignments', $context)) {
         $navigation->add(
@@ -94,6 +107,19 @@ function mod_smoothlingua_extend_navigation_course($navigation, $course, $contex
     foreach ($links as $key => $link) {
         $navigation->add($link['label'], $link['url'], navigation_node::TYPE_SETTING, null, $key);
     }
+}
+
+/**
+ * Применяет текущий допуск участника к личному событию встречи.
+ *
+ * @param calendar_event $event Событие из фабрики Moodle.
+ * @param int $userid Пользователь, для которого Core запрашивает видимость.
+ * @return bool Видимость события.
+ */
+function mod_smoothlingua_core_calendar_is_event_visible(\calendar_event $event, $userid = 0): bool {
+    global $USER;
+    $subject = $userid === 0 ? (int) ($USER->id ?? 0) : (int) $userid;
+    return $subject > 0 && meeting_calendar::is_visible($event, $subject, di::get(clock::class)->time());
 }
 
 /**

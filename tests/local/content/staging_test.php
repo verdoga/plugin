@@ -18,12 +18,9 @@ declare(strict_types=1);
 
 namespace mod_smoothlingua\local\content;
 
-use mod_smoothlingua\fixture_data;
 use core\exception\moodle_exception;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
-
-require_once(__DIR__ . '/../../fixture_data.php');
 
 /**
  * Проверки подготовки нормализованного урока и восстановления файла после остановки.
@@ -319,7 +316,8 @@ final class staging_test extends \advanced_testcase {
             $this->assertSame(strlen($decoded), file_put_contents($path, $decoded));
             if ($decoded === 'abc') {
                 staging::store_asset($assetid, $path, 3);
-                staging::store_asset($assetid, $path, 3);
+                $reopen = DIRECTORY_SEPARATOR === '\\' ? str_replace('/', '\\', $path) : $path;
+                staging::store_asset($assetid, $reopen, 3);
                 $saved = $DB->get_record('smoothlingua_asset', ['id' => $assetid], '*', MUST_EXIST);
                 $this->assertEquals(3, $saved->filesize);
                 $this->assertSame('a9993e364706816aba3e25717850c26c9cd0d89d', $saved->contenthash);
@@ -348,6 +346,60 @@ final class staging_test extends \advanced_testcase {
     /** Совпадение, другой размер и другой хеш при том же размере. */
     public static function replay_bytes(): array {
         return ['identical' => ['abc'], 'other size' => ['abcd'], 'other digest' => ['abd']];
+    }
+
+    /** Чужой локатор и связанный файл отбрасываются до записи в файловую область Moodle. */
+    #[DataProvider('foreign_asset_paths')]
+    public function test_store_asset_rejects_foreign_files(bool $hardlink): void {
+        global $DB;
+        $this->resetAfterTest();
+        $this->setAdminUser();
+        $course = $this->getDataGenerator()->create_course();
+        $plan = $this->plan((int)$course->id, 'Media');
+        $neighbour = $this->plan((int)$course->id, 'Other media');
+        $contentid = staging::begin($plan->id, '1.0');
+        $position = $this->position(0, 0);
+        $records = [
+            $this->page(), $this->node('Media', 'media', 0), $this->data(0, 0, 'media', 'body', null),
+            ['kind' => 'asset', 'sourcefilename' => 'original.wav', 'mimetype' => 'audio/wav'] + $position,
+        ];
+        $assetid = staging::append($plan->id, $contentid, $records, $position)['assetid'];
+        $owned = make_upload_directory("mod_smoothlingua/imports/{$plan->importid}/assets");
+        $foreign = make_upload_directory("mod_smoothlingua/imports/{$neighbour->importid}/assets");
+        $path = $owned . "/{$assetid}.bin";
+        $otherpath = $foreign . "/{$assetid}.bin";
+        $bytes = "\x00\r\n\xff";
+        try {
+            $this->assertSame(strlen($bytes), file_put_contents($path, $bytes));
+            if ($hardlink) {
+                if (!function_exists('link') || !@link($path, $otherpath)) {
+                    $this->markTestSkipped('Для проверки требуется поддержка жёстких ссылок.');
+                }
+            } else {
+                $this->assertSame(strlen($bytes), file_put_contents($otherpath, $bytes));
+            }
+            try {
+                staging::store_asset($assetid, $hardlink ? $path : $otherpath, strlen($bytes));
+                $this->fail('Принят файл из другого рабочего каталога задания.');
+            } catch (moodle_exception $exception) {
+                $this->assertSame('importworkspacemissing', $exception->errorcode);
+            }
+            $this->assertFalse(get_file_storage()->get_file(
+                \context_system::instance()->id, 'mod_smoothlingua', 'importasset', $assetid, '/', 'asset.wav',
+            ));
+            $asset = $DB->get_record('smoothlingua_asset', ['id' => $assetid], '*', MUST_EXIST);
+            $this->assertNull($asset->filesize);
+            $this->assertNull($asset->contenthash);
+            $this->assertSame($bytes, file_get_contents($otherpath));
+        } finally {
+            fulldelete(dirname($owned));
+            fulldelete(dirname($foreign));
+        }
+    }
+
+    /** @return array<string,array{bool}> Способы обращения к файлу соседнего задания. */
+    public static function foreign_asset_paths(): array {
+        return ['чужой путь' => [false], 'жёсткая ссылка' => [true]];
     }
 
     /** Импорт и повторная проверка файла для восстановления дают один безопасный MIME. */
@@ -385,6 +437,7 @@ final class staging_test extends \advanced_testcase {
             $this->assertSame($expected, $file->get_mimetype());
             $restoredpath = make_request_directory() . '/blob';
             $this->assertTrue($file->copy_content_to($restoredpath));
+            $this->assertSame($bytes, file_get_contents($restoredpath));
             $this->assertSame($expected, staging::safe_mimetype($asset, $restoredpath));
         } finally {
             fulldelete(dirname($directory));
@@ -394,7 +447,9 @@ final class staging_test extends \advanced_testcase {
     /** Проверяет сигнатуру файла и учитывает роль настоящих субтитров. */
     public static function media_types(): array {
         $vtt = "WEBVTT\r\n\r\n00:00:00.000 --> 00:00:01.000\r\nТекст\r\n";
-        $gif = fixture_data::bytes('assets/staging.gif');
+        // GIF89a размером 1×1 с двухцветной палитрой и одним пикселем.
+        $gif = "GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff"
+            . "\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00\x3b";
         return [
             'изображение' => ['picture.gif', 'image/gif', 'body', $gif, 'image/gif'],
             'субтитры' => ['captions.vtt', 'text/vtt', 'subtitles', $vtt, 'text/vtt'],

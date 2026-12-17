@@ -1,0 +1,47 @@
+{
+    "two header rows, empty columns, escaped bar and split cell": [
+        "| H1 || H2 |\r\n| A  || B  |\r\n \t---\t\r\n\r\n| x\\|y || <first|second> |"
+    ],
+    "original DSL verb forms": [
+        "Tense | Pronouns | Forms\n---\nPresent | <I | he, she, it> | <am | is>\nPast | <I | he, she, it> | <was | was>"
+    ],
+    "divider is special only as an entire unescaped line": [
+        "\t\\--- \n0\n   \t\n --- inside \n----"
+    ],
+    "no Markdown inference": [
+        "A | B\n--- | ---\n0 | 1"
+    ],
+    "punctuation, Unicode, internal whitespace and literal comparisons": [
+        "\t1 < 2 и 3 > 2 | ʃa, b: c;\t d!  e \t"
+    ],
+    "escaped edges, split with an empty middle and empty outer parts": [
+        "\\<x\\> | <1 \\< 2||3 \\> 2> | <|a\\|b|>"
+    ],
+    "even and odd backslash runs": [
+        "x\\\\|y\nx\\\\\\|y|z"
+    ],
+    "tag escape at row start and at second cell start": [
+        "  \\@note This is ordinary text. | \\@note second"
+    ],
+    "heading escape at row start and at second cell start": [
+        "  \\# This is not a heading. | \\# second"
+    ],
+    "tag and heading markers inside the first cell": [
+        "Text \\@note and \\# are internal"
+    ],
+    "unescaped markers inside a line are ordinary text": [
+        "Text @note here | # Heading\nText # here | @note Nested"
+    ],
+    "escaped standalone braces are literal data": [
+        "  \\{\t\n\t\\}  "
+    ],
+    "paired backslashes before row-start markers": [
+        "\\\\@note first\n\\\\# second"
+    ],
+    "unknown escape, literal braces, entity and markup": [
+        "\\q \\{IPA\\} & &#65; | \\<em>Name</em\\>"
+    ],
+    "only empty cells and parts are still rectangular": [
+        "||\n|<|>|"
+    ]
+}

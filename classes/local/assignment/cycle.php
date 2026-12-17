@@ -150,13 +150,22 @@ final class cycle {
     /**
      * Возвращает текущую роль, состав и состояние с точки зрения участника.
      *
+     * @param cm_info $cm Элемент курса.
+     * @param array $publication Зафиксированная публикация.
      * @param stdClass $assignment Действующее назначение.
      * @param int $targetid Постоянная цель.
      * @param int $userid Участник.
      * @param string|null $groupname Актуальное видимое имя группы.
      * @return array Контекст участника.
      */
-    public static function present(stdClass $assignment, int $targetid, int $userid, ?string $groupname = null): array {
+    public static function present(
+        cm_info $cm,
+        array $publication,
+        stdClass $assignment,
+        int $targetid,
+        int $userid,
+        ?string $groupname = null,
+    ): array {
         global $DB;
         $evidence = self::evidence_context($assignment, $targetid);
         $pass = $DB->get_records('smoothlingua_grppass', [
@@ -166,6 +175,8 @@ final class cycle {
         $complete = ($pass[$userid]->timecomplete ?? null) !== null;
         $allcomplete = self::all_complete($pass, count($evidence['roles']));
         $lastpass = (int) $assignment->currentpass === (int) $assignment->passcount;
+        $swapready = $allcomplete && ($lastpass || !(bool) $assignment->swaproles
+            || !self::has_active_repeat($cm, $publication, $evidence));
         $members = [];
         foreach (self::participant_names(array_keys($evidence['roles'])) as $memberid => $nickname) {
             $members[] = ['userid' => $memberid, 'nickname' => $nickname];
@@ -177,7 +188,7 @@ final class cycle {
             'roleindex' => $role['roleindex'], 'branchnodeid' => $role['branchnodeid'],
             'passno' => (int) $assignment->currentpass, 'passcount' => (int) $assignment->passcount,
             'confirmversion' => (int) $assignment->confirmversion, 'complete' => $complete,
-            'swapstate' => self::swap_state($assignment, $pass[$userid] ?? null, $allcomplete, $lastpass),
+            'swapstate' => self::swap_state($assignment, $pass[$userid] ?? null, $swapready, $lastpass),
             'cyclecomplete' => $lastpass && $allcomplete,
         ];
     }
@@ -244,15 +255,14 @@ final class cycle {
      */
     public static function record_completion(array $context, bool $complete, int $now, ?int $attemptid = null): array {
         $assignment = self::assignment_for_completion($context);
-        if (!$complete || (int) $assignment->currentpass < (int) $assignment->passcount) {
-            $result = self::reconcile_open_pass($context['assignmentid'], [$context['userid'] => $complete], $now);
-            return self::completion_result($context, $result);
-        }
-
         $cm = get_fast_modinfo($context['courseid'], $context['userid'])->get_cm($context['cmid']);
         $publication = reader::read_display_publication($cm, true);
         if ($publication === null || $publication['contentid'] !== $context['contentid']) {
             throw new moodle_exception('assignmentstale', 'mod_smoothlingua');
+        }
+        if (!$complete || (int) $assignment->currentpass < (int) $assignment->passcount) {
+            $result = self::reconcile_open_pass($context['assignmentid'], [$context['userid'] => $complete], $now);
+            return self::completion_result($cm, $publication, $context, $result);
         }
         $pass = self::evidence_context($assignment, $context['targetnodeid']);
         $pass['roles'][$context['userid']]['materialviewed'] = true;
@@ -260,7 +270,7 @@ final class cycle {
         $result = self::reconcile_proved_pass(
             $cm, $pass, $proof, $speakingnodes, $now, $context['userid'], attemptid: $attemptid, material: $attemptid === null,
         );
-        return self::completion_result($context, $result);
+        return self::completion_result($cm, $publication, $context, $result);
     }
 
     /**
@@ -288,7 +298,7 @@ final class cycle {
         foreach ($result['changed'] ? array_keys($pass['roles']) : [$context['userid']] as $userid) {
             self::queue_refresh((int) $cm->id, $userid);
         }
-        return self::completion_result($context, $result);
+        return self::completion_result($cm, $publication, $context, $result);
     }
 
     /**
@@ -309,15 +319,18 @@ final class cycle {
     /**
      * Возвращает роль после применения доказательств и изменения версии подтверждений.
      *
+     * @param cm_info $cm Элемент курса.
+     * @param array $publication Зафиксированная публикация.
      * @param array $context Текущая роль команды.
      * @param array $result Результат сверки.
      * @return array Изменение и обновлённая роль.
      */
-    private static function completion_result(array $context, array $result): array {
+    private static function completion_result(cm_info $cm, array $publication, array $context, array $result): array {
         $assignment = self::assignment_for_completion($context);
+        $role = self::present($cm, $publication, $assignment, $context['targetnodeid'], $context['userid'], $context['groupname']);
         return [
             'changed' => $result['changed'], 'cyclecompleted' => $result['cyclecompleted'],
-            'context' => self::present($assignment, $context['targetnodeid'], $context['userid'], $context['groupname']),
+            'context' => $role,
         ];
     }
 
@@ -352,7 +365,7 @@ final class cycle {
             return $result;
         }
         if ($result['cyclecompleted'] || $acceptedrepeat) {
-            speaking_publication::freeze($pass['assignmentid'], $pass['passno'], $speakingnodes);
+            speaking_publication::freeze($cm, $pass['assignmentid'], $pass['passno'], $speakingnodes);
         }
         if ($attemptid !== null || ($material && $result['cyclecompleted'])) {
             self::capture_review_proof($cm, $pass['assignmentid'], $attemptid);
@@ -599,17 +612,50 @@ final class cycle {
             }
         }
         if (count($proof) !== count($evidence['roles']) || in_array(null, $proof, true) || in_array(false, $proof, true)
-                || $currentpass >= (int) $assignment->passcount || $updated['invalidated']) {
+                || $currentpass >= (int) $assignment->passcount || $updated['invalidated']
+                || self::has_active_repeat($cm, $publication, $evidence, $speakingnodes)) {
             $fresh = $DB->get_record('smoothlingua_grpassign', ['id' => $assignmentid], '*', MUST_EXIST);
-            $row = self::present($fresh, $context['targetnodeid'], $userid, $context['groupname']);
+            $row = self::present($cm, $publication, $fresh, $context['targetnodeid'], $userid, $context['groupname']);
             return self::confirmation('not_ready', null, $row, self::participants($evidence, $proof));
         }
-        return self::accept_confirmation($assignment, $context, $evidence, $proof, $now);
+        return self::accept_confirmation($cm, $publication, $assignment, $context, $evidence, $proof, $now);
+    }
+
+    /**
+     * Отличает открытые повторы текущих обязанностей от черновиков снятых работ.
+     *
+     * @param cm_info $cm Элемент курса.
+     * @param array $publication Зафиксированная публикация.
+     * @param array $evidence Роли прохода.
+     * @param array<int,list<int>>|null $speakingnodes Уже рассчитанные речевые обязательства, если доступны.
+     * @return bool Текущий проход ждёт принятия повтора.
+     */
+    private static function has_active_repeat(
+        cm_info $cm,
+        array $publication,
+        array $evidence,
+        ?array $speakingnodes = null,
+    ): bool {
+        $drafts = speaking_publication::open_repeats($evidence['assignmentid'], $evidence['passno']);
+        if ($drafts === []) {
+            return false;
+        }
+        if ($speakingnodes === null) {
+            work::assignment_completion($cm, $publication, $evidence, speakingnodesbyuser: $speakingnodes);
+        }
+        foreach ($drafts as $draft) {
+            if (in_array((int) $draft->nodeid, $speakingnodes[$draft->userid] ?? [], true)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
      * Принимает собственное подтверждение и применяет общий сдвиг при полном согласии.
      *
+     * @param cm_info $cm Элемент курса.
+     * @param array $publication Зафиксированная публикация.
      * @param stdClass $assignment Текущее назначение.
      * @param array $context Проверенный контекст подтверждения.
      * @param array $evidence Роли прохода.
@@ -618,6 +664,8 @@ final class cycle {
      * @return array Результат команды.
      */
     private static function accept_confirmation(
+        cm_info $cm,
+        array $publication,
         stdClass $assignment,
         array $context,
         array $evidence,
@@ -634,7 +682,9 @@ final class cycle {
 
         $participants = self::participants($evidence, $proof);
         if (in_array(false, array_column($participants, 'confirmed'), true)) {
-            $row = self::present($assignment, $context['targetnodeid'], $context['userid'], $context['groupname']);
+            $row = self::present(
+                $cm, $publication, $assignment, $context['targetnodeid'], $context['userid'], $context['groupname'],
+            );
             return self::confirmation('confirmed', null, $row, $participants);
         }
 
@@ -644,7 +694,9 @@ final class cycle {
             'id' => $assignment->id, 'currentpass' => $assignment->currentpass, 'confirmversion' => $assignment->confirmversion,
         ]);
         self::insert_pass((int) $assignment->id, (int) $assignment->currentpass, array_keys($evidence['roles']));
-        $advanced = self::present($assignment, $context['targetnodeid'], $context['userid'], $context['groupname']);
+        $advanced = self::present(
+            $cm, $publication, $assignment, $context['targetnodeid'], $context['userid'], $context['groupname'],
+        );
         $assignmentid = (int) $assignment->id;
         $passno = (int) $assignment->currentpass;
         speaking_roles::advanced(
@@ -729,15 +781,15 @@ final class cycle {
      *
      * @param stdClass $assignment Назначение.
      * @param stdClass|null $ownpass Запись участника.
-     * @param bool $allcomplete Весь проход завершён.
+     * @param bool $swapready Весь проход завершён и повторы приняты.
      * @param bool $lastpass Цикл на последнем проходе.
      * @return string Состояние обмена.
      */
-    private static function swap_state(stdClass $assignment, ?stdClass $ownpass, bool $allcomplete, bool $lastpass): string {
+    private static function swap_state(stdClass $assignment, ?stdClass $ownpass, bool $swapready, bool $lastpass): string {
         return match (true) {
             !(bool) $assignment->swaproles => 'disabled',
             $lastpass => 'finished',
-            !$allcomplete => 'waiting_completion',
+            !$swapready => 'waiting_completion',
             ($ownpass->timeswap ?? null) !== null => 'confirmed',
             default => 'available',
         };

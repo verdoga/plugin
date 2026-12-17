@@ -20,6 +20,8 @@ namespace mod_smoothlingua\local\import;
 
 use coding_exception;
 use context_course;
+use core\context\module;
+use core\context_helper;
 use core_courseformat\formatactions;
 use core_text;
 use mod_smoothlingua\local\content\text_storage;
@@ -157,6 +159,34 @@ final class placement {
      */
     public static function require_course_bounds(int $courseid, string $operation): void {
         self::course_bounds($courseid, $operation, deadline::profile());
+    }
+
+    /**
+     * Проверяет видимость физического раздела при показе, подтверждении и публикации места.
+     *
+     * @param bool $visible Нативный флаг видимости раздела.
+     * @param context_course $context Контекст подтверждённого курса.
+     * @param int $userid Инициатор импорта.
+     * @return bool Может ли инициатор использовать раздел.
+     */
+    public static function can_view_section(bool $visible, context_course $context, int $userid): bool {
+        return $visible || has_capability('moodle/course:viewhiddensections', $context, $userid);
+    }
+
+    /**
+     * Проверяет видимость CM, которому Moodle делегирует раздел назначения.
+     *
+     * @param bool $visible Нативный флаг видимости CM подраздела.
+     * @param int $cmid Проверенный ID владельца подраздела.
+     * @param int $userid Инициатор импорта.
+     * @return bool Может ли инициатор использовать подраздел.
+     */
+    public static function can_view_subsection_module(bool $visible, int $cmid, int $userid): bool {
+        if ($visible) {
+            return true;
+        }
+        $context = module::instance($cmid, IGNORE_MISSING);
+        return $context !== false && has_capability('moodle/course:viewhiddenactivities', $context, $userid);
     }
 
     /**
@@ -311,6 +341,7 @@ final class placement {
      * @param int $sectionid Проверяемый ID Moodle.
      * @param stdClass|null $parent Проверенный физический родитель подраздела.
      * @return stdClass|null Допустимый раздел и его нативные поля.
+     * @throws moodle_exception Если существующее место скрыто от инициатора.
      */
     private function section_by_id(string $kind, int $sectionid, ?stdClass $parent): ?stdClass {
         global $DB;
@@ -324,11 +355,15 @@ final class placement {
         $section = $DB->get_record(
             'course_sections',
             ['id' => $sectionid, 'course' => $this->course->id],
-            'id,course,section,name,component',
+            'id,course,section,name,component,visible',
         );
         $minsection = $kind === 'unit' ? 1 : 0;
         if ($section === false || !empty($section->component) || (int) $section->section < $minsection) {
             return null;
+        }
+        $context = context_course::instance((int) $this->course->id);
+        if (!self::can_view_section((bool) $section->visible, $context, (int) $this->job->userid)) {
+            $this->permission_denied();
         }
         $section->sequence = $this->bounded_sequence($sectionid);
         return $section;
@@ -340,6 +375,7 @@ final class placement {
      * @param int $sectionid Проверяемый раздел.
      * @param int $parentid Ожидаемый физический родитель.
      * @return stdClass|null Делегированная секция действующего владельца в этом месте.
+     * @throws moodle_exception Если раздел или его владелец скрыт от инициатора.
      */
     private function subsection_by_id(int $sectionid, int $parentid): ?stdClass {
         $section = $this->native_subsections(null, $sectionid)[$sectionid] ?? null;
@@ -349,6 +385,12 @@ final class placement {
         $parent = $this->section_by_id('root', $parentid, null);
         if ($parent === null || !in_array((string) $section->cmid, explode(',', $parent->sequence), true)) {
             return null;
+        }
+        $context = context_course::instance((int) $this->course->id);
+        $userid = (int) $this->job->userid;
+        if (!self::can_view_section((bool) $section->visible, $context, $userid)
+                || !self::can_view_subsection_module((bool) $section->cmvisible, (int) $section->cmid, $userid)) {
+            $this->permission_denied();
         }
         return $section;
     }
@@ -364,8 +406,8 @@ final class placement {
         global $DB;
 
         $criteria = $sectionid === null ? 'cm.section = :physicalid' : 'ds.id = :physicalid';
-        $sql = "SELECT ds.id, ds.course, ds.section, ds.name, ds.component, ds.itemid, cm.id AS cmid,
-                       cm.section AS parentsectionid
+        $sql = "SELECT ds.id, ds.course, ds.section, ds.name, ds.component, ds.itemid, ds.visible, cm.id AS cmid,
+                       cm.section AS parentsectionid, cm.visible AS cmvisible
                   FROM {course_modules} cm
                   JOIN {modules} m ON m.id = cm.module AND m.name = :modname
                   JOIN {subsection} sub ON sub.id = cm.instance AND sub.course = cm.course
@@ -975,7 +1017,7 @@ final class placement {
     private function preflight_replace(): void {
         global $DB;
 
-        $sql = "SELECT p.id, cs.id AS sectionid
+        $sql = "SELECT p.id, cs.id AS sectionid, cm.id AS cmid
                   FROM {smoothlingua_imp_lesson} p
              LEFT JOIN {modules} m ON m.name = :modname
              LEFT JOIN {course_modules} cm ON cm.id = p.cmid AND cm.course = :courseid AND cm.module = m.id
@@ -989,14 +1031,24 @@ final class placement {
             'courseid' => $this->course->id, 'importid' => $this->job->id, 'modname' => 'smoothlingua',
         ], 0, $limit + 1);
         $this->check_limit('maxcoursecms', count($rows), (int) $this->course->id);
+        context_helper::preload_course((int) $this->course->id);
+        $userid = (int) $this->job->userid;
         $sections = [];
         foreach ($rows as $row) {
-            if ($row->sectionid === null || (int) $row->sectionid <= 0) {
+            $sectionid = (int) $row->sectionid;
+            $cmid = (int) $row->cmid;
+            $context = $sectionid > 0 && $cmid > 0 ? module::instance($cmid, IGNORE_MISSING) : false;
+            if ($context === false) {
                 throw new moodle_exception('lessontargetchanged', 'mod_smoothlingua', '', [
                     'operation' => $this->operation, 'subjectid' => (int) $row->id,
                 ]);
             }
-            $sections[(int) $row->sectionid] = true;
+            if (!has_capability('moodle/course:manageactivities', $context, $userid)) {
+                throw new moodle_exception('importpermissiondenied', 'mod_smoothlingua', '', [
+                    'operation' => $this->operation, 'subjectid' => $cmid,
+                ]);
+            }
+            $sections[$sectionid] = true;
         }
         foreach (array_keys($sections) as $sectionid) {
             $this->check_section_capacity($sectionid, 0);

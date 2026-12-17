@@ -1,0 +1,8 @@
+{
+  "recorded-observation": "A recorded leaf observation.",
+  "inline": "First _____{seed}",
+  "textarea": "Observation _____",
+  "moved-question": "Notebook question",
+  "moved-answer": "Old notebook entry",
+  "new-owner-key": "New owner's closed answer"
+}

@@ -225,6 +225,32 @@ final class asset_file_display_test extends \advanced_testcase {
         $this->assertNull(asset_file::resolve($this->context->id, $this->pinned()));
     }
 
+    /** Оборванная ссылка остаётся внешней по контракту хранения урока и сохранённой попытки. */
+    public function test_file_readers_reject_orphaned_reference_ids(): void {
+        global $DB;
+
+        $storage = get_file_storage();
+        $published = $storage->create_file_from_string($this->file_record(17, 'asset.txt', 'text/plain'), self::BYTES);
+        $attempt = $storage->create_file_from_string([
+            'filearea' => 'attemptasset', 'userid' => $this->student->id,
+        ] + $this->file_record(18, 'a1.txt', 'text/plain'), self::BYTES);
+        $manifest = ['filename' => 'a1.txt', 'mimetype' => 'text/plain', 'sizebytes' => strlen(self::BYTES),
+            'contenthash' => sha1(self::BYTES)];
+        $this->assertNotNull(asset_file::resolve($this->context->id, $this->pinned()));
+        $this->assertNotNull(asset_file::read_attempt_file($this->context->id, 18, (int) $this->student->id, $manifest));
+
+        $missingid = 2147483647;
+        foreach ([$published, $attempt] as $file) {
+            $DB->set_field('files', 'referencefileid', $missingid, ['id' => $file->get_id()]);
+            $unresolved = $storage->get_file_by_id($file->get_id());
+            $this->assertInstanceOf(stored_file::class, $unresolved);
+            $this->assertFalse($unresolved->is_external_file());
+            $this->assertSame($missingid, (int) $unresolved->get_referencefileid());
+        }
+        $this->assertNull(asset_file::resolve($this->context->id, $this->pinned()));
+        $this->assertNull(asset_file::read_attempt_file($this->context->id, 18, (int) $this->student->id, $manifest));
+    }
+
     /** Обе формы URL Moodle используют один канонический путь с единственным признаком скачивания. */
     public function test_url_and_download_url_use_native_pluginfile_routes(): void {
         global $CFG;

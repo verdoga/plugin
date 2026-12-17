@@ -1,0 +1,754 @@
+{
+  "id": "widgetlab",
+  "pages": [
+    {
+      "id": "field",
+      "title": "Field notebook",
+      "nodes": [
+        {
+          "id": "journal",
+          "type": "task",
+          "flags": {},
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Journal",
+              "answers": [],
+              "hint": ""
+            }
+          ],
+          "nodes": [
+            {
+              "id": "journal-input",
+              "type": "multifill",
+              "flags": {},
+              "data": [
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "\nFirst _____\n",
+                  "answers": [],
+                  "hint": "Journal hint"
+                },
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "Last line",
+                  "answers": [],
+                  "hint": ""
+                }
+              ],
+              "nodes": []
+            },
+            {
+              "id": "journal-note",
+              "type": "text",
+              "flags": {},
+              "data": [
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "Notes after the journal",
+                  "answers": [],
+                  "hint": ""
+                }
+              ],
+              "nodes": []
+            }
+          ]
+        },
+        {
+          "id": "fieldwork",
+          "type": "task",
+          "flags": {},
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Fieldwork",
+              "answers": [],
+              "hint": ""
+            }
+          ],
+          "nodes": [
+            {
+              "id": "field-question",
+              "type": "question",
+              "flags": {},
+              "data": [
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "What grows here?",
+                  "answers": [],
+                  "hint": ""
+                }
+              ],
+              "nodes": []
+            },
+            {
+              "id": "single",
+              "type": "singleChoice",
+              "flags": {},
+              "data": [
+                {
+                  "type": "text",
+                  "role": "instruction",
+                  "value": "Pick one",
+                  "answers": [],
+                  "hint": ""
+                },
+                {
+                  "type": "collection",
+                  "role": "options",
+                  "value": [
+                    {
+                      "type": "text",
+                      "role": "option",
+                      "value": "Oak",
+                      "answers": [],
+                      "hint": "Oak clue"
+                    },
+                    {
+                      "type": "text",
+                      "role": "option",
+                      "value": "Ash",
+                      "answers": [],
+                      "hint": "First ash"
+                    },
+                    {
+                      "type": "text",
+                      "role": "option",
+                      "value": "Ash",
+                      "answers": [],
+                      "hint": "Second ash"
+                    }
+                  ],
+                  "answers": [],
+                  "hint": ""
+                }
+              ],
+              "nodes": []
+            },
+            {
+              "id": "multiple",
+              "type": "multipleChoice",
+              "flags": {},
+              "data": [
+                {
+                  "type": "text",
+                  "role": "instruction",
+                  "value": "More than one",
+                  "answers": [],
+                  "hint": ""
+                },
+                {
+                  "type": "collection",
+                  "role": "options",
+                  "value": [
+                    {
+                      "type": "text",
+                      "role": "option",
+                      "value": "Leaf",
+                      "answers": [],
+                      "hint": "Leaf clue"
+                    },
+                    {
+                      "type": "text",
+                      "role": "option",
+                      "value": "Leaf",
+                      "answers": [],
+                      "hint": "Leaf clue"
+                    },
+                    {
+                      "type": "text",
+                      "role": "option",
+                      "value": "Fruit",
+                      "answers": [],
+                      "hint": "Fruit clue"
+                    }
+                  ],
+                  "answers": [],
+                  "hint": ""
+                }
+              ],
+              "nodes": []
+            },
+            {
+              "id": "match",
+              "type": "matching",
+              "flags": {},
+              "data": [
+                {
+                  "type": "collection",
+                  "role": "items",
+                  "value": [
+                    {
+                      "type": "text",
+                      "role": "item",
+                      "value": "Upper branch",
+                      "answers": [],
+                      "hint": ""
+                    },
+                    {
+                      "type": "text",
+                      "role": "item",
+                      "value": "Lower branch",
+                      "answers": [],
+                      "hint": ""
+                    },
+                    {
+                      "type": "text",
+                      "role": "item",
+                      "value": "Last branch",
+                      "answers": [],
+                      "hint": ""
+                    }
+                  ],
+                  "answers": [],
+                  "hint": ""
+                },
+                {
+                  "type": "collection",
+                  "role": "options",
+                  "value": [
+                    {
+                      "type": "text",
+                      "role": "option",
+                      "value": "Green",
+                      "answers": [],
+                      "hint": "Green clue"
+                    },
+                    {
+                      "type": "text",
+                      "role": "option",
+                      "value": "Gold",
+                      "answers": [],
+                      "hint": "Gold clue"
+                    }
+                  ],
+                  "answers": [],
+                  "hint": ""
+                }
+              ],
+              "nodes": []
+            }
+          ]
+        },
+        {
+          "id": "numbered",
+          "type": "task",
+          "flags": {},
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Numbered places",
+              "answers": [],
+              "hint": ""
+            }
+          ],
+          "nodes": [
+            {
+              "id": "numbered-order",
+              "type": "ordering",
+              "flags": {},
+              "data": [
+                {
+                  "type": "collection",
+                  "role": "items",
+                  "value": [
+                    {
+                      "type": "text",
+                      "role": "item",
+                      "value": "Oak",
+                      "answers": [],
+                      "hint": ""
+                    },
+                    {
+                      "type": "text",
+                      "role": "item",
+                      "value": "Ash",
+                      "answers": [],
+                      "hint": ""
+                    },
+                    {
+                      "type": "text",
+                      "role": "item",
+                      "value": "Elm",
+                      "answers": [],
+                      "hint": ""
+                    }
+                  ],
+                  "answers": [],
+                  "hint": ""
+                }
+              ],
+              "nodes": []
+            }
+          ]
+        },
+        {
+          "id": "named",
+          "type": "task",
+          "flags": {},
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Named groups",
+              "answers": [],
+              "hint": ""
+            }
+          ],
+          "nodes": [
+            {
+              "id": "named-order",
+              "type": "ordering",
+              "flags": {},
+              "data": [
+                {
+                  "type": "collection",
+                  "role": "items",
+                  "value": [
+                    {
+                      "type": "text",
+                      "role": "item",
+                      "value": "Leaf",
+                      "answers": [],
+                      "hint": "First leaf clue"
+                    },
+                    {
+                      "type": "text",
+                      "role": "item",
+                      "value": "Leaf",
+                      "answers": [],
+                      "hint": "Second leaf clue"
+                    }
+                  ],
+                  "answers": [],
+                  "hint": ""
+                },
+                {
+                  "type": "collection",
+                  "role": "positions",
+                  "value": [
+                    {
+                      "type": "text",
+                      "role": "position",
+                      "value": "2",
+                      "answers": [],
+                      "hint": "First group clue"
+                    },
+                    {
+                      "type": "text",
+                      "role": "position",
+                      "value": "1",
+                      "answers": [],
+                      "hint": "Second group clue"
+                    }
+                  ],
+                  "answers": [],
+                  "hint": ""
+                }
+              ],
+              "nodes": []
+            }
+          ]
+        },
+        {
+          "id": "attached",
+          "type": "task",
+          "flags": {},
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Attached worksheet",
+              "answers": [],
+              "hint": ""
+            }
+          ],
+          "nodes": [
+            {
+              "id": "sheet",
+              "type": "multifill",
+              "flags": {},
+              "data": [
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "_____{first} / _____{second}",
+                  "answers": [],
+                  "hint": ""
+                },
+                {
+                  "type": "media",
+                  "role": "body",
+                  "value": {
+                    "fileName": "sample.txt",
+                    "mimeType": "text/plain",
+                    "source": "sheet-body"
+                  },
+                  "answers": [
+                    "media-key"
+                  ],
+                  "hint": "media hint"
+                }
+              ],
+              "nodes": []
+            },
+            {
+              "id": "guide",
+              "type": "text",
+              "flags": {},
+              "data": [
+                {
+                  "type": "text",
+                  "role": "title",
+                  "value": "Field guide",
+                  "answers": [],
+                  "hint": ""
+                },
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "Field guide contents.",
+                  "answers": [],
+                  "hint": ""
+                }
+              ],
+              "nodes": []
+            },
+            {
+              "id": "sheet-key",
+              "type": "answerKey",
+              "flags": {},
+              "data": [
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "Closed key marker",
+                  "answers": [],
+                  "hint": ""
+                }
+              ],
+              "nodes": []
+            }
+          ]
+        },
+        {
+          "id": "recorded-sounds",
+          "type": "task",
+          "flags": {},
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Recorded sounds",
+              "answers": [],
+              "hint": ""
+            }
+          ],
+          "nodes": [
+            {
+              "id": "recorded-sounds-input",
+              "type": "multifill",
+              "flags": {},
+              "data": [
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "_____{one} _____{two} _____{three}",
+                  "answers": [],
+                  "hint": ""
+                }
+              ],
+              "nodes": []
+            }
+          ]
+        },
+        {
+          "id": "recorded-check",
+          "type": "task",
+          "flags": {},
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Recorded check",
+              "answers": [],
+              "hint": ""
+            }
+          ],
+          "nodes": [
+            {
+              "id": "recorded-check-input",
+              "type": "multipleChoice",
+              "flags": {},
+              "data": [
+                {
+                  "type": "collection",
+                  "role": "options",
+                  "value": [
+                    {
+                      "type": "text",
+                      "role": "option",
+                      "value": "Leaf",
+                      "answers": [],
+                      "hint": ""
+                    },
+                    {
+                      "type": "text",
+                      "role": "option",
+                      "value": "Leaf",
+                      "answers": [],
+                      "hint": ""
+                    }
+                  ],
+                  "answers": [],
+                  "hint": ""
+                }
+              ],
+              "nodes": []
+            }
+          ]
+        },
+        {
+          "id": "recorded-group",
+          "type": "task",
+          "flags": {},
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Recorded group",
+              "answers": [],
+              "hint": ""
+            }
+          ],
+          "nodes": [
+            {
+              "id": "recorded-group-input",
+              "type": "ordering",
+              "flags": {},
+              "data": [
+                {
+                  "type": "collection",
+                  "role": "items",
+                  "value": [
+                    {
+                      "type": "text",
+                      "role": "item",
+                      "value": "Seed",
+                      "answers": [],
+                      "hint": ""
+                    },
+                    {
+                      "type": "text",
+                      "role": "item",
+                      "value": "Seed",
+                      "answers": [],
+                      "hint": ""
+                    }
+                  ],
+                  "answers": [],
+                  "hint": ""
+                },
+                {
+                  "type": "collection",
+                  "role": "positions",
+                  "value": [
+                    {
+                      "type": "text",
+                      "role": "position",
+                      "value": "2",
+                      "answers": [],
+                      "hint": ""
+                    },
+                    {
+                      "type": "text",
+                      "role": "position",
+                      "value": "1",
+                      "answers": [],
+                      "hint": ""
+                    }
+                  ],
+                  "answers": [],
+                  "hint": ""
+                }
+              ],
+              "nodes": []
+            }
+          ]
+        },
+        {
+          "id": "manual-report",
+          "type": "task",
+          "flags": {},
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Manual report",
+              "answers": [],
+              "hint": ""
+            }
+          ],
+          "nodes": [
+            {
+              "id": "manual-report-input",
+              "type": "question",
+              "flags": {},
+              "data": [
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "Manual report response",
+                  "answers": [],
+                  "hint": ""
+                }
+              ],
+              "nodes": []
+            }
+          ]
+        },
+        {
+          "id": "unknown-report",
+          "type": "task",
+          "flags": {},
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Unknown report",
+              "answers": [],
+              "hint": ""
+            }
+          ],
+          "nodes": [
+            {
+              "id": "unknown-report-input",
+              "type": "question",
+              "flags": {},
+              "data": [
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "Unknown report response",
+                  "answers": [],
+                  "hint": ""
+                }
+              ],
+              "nodes": []
+            }
+          ]
+        },
+        {
+          "id": "paths",
+          "type": "variants",
+          "flags": {},
+          "data": [],
+          "nodes": [
+            {
+              "id": "grove",
+              "type": "variant",
+              "flags": {},
+              "data": [
+                {
+                  "type": "text",
+                  "role": "title",
+                  "value": "Grove",
+                  "answers": [],
+                  "hint": ""
+                }
+              ],
+              "nodes": [
+                {
+                  "id": "grove-notes",
+                  "type": "task",
+                  "flags": {},
+                  "data": [
+                    {
+                      "type": "text",
+                      "role": "title",
+                      "value": "Grove notes",
+                      "answers": [],
+                      "hint": ""
+                    }
+                  ],
+                  "nodes": [
+                    {
+                      "id": "grove-input",
+                      "type": "question",
+                      "flags": {},
+                      "data": [
+                        {
+                          "type": "text",
+                          "role": "body",
+                          "value": "Grove question",
+                          "answers": [],
+                          "hint": ""
+                        }
+                      ],
+                      "nodes": []
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "id": "brook",
+              "type": "variant",
+              "flags": {},
+              "data": [
+                {
+                  "type": "text",
+                  "role": "title",
+                  "value": "Brook",
+                  "answers": [],
+                  "hint": ""
+                }
+              ],
+              "nodes": [
+                {
+                  "id": "brook-notes",
+                  "type": "task",
+                  "flags": {},
+                  "data": [
+                    {
+                      "type": "text",
+                      "role": "title",
+                      "value": "Brook notes",
+                      "answers": [],
+                      "hint": ""
+                    }
+                  ],
+                  "nodes": [
+                    {
+                      "id": "brook-input",
+                      "type": "question",
+                      "flags": {},
+                      "data": [
+                        {
+                          "type": "text",
+                          "role": "body",
+                          "value": "Brook question",
+                          "answers": [],
+                          "hint": ""
+                        }
+                      ],
+                      "nodes": []
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "subtitle": null
+}

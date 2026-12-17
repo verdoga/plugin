@@ -422,7 +422,8 @@ final class behat_mod_smoothlingua_assignment_course extends behat_base {
         $literal = (new \Behat\Mink\Selector\Xpath\Escaper())->escapeLiteral($title);
         $row = $this->find(
             'xpath',
-            "//*[@data-sl-variant-content][*[@data-sl-title][normalize-space(.)=$literal]]/*[@data-sl-assignment-row]",
+            "//*[@data-sl-title][normalize-space(.)=$literal][@id=concat(ancestor::*[@data-sl-variant][1]/@id,'-title')]"
+                . "/ancestor::*[@data-sl-variant-content][1]/*[@data-sl-assignment-row]",
         );
         return $this->row_role($row);
     }

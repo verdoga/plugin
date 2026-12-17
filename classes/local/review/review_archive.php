@@ -21,6 +21,7 @@ namespace mod_smoothlingua\local\review;
 
 use mod_smoothlingua\local\content\text_storage;
 use mod_smoothlingua\local\player\review_snapshot;
+use mod_smoothlingua\local\player\review_source;
 use mod_smoothlingua\local\player\work as player_work;
 use moodle_exception;
 
@@ -409,7 +410,7 @@ final class review_archive {
      * @param array $attempts Исходные попытки.
      * @param array<int,bool> $applicability Фактические значения сохранённых источников.
      * @param array $membership Индекс состава версии.
-     * @param array $rollup Первое фактическое покрытие каждой стадии попытки.
+     * @param array $rollup Единственное фактическое покрытие каждой стадии попытки.
      * @param array $covered Фактические покрытия по версии.
      */
     private static function add_membership(
@@ -436,10 +437,10 @@ final class review_archive {
         $membership[$workid][$attemptid] = (bool) $requires;
         foreach (['peer', 'teacher'] as $kind) {
             if (self::flag($link[$kind . 'covered']) === 1) {
-                if ($requires !== 1 || $work[$kind . 'state'] !== 'reviewed') {
+                if ($requires !== 1 || $work[$kind . 'state'] !== 'reviewed' || isset($rollup[$attemptid][$kind])) {
                     self::invalid();
                 }
-                $rollup[$attemptid][$kind] = min($workid, $rollup[$attemptid][$kind] ?? $workid);
+                $rollup[$attemptid][$kind] = $workid;
                 $covered[$workid][$kind] = true;
             }
         }
@@ -454,7 +455,7 @@ final class review_archive {
      * @param array<string,true> $proof Засчитанные подтверждения этой версии.
      * @param array<string,true> $pending Ожидающие позиции этой версии.
      * @param array<string,true> $covered Стадии с применённым покрытием этой версии.
-     * @param array<int,array<string,int>> $rollup Первое фактическое покрытие каждой попытки.
+     * @param array<int,array<string,int>> $rollup Единственное фактическое покрытие каждой стадии попытки.
      */
     private static function check_completion(
         array $work,
@@ -612,17 +613,21 @@ final class review_archive {
                 self::invalid();
             }
         }
+        $slots = [];
         foreach ($ids as $id) {
             $attempt = $attempts[$id];
-            if ((int) $attempt['assignmentid'] !== $assignmentid || !isset($authors[(int) $attempt['userid']])
-                    || empty($rosters['passes'][$assignmentid][$attempt['userid']][$attempt['passno']])) {
+            $userid = (int) $attempt['userid'];
+            $pass = (int) $attempt['passno'];
+            $nodeid = (int) $attempt['nodeid'];
+            if ((int) $attempt['assignmentid'] !== $assignmentid || !isset($authors[$userid])
+                    || empty($rosters['passes'][$assignmentid][$userid][$pass]) || isset($slots[$userid][$pass][$nodeid])) {
                 self::invalid();
             }
+            $slots[$userid][$pass][$nodeid] = true;
         }
         $pin = $assignment['reviewproofkey'] ?? null;
         if ($pin !== null) {
-            sort($ids, SORT_NUMERIC);
-            if (!identity::is_digest($pin) || ($pin === hash('sha256', json_encode([1, $ids], JSON_THROW_ON_ERROR))
+            if (!identity::is_digest($pin) || ($pin === review_source::cycle_key($ids)
                     && (int) $assignment['reviewepoch'] !== (int) $work['reviewepoch'])) {
                 self::invalid();
             }

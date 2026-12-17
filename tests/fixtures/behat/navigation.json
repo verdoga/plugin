@@ -1,0 +1,400 @@
+{
+  "id": "maple",
+  "pages": [
+    {
+      "id": "birch",
+      "title": "Page Birch",
+      "nodes": [
+        {
+          "id": "note",
+          "type": "note",
+          "flags": {},
+          "data": [
+            {
+              "type": "text",
+              "role": "body",
+              "value": "A note before practice.",
+              "answers": [],
+              "hint": ""
+            }
+          ],
+          "nodes": []
+        },
+        {
+          "id": "oak",
+          "type": "task",
+          "flags": {
+            "stepped": true
+          },
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Exercise Oak",
+              "answers": [],
+              "hint": ""
+            }
+          ],
+          "nodes": [
+            {
+              "id": "step-one",
+              "type": "step",
+              "flags": {},
+              "data": [
+                {
+                  "type": "text",
+                  "role": "title",
+                  "value": "Step one",
+                  "answers": [],
+                  "hint": ""
+                }
+              ],
+              "nodes": [
+                {
+                  "id": "positions",
+                  "type": "ordering",
+                  "flags": {},
+                  "data": [
+                    {
+                      "type": "collection",
+                      "role": "items",
+                      "value": [
+                        {
+                          "type": "text",
+                          "role": "item",
+                          "value": "Birch",
+                          "answers": [],
+                          "hint": ""
+                        },
+                        {
+                          "type": "text",
+                          "role": "item",
+                          "value": "Oak",
+                          "answers": [],
+                          "hint": ""
+                        }
+                      ],
+                      "answers": [],
+                      "hint": ""
+                    }
+                  ],
+                  "nodes": []
+                },
+                {
+                  "id": "leaf-margins",
+                  "type": "hint",
+                  "flags": {},
+                  "data": [
+                    {
+                      "type": "text",
+                      "role": "body",
+                      "value": "Look at the leaf margins.",
+                      "answers": [],
+                      "hint": ""
+                    }
+                  ],
+                  "nodes": []
+                }
+              ]
+            },
+            {
+              "id": "step-two",
+              "type": "step",
+              "flags": {},
+              "data": [
+                {
+                  "type": "text",
+                  "role": "title",
+                  "value": "Step two",
+                  "answers": [],
+                  "hint": ""
+                }
+              ],
+              "nodes": [
+                {
+                  "id": "second-leaf",
+                  "type": "text",
+                  "flags": {},
+                  "data": [
+                    {
+                      "type": "text",
+                      "role": "body",
+                      "value": "Look for a second leaf.",
+                      "answers": [],
+                      "hint": ""
+                    }
+                  ],
+                  "nodes": []
+                }
+              ]
+            },
+            {
+              "id": "oak-question",
+              "type": "question",
+              "flags": {},
+              "data": [
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "Which leaf?",
+                  "answers": [],
+                  "hint": ""
+                }
+              ],
+              "nodes": []
+            }
+          ]
+        },
+        {
+          "id": "between",
+          "type": "text",
+          "flags": {},
+          "data": [
+            {
+              "type": "text",
+              "role": "body",
+              "value": "Between the exercises.",
+              "answers": [],
+              "hint": ""
+            }
+          ],
+          "nodes": []
+        },
+        {
+          "id": "ash",
+          "type": "task",
+          "flags": {},
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Exercise Ash",
+              "answers": [],
+              "hint": ""
+            }
+          ],
+          "nodes": [
+            {
+              "id": "ash-choice",
+              "type": "singleChoice",
+              "flags": {
+                "checkable": true
+              },
+              "data": [
+                {
+                  "type": "collection",
+                  "role": "options",
+                  "value": [
+                    {
+                      "type": "text",
+                      "role": "option",
+                      "value": "Ash",
+                      "answers": [],
+                      "hint": ""
+                    },
+                    {
+                      "type": "text",
+                      "role": "option",
+                      "value": "Oak",
+                      "answers": [],
+                      "hint": ""
+                    }
+                  ],
+                  "answers": [],
+                  "hint": ""
+                }
+              ],
+              "nodes": []
+            }
+          ]
+        },
+        {
+          "id": "after",
+          "type": "text",
+          "flags": {},
+          "data": [
+            {
+              "type": "text",
+              "role": "body",
+              "value": "After both exercises.",
+              "answers": [],
+              "hint": ""
+            }
+          ],
+          "nodes": []
+        }
+      ]
+    },
+    {
+      "id": "Birch +/%2B",
+      "title": null,
+      "nodes": [
+        {
+          "id": "elm",
+          "type": "task",
+          "flags": {},
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Exercise Elm",
+              "answers": [],
+              "hint": ""
+            }
+          ],
+          "nodes": [
+            {
+              "id": "elm-question",
+              "type": "question",
+              "flags": {},
+              "data": [
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "Which tree?",
+                  "answers": [],
+                  "hint": ""
+                }
+              ],
+              "nodes": []
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "zero",
+      "title": "0",
+      "nodes": [
+        {
+          "id": "theory",
+          "type": "text",
+          "flags": {},
+          "data": [
+            {
+              "type": "text",
+              "role": "body",
+              "value": "Only theory on this page.",
+              "answers": [],
+              "hint": ""
+            }
+          ],
+          "nodes": []
+        }
+      ]
+    },
+    {
+      "id": "quiet",
+      "title": "Quiet page",
+      "nodes": []
+    },
+    {
+      "id": "routes",
+      "title": "Routes",
+      "nodes": [
+        {
+          "id": "routes-variants",
+          "type": "variants",
+          "flags": {},
+          "data": [],
+          "nodes": [
+            {
+              "id": "east",
+              "type": "variant",
+              "flags": {},
+              "data": [
+                {
+                  "type": "text",
+                  "role": "title",
+                  "value": "East",
+                  "answers": [],
+                  "hint": ""
+                }
+              ],
+              "nodes": [
+                {
+                  "id": "east-walk",
+                  "type": "text",
+                  "flags": {},
+                  "data": [
+                    {
+                      "type": "text",
+                      "role": "body",
+                      "value": "Walk east.",
+                      "answers": [],
+                      "hint": ""
+                    }
+                  ],
+                  "nodes": []
+                }
+              ]
+            },
+            {
+              "id": "west",
+              "type": "variant",
+              "flags": {},
+              "data": [
+                {
+                  "type": "text",
+                  "role": "title",
+                  "value": "West",
+                  "answers": [],
+                  "hint": ""
+                }
+              ],
+              "nodes": [
+                {
+                  "id": "west-walk",
+                  "type": "text",
+                  "flags": {},
+                  "data": [
+                    {
+                      "type": "text",
+                      "role": "body",
+                      "value": "Walk west.",
+                      "answers": [],
+                      "hint": ""
+                    }
+                  ],
+                  "nodes": []
+                }
+              ]
+            },
+            {
+              "id": "north",
+              "type": "variant",
+              "flags": {},
+              "data": [
+                {
+                  "type": "text",
+                  "role": "title",
+                  "value": "North",
+                  "answers": [],
+                  "hint": ""
+                }
+              ],
+              "nodes": [
+                {
+                  "id": "north-walk",
+                  "type": "text",
+                  "flags": {},
+                  "data": [
+                    {
+                      "type": "text",
+                      "role": "body",
+                      "value": "Walk north.",
+                      "answers": [],
+                      "hint": ""
+                    }
+                  ],
+                  "nodes": []
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "subtitle": "Under the canopy"
+}

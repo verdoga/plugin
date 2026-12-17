@@ -30,6 +30,9 @@ use mod_smoothlingua\event\review_queue_cleaned;
  * @license https://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
  */
 final class review_erasure {
+    /** @var int Предел порции ID для проверки и удаления графа. */
+    private const int BATCH_SIZE = 200;
+
     /**
      * Читает граф по обеим сторонам владения и отклоняет чужие ссылки.
      *
@@ -66,11 +69,15 @@ final class review_erasure {
             if ($cmid === null || (int) $work->courseid !== $courseid || (int) $work->cmid !== $cmid
                     || (int) $work->ownlesson !== $lessonid
                     || ($work->sourcekind === 'cycle' ? ((int) $work->ownassignment < 1
-                        || (int) $work->assignmentnode !== (int) $work->nodeid) : $work->assignmentid !== null)
-                    || self::has_foreign_link((int) $work->id, $lessonid)) {
+                        || (int) $work->assignmentnode !== (int) $work->nodeid) : $work->assignmentid !== null)) {
                 throw new \moodle_exception('invalidcontentlink', 'mod_smoothlingua');
             }
             unset($work->ownlesson, $work->ownassignment, $work->assignmentnode);
+        }
+        foreach (array_chunk(array_keys($rows), self::BATCH_SIZE) as $workids) {
+            if (self::has_foreign_link($workids, $lessonid)) {
+                throw new \moodle_exception('invalidcontentlink', 'mod_smoothlingua');
+            }
         }
         return $rows;
     }
@@ -78,18 +85,19 @@ final class review_erasure {
     /**
      * Проверяет существование и принадлежность всех связанных попыток.
      *
-     * @param int $workid Работа.
+     * @param list<int> $workids Непустая порция работ.
      * @param int $lessonid Урок.
      * @return bool Найдена ли чужая ссылка.
      */
-    private static function has_foreign_link(int $workid, int $lessonid): bool {
+    private static function has_foreign_link(array $workids, int $lessonid): bool {
         global $DB;
+        [$in, $params] = $DB->get_in_or_equal($workids, SQL_PARAMS_NAMED, 'reviewwork');
         return $DB->record_exists_sql(
-            'SELECT 1 FROM {smoothlingua_reviewattempt} ra
+            "SELECT 1 FROM {smoothlingua_reviewattempt} ra
               LEFT JOIN {smoothlingua_attempt} at ON at.id = ra.attemptid
               LEFT JOIN {smoothlingua_node} n ON n.id = at.nodeid
-             WHERE ra.workid = :workid AND (n.id IS NULL OR n.lessonid <> :lessonid)',
-            ['workid' => $workid, 'lessonid' => $lessonid],
+             WHERE ra.workid $in AND (n.id IS NULL OR n.lessonid <> :lessonid)",
+            $params + ['lessonid' => $lessonid],
         );
     }
 
@@ -113,6 +121,12 @@ final class review_erasure {
     ): void {
         global $DB;
         $works = self::module_works($courseid, $cmid, $lessonid);
+        if ($userids === null) {
+            self::remove_all_works(array_keys($works), $context, $reason);
+            self::remove_snapshots($lessonid, $context, null);
+            return;
+        }
+
         $affected = [];
         $survivors = [];
         foreach ($works as $work) {
@@ -121,21 +135,46 @@ final class review_erasure {
                   JOIN {smoothlingua_attempt} a ON a.id = ra.attemptid WHERE ra.workid = :id',
                 ['id' => $work->id],
             );
-            if ($userids === null || self::has_subject_author($work, $links, $userids)) {
-                $affected = array_merge($affected, array_map('intval', array_column($links, 'attemptid')));
+            if (self::has_subject_author($work, $links, $userids)) {
+                foreach ($links as $link) {
+                    $attemptid = (int) $link->attemptid;
+                    $affected[$attemptid] = $attemptid;
+                }
                 self::remove_work((int) $work->id, $context, $reason);
             } else {
                 $survivors[] = (int) $work->id;
             }
         }
         self::remove_snapshots($lessonid, $context, $userids);
-        if ($cmid !== null && $userids !== null) {
-            foreach (array_chunk(array_unique($affected), 64) as $attemptids) {
-                intake::reproject_fenced($cmid, array_values($attemptids), 'reviewer_erased');
+        if ($cmid !== null) {
+            foreach (array_chunk($affected, 64) as $attemptids) {
+                intake::reproject_fenced($cmid, $attemptids, 'reviewer_erased');
             }
             foreach ($survivors as $id) {
                 self::remove_subject_decisions($id, $userids);
             }
+        }
+    }
+
+    /**
+     * Удаляет проверенный граф, сохраняя видимость каждой работы для наблюдателей следующего события.
+     *
+     * @param list<int> $workids ID работ по возрастанию.
+     * @param context|false $context Контекст для журналирования.
+     * @param string $reason Причина удаления.
+     */
+    private static function remove_all_works(array $workids, context|false $context, string $reason): void {
+        global $DB;
+        if ($context !== false) {
+            foreach ($workids as $id) {
+                self::remove_work($id, $context, $reason);
+            }
+            return;
+        }
+        foreach (array_chunk($workids, self::BATCH_SIZE) as $ids) {
+            $DB->delete_records_list('smoothlingua_reviewdecision', 'workid', $ids);
+            $DB->delete_records_list('smoothlingua_reviewattempt', 'workid', $ids);
+            $DB->delete_records_list('smoothlingua_reviewwork', 'id', $ids);
         }
     }
 
@@ -296,10 +335,7 @@ final class review_erasure {
             $sql .= " AND a.userid $users";
             $params += $userparams;
         }
-        $attempts = $DB->get_fieldset_sql($sql, $params);
-        foreach (array_chunk($attempts, 200) as $ids) {
-            $DB->delete_records_list('smoothlingua_attemptpart', 'attemptid', $ids);
-        }
+        $DB->delete_records_subquery('smoothlingua_attemptpart', 'attemptid', 'id', $sql, $params);
         if (!$context instanceof context\module) {
             return;
         }
@@ -307,9 +343,7 @@ final class review_erasure {
         if ($userids === null) {
             $storage->delete_area_files($context->id, 'mod_smoothlingua', 'attemptasset');
         } else {
-            foreach ($attempts as $id) {
-                $storage->delete_area_files($context->id, 'mod_smoothlingua', 'attemptasset', $id);
-            }
+            $storage->delete_area_files_select($context->id, 'mod_smoothlingua', 'attemptasset', "IN ($sql)", $params);
         }
     }
 }

@@ -1,0 +1,28 @@
+{
+    "formatVersion": "1.0",
+    "createdAt": "2026-01-02T03:04:05Z",
+    "course": {
+        "title": "Restore course",
+        "unit": {
+            "title": "Restore unit",
+            "lessons": [],
+            "sections": [
+                {
+                    "title": "Practice",
+                    "lessons": [
+                        {
+                            "fileName": "l001.json",
+                            "order": "1",
+                            "id": "Straße-Übung",
+                            "title": "Restore graph",
+                            "subtitle": "~smoothlingua:b64~\r\nПример\u0000\u0001\tEnd\r",
+                            "createdAt": "2026-01-02T03:04:05Z",
+                            "version": 1,
+                            "lineCount": 8
+                        }
+                    ]
+                }
+            ]
+        }
+    }
+}

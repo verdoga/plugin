@@ -187,10 +187,11 @@ final class multifill_display_test extends \basic_testcase {
         $this->assert_projection([$empty], [], multifill_markup::project_display($format, $checkable, [$empty]));
     }
 
-    /** Экранированная команда на физической строке остаётся литералом после однократного снятия escape. */
-    public function test_command_lookalikes_and_indented_escaped_command(): void {
-        $prefix = "🙂 mid @answer here\r\n@answering visible\r\n\t \\@AnSwEr\u{00a0}literal\r\n\r\n\\{ok\\} \\\\ <b> ";
-        $visible = "🙂 mid @answer here\r\n@answering visible\r\n\t @AnSwEr\u{00a0}literal\r\n\r\n{ok} \\ <b> ";
+    /** Имя @answer сохраняется как текст, включая ранее экранированное имя в начале строки. */
+    public function test_literal_answer_text_and_escaped_name(): void {
+        $head = "@answer\r\n🙂 mid @answer here\r@answering visible\n \t@AnSwEr\u{2003}example\r\n";
+        $prefix = $head . "\t \\@AnSwEr\u{00a0}literal\r\n\r\n\\{ok\\} \\\\ <b> ";
+        $visible = $head . "\t @AnSwEr\u{00a0}literal\r\n\r\n{ok} \\ <b> ";
         $locations = [[3, 1, strlen($visible)]];
         $expected = [self::part(3, $visible . '_____')];
         $this->assert_projection($expected, $locations, multifill_markup::project_display(
@@ -207,7 +208,6 @@ final class multifill_display_test extends \basic_testcase {
      */
     public static function malformed_nodes(): array {
         $prepared = revision_format::MULTIFILL;
-        $command = "prefix\r\n \t@AnSwEr\u{2003}PRIVATE";
         return [
             'missing adjacent first' => [$prepared, true, self::prepared('__________', [5])],
             'missing adjacent second' => [$prepared, true, self::prepared('__________', [0])],
@@ -226,8 +226,7 @@ final class multifill_display_test extends \basic_testcase {
             'unknown checkability with coordinates' => [$prepared, null, self::prepared('_____', [0])],
             'raw chain after adjacent fields' => [$prepared, true, self::prepared('__________{PRIVATE}', [0, 5])],
             'raw chain in textarea' => [$prepared, false, self::prepared('_____{PRIVATE}', [])],
-            'prepared directive' => [$prepared, true, self::prepared("_____\r\n" . $command, [0])],
-            'command at end of line' => [$prepared, null, [self::part(0, "@answer\r\nPRIVATE")]],
+            'invalid UTF-8' => [$prepared, true, self::prepared("_____\xff", [0])],
         ];
     }
 

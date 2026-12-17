@@ -72,12 +72,18 @@ final class queue {
      * @return stdClass|null Запись Moodle с id, timestarted, nextruntime и attemptsavailable либо NULL.
      */
     public static function find(int $pieceid, int $taskid): ?stdClass {
+        global $DB;
+
         if ($pieceid <= 0 || $taskid <= 0) {
             return null;
         }
 
-        $record = manager::get_queued_adhoc_task_record(self::task($pieceid), true);
-        if ($record === false || (int) $record->id !== $taskid) {
+        $expected = manager::record_from_adhoc_task(self::task($pieceid));
+        $DB->mark_tables_for_primary('task_adhoc');
+        $record = $DB->get_record('task_adhoc', [
+            'id' => $taskid, 'classname' => $expected->classname, 'component' => $expected->component,
+        ], 'id, timestarted, nextruntime, attemptsavailable, customdata');
+        if ($record === false || json_decode($record->customdata ?? '', true) !== ['pieceid' => $pieceid]) {
             return null;
         }
         return $record;

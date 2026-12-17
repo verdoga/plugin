@@ -63,7 +63,8 @@ final class multifill_current_format_test extends advanced_testcase {
         $placements = array_column($pin['placements'], null, 'sourceid');
 
         $expectations = [
-            'empty' => '', 'text' => "\n0\n", 'plain' => '_____ {0}', 'mixed' => "_____\n_____",
+            'empty' => '', 'text' => "\n0\n", 'literal' => "@answer <b>example</b>\n",
+            'plain' => '_____ {0}', 'mixed' => "_____\n_____",
         ];
         $scope = [];
         foreach ($expectations as $sourceid => $initial) {
@@ -75,9 +76,10 @@ final class multifill_current_format_test extends advanced_testcase {
         self::assertArrayNotHasKey('percent', $free);
 
         $annotated = $placements['annotated'];
-        $display = $this->assert_inline($pin, $annotated, 2);
+        [$display, $dom] = $this->assert_inline($pin, $annotated, 2);
         self::assertSame([10, 15], array_column($display['gaps'], 'byteoffset'));
-        self::assertSame("Я _____ \n__________", $display['data'][0]['value']);
+        self::assertSame("Я _____ \n__________\r \t@answer example", $display['data'][0]['value']);
+        self::assertStringContainsString('@answer example', $dom->textContent);
         $checked = $this->check_scope($pin, $annotated);
         $gaps = array_values(array_filter($checked['keys'], static fn(array $key): bool => $key['datarole'] === 'gap'));
         self::assertSame([['A', 'B'], ['C']], array_column($gaps, 'answers'));
@@ -133,9 +135,10 @@ final class multifill_current_format_test extends advanced_testcase {
         $nodes = [
             self::multifill('empty', true),
             self::multifill('text', true, "\n0\n"),
+            self::multifill('literal', true, "@answer <b>example</b>\n"),
             self::multifill('plain', true, '_____ {0}'),
             self::multifill('mixed', true, $chain, '_____'),
-            self::multifill('annotated', false, "Я \\_____ \n" . $chain . '_____{C}'),
+            self::multifill('annotated', false, "Я \\_____ \n" . $chain . "_____{C}\r \t@answer example"),
         ];
         $nodes[array_key_last($nodes)]['data'][0]['answers'] = ['private-body'];
         $page = ['id' => 'Page', 'title' => null, 'nodes' => $nodes];
@@ -229,7 +232,11 @@ final class multifill_current_format_test extends advanced_testcase {
         return $this->check_scope($pin, $placement);
     }
 
-    /** Проверяет исходные номера и отсутствие служебных цепочек в HTML. */
+    /**
+     * Проверяет исходные номера и отсутствие служебных цепочек в HTML.
+     *
+     * @return array{array,Element} Данные ноды для интерфейса и отрендеренный корень.
+     */
     private function assert_inline(array $pin, array $placement, int $count): array {
         self::assertTrue($placement['checkable']);
         [$display, $dom] = $this->render($pin, $placement);
@@ -246,7 +253,7 @@ final class multifill_current_format_test extends advanced_testcase {
         self::assertSame(0, preg_match('/\{[A-Z]\}/', $published), 'Служебная пара попала в данные интерфейса.');
         self::assertSame(0, preg_match('/\{[A-Z]\}/', $dom->ownerDocument->saveHtml($dom)), 'Служебная пара попала в HTML.');
         self::assertFalse(str_contains($published, 'private-body'), 'Эталон исходного body попал в данные интерфейса.');
-        return $display;
+        return [$display, $dom];
     }
 
     /**

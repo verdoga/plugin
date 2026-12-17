@@ -1,0 +1,68 @@
+{
+    "empty": [
+        ""
+    ],
+    "blank lines": [
+        " \t\r\n\t "
+    ],
+    "only divider": [
+        "---"
+    ],
+    "no header before divider": [
+        " \t\n---\nA"
+    ],
+    "no body after divider": [
+        "A\n---\n\t "
+    ],
+    "repeated divider": [
+        "H\n---\nA\n---\nB"
+    ],
+    "unequal header widths": [
+        "A|B\nC\n---\nX|Y"
+    ],
+    "unequal width across boundary": [
+        "A|B\n---\nX"
+    ],
+    "unequal body widths": [
+        "A|B\nC|D|"
+    ],
+    "unclosed split": [
+        "A | <x|y"
+    ],
+    "escaped closer does not end split": [
+        "A | <x|y\\>"
+    ],
+    "split cannot span lines": [
+        "<a|b\nc|d>"
+    ],
+    "nested split": [
+        "<a|<b|c>>"
+    ],
+    "split without internal separator": [
+        "<only>"
+    ],
+    "escaped internal separator is data": [
+        "<x\\|y>"
+    ],
+    "text follows split": [
+        "<a|b> suffix | c"
+    ],
+    "closing angle at ordinary cell edge": [
+        "A | B> \t| C"
+    ],
+    "nested tag at indented line start": [
+        "A | B\n  @note Nested | second"
+    ],
+    "heading at indented line start": [
+        "  # Heading | second\n---\nA | B"
+    ],
+    "opening block boundary inside body": [
+        "A\n{\nB"
+    ],
+    "closing block boundary inside body": [
+        "A\n}\nB"
+    ],
+    "standalone carriage return between data rows": [
+        "A\rB"
+    ]
+}

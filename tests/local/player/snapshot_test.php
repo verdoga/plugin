@@ -517,7 +517,7 @@ final class snapshot_test extends \advanced_testcase {
         $this->assert_answers(false, $stepkey);
         $read = $this->read();
         $page = $read->page('work');
-        $this->assertContains('step', $this->sources($page['nodes']));
+        $this->assertNotContains('step', $this->sources($page['nodes']));
         $this->assertFalse($page['completed']);
         $this->assertSame([false], array_column($read->pages(), 'completed'));
         $this->assertStringNotContainsString('PRIVATE EXPECTED VALUE', json_encode($page, JSON_THROW_ON_ERROR));
@@ -664,11 +664,13 @@ final class snapshot_test extends \advanced_testcase {
     /** Безопасная диагностика относится к конкретному повреждённому материалу и не регистрирует событие при чтении. */
     public function test_read_failure_is_local_and_is_not_an_event(): void {
         $pageid = $this->page('readable', 0);
-        $source = fixture_data::cases('phpunit/player/snapshot-texts.json', ['good-body', 'bad-body']);
+        $source = fixture_data::cases('phpunit/player/snapshot-texts.json', ['good-body', 'bad-body', 'literal-body']);
         $good = $this->node($pageid, 'good', 'text', 0);
         $this->node_text($good, $source['good-body']);
-        $bad = $this->node($pageid, 'bad', 'multifill', 1, flags: ['checkable' => 1]);
+        $bad = $this->node($pageid, 'bad', 'multifill', 1, flags: ['checkable' => 0]);
         $this->node_text($bad, $source['bad-body']);
+        $literal = $this->node($pageid, 'literal', 'multifill', 2, flags: ['checkable' => 0]);
+        $this->node_text($literal, $source['literal-body']);
         $sink = $this->redirectEvents();
         try {
             $read = $this->read();
@@ -679,6 +681,8 @@ final class snapshot_test extends \advanced_testcase {
             $this->assertTrue($page['nodes'][1]['widgeterror']);
             $this->assertSame([], $page['nodes'][1]['data']);
             $this->assertSame([], $page['nodes'][1]['gaps']);
+            $this->assertFalse($page['nodes'][2]['widgeterror']);
+            $this->assertSame($source['literal-body'], $page['nodes'][2]['data'][0]['value']);
             $failures = $read->failures();
             $this->assertCount(1, $failures);
             $failure = $failures[0];

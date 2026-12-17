@@ -74,8 +74,12 @@ Feature: Read, open and play the materials published in a SmoothLingua lesson
     And I am on the "materials" "activity" page logged in as "robin"
     And I record the SmoothLingua learning state in "Material library"
     And I press "Listening practice"
-    And I set the field "Observation" to "My listening draft"
+    And I should see "Listening practice opened." in the "[data-sl-status]" "css_element"
+    And I set the focus on the "Observation" "field"
+    And I type "My listening draft"
+    And I observe the next SmoothLingua material announcement
     And I focus the Moodle action menu for SmoothLingua node "listen"
+    And I should receive one SmoothLingua answer changed announcement
     And I observe the next SmoothLingua material announcement
     When I press the enter key
     Then the open SmoothLingua menu should belong only to node "listen" with actions "Show in new tab,Download media,Download script,Download subtitles,Start from beginning"

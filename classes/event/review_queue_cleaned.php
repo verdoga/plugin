@@ -28,6 +28,9 @@ use core\event\base;
  * @license https://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
  */
 final class review_queue_cleaned extends base {
+    /** @var list<string> Причины очистки очереди без пользовательских данных. */
+    private const array REASONS = ['lesson_deleted', 'course_deleted', 'privacy_erased'];
+
     /** Задаёт классификацию события Moodle. */
     protected function init(): void {
         $this->data['crud'] = 'd';
@@ -42,9 +45,13 @@ final class review_queue_cleaned extends base {
 
     /** Возвращает локализованное описание без персонального ввода. */
     public function get_description(): string {
-        return get_string('review_queue_cleaned_description', 'mod_smoothlingua', (object) ($this->other + [
-            'userid' => $this->userid, 'objectid' => $this->objectid,
-        ]));
+        $component = 'mod_smoothlingua';
+        $reason = $this->other['reason'] ?? null;
+        return get_string('review_queue_cleaned_description', $component, (object) [
+            'objectid' => $this->objectid,
+            'reason' => in_array($reason, self::REASONS, true)
+                ? get_string('revieweventcleanup_' . $reason, $component) : get_string('statusunknown'),
+        ]);
     }
 
     /** Проверяет точную форму безопасных данных журнала. */
@@ -54,7 +61,7 @@ final class review_queue_cleaned extends base {
         if (!in_array((int) $this->contextlevel, [CONTEXT_COURSE, CONTEXT_MODULE], true)
                 || !is_array($other) || count($other) !== 2
                 || array_diff(['kind', 'reason'], array_keys($other)) !== []
-                || $other['kind'] !== 'work' || !in_array($other['reason'], ['lesson_deleted', 'course_deleted', 'privacy_erased'], true)
+                || $other['kind'] !== 'work' || !in_array($other['reason'], self::REASONS, true)
                 || (int) $this->objectid < 1) {
             throw new \coding_exception('Invalid manual review event data.');
         }

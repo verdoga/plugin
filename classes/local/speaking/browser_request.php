@@ -19,6 +19,7 @@ declare(strict_types=1);
 namespace mod_smoothlingua\local\speaking;
 
 use cm_info;
+use core\antivirus\scanner_exception;
 use core\exception\moodle_exception;
 use core\exception\require_login_exception;
 use mod_smoothlingua\local\assignment\cycle;
@@ -178,7 +179,12 @@ final class browser_request {
         if (in_array($files['recording']['error'] ?? null, [UPLOAD_ERR_INI_SIZE, UPLOAD_ERR_FORM_SIZE], true)) {
             throw new moodle_exception('speakingvoiceoversize', 'mod_smoothlingua');
         }
-        return voice::upload($files['recording'], $course);
+        try {
+            return voice::upload($files['recording'], $course);
+        } catch (scanner_exception $exception) {
+            // Событие и подробности проверки регистрирует Moodle.
+            throw new moodle_exception('speakinginvalidvoice', 'mod_smoothlingua', previous: $exception);
+        }
     }
 
     /**

@@ -112,7 +112,7 @@ final class provider implements metadata_provider, request_provider, core_userli
         'smoothlingua_groupbind' => ['cfgid', 'groupid', 'assignmentid', 'reason'],
         'smoothlingua_grpassign' => [
             'cfgid', 'groupid', 'groupname', 'mode', 'swaproles', 'passcount', 'currentpass',
-            'confirmversion', 'timecreated', 'timeclosed', 'reviewepoch', 'reviewproofkey',
+            'confirmversion', 'timecreated', 'timeclosed', 'closereason', 'reviewepoch', 'reviewproofkey',
         ],
         'smoothlingua_grprole' => ['assignmentid', 'roleindex', 'userid', 'branchnodeid', 'branchname'],
         'smoothlingua_grppass' => ['assignmentid', 'passno', 'userid', 'timecomplete', 'timeswap'],
@@ -128,6 +128,25 @@ final class provider implements metadata_provider, request_provider, core_userli
             'operationkey', 'timequeued', 'counted',
         ],
         'smoothlingua_peerrule' => ['courseid', 'scopekind', 'scopeid', 'groupid', 'enabled', 'usermodified', 'timemodified'],
+        'smoothlingua_meet' => ['courseid', 'groupid', 'proposalid', 'cancelid', 'state', 'timecreated', 'timemodified'],
+        'smoothlingua_meetgoal' => ['meetingid', 'cmid', 'nodeid', 'assignmentid', 'state', 'timecreated', 'timemodified'],
+        'smoothlingua_meetopen' => ['courseid', 'cmid', 'nodeid', 'groupid', 'goalid'],
+        'smoothlingua_meetproposal' => [
+            'meetingid', 'authorid', 'replacesid', 'reason', 'timestart', 'durationmins', 'status', 'timecreated',
+            'timeconfirmed', 'timeclosed',
+        ],
+        'smoothlingua_meetaccept' => ['proposalid', 'userid', 'timeaccepted'],
+        'smoothlingua_meetcancel' => ['meetingid', 'proposalid', 'authorid', 'status', 'timecreated', 'timeclosed'],
+        'smoothlingua_meetcaccept' => ['cancelid', 'userid', 'timeaccepted'],
+        'smoothlingua_meetcal' => ['meetingid', 'proposalid', 'userid', 'eventid'],
+        'smoothlingua_meetnotice' => [
+            'meetingid', 'proposalid', 'cancelid', 'userid', 'kind', 'eventkey', 'status', 'notificationid',
+            'timecreated', 'timemodified',
+        ],
+        'smoothlingua_meetop' => [
+            'meetingid', 'userid', 'operationkey', 'action', 'payloadhash', 'outcome', 'goalid', 'proposalid',
+            'cancelid', 'timecreated',
+        ],
     ];
 
     /** @var string Связь реального контекста с постоянным уроком, независимая от ревизии содержимого. */
@@ -155,6 +174,8 @@ final class provider implements metadata_provider, request_provider, core_userli
             $collection->add_database_table($table, $descriptions, $summary);
         }
         $collection->add_subsystem_link('core_files', ['attemptasset' => 'privacy:metadata:attemptasset'], 'privacy:metadata:core_files');
+        $collection->add_subsystem_link('core_calendar', [], 'privacy:metadata:core_calendar');
+        $collection->add_subsystem_link('core_message', [], 'privacy:metadata:core_message');
         foreach (self::DISPLAY_PREFERENCES as $name => $summary) {
             $collection->add_user_preference($name, $summary);
         }
@@ -254,6 +275,7 @@ final class provider implements metadata_provider, request_provider, core_userli
         if ($DB->record_exists('smoothlingua_import', ['userid' => $userid])) {
             $contexts->add_system_context();
         }
+        meeting::add_contexts($contexts, $userid);
         return $contexts;
     }
 
@@ -280,6 +302,7 @@ final class provider implements metadata_provider, request_provider, core_userli
                 'SELECT DISTINCT usermodified AS userid FROM {smoothlingua_peerrule} WHERE courseid = :courseid AND usermodified <> :guest',
                 ['courseid' => $context->instanceid, 'guest' => $guest],
             );
+            meeting::add_users($userlist, $context, $guest);
             return;
         }
         $lesson = self::get_lesson($context);
@@ -363,6 +386,7 @@ final class provider implements metadata_provider, request_provider, core_userli
             }
             if ($context instanceof course) {
                 self::export_peer_rules($context, $userid);
+                meeting::export($context, $userid);
                 continue;
             }
             $lesson = self::get_lesson($context);
@@ -698,6 +722,9 @@ final class provider implements metadata_provider, request_provider, core_userli
         }
         if ($context instanceof course) {
             self::anonymise_peer_rules($context, $batches);
+            foreach ($batches as $batch) {
+                meeting::delete($context, $batch);
+            }
         } else if ($context instanceof module) {
             self::delete_module_data($context, $batches);
         }
@@ -893,8 +920,11 @@ final class provider implements metadata_provider, request_provider, core_userli
      * @param array $locks Взятые блокировки.
      */
     private static function lock_lesson_assignments(stdClass $lesson, int $deadline, array &$locks): void {
+        global $DB;
+
         $cursor = 0;
         do {
+            $DB->mark_tables_for_primary('smoothlingua_grpassign');
             $ids = reconcile::active_ids_for_lesson((int) $lesson->courseid, (int) $lesson->id, $cursor, self::BATCH_SIZE);
             foreach ($ids as $id) {
                 if (hrtime(true) >= $deadline || ($lock = cycle::lock_assignment($id, DAYSECS)) === false) {
@@ -929,16 +959,18 @@ final class provider implements metadata_provider, request_provider, core_userli
         }
         $cm = get_fast_modinfo((int) $lesson->courseid, -1)->get_cm((int) $context->instanceid);
         $bindings = $DB->get_records_sql(
-            "SELECT b.* FROM {smoothlingua_groupbind} b
+            "SELECT b.id, b.assignmentid, b.cfgid, b.groupid, cfg.nodeid
+               FROM {smoothlingua_groupbind} b
                JOIN {smoothlingua_grpassign} a ON a.id = b.assignmentid AND a.cfgid = b.cfgid AND a.groupid = b.groupid
-              WHERE b.assignmentid IN ($select) AND EXISTS (
+               JOIN {smoothlingua_groupcfg} cfg ON cfg.id = a.cfgid
+               JOIN {smoothlingua_node} n ON n.id = cfg.nodeid
+              WHERE n.lessonid = :lessonid AND EXISTS (
                   SELECT 1 FROM {smoothlingua_grprole} r WHERE r.assignmentid = a.id $filter
               ) ORDER BY b.assignmentid",
             $params,
         );
         foreach ($bindings as $binding) {
-            $nodeid = (int) $DB->get_field('smoothlingua_groupcfg', 'nodeid', ['id' => $binding->cfgid], MUST_EXIST);
-            foreach (reconcile::close($cm, $binding, $nodeid, 'membership_changed') as $userid) {
+            foreach (reconcile::close($cm, $binding, (int) $binding->nodeid, 'membership_changed') as $userid) {
                 if ($userids !== null && !in_array($userid, $userids, true)) {
                     cycle::queue_refresh((int) $cm->id, $userid);
                 }

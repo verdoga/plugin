@@ -26,20 +26,32 @@ declare(strict_types=1);
 
 use core\exception\moodle_exception;
 use core\output\notification;
+use core\session\manager as session_manager;
 use mod_smoothlingua\local\speaking\access;
 use mod_smoothlingua\local\speaking\browser_request;
 use mod_smoothlingua\local\speaking\voice;
 use mod_smoothlingua\output\speaking_chat;
 
 $json = ($_GET['format'] ?? '') === 'json';
+$method = $_SERVER['REQUEST_METHOD'] ?? '';
+$passive = $json && (
+    ($method === 'GET' && isset($_GET['after']) && !isset($_GET['before']))
+    || ($method === 'POST' && ($_POST['speakingaction'] ?? '') === 'present')
+);
 if ($json) {
     define('AJAX_SCRIPT', true);
+}
+if ($passive) {
+    define('NO_SESSION_UPDATE', true);
 }
 require_once(__DIR__ . '/../../config.php');
 
 $PAGE->set_cacheable(false);
 header('Cache-Control: private, no-store');
-$method = $_SERVER['REQUEST_METHOD'] ?? '';
+// Moodle сохраняет истёкшую сессию при NO_SESSION_UPDATE, поэтому проверяем её явно.
+if ($passive && !session_manager::session_exists(session_id())) {
+    browser_request::json(['error' => get_string('assignmentaccessdenied', 'mod_smoothlingua')], 401);
+}
 try {
     if (!in_array($method, ['GET', 'POST'], true) || !in_array(browser_request::field($_GET, 'format', ''), ['', 'json'], true)) {
         throw new moodle_exception('invalidrequest');
@@ -132,6 +144,7 @@ $view = speaking_chat::browser($output, $scope, $after, $before);
 $history = $view['history'];
 $view += [
     'title' => $title,
+    'meetingurl' => speaking_chat::meeting_url($scope),
     'lesson' => get_string('speakinglesson', 'mod_smoothlingua', format_string($scope['cm']->name, true, [
         'context' => $scope['cm']->context,
         'escape' => false,

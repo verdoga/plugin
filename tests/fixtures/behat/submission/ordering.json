@@ -1,0 +1,142 @@
+{
+  "id": "SLO1",
+  "subtitle": null,
+  "pages": [
+    {
+      "id": "main",
+      "title": "Ordering",
+      "nodes": [
+        {
+          "id": "numbered-owner",
+          "type": "task",
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Numbered",
+              "hint": "",
+              "answers": []
+            }
+          ],
+          "nodes": [
+            {
+              "id": "numbered-widget",
+              "type": "ordering",
+              "data": [
+                {
+                  "type": "collection",
+                  "role": "items",
+                  "value": [
+                    {
+                      "type": "text",
+                      "role": "item",
+                      "value": "Seed",
+                      "hint": "",
+                      "answers": [
+                        "2"
+                      ]
+                    },
+                    {
+                      "type": "text",
+                      "role": "item",
+                      "value": "Seed",
+                      "hint": "",
+                      "answers": [
+                        "1"
+                      ]
+                    }
+                  ],
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "nodes": [],
+              "flags": {
+                "checkable": true
+              }
+            }
+          ],
+          "flags": {
+            "stepped": false
+          }
+        },
+        {
+          "id": "named-owner",
+          "type": "task",
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Named",
+              "hint": "",
+              "answers": []
+            }
+          ],
+          "nodes": [
+            {
+              "id": "named-widget",
+              "type": "ordering",
+              "data": [
+                {
+                  "type": "collection",
+                  "role": "items",
+                  "value": [
+                    {
+                      "type": "text",
+                      "role": "item",
+                      "value": "Seed",
+                      "hint": "",
+                      "answers": [
+                        "Grove"
+                      ]
+                    },
+                    {
+                      "type": "text",
+                      "role": "item",
+                      "value": "Seed",
+                      "hint": "",
+                      "answers": [
+                        "Grove"
+                      ]
+                    }
+                  ],
+                  "hint": "",
+                  "answers": []
+                },
+                {
+                  "type": "collection",
+                  "role": "positions",
+                  "value": [
+                    {
+                      "type": "text",
+                      "role": "position",
+                      "value": "Grove",
+                      "hint": "",
+                      "answers": []
+                    },
+                    {
+                      "type": "text",
+                      "role": "position",
+                      "value": "Brook",
+                      "hint": "",
+                      "answers": []
+                    }
+                  ],
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "nodes": [],
+              "flags": {
+                "checkable": true
+              }
+            }
+          ],
+          "flags": {
+            "stepped": false
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -264,6 +264,9 @@ final class work {
      * @return int|null Последняя принятая попытка.
      */
     public static function latest_id(cm_info $cm, int $lessonid, int $userid, int $ownerid, array $context): ?int {
+        global $DB;
+
+        $DB->mark_tables_for_primary('smoothlingua_attempt');
         $attempt = self::latest_attempts($cm, $lessonid, $userid, [$ownerid], true, [$ownerid => $context])[$ownerid] ?? null;
         return $attempt === null ? null : (int) $attempt->id;
     }
@@ -640,7 +643,7 @@ final class work {
                 static fn(mixed $input): bool => $input !== null,
             );
         }
-        $validated = submission::widget_values($type, $form, $inputs);
+        $validated = widget_input::values($type, $form, $inputs);
         $saved = array_map(static function (array $value): array {
             $value['iscorrect'] = null;
             return $value;
@@ -1315,11 +1318,11 @@ final class work {
         if ($kind !== 'question' && $kind !== 'multifill') {
             return array_any($values, static fn(array $value): bool => $value['choiceindex'] > 0);
         }
-        $seed = $initial === null ? null : submission::normalize_lines($initial);
+        $seed = $initial === null ? null : widget_input::normalize_lines($initial);
         foreach ($values as $value) {
             $text = $value['textvalue'];
-            if ($text !== null && submission::has_nonblank_text($text)
-                    && ($seed === null || submission::normalize_lines($text) !== $seed)) {
+            if ($text !== null && widget_input::has_nonblank_text($text)
+                    && ($seed === null || widget_input::normalize_lines($text) !== $seed)) {
                 return true;
             }
         }

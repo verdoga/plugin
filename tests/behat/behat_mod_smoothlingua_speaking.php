@@ -134,7 +134,11 @@ final class behat_mod_smoothlingua_speaking extends behat_base {
     private function player_links(string $source, string $group = ''): array {
         $scope = '[data-sl-node-source="' . $source . '"]';
         $page = $this->getSession()->getPage();
-        $links = $this->visible($page->findAll('css', $scope . ' a[href*="/speaking.php?"]'));
+        $links = $this->visible($page->findAll(
+            'xpath',
+            "//a[contains(@href, '/mod/smoothlingua/speaking.php?')][ancestor::*[@data-sl-node-source][1]"
+                . "[@data-sl-node-source='$source']]",
+        ));
         $assignmentids = [];
         if ($group !== '') {
             $rows = $this->visible($page->findAll('css', $scope . ' [data-sl-assignment-row]'));
@@ -144,11 +148,13 @@ final class behat_mod_smoothlingua_speaking extends behat_base {
                 }
             }
         }
-        return array_values(array_filter($links, function (NodeElement $link) use ($group, $assignmentids): bool {
-            if (!str_starts_with($link->getText(), 'Show in chat')) {
+        $path = (new moodle_url('/mod/smoothlingua/speaking.php'))->get_path();
+        return array_values(array_filter($links, function (NodeElement $link) use ($path, $group, $assignmentids): bool {
+            $href = $link->getAttribute('href');
+            if (parse_url($href, PHP_URL_PATH) !== $path) {
                 return false;
             }
-            $assignmentid = $this->address($link->getAttribute('href'))['assignmentid'] ?? null;
+            $assignmentid = $this->address($href)['assignmentid'] ?? null;
             return $group === '' || ($assignmentid !== null && in_array($assignmentid, $assignmentids, true));
         }));
     }
@@ -199,6 +205,21 @@ final class behat_mod_smoothlingua_speaking extends behat_base {
             exception: new RuntimeException("Expected one player speaking link for $context."),
         );
         $this->follow_player_link($this->player_links($source, $group)[0]);
+    }
+
+    /**
+     * Сверяет полную локализованную подпись видимой ссылки на чат.
+     *
+     * @param string $source Авторский ID ноды.
+     * @param string $expected Ожидаемая подпись с именем собеседника.
+     * @Then /^the player speaking link for "([a-z0-9-]+)" should be named exactly "([^"]+)"$/
+     */
+    public function player_chat_label(string $source, string $expected): void {
+        $labels = array_map(static fn(NodeElement $link): string => $link->getText(), $this->player_links($source));
+        $this->check(
+            $labels === [$expected],
+            "Expected one player speaking link for $source named '$expected': " . implode(', ', $labels),
+        );
     }
 
     /**
@@ -902,7 +923,9 @@ final class behat_mod_smoothlingua_speaking extends behat_base {
             $this->execute('behat_forms::i_set_the_field_to', ['Swap roles', '1']);
         }
         $this->execute('behat_mod_smoothlingua_assignment_course::preview_assignments', ['Replace groups', $mode, $groups]);
-        $this->getSession()->getPage()->pressButton('Apply changes');
+        $apply = $this->find('named_exact', ['button', 'Apply changes']);
+        $this->ensure_node_is_visible($apply);
+        $apply->press();
     }
 
     /**

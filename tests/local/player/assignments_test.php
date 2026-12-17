@@ -18,14 +18,15 @@ declare(strict_types=1);
 
 namespace mod_smoothlingua\local\player;
 
-use mod_smoothlingua\integration\meeting_provider;
 use mod_smoothlingua\integration\speaking_provider;
 use mod_smoothlingua\local\assignment\assignment_fixture;
 use mod_smoothlingua\local\assignment\context as assignment_context;
 use mod_smoothlingua\local\content\identity;
 use mod_smoothlingua\local\content\reader;
+use mod_smoothlingua\local\meeting\access as meeting_access;
 use mod_smoothlingua\local\speaking\conversation;
 use mod_smoothlingua\local\speaking\submission as speaking_submission;
+use mod_smoothlingua\output\lesson;
 use moodle_url;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -66,11 +67,6 @@ final class assignments_test extends \advanced_testcase {
     /** Проверяет сигнатуру существующего порта чтения речевого статуса. */
     public function test_f11_speaking_port_contract(): void {
         $this->assert_port(speaking_provider::class, 'status', ['context' => 'array', 'tasks' => 'array', 'purpose' => 'string']);
-    }
-
-    /** Проверяет сигнатуру существующего порта чтения встреч. */
-    public function test_f12_meeting_port_contract(): void {
-        $this->assert_port(meeting_provider::class, 'targets', ['context' => 'array', 'tasks' => 'array']);
     }
 
     /** У клиента внешнего компонента один обязательный экземплярный метод. */
@@ -169,33 +165,11 @@ final class assignments_test extends \advanced_testcase {
         return $publication;
     }
 
-    /** Параметры, которые внешний владелец вправе получить о текущей выдаче. */
-    private function context(int $userid): array {
-        $cm = get_fast_modinfo($this->courseid)->get_cm($this->cmid);
-        return [
-            'courseid' => $this->courseid, 'cmid' => $this->cmid, 'lessonid' => $this->lessonid,
-            'lessonsourceid' => 'Lesson-A', 'userid' => $userid, 'groupingid' => $this->groupingid,
-            'groupmode' => (int) groups_get_activity_groupmode($cm),
-        ];
-    }
-
     /** Нормализация выполняется заново с modinfo для текущего пользователя. */
     private function resolve(): array {
         global $USER;
         $cm = get_fast_modinfo($this->courseid)->get_cm($this->cmid);
         return assignments::resolve($cm, \context_module::instance($this->cmid), $this->publication(), (int) $USER->id);
-    }
-
-    /** Настраивает независимого поставщика встреч Moodle. */
-    private function bind_meeting(): void {
-        assignments_test_meeting::$replies = [];
-        assignments_test_meeting::$calls = [];
-        $class = 'mod_book\\smoothlingua\\meeting_provider';
-        if (!class_exists($class, false)) {
-            class_alias(assignments_test_meeting::class, $class);
-        }
-        $this->assertInstanceOf(meeting_provider::class, new $class());
-        set_config('meetingprovider', 'mod_book', 'mod_smoothlingua');
     }
 
     /** Независимая проверка тестового контекста на базовой Moodle без F08–F12. */
@@ -491,12 +465,11 @@ final class assignments_test extends \advanced_testcase {
         return new moodle_url('/mod/smoothlingua/speaking.php', $params);
     }
 
-    /** Ответы открываются после всех текущих личных сдач и не запрашивают встречи. */
-    public function test_answers_requires_every_current_personal_key_without_links_or_meeting_reads(): void {
+    /** Ответы открываются после всех текущих личных сдач без ссылок действий. */
+    public function test_answers_requires_every_current_personal_key_without_action_links(): void {
         $this->create_activity();
         $second = $this->grouped([$this->actor, $this->third]);
         $this->configure('group-speaking', 'pair', [$this->groupid, $second]);
-        $this->bind_meeting();
         $route = $this->standalone_route('group-speaking');
         [$keya, $keyb] = array_map(fn(array $role): array => $this->key($route, $role), $route['assignments']);
         $this->submit_text($keya);
@@ -511,7 +484,6 @@ final class assignments_test extends \advanced_testcase {
         $this->assertTrue($complete['completed']);
         $this->assert_dto([$keya, $keyb], $complete['accepted']);
         $this->assertSame([], $complete['rows']);
-        $this->assertSame([], assignments_test_meeting::$calls);
     }
 
     /** @return array<string,array{string}> Координаты действующей строки назначения. */
@@ -524,12 +496,11 @@ final class assignments_test extends \advanced_testcase {
         return $cases;
     }
 
-    /** Чужой ключ не переносит подтверждение сдачи или ссылку встречи. */
+    /** Чужой ключ не переносит личное подтверждение сдачи и не меняет доступный чат. */
     #[DataProvider('foreign_speaking_keys')]
-    public function test_foreign_speaking_key_grants_no_proof_or_target(string $field): void {
+    public function test_foreign_speaking_key_grants_no_proof(string $field): void {
         $this->create_activity();
         $this->configure('group-speaking', 'pair', [$this->groupid]);
-        $this->bind_meeting();
         $route = $this->standalone_route('group-speaking');
         $key = $this->key($route, $route['assignments'][0]);
         $chat = $this->chat_url($key, $this->submit_text($key));
@@ -544,7 +515,6 @@ final class assignments_test extends \advanced_testcase {
         $invalidproof = $field === 'ownerpath' ? array_replace($key, ['ownerpath' => ['nodeid' => $this->nodes['choice']]]) : $foreign;
         $this->assertNotContains(true, array_column(speaking_submission::read_accepted([$invalidproof]), 'submitted'));
 
-        assignments_test_meeting::$replies = [$foreign + ['url' => new moodle_url('/mod/book/view.php', ['id' => 8])]];
         $page = $this->speaking($route, 'page');
         $this->assertTrue($page['completed']);
         $this->assert_dto([$key], $page['accepted']);
@@ -555,21 +525,17 @@ final class assignments_test extends \advanced_testcase {
     public function test_page_keeps_chat_meeting_and_personal_proof_independent(): void {
         $this->create_activity();
         $this->configure('group-speaking', 'pair', [$this->groupid]);
-        $this->bind_meeting();
         $route = $this->standalone_route('group-speaking');
         $role = $route['assignments'][0];
         $key = $this->key($route, $role);
-        $meeting = new moodle_url('/mod/book/view.php', ['id' => 8]);
-        assignments_test_meeting::$replies = [$key + ['url' => $meeting]];
 
         $empty = $this->speaking($route, 'page');
         $this->assertFalse($empty['completed']);
         $this->assertFalse($empty['rows'][0]['submitted']);
-        $this->assert_links(['chat' => $this->chat_url($key), 'meeting' => $meeting], $empty['rows'][0]);
-        $this->assert_dto([[$this->context($this->actor), [$route]]], assignments_test_meeting::$calls);
+        $this->assert_links(['chat' => $this->chat_url($key)], $empty['rows'][0]);
+        $this->assert_planner_link($key['nodeid'], $key['assignmentid']);
 
         $chat = $this->chat_url($key, $this->submit_text($key));
-        assignments_test_meeting::$replies = new \RuntimeException();
         $page = $this->speaking($route, 'page');
         $this->assertTrue($page['completed']);
         $this->assert_dto([$key], $page['accepted']);
@@ -578,6 +544,7 @@ final class assignments_test extends \advanced_testcase {
         $this->assertSame((string) $role['roleindex'], $row['role']);
         $this->assertTrue($row['submitted']);
         $this->assert_links(['chat' => $chat], $row);
+        $this->assert_planner_link($key['nodeid'], $key['assignmentid']);
     }
 
     /** Сравнивает URL и исключает повтор одного вида ссылки. */
@@ -597,14 +564,10 @@ final class assignments_test extends \advanced_testcase {
         $this->create_activity();
         $second = $this->grouped([$this->actor, $this->third]);
         $bindings = $this->configure('group-speaking', 'pair', [$this->groupid, $second]);
-        $this->bind_meeting();
         $route = $this->standalone_route('group-speaking');
         [$keya, $keyb] = array_map(fn(array $role): array => $this->key($route, $role), $route['assignments']);
         $this->assertEqualsCanonicalizing(array_values($bindings), [$keya['assignmentid'], $keyb['assignmentid']]);
         $chatb = $this->chat_url($keyb, $this->submit_text($keyb));
-        $meetinga = new moodle_url('/mod/book/view.php', ['id' => 18]);
-        $meetingb = new moodle_url('/mod/book/view.php', ['id' => 19]);
-        assignments_test_meeting::$replies = [$keyb + ['url' => $meetingb], $keya + ['url' => $meetinga]];
 
         $cm = $this->assignment_cm();
         $snapshot = snapshot::read($cm, $cm->context, $this->actor);
@@ -614,44 +577,64 @@ final class assignments_test extends \advanced_testcase {
         [$first, $second] = $speaking['speakingrows'];
         $this->assertFalse($first['submitted']);
         $this->assertTrue($second['submitted']);
-        $this->assert_links(['chat' => $this->chat_url($keya), 'meeting' => $meetinga], $first);
-        $this->assert_links(['chat' => $chatb, 'meeting' => $meetingb], $second);
+        $this->assert_links(['chat' => $this->chat_url($keya)], $first);
+        $this->assert_links(['chat' => $chatb], $second);
+        $this->assert_planner_link($route['nodeid'], null);
     }
 
-    /** Секретный параметр, недопустимый маршрут и неоднозначные встречи не влияют на чат. */
-    public function test_invalid_and_ambiguous_meeting_links_are_omitted(): void {
+    /** Одна карточка блока планирует совместную встречу по самому блоку и точному назначению. */
+    public function test_joint_variants_card_has_a_native_planner_link(): void {
+        $this->create_activity();
+        $bindings = $this->configure('choice', 'pair', [$this->groupid]);
+        $this->assert_planner_link($this->nodes['choice'], $bindings[$this->groupid]);
+    }
+
+    /** Ошибка чтения планировщика не скрывает штатную ссылку уже открытого чата. */
+    public function test_native_planner_read_failure_preserves_the_chat(): void {
+        global $DB;
+
         $this->create_activity();
         $this->configure('group-speaking', 'pair', [$this->groupid]);
-        $this->bind_meeting();
         $route = $this->standalone_route('group-speaking');
         $key = $this->key($route, $route['assignments'][0]);
         $chat = $this->chat_url($key, $this->submit_text($key));
-        $meeting = new moodle_url('/mod/book/view.php', ['id' => 8]);
-        $target = $key + ['url' => $meeting];
-        $private = new moodle_url($meeting, ['answer' => 'sampleWord']);
-        $outside = new moodle_url('https://outside.invalid/view.php');
-        $invalid = [$private, $chat, $outside, $meeting->out(false), null];
+        $realdb = $DB;
+        $probe = new class ($realdb) {
+            /** Число искусственно отклонённых чтений. */
+            public int $failures = 0;
 
-        foreach ($invalid as $url) {
-            $this->assert_meeting_omitted($route, $chat, [$key + ['url' => $url]]);
+            /** Сохраняет действующий драйвер Moodle. */
+            public function __construct(private \moodle_database $database) {
+            }
+
+            /** Имитирует технический отказ только во время запроса планировщика. */
+            public function __call(string $method, array $arguments): mixed {
+                foreach (debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS) as $caller) {
+                    if (($caller['class'] ?? null) === meeting_access::class && $caller['function'] === 'plan') {
+                        $this->failures++;
+                        throw new \dml_read_exception('Ошибка чтения в тесте планировщика');
+                    }
+                }
+                return $this->database->$method(...$arguments);
+            }
+        };
+        $DB = $probe;
+        try {
+            $this->assertTrue($this->speaking($route, 'answers')['completed']);
+            $this->assertSame(0, $probe->failures);
+            $links = $this->rendered_links();
+        } finally {
+            $DB = $realdb;
         }
-        $this->assert_meeting_omitted($route, $chat, [$target, $target]);
-        $this->assert_meeting_omitted($route, $chat, []);
-    }
-
-    /** Проверяет независимость подтверждения и чата от потенциальной встречи. */
-    private function assert_meeting_omitted(array $route, moodle_url $chat, array $replies): void {
-        assignments_test_meeting::$replies = $replies;
-        $page = $this->speaking($route, 'page');
-        $this->assertTrue($page['completed']);
-        $this->assertTrue($page['rows'][0]['submitted']);
-        $this->assert_links(['chat' => $chat], $page['rows'][0]);
+        $this->assertGreaterThan(0, $probe->failures);
+        $this->assertSame([], $this->planner_links($key['nodeid'], $links));
+        $chatlinks = array_filter($links, static fn(moodle_url $url): bool => $chat->compare($url, URL_MATCH_EXACT));
+        $this->assertCount(1, $chatlinks);
     }
 
     /** Индивидуальный ключ требует явных пустых назначения и прохода, а сам чат не запрашивает встречу. */
     public function test_free_individual_has_own_key_without_a_meeting(): void {
         $this->create_activity();
-        $this->bind_meeting();
         $route = $this->standalone_route('personal-speaking');
         $key = $this->key($route, null);
         $chat = $this->chat_url($key, $this->submit_text($key));
@@ -662,35 +645,54 @@ final class assignments_test extends \advanced_testcase {
         $this->assert_dto([$key], $page['accepted']);
         $this->assertNull($page['rows'][0]['role']);
         $this->assert_links(['chat' => $chat], $page['rows'][0]);
+        $this->assertSame([], $this->planner_links($route['nodeid']));
 
         $answers = $this->speaking($route, 'answers');
         $this->assertTrue($answers['completed']);
         $this->assert_dto([$key], $answers['accepted']);
         $this->assertSame([], $answers['rows']);
-        $this->assertSame([], assignments_test_meeting::$calls);
     }
-}
 
-/**
- * Управляемый поставщик встреч для проверки независимой интеграции Moodle.
- *
- * @package    mod_smoothlingua
- * @copyright  2026 SmoothLingua
- * @license    http://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
- */
-final class assignments_test_meeting implements meeting_provider {
-    /** @var array|\RuntimeException Набор ответов или отказ поставщика. */
-    public static array|\RuntimeException $replies = [];
-
-    /** @var list<array> Параметры вызовов поставщика. */
-    public static array $calls = [];
-
-    /** Запоминает фактический вызов до возврата ответа. */
-    public function targets(array $context, array $tasks): array {
-        self::$calls[] = [$context, $tasks];
-        if (self::$replies instanceof \RuntimeException) {
-            throw self::$replies;
+    /** Сверяет единственный адрес меню с нативным маршрутом для одного или нескольких составов. */
+    private function assert_planner_link(int $nodeid, ?int $assignmentid): void {
+        $params = ['courseid' => $this->courseid, 'cmid' => $this->cmid, 'nodeid' => $nodeid];
+        if ($assignmentid !== null) {
+            $params['assignmentid'] = $assignmentid;
         }
-        return self::$replies;
+        $expected = new moodle_url('/mod/smoothlingua/meeting.php', $params);
+        $links = $this->planner_links($nodeid);
+        $this->assertCount(1, $links);
+        $this->assertTrue($expected->compare($links[0], URL_MATCH_EXACT), $links[0]->out(false));
+    }
+
+    /** @return list<moodle_url> Адреса планировщика нужного задания из настоящего шаблона урока. */
+    private function planner_links(int $nodeid, ?array $links = null): array {
+        $path = (new moodle_url('/mod/smoothlingua/meeting.php'))->get_path();
+        return array_values(array_filter(
+            $links ?? $this->rendered_links(),
+            static fn(moodle_url $url): bool => $url->get_path() === $path && (int) $url->get_param('nodeid') === $nodeid,
+        ));
+    }
+
+    /** @return list<moodle_url> Обычные адреса из серверного HTML урока. */
+    private function rendered_links(): array {
+        $cm = $this->assignment_cm();
+        $viewpage = new \moodle_page();
+        $viewpage->set_cm($cm);
+        $viewpage->set_url(new moodle_url('/mod/smoothlingua/view.php', ['id' => $this->cmid]));
+        $viewpage->set_pagelayout('incourse');
+        $output = $viewpage->get_renderer('core');
+        $route = page_view::parse_request(['pageid' => 'Page']);
+        $prepared = page_view::prepare($cm, $cm->context, $this->actor, $route, openview: true);
+        $preferences = ['hidecompleted' => false, 'autoexpand' => true, 'editable' => true];
+        $courseurl = new moodle_url('/course/view.php', ['id' => $this->courseid]);
+        $data = lesson::export($output, $this->cmid, $courseurl, $prepared, $preferences);
+        $html = $output->render_from_template('mod_smoothlingua/lesson', $data);
+        $document = \Dom\HTMLDocument::createFromString($html, LIBXML_NOERROR);
+        $links = [];
+        foreach ($document->querySelectorAll('a[href]') as $link) {
+            $links[] = new moodle_url($link->getAttribute('href'));
+        }
+        return $links;
     }
 }

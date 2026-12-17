@@ -23,9 +23,9 @@ use core\context\module;
 use core\exception\moodle_exception;
 use core\exception\require_login_exception;
 use core\exception\required_capability_exception;
-use mod_smoothlingua\integration\meeting_provider;
 use mod_smoothlingua\local\assignment\assignment_fixture;
 use mod_smoothlingua\local\content\identity;
+use mod_smoothlingua\local\content\reader;
 use mod_smoothlingua\local\content\staging;
 use mod_smoothlingua\local\import\deadline;
 use mod_smoothlingua\local\import\json_document;
@@ -69,7 +69,7 @@ final class page_view_test extends \advanced_testcase {
     /** @var list<int> Следующие указатели для контролируемой смены во время чтения. */
     private array $replacements = [];
 
-    /** @var list<int> Указатели при чтении доступной речевой практики. */
+    /** @var list<int> Указатели перед итоговой проверкой каждой попытки. */
     private array $observed = [];
 
     /** @var array<string,int> Стабильные ID нод опубликованного урока. */
@@ -307,64 +307,50 @@ final class page_view_test extends \advanced_testcase {
         }
     }
 
-    /** Размещает речевое задание для контролируемой смены указателя при чтении страницы. */
-    private function add_pointer_probe(array $revisions): void {
+    /** Меняет реальный указатель непосредственно перед итоговым чтением каждой попытки. */
+    private function prepare_with_pointer_changes(array $query): array {
         global $DB;
-        $source = 'pointer-probe';
-        $nodeid = (int) $DB->insert_record('smoothlingua_node', [
-            'lessonid' => $this->lessonid, 'sourceid' => $source, 'sourcekey' => hash('sha256', $source),
-        ]);
-        $DB->insert_record('smoothlingua_speaking', ['nodeid' => $nodeid]);
-        foreach ($revisions as $contentid) {
-            $pageid = $DB->get_field('smoothlingua_page', 'id', ['contentid' => $contentid, 'sortindex' => 0], MUST_EXIST);
-            $DB->insert_record('smoothlingua_nodecontent', [
-                'nodeid' => $nodeid, 'contentid' => $contentid, 'pageid' => $pageid,
-                'nodetype' => 'task', 'speaking' => 1, 'sortindex' => 100,
-            ]);
+
+        $database = $DB;
+        $probe = self::createStub(\moodle_database::class);
+        foreach ([
+            'get_record', 'get_records', 'get_records_list', 'get_records_select', 'get_records_sql',
+            'get_recordset_sql', 'get_field', 'get_field_sql', 'get_fieldset_sql', 'get_records_menu',
+            'get_in_or_equal', 'record_exists', 'record_exists_select', 'record_exists_sql',
+            'sql_concat', 'sql_equal', 'get_dbfamily', 'get_prefix', 'want_read_replica', 'is_transaction_started',
+            'start_delegated_transaction', 'mark_tables_for_primary',
+        ] as $method) {
+            $probe->method($method)->willReturnCallback([$database, $method]);
         }
-        $this->setUser($this->teacherid);
-        $command = $this->assignment_command($nodeid, 'pair', [$this->groups['beta']]);
-        self::assertSame('saved', $this->apply_assignment($command)['status']);
-        $this->setUser($this->student);
-    }
-
-    /** Использует стык планирования встречи между чтением и сверкой указателя. */
-    private function use_pointer_probe(): void {
-        $provider = new class implements meeting_provider {
-            /** Действие текущего сценария при чтении совместной строки. */
-            public static ?\Closure $probe = null;
-
-            /** Меняет указатель только при чтении строки сценария, не создавая встречу. */
-            public function targets(array $context, array $tasks): array {
-                if (in_array('pointer-probe', array_column($tasks, 'sourceid'), true) && self::$probe !== null) {
-                    (self::$probe)();
+        $probe->method('get_record_sql')->willReturnCallback(function (...$args) use ($database): \stdClass|false {
+            // PHPUnit добавляет кадры, поэтому ищем соседние вызовы итоговой сверки.
+            $trace = debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS);
+            foreach ($trace as $index => $frame) {
+                if (($frame['class'] ?? null) === reader::class && $frame['function'] === 'is_display_publication_current'
+                        && ($trace[$index + 1]['class'] ?? null) === snapshot::class
+                        && $trace[$index + 1]['function'] === 'assert_current'
+                        && ($trace[$index + 2]['class'] ?? null) === page_view::class
+                        && $trace[$index + 2]['function'] === 'prepare_attempt') {
+                    $this->switch_pointer_during_read($database);
+                    break;
                 }
-                return [];
             }
-        };
-        $classname = 'mod_lesson\\smoothlingua\\meeting_provider';
-        if (!class_exists($classname, false)) {
-            class_alias($provider::class, $classname);
+            return $database->get_record_sql(...$args);
+        });
+        $DB = $probe;
+        try {
+            return $this->prepare($query);
+        } finally {
+            $DB = $database;
         }
-        $provider::$probe = $this->switch_pointer_during_read(...);
-        set_config('meetingprovider', 'mod_lesson', 'mod_smoothlingua');
-    }
-
-    /** Освобождает callback, привязанный к тестовому экземпляру. */
-    protected function tearDown(): void {
-        if (class_exists('mod_lesson\\smoothlingua\\meeting_provider', false)) {
-            \mod_lesson\smoothlingua\meeting_provider::$probe = null;
-        }
-        parent::tearDown();
     }
 
     /** Запоминает исходную публикацию и эмулирует запись другой транзакции. */
-    private function switch_pointer_during_read(): void {
-        global $DB;
+    private function switch_pointer_during_read(\moodle_database $database): void {
         $condition = ['id' => $this->lessonid];
-        $this->observed[] = (int) $DB->get_field('smoothlingua_lesson', 'currentcontentid', $condition, MUST_EXIST);
+        $this->observed[] = (int) $database->get_field('smoothlingua_lesson', 'currentcontentid', $condition, MUST_EXIST);
         if ($this->replacements !== []) {
-            $DB->set_field('smoothlingua_lesson', 'currentcontentid', array_shift($this->replacements), $condition);
+            $database->set_field('smoothlingua_lesson', 'currentcontentid', array_shift($this->replacements), $condition);
         }
     }
 
@@ -574,8 +560,6 @@ final class page_view_test extends \advanced_testcase {
         $second = $this->publish(2);
         $third = $secondconflict ? $this->publish(3) : null;
         $this->assign_branches();
-        $this->add_pointer_probe($third === null ? [$first, $second] : [$first, $second, $third]);
-        $this->use_pointer_probe();
         $condition = ['id' => $this->lessonid];
         $DB->set_field('smoothlingua_lesson', 'currentcontentid', $second, $condition);
         $query = $this->route('beta');
@@ -589,14 +573,14 @@ final class page_view_test extends \advanced_testcase {
         try {
             if ($secondconflict) {
                 try {
-                    $this->prepare($query);
+                    $this->prepare_with_pointer_changes($query);
                     self::fail('Вторая смена указателя не завершила запрос.');
                 } catch (moodle_exception $exception) {
                     self::assertSame('lessonchanged', $exception->errorcode);
                     self::assertStringNotContainsString('Body beta', $exception->getMessage());
                 }
             } else {
-                $accepted = $this->prepare($query);
+                $accepted = $this->prepare_with_pointer_changes($query);
                 self::assertSame($second, $accepted['metadata']['contentid']);
                 self::assertSame('Lesson v2', $accepted['metadata']['title']);
                 self::assertSame(['Current v2', 'Navigation v2', 'Literal locator'], array_column($accepted['pages'], 'title'));
@@ -611,6 +595,43 @@ final class page_view_test extends \advanced_testcase {
         self::assertSame('', $html);
         self::assertSame($state, $PAGE->state);
         self::assertSame([], $events->get_events());
+    }
+
+    /** Проверяет, что точка входа создаёт просмотр только с корректным курсором истории. */
+    public function test_history_cursor_is_validated_before_session_view(): void {
+        global $CFG, $DB, $PAGE, $SESSION, $USER;
+        $this->create_course_fixture();
+        $this->publish(1);
+        $this->assign_branches();
+        $get = $_GET;
+        $post = $_POST;
+        $server = $_SERVER;
+        ob_start();
+        try {
+            $_SERVER['REQUEST_METHOD'] = 'GET';
+            $_POST = [];
+            $entryquery = ['id' => (string) $this->cmid] + $this->route('beta');
+            $views = $SESSION->smoothlinguaviews ?? [];
+            foreach ([['1'], '0', '01', (string) PHP_INT_MAX . '0'] as $cursor) {
+                $_GET = $entryquery + ['historybefore' => $cursor];
+                try {
+                    require($CFG->dirroot . '/mod/smoothlingua/view.php');
+                    self::fail('Принят некорректный курсор.');
+                } catch (moodle_exception $exception) {
+                    self::assertSame('invalidrequest', $exception->errorcode);
+                }
+                self::assertSame($views, $SESSION->smoothlinguaviews ?? []);
+            }
+            $_GET = $entryquery + ['historybefore' => '1'];
+            require($CFG->dirroot . '/mod/smoothlingua/view.php');
+            self::assertCount(count($views) + 1, $SESSION->smoothlinguaviews);
+            self::assertSame('1', (string) $PAGE->url->get_param('historybefore'));
+        } finally {
+            ob_end_clean();
+            $_GET = $get;
+            $_POST = $post;
+            $_SERVER = $server;
+        }
     }
 
     /** Собирает аргументы в тех же строковых типах, которые передаёт Moodle Fragment API. */

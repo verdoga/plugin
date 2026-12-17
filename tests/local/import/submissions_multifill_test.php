@@ -24,6 +24,7 @@ use core\exception\invalid_parameter_exception;
 use core\exception\moodle_exception;
 use core\exception\required_capability_exception;
 use core\task\manager;
+use mod_smoothlingua\form\upload_form;
 use mod_smoothlingua\task\process_import_piece;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -37,6 +38,7 @@ use stored_file;
  * @license    https://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
  */
 #[CoversClass(submissions::class)]
+#[CoversClass(upload_form::class)]
 final class submissions_multifill_test extends \advanced_testcase {
     /** Готовит системный сеанс для приёма собственного архива. */
     protected function setUp(): void {
@@ -60,6 +62,123 @@ final class submissions_multifill_test extends \advanced_testcase {
         );
         $this->assertInstanceOf(stored_file::class, $archive);
         return $archive;
+    }
+
+    /** Использует ту же форму загрузки, которая открывается в журнале импорта. */
+    private function upload_form(): upload_form {
+        return new upload_form(new \moodle_url('/mod/smoothlingua/imports.php', ['action' => 'upload']));
+    }
+
+    /** Строковый предел Moodle допускает точное совпадение и отклоняет файл на байт больше. */
+    #[DataProvider('uploadlimits')]
+    public function test_form_and_submission_share_string_upload_limit(bool $fits): void {
+        global $USER;
+
+        $userid = (int) $USER->id;
+        $draft = $this->draft($userid);
+        $draftid = (int) $draft->get_itemid();
+        $size = (int) $draft->get_filesize();
+        $limit = $fits ? $size : $size - 1;
+        if (get_max_upload_file_size() < $limit) {
+            self::markTestSkipped('Тестовый лимит PHP меньше размера синтетического пакета.');
+        }
+        set_config('maxbytes', (string) $limit);
+        self::assertSame($limit, submissions::upload_limit());
+        self::assertFalse($this->upload_form()->is_submitted());
+
+        upload_form::mock_submit(['zipfile' => (string) $draftid]);
+        $data = $this->upload_form()->get_data();
+        if ($fits) {
+            self::assertNotNull($data);
+            self::assertSame($draftid, (int) $data->zipfile);
+            self::assertGreaterThan(0, submissions::accept($userid, (int) $data->zipfile));
+            return;
+        }
+
+        self::assertNull($data);
+        try {
+            submissions::accept($userid, $draftid);
+            self::fail('Ожидался отказ для файла больше настроенного размера.');
+        } catch (moodle_exception $exception) {
+            self::assertSame('importprofilelimit', $exception->errorcode);
+        }
+        $this->assert_no_submission();
+    }
+
+    /** Строковый ноль оставляет действующими пределы PHP и профиля. */
+    public function test_zero_string_upload_limit_uses_php_and_profile(): void {
+        global $USER;
+
+        set_config('maxbytes', '0');
+        self::assertSame(min(deadline::MAX_ZIP_BYTES, get_max_upload_file_size()), submissions::upload_limit());
+        $draft = $this->draft((int) $USER->id);
+        upload_form::mock_submit(['zipfile' => (string) $draft->get_itemid()]);
+        self::assertNotNull($this->upload_form()->get_data());
+    }
+
+    /** Форма отклоняет неподходящие черновики до экспорта файлового поля. */
+    #[DataProvider('invalid_uploads')]
+    public function test_form_rejects_invalid_drafts(string $filepath, string $filename, string $bytes, bool $multiple): void {
+        global $USER;
+
+        $storage = get_file_storage();
+        $contextid = user::instance($USER->id)->id;
+        $itemid = file_get_unused_draft_itemid();
+        $record = [
+            'contextid' => $contextid, 'component' => 'user', 'filearea' => 'draft', 'itemid' => $itemid,
+            'filepath' => $filepath, 'filename' => $filename, 'userid' => $USER->id,
+        ];
+        $storage->create_file_from_string($record, $bytes);
+        if ($multiple) {
+            $record['filename'] = 'another.zip';
+            $storage->create_file_from_string($record, $bytes);
+        }
+
+        upload_form::mock_submit(['zipfile' => (string) $itemid]);
+        self::assertNull($this->upload_form()->get_data());
+        self::assertCount($multiple ? 2 : 1, $storage->get_area_files($contextid, 'user', 'draft', $itemid, '', false));
+        $this->assert_no_submission();
+    }
+
+    /** @return array<string,array{string,string,string,bool}> Черновики с неподходящими метаданными. */
+    public static function invalid_uploads(): array {
+        return [
+            'два файла' => ['/', 'package.zip', '{}', true],
+            'вложенная папка' => ['/nested/', 'package.zip', '{}', false],
+            'пустой файл' => ['/', 'package.zip', '', false],
+            'другое расширение' => ['/', 'package.txt', '{}', false],
+        ];
+    }
+
+    /** Черновая ссылка проверяется по метаданным и не становится исходным ZIP. */
+    public function test_form_rejects_repository_reference(): void {
+        global $CFG, $USER;
+
+        require_once($CFG->dirroot . '/repository/lib.php');
+
+        $storage = get_file_storage();
+        $contextid = user::instance($USER->id)->id;
+        $itemid = file_get_unused_draft_itemid();
+        $repositories = \repository::get_instances(['type' => 'user']);
+        $repository = reset($repositories);
+        self::assertInstanceOf(\repository::class, $repository);
+        $original = [
+            'contextid' => $contextid, 'component' => 'user', 'filearea' => 'private', 'itemid' => 0,
+            'filepath' => '/', 'filename' => 'package.zip', 'userid' => $USER->id,
+        ];
+        $storage->create_file_from_string($original, '{}');
+        $draft = array_replace($original, ['filearea' => 'draft', 'itemid' => $itemid]);
+        $stored = $storage->create_file_from_reference($draft, $repository->id, $storage->pack_reference($original));
+        self::assertTrue($stored->is_external_file());
+
+        upload_form::mock_submit(['zipfile' => (string) $itemid]);
+        self::assertNull($this->upload_form()->get_data());
+        $this->assert_no_submission();
+    }
+
+    /** @return array<string,array{bool}> Точное совпадение с пределом или превышение на один байт. */
+    public static function uploadlimits(): array {
+        return ['ровно предел' => [true], 'на байт больше' => [false]];
     }
 
     /** Проверяет ID и содержимое единственной поставленной задачи, не запуская обработку. */
@@ -108,7 +227,7 @@ final class submissions_multifill_test extends \advanced_testcase {
         $this->assertSame($draft->get_contenthash(), $copy->get_contenthash());
     }
 
-    /** Повтор формы даже после удаления чернового файла сохраняет задание, копию и исходную задачу. */
+    /** Повтор на уровне сервиса после удаления черновика сохраняет задание, копию и исходную задачу. */
     public function test_duplicate_accept_returns_same_receipt_after_draft_expires(): void {
         global $DB, $USER;
         $userid = (int) $USER->id;
@@ -142,7 +261,7 @@ final class submissions_multifill_test extends \advanced_testcase {
         ];
     }
 
-    /** Повтор формы сохраняет позицию копирования ZIP и задачу активной порции. */
+    /** Повтор на уровне сервиса сохраняет позицию копирования ZIP и задачу активной порции. */
     #[DataProvider('copy_checkpoint_offsets')]
     public function test_duplicate_accept_preserves_copy_checkpoint(int $offset): void {
         global $DB, $USER;

@@ -203,6 +203,10 @@ final class export_test extends advanced_testcase {
         $DB->set_field('smoothlingua_nodecontent', 'stepped', 1, ['id' => $this->placement($revised['task'])]);
         $this->question($revised['first'], 'Original prompt', 'original answer');
         $this->question($revised['second'], 'New first step prompt', 'saved answer for moved field');
+        $DB->insert_record('smoothlingua_page', [
+            'contentid' => $this->contentid, 'sourceid' => 'Later page', 'sourcekey' => hash('sha256', 'Later page'),
+            'title' => 'Later page', 'sortindex' => 2,
+        ]);
         $this->assert_fresh_finalized_step_scope($revised['task']);
     }
 
@@ -224,6 +228,7 @@ final class export_test extends advanced_testcase {
         $expected = ['Original prompt' => ['original answer']];
         $this->assert_fields($view, $ownerid, $expected);
         $this->assert_fields($view, null, $expected);
+        $this->assert_fields($this->prepare(['pageid' => 'Later page']), null, $expected);
     }
 
     /** Урок обходит страницы и свободные ветви в авторском порядке, а отдельный владелец учитывает локальную пару. */

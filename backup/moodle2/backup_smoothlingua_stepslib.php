@@ -182,10 +182,13 @@ final class backup_smoothlingua_activity_structure_step extends backup_activity_
             throw new moodle_exception('backupinvalidsnapshot', 'mod_smoothlingua');
         }
 
-        $userinfo = (bool) ($this->get_setting_value('users') && $this->get_setting_value('userinfo'));
+        // Текст и голос могут раскрывать личность даже после обезличивания учётных записей Moodle.
+        $historyincluded = $this->get_setting_value('users')
+            && $this->get_setting_value('userinfo')
+            && !$this->get_setting_value('anonymize');
         [$instance, $lesson, $content] = $this->published_records($snapshot);
         $root = array_replace($root, (array) $instance, [
-            'historyincluded' => (int) $userinfo,
+            'historyincluded' => (int) $historyincluded,
             'reviewepoch' => course_settings::stored_epoch((int) $snapshot->courseid),
         ]);
         $activity = new backup_smoothlingua_text_element('smoothlingua', ['id'], [
@@ -195,7 +198,7 @@ final class backup_smoothlingua_activity_structure_step extends backup_activity_
         $activity->set_source_array([$root]);
         $files = $this->add_collection($activity, 'files', 'file', self::FILE_FIELDS);
         $scopeid = $snapshot->iscourse ? $this->add_course_metadata($activity, $snapshot, $lesson) : null;
-        $reviews = $userinfo ? $this->read_review_graph($snapshot) : null;
+        $reviews = $historyincluded ? $this->read_review_graph($snapshot) : null;
         $assets = $this->add_lesson($activity, $lesson, $content, $scopeid, $reviews);
         $manifest = $this->export_files($snapshot, $assets, $reviews);
         $filerows = array_map(static fn(array $tuple): array => ['id' => $tuple['fileid']] + $tuple, $manifest);
@@ -210,7 +213,7 @@ final class backup_smoothlingua_activity_structure_step extends backup_activity_
             'intro' => $instance->intro,
             'introformat' => (int) $instance->introformat,
             'files' => $manifest,
-            'historyincluded' => $userinfo,
+            'historyincluded' => $historyincluded,
             'reviewepoch' => $root['reviewepoch'],
             'reviewdigest' => $reviews['digest'] ?? null,
         ];

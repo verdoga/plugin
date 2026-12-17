@@ -61,16 +61,40 @@ final class peer_rule_changed extends base {
 
     /** Возвращает описание изменения без имени группы и её участников. */
     public function get_description(): string {
-        $details = (object) ($this->other + ['userid' => $this->userid]);
-        return get_string('peer_rule_changed_description', 'mod_smoothlingua', $details);
+        $component = 'mod_smoothlingua';
+        $scope = $this->other['scopekind'] ?? null;
+        $scopekey = match ($scope) {
+            'course', 'section', 'lesson' => 'peer_level_' . $scope,
+            'node' => 'peer_level_task',
+            default => null,
+        };
+        $action = $this->other['action'] ?? null;
+        return get_string('peer_rule_changed_description', $component, (object) [
+            'userid' => $this->userid,
+            'scopekind' => $scopekey === null ? get_string('statusunknown') : get_string($scopekey, $component),
+            'scopeid' => (int) ($this->other['scopeid'] ?? 0),
+            'groupid' => (int) ($this->other['groupid'] ?? 0),
+            'action' => in_array($action, ['add', 'exclude', 'remove'], true)
+                ? get_string('peer_action_' . $action, $component) : get_string('statusunknown'),
+        ]);
     }
 
     /** Возвращает ссылку на страницу настройки курса с обычными проверками Moodle. */
     public function get_url(): moodle_url {
-        return new moodle_url('/mod/smoothlingua/peerassignments.php', [
-            'id' => $this->courseid,
-            'scopekind' => $this->other['scopekind'],
-            'scopeid' => $this->other['scopeid'],
-        ]);
+        $params = ['id' => $this->courseid];
+        if ((int) ($this->other['scopeid'] ?? 0) > 0) {
+            $params['scopekind'] = $this->other['scopekind'];
+            $params['scopeid'] = $this->other['scopeid'];
+        }
+        return new moodle_url('/mod/smoothlingua/peerassignments.php', $params);
+    }
+
+    /** Сопоставляет группу, а разнородную область переводит на корень правил курса. */
+    #[\Override]
+    public static function get_other_mapping(): array {
+        return [
+            'groupid' => ['db' => 'groups', 'restore' => 'group'],
+            'scopeid' => self::NOT_MAPPED,
+        ];
     }
 }

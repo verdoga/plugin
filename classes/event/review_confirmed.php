@@ -42,9 +42,14 @@ final class review_confirmed extends base {
 
     /** Возвращает локализованное описание без персонального ввода. */
     public function get_description(): string {
-        return get_string('review_confirmed_description', 'mod_smoothlingua', (object) ($this->other + [
-            'userid' => $this->userid, 'objectid' => $this->objectid,
-        ]));
+        $component = 'mod_smoothlingua';
+        $kind = $this->other['kind'] ?? null;
+        return get_string('review_confirmed_description', $component, (object) [
+            'userid' => $this->userid,
+            'kind' => in_array($kind, ['peer', 'teacher'], true)
+                ? get_string('reviewstage_' . $kind, $component) : get_string('statusunknown'),
+            'workid' => (int) ($this->other['workid'] ?? 0),
+        ]);
     }
 
     /** Проверяет точную форму безопасных данных журнала. */

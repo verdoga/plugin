@@ -56,10 +56,13 @@ final class json_document {
     /** @var list<string> Допустимые конечные состояния числа. */
     private const array NUMBEREND = ['zero', 'integer', 'fraction', 'exponent'];
 
-    /** @var resource Дескриптор исходного JSON. */
-    private $input;
-    /** @var resource Дескриптор запечатанного индекса. */
-    private $index;
+    /** @var string Нормализованный путь неизменяемого JSON. */
+    public readonly string $jsonpath;
+
+    /** @var resource|null Дескриптор исходного JSON. */
+    private $input = null;
+    /** @var resource|null Дескриптор запечатанного индекса. */
+    private $index = null;
     /** @var array Контракт открытого источника и пределы профиля. */
     private readonly array $source;
     /** @var int Количество записей запечатанного индекса. */
@@ -73,12 +76,22 @@ final class json_document {
      * @param string $jsonpath Путь к неизменяемому JSON.
      * @param array $profile Пределы текущего импорта.
      */
-    public function __construct(public readonly string $jsonpath, array $profile) {
-        $this->input = self::open($jsonpath, 'rb', 'lessonindex');
-        $this->source = self::source($this->input, $jsonpath, $profile, 'lessonindex');
-        $indexpath = dirname($jsonpath) . '/' . self::INDEXNAME;
-        $this->index = self::open($indexpath, 'rb', 'lessonindex');
-        [$this->count, $this->root] = self::sealed($this->index, $this->source);
+    public function __construct(string $jsonpath, array $profile) {
+        $operation = 'lessonindex';
+        $this->jsonpath = workspace_path::normalize($jsonpath, $operation);
+        $this->input = self::open($this->jsonpath, 'rb', $operation);
+        try {
+            $this->source = self::source($this->input, $this->jsonpath, $profile, $operation);
+            $indexpath = rtrim(workspace_path::parent($this->jsonpath, $operation), '/') . '/' . self::INDEXNAME;
+            $this->index = self::open($indexpath, 'rb', $operation);
+            [$this->count, $this->root] = self::sealed($this->index, $this->source);
+        } catch (\Throwable $failure) {
+            if (is_resource($this->index)) {
+                fclose($this->index);
+            }
+            fclose($this->input);
+            throw $failure;
+        }
     }
 
     /**
@@ -203,6 +216,7 @@ final class json_document {
         if (hrtime(true) >= $deadline - $admission) {
             return array_replace($cursor, ['status' => 'deferred', 'done' => false]);
         }
+        $jsonpath = workspace_path::normalize($jsonpath, 'lessonindex');
         $input = self::open($jsonpath, 'rb', 'lessonindex');
         try {
             $source = self::source($input, $jsonpath, $profile, 'lessonindex');
@@ -217,17 +231,28 @@ final class json_document {
      *
      * @param string $path Путь к неизменяемому манифесту.
      * @param array $profile Пределы манифеста.
+     * @param int $deadline Абсолютная граница hrtime.
      * @return array{document:\stdClass,numbers:array<string,string>} Разобранный объект и лексемы.
      */
-    public static function decode_manifest(string $path, array $profile): array {
+    public static function decode_manifest(string $path, array $profile, int $deadline = PHP_INT_MAX): array {
+        self::check_deadline($deadline, 'buildplan');
+        $profile += [
+            'maxmanifesttokens' => deadline::MAX_MANIFEST_TOKENS,
+            'maxmanifestpointerbytes' => deadline::MAX_MANIFEST_POINTER_BYTES,
+        ];
+        $path = workspace_path::normalize($path, 'buildplan');
         $input = self::open($path, 'rb', 'buildplan');
         try {
             $source = self::source($input, $path, $profile, 'buildplan');
             $state = self::initial_state();
-            self::parse($input, null, $state, $source, $source['size'], PHP_INT_MAX, PHP_INT_MAX);
+            $state['pointerbytes'] = 0;
+            self::parse($input, null, $state, $source, $source['size'], PHP_INT_MAX, $deadline);
+            self::check_deadline($deadline, 'buildplan');
             self::finish($input, null, $state, $source);
             $raw = self::read_at($input, 0, $source['size'], 'buildplan');
+            self::check_deadline($deadline, 'buildplan');
             $document = self::decode($raw, 'buildplan', min(2147483645, $profile['maxdepth'] ?? 512) + 2);
+            self::check_deadline($deadline, 'buildplan');
             if (!$document instanceof \stdClass) {
                 self::fail('jsoninvalid', 'buildplan', 'root');
             }
@@ -252,7 +277,7 @@ final class json_document {
         if ($pieceid < 1) {
             throw new \InvalidArgumentException('JSON index piece ID');
         }
-        $final = dirname($source['path']) . '/' . self::INDEXNAME;
+        $final = rtrim(workspace_path::parent($source['path'], 'lessonindex'), '/') . '/' . self::INDEXNAME;
         $sealed = self::local_stat($final, 'lessonindex');
         if ($sealed !== false) {
             return self::reuse_sealed($final, $source, $cursor, $deadline);
@@ -261,8 +286,8 @@ final class json_document {
             self::fail('importworkspacemissing', 'lessonindex', 'seal');
         }
         $state = self::load_state($source, $cursor);
-        $checkpointdir = $source['workdir'] . '/checkpoint';
-        self::ensure_directory($checkpointdir);
+        $checkpointdir = rtrim($source['workdir'], '/') . '/checkpoint';
+        workspace_path::create_directory($checkpointdir, 'lessonindex');
         $checkpoint = $checkpointdir . '/' . $pieceid . '.json';
         self::discard_unconfirmed($checkpoint, $source, $cursor, $state['count'], $pieceid);
         $part = $final . '.part';
@@ -501,6 +526,9 @@ final class json_document {
     private static function allocate($index, array &$state, array $source, int $type): string {
         $id = $state['count'];
         self::limit($source, 'maxtokens', $id + 1);
+        if ($index === null) {
+            self::limit($source, 'maxmanifesttokens', $id + 1);
+        }
         $level = count($state['frames']) - 1;
         $key = null;
         $pointer = '';
@@ -508,8 +536,7 @@ final class json_document {
             $frame = &$state['frames'][$level];
             $key = $frame['key'];
             if ($index === null) {
-                $part = $key === null ? (string) $frame['childcount'] : $key['pointer'];
-                $pointer = $frame['pointer'] . '/' . $part;
+                $pointer = self::manifest_pointer($state['pointerbytes'], $source, $frame);
             }
             if ($index !== null && $frame['last'] !== null) {
                 self::patch($index, $frame['last'], ['nextsibling' => $id + 1], $source);
@@ -535,6 +562,22 @@ final class json_document {
         }
         $state['count']++;
         return $pointer;
+    }
+
+    /**
+     * Учитывает всю длину нового указателя до его выделения.
+     *
+     * @param int $used Уже учтённые байты всех предыдущих указателей.
+     * @param array $source Контракт источника.
+     * @param array $frame Открытый родитель.
+     * @return string Экранированный JSON Pointer потомка.
+     */
+    private static function manifest_pointer(int &$used, array $source, array $frame): string {
+        $part = $frame['key']['name'] ?? (string) $frame['childcount'];
+        $width = strlen($frame['pointer']) + 1 + strlen($part) + substr_count($part, '~') + substr_count($part, '/');
+        self::limit($source, 'maxmanifestpointerbytes', $width, $used);
+        $used += $width;
+        return $frame['pointer'] . '/' . strtr($part, ['~' => '~0', '/' => '~1']);
     }
 
     /**
@@ -718,8 +761,10 @@ final class json_document {
             }
         }
         $frame['keys'][$digest][] = [$start, $end];
-        $pointer = $source['operation'] === 'buildplan' ? str_replace(['~', '/'], ['~0', '~1'], $name) : '';
-        $frame['key'] = ['start' => $start, 'end' => $end, 'pointer' => $pointer];
+        $frame['key'] = ['start' => $start, 'end' => $end, 'pointer' => ''];
+        if ($source['operation'] === 'buildplan') {
+            $frame['key']['name'] = $name;
+        }
         $frame['mode'] = 'colon';
         $state['token'] = null;
     }
@@ -1101,7 +1146,7 @@ final class json_document {
                 || $cursor['inputoffset'] < 0 || $cursor['inputoffset'] > $source['size']) {
             self::fail('importworkspacemissing', 'lessonindex', 'checkpoint');
         }
-        $path = $source['workdir'] . '/checkpoint/' . $pieceid . '.json';
+        $path = rtrim($source['workdir'], '/') . '/checkpoint/' . $pieceid . '.json';
         $count = intdiv($cursor['outputoffset'] - self::HEADER, self::RECORD);
         $saved = self::read_snapshot($path, $source, $pieceid, $count);
         $state = $saved['state'];
@@ -1288,24 +1333,18 @@ final class json_document {
      */
     private static function source($input, string $path, array $profile, string $operation): array {
         $stat = fstat($input);
-        $canonical = realpath($path);
-        if ($stat === false || $canonical === false) {
+        if ($stat === false) {
             self::fail('importio', $operation, 'stat');
         }
-        $lesson = basename(dirname($canonical));
-        $lessondir = dirname($canonical, 2);
-        $production = basename($lessondir) === 'lessons' && ctype_digit($lesson);
-        $requestedlessons = dirname($path, 2);
-        if (basename($requestedlessons) === 'lessons' && (is_link($requestedlessons) || is_link(dirname($requestedlessons)))) {
-            self::fail('importworkspacemissing', $operation, 'directory');
-        }
-        $workdir = $production ? dirname($lessondir) : dirname($canonical);
-        $source = [
-            'path' => $canonical, 'size' => $stat['size'], 'profile' => $profile, 'operation' => $operation,
-            'workdir' => $workdir, 'importid' => basename($workdir), 'lesson' => $production ? $lesson : basename($canonical),
+        $layout = $operation === 'buildplan'
+            ? ['workdir' => workspace_path::parent($path, $operation), 'managed' => false, 'lesson' => basename($path)]
+            : workspace_path::lesson($path, $operation);
+        $source = $layout + [
+            'path' => $path, 'size' => $stat['size'], 'profile' => $profile, 'operation' => $operation,
+            'importid' => basename($layout['workdir']),
             'identity' => hash(
                 'sha256',
-                $canonical . "\0" . pack('J5', $stat['dev'], $stat['ino'], $stat['size'], $stat['mtime'], $stat['ctime']),
+                $path . "\0" . pack('J5', $stat['dev'], $stat['ino'], $stat['size'], $stat['mtime'], $stat['ctime']),
                 true,
             ),
         ];
@@ -1324,8 +1363,8 @@ final class json_document {
         if (!isset($source['profile']['maxworkbytes'])) {
             return 0;
         }
-        if (basename(dirname($source['path'], 2)) !== 'lessons') {
-            return $source['size'] + self::directory_bytes($source, $source['workdir'] . '/checkpoint', $part, 0);
+        if (!$source['managed']) {
+            return $source['size'] + self::directory_bytes($source, rtrim($source['workdir'], '/') . '/checkpoint', $part, 0);
         }
         return self::directory_bytes($source, $source['workdir'], $part, 2);
     }
@@ -1340,13 +1379,8 @@ final class json_document {
      * @return int Сумма размеров файлов.
      */
     private static function directory_bytes(array $source, string $directory, string $excluded, int $depth): int {
-        clearstatcache(true, $directory);
-        $info = @lstat($directory);
-        if ($info === false) {
+        if (workspace_path::directory($directory, 'lessonindex') === null) {
             return 0;
-        }
-        if (($info['mode'] & 0170000) !== 0040000) {
-            self::fail('importworkspacemissing', 'lessonindex', 'directory');
         }
         $handle = @opendir($directory);
         if ($handle === false) {
@@ -1355,13 +1389,12 @@ final class json_document {
         $total = 0;
         try {
             while (($name = readdir($handle)) !== false) {
-                if ($name === '.' || $name === '..' || $directory . '/' . $name === $excluded) {
+                if ($name === '.' || $name === '..' || rtrim($directory, '/') . '/' . $name === $excluded) {
                     continue;
                 }
-                $path = $directory . '/' . $name;
-                clearstatcache(true, $path);
-                $stat = @lstat($path);
-                if ($stat === false) {
+                $path = rtrim($directory, '/') . '/' . $name;
+                $stat = workspace_path::entry($path, 'lessonindex');
+                if ($stat === null) {
                     self::fail('importio', 'lessonindex', 'stat');
                 }
                 $type = $stat['mode'] & 0170000;
@@ -1423,25 +1456,6 @@ final class json_document {
     }
 
     /**
-     * Создаёт каталог sidecar и проверяет отсутствие символической ссылки.
-     *
-     * @param string $path Путь каталога под корнем задания.
-     */
-    private static function ensure_directory(string $path): void {
-        clearstatcache(true, $path);
-        $info = @lstat($path);
-        if ($info === false && @mkdir($path, 0700)) {
-            return;
-        }
-        if ($info === false) {
-            self::fail('importio', 'lessonindex', 'directory');
-        }
-        if (($info['mode'] & 0170000) !== 0040000) {
-            self::fail('importworkspacemissing', 'lessonindex', 'directory');
-        }
-    }
-
-    /**
      * Проверяет тип существующего конечного компонента пути.
      *
      * @param string $path Путь внутри подтверждённого spool.
@@ -1449,12 +1463,7 @@ final class json_document {
      * @return array|false Статус обычного файла либо его отсутствие.
      */
     private static function local_stat(string $path, string $operation): array|false {
-        clearstatcache(true, $path);
-        $stat = @lstat($path);
-        if ($stat !== false && ($stat['mode'] & 0170000) !== 0100000) {
-            self::fail('importworkspacemissing', $operation, 'filetype');
-        }
-        return $stat;
+        return workspace_path::file($path, $operation);
     }
 
     /**
@@ -1466,26 +1475,7 @@ final class json_document {
      * @return resource Открытый дескриптор.
      */
     private static function open(string $path, string $mode, string $operation) {
-        $parent = dirname($path);
-        clearstatcache(true, $parent);
-        if (is_link($parent)) {
-            self::fail('importworkspacemissing', $operation, 'directory');
-        }
-        $info = self::local_stat($path, $operation);
-        if ($info === false && $mode !== 'x+b') {
-            self::fail('importworkspacemissing', $operation, 'missingfile');
-        }
-        $stream = @fopen($path, $mode);
-        if ($stream === false) {
-            self::fail('importio', $operation, 'open');
-        }
-        $opened = fstat($stream);
-        if ($opened === false || ($opened['mode'] & 0170000) !== 0100000
-                || ($info !== false && ($info['ino'] !== $opened['ino'] || $info['dev'] !== $opened['dev']))) {
-            fclose($stream);
-            self::fail('importworkspacemissing', $operation, 'fileidentity');
-        }
-        return $stream;
+        return workspace_path::open($path, $mode, $operation);
     }
 
     /**
@@ -1566,6 +1556,10 @@ final class json_document {
      * @param string $to Каноническое имя.
      */
     private static function rename(string $from, string $to): void {
+        if (self::local_stat($from, 'lessonindex') === false) {
+            self::fail('importworkspacemissing', 'lessonindex', 'seal');
+        }
+        self::local_stat($to, 'lessonindex');
         if (!@rename($from, $to)) {
             self::fail('importio', 'lessonindex', 'rename');
         }
@@ -1575,10 +1569,11 @@ final class json_document {
      * Проверяет операции, полностью допущенные к выполнению.
      *
      * @param int $deadline Монотонная граница работы.
+     * @param string $operation Фаза импорта.
      */
-    private static function check_deadline(int $deadline): void {
+    private static function check_deadline(int $deadline, string $operation = 'lessonindex'): void {
         if (hrtime(true) >= $deadline) {
-            self::fail('importprofilelimit', 'lessonindex', 'budget');
+            self::fail('importprofilelimit', $operation, 'budget');
         }
     }
 

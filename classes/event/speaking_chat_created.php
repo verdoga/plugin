@@ -46,7 +46,10 @@ final class speaking_chat_created extends base {
     /** Возвращает результат и идентификаторы для журнала Moodle. */
     #[\Override]
     public function get_description(): string {
-        return "Speaking conversation {$this->objectid} created at node {$this->other['nodeid']}.";
+        return get_string('speaking_chat_created_description', 'mod_smoothlingua', (object) [
+            'objectid' => $this->objectid,
+            'nodeid' => $this->other['nodeid'],
+        ]);
     }
 
     /** Проверяет область и точный набор полей нового чата. */

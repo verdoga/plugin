@@ -1,0 +1,26 @@
+[
+  {
+    "exercise": "Recorded check",
+    "type": "multipleChoice",
+    "input": "1",
+    "choice": "2",
+    "place": "",
+    "itemlabel": "",
+    "choicelabel": "Leaf",
+    "mark": "false",
+    "correct": "0",
+    "total": "1"
+  },
+  {
+    "exercise": "Recorded group",
+    "type": "ordering",
+    "input": "2",
+    "choice": "1",
+    "place": "1",
+    "itemlabel": "Seed",
+    "choicelabel": "2",
+    "mark": "NULL",
+    "correct": "NULL",
+    "total": "NULL"
+  }
+]

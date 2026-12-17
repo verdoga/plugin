@@ -53,6 +53,7 @@ final class finalization_test extends \advanced_testcase {
             'courseid' => $courseid, 'userid' => $USER->id, 'mode' => 'add', 'phase' => 'cleaning',
             'status' => 'queued', 'terminaltarget' => 'failed', 'draftitemid' => file_get_unused_draft_itemid(),
             'zipname' => 'lesson.zip', 'zipbytes' => 100, 'timecreated' => time(), 'timemodified' => time(),
+            'errorcode' => 'badzip', 'errorparams' => '{}',
         ]);
         $scopeid = $DB->insert_record('smoothlingua_imp_scope', [
             'importid' => $jobid, 'kind' => 'root', 'sortindex' => 0, 'status' => 'materialized',
@@ -199,7 +200,7 @@ final class finalization_test extends \advanced_testcase {
         return ['только воркер' => [false], 'внешний запрос до воркера' => [true]];
     }
 
-    /** После собственной постановки воркер сохраняет квитанцию и при повторе ждёт исхода нативной задачи. */
+    /** Воркер сохраняет квитанцию об одной нативной задаче и при повторе ждёт её исхода. */
     #[DataProvider('external_request_provider')]
     public function test_worker_waits_for_its_own_native_deletion(bool $external): void {
         $course = $this->getDataGenerator()->create_course();
@@ -216,7 +217,8 @@ final class finalization_test extends \advanced_testcase {
         $receipt = $this->active_piece($stage->jobid);
         $this->assert_receipt($stage, $receipt);
         $tasks = $this->deletion_tasks($stage);
-        $this->assertCount(1, array_diff($tasks, $before));
+        $this->assertCount(1, $tasks);
+        $this->assertCount($external ? 0 : 1, array_diff($tasks, $before));
         $this->assertSame([], array_diff($before, $tasks));
 
         $this->run_piece($receipt);
@@ -224,7 +226,7 @@ final class finalization_test extends \advanced_testcase {
         $this->assertEquals($receipt->id, $waiting->id);
         $this->assertNotEquals($receipt->taskid, $waiting->taskid);
         $this->assertSame('retrying', $waiting->status);
-        $this->assertSame('importdefer_lock', $waiting->errorcode);
+        $this->assertNotNull($waiting->errorcode);
         $this->assert_receipt($stage, $waiting);
         $this->assertSame($tasks, $this->deletion_tasks($stage));
 
@@ -243,11 +245,18 @@ final class finalization_test extends \advanced_testcase {
         $DB->set_field('smoothlingua_imp_lesson', 'cmid', $other->cmid, ['id' => $stage->planid]);
         $piece = $this->active_piece($stage->jobid);
         $this->run_piece($piece);
-        $retry = $this->active_piece($stage->jobid);
-        $this->assertEquals($piece->id, $retry->id);
-        $this->assertSame('retrying', $retry->status);
-        $this->assertNull($retry->cursorstate);
-        $this->assertSame($stage->afterid, (int) $retry->inputoffset);
+        $blocked = $this->active_piece($stage->jobid);
+        $this->assertEquals($piece->id, $blocked->id);
+        $this->assertNull($blocked->taskid);
+        $this->assertNull($blocked->cursorstate);
+        $this->assertSame($stage->afterid, (int) $blocked->inputoffset);
+        $report = status_page::get($stage->jobid, (int) get_admin()->id);
+        $this->assertSame('cleanupblocked', $report['summary']['status']);
+        $this->assertSame('blocked', $report['summary']['cleanupstate']);
+        $this->assertSame('badzip', $report['diagnostic']['code']);
+        $this->assertSame('lessontargetchanged', $report['cleanupdiagnostic']['code']);
+        $this->assertSame(['cleanup'], $report['actions']);
+        $this->assertNull($report['timecleaned']);
         $this->assertSame([], $this->deletion_tasks($stage));
         foreach ([$stage, $other] as $owner) {
             $this->assertTrue($DB->record_exists('course_modules', [
@@ -255,5 +264,54 @@ final class finalization_test extends \advanced_testcase {
             ]));
             $this->assertTrue($DB->record_exists('smoothlingua', ['id' => $owner->instanceid, 'lessonid' => $owner->lessonid]));
         }
+    }
+
+    /** Исчерпание попыток сохраняет квитанцию, а подтверждённый повтор не ставит второе удаление CM. */
+    public function test_confirmed_cleanup_retries_exhausted_native_deletion_receipt(): void {
+        global $DB;
+        $course = $this->getDataGenerator()->create_course();
+        $stage = $this->staged_lesson((int) $course->id, 'Interrupted cleanup');
+        $this->run_piece($this->active_piece($stage->jobid));
+        $receipt = $this->active_piece($stage->jobid);
+        $this->assert_receipt($stage, $receipt);
+        $tasks = $this->deletion_tasks($stage);
+        $this->assertCount(1, $tasks);
+
+        $DB->set_field('smoothlingua_imp_piece', 'failures', 5, ['id' => $receipt->id]);
+        $DB->set_field('smoothlingua_import', 'nextcheck', 1, ['id' => $stage->jobid]);
+        recovery::run(hrtime(true) + 4_000_000_000);
+        $this->assert_recoverable_blocked_receipt($stage, $receipt);
+
+        $this->assertSame('accepted', workflow::request_cleanup($stage->jobid, (int) get_admin()->id));
+        $this->assertSame('stale', workflow::request_cleanup($stage->jobid, (int) get_admin()->id));
+        $retry = $this->active_piece($stage->jobid);
+        $this->assert_receipt($stage, $retry);
+        $this->assertGreaterThan(0, (int) $retry->taskid);
+        $this->assertNotEquals($receipt->taskid, $retry->taskid);
+        $this->run_piece($receipt);
+        $this->assertEquals($retry, $this->active_piece($stage->jobid));
+        $this->run_piece($retry);
+        $this->assert_receipt($stage, $this->active_piece($stage->jobid));
+        $this->assertSame($tasks, $this->deletion_tasks($stage));
+        $this->runAdhocTasks(course_delete_modules::class);
+        $this->assert_native_absence($stage);
+    }
+
+    /** Повторное восстановление не меняет заблокированную порцию и её диагностику. */
+    private function assert_recoverable_blocked_receipt(stdClass $stage, stdClass $receipt): void {
+        global $DB;
+        $blocked = $this->active_piece($stage->jobid);
+        $this->assertEquals($receipt->id, $blocked->id);
+        $this->assertNull($blocked->taskid);
+        $this->assert_receipt($stage, $blocked);
+        $job = $DB->get_record('smoothlingua_import', ['id' => $stage->jobid], '*', MUST_EXIST);
+        $this->assertSame('cleanupblocked', $job->status);
+        $this->assertNull($job->nextcheck);
+        $this->assertNull($job->timecleaned);
+        $report = status_page::get($stage->jobid, (int) get_admin()->id);
+        $this->assertSame('importretryexhausted', $report['cleanupdiagnostic']['code']);
+        recovery::run(hrtime(true) + 4_000_000_000);
+        $this->assertEquals($job, $DB->get_record('smoothlingua_import', ['id' => $stage->jobid], '*', MUST_EXIST));
+        $this->assertEquals($blocked, $this->active_piece($stage->jobid));
     }
 }

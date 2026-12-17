@@ -1,0 +1,67 @@
+{
+    "course": "Empower A1",
+    "unit": "Unit 1",
+    "sections": {
+        "Studentbook": [
+            [
+                "301J",
+                "1A I'M FROM MEXICO",
+                504
+            ],
+            [
+                "GZ6K",
+                "1B HE'S ITALIAN",
+                488
+            ],
+            [
+                "5YLE",
+                "1C EVERYDAY ENGLISH: NICE TO MEET YOU",
+                367
+            ],
+            [
+                "MQYC",
+                "REVIEW",
+                202
+            ]
+        ],
+        "Workbook": [
+            [
+                "O6TT",
+                "1A I'M FROM MEXICO",
+                164
+            ],
+            [
+                "VRH0",
+                "1B HE'S ITALIAN",
+                78
+            ],
+            [
+                "N6PW",
+                "1C EVERYDAY ENGLISH: NICE TO MEET YOU",
+                194
+            ],
+            [
+                "AVJ9",
+                "READING AND LISTENING EXTENSION",
+                163
+            ],
+            [
+                "ZQ5W",
+                "REVIEW",
+                86
+            ]
+        ],
+        "Additional resources": [
+            [
+                "4JT6",
+                "DOCUMENTARY VIDEO",
+                148
+            ],
+            [
+                "NRUO",
+                "VOX POP VIDEO",
+                155
+            ]
+        ]
+    }
+}

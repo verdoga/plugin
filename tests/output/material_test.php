@@ -436,6 +436,33 @@ final class material_test extends \advanced_testcase {
         }
     }
 
+    /** @return array<string,array{bool,string}> Имя источника в штатном и нативном плеерах. */
+    public static function player_label_cases(): array {
+        $name = 'Audio Class ID Width Height "&#65;" & <Title>';
+        return [
+            'videojs literal' => [true, $name], 'native literal' => [false, $name],
+            'videojs zero' => [true, '0'], 'native zero' => [false, '0'],
+        ];
+    }
+
+    /** Сохраняет полное имя плеера в DOM, включая слова, совпадающие с именами атрибутов. */
+    #[DataProvider('player_label_cases')]
+    public function test_audio_player_preserves_literal_name(bool $videojs, string $title): void {
+        media::set_enabled_plugins($videojs ? ['videojs'] : []);
+        $node = $this->audio_card(12, 'Transcript');
+        $node['data'][] = $this->datum(3, 'text', 'title', $title);
+        $card = material::project($node, [], 'lesson-audio-label', $this->context, $this->card_url($node));
+        $dom = $this->dom($this->output->render_from_template('mod_smoothlingua/material', ['parts' => $card['parts']]));
+        $audio = $this->one($dom, '//audio[@controls]');
+        self::assertSame($videojs, $audio->hasAttribute('data-setup-lazy'));
+        self::assertSame($title, $audio->getAttribute('title'));
+        self::assertSame($title, $audio->getAttribute('aria-label'));
+        $source = $this->one($dom, '//audio/source');
+        self::assertSame($node['data'][0]['value']['url']->out(false), $source->getAttribute('src'));
+        $track = $this->one($dom, '//audio/track');
+        self::assertSame($node['data'][2]['value']['url']->out(false), $track->getAttribute('src'));
+    }
+
     /** Проверяет SSR аудио, собственный VTT, закрытую расшифровку и команды двух одноимённых карточек. */
     public function test_native_audio_uses_own_urls_transcript_and_independent_menus(): void {
         media::set_enabled_plugins([]);

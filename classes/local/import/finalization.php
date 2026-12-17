@@ -112,7 +112,7 @@ final class finalization {
      * @return Result Следующая контрольная точка.
      */
     private function execute(): array {
-        if ($this->job->phase !== 'cleaning' || !in_array($this->job->terminaltarget, ['done', 'failed'], true)
+        if ($this->job->phase !== 'cleaning' || !in_array($this->job->terminaltarget, ['done', 'failed', 'purged'], true)
                 || (int) $this->job->activepieceid !== (int) $this->piece->id
                 || !array_key_exists($this->piece->phase, self::NEXT)) {
             throw new coding_exception('Invalid import cleanup step');
@@ -283,7 +283,7 @@ final class finalization {
         }
 
         $courseid = (int) $this->job->courseid;
-        if ($this->job->mode !== 'add' || $this->job->terminaltarget !== 'failed' || $this->job->status !== 'running'
+        if ($this->job->mode !== 'add' || !in_array($this->job->terminaltarget, ['failed', 'purged'], true) || $this->job->status !== 'running'
                 || $plan->expectedversion !== null || $courseid <= 0 || $courseid === SITEID) {
             $this->reject('lessontargetchanged', 'stagecmowner', (int) $plan->id);
         }
@@ -293,14 +293,14 @@ final class finalization {
 
         $instance = $this->stage_module_instance($plan, $courseid);
         $cmid = $this->stage_module_id($plan, $instance, $waiting);
-        $cm = $cmid === null ? false : $DB->get_record('course_modules', ['id' => $cmid], 'id,course,module,instance,visible');
+        $cm = $cmid === null ? false : $DB->get_record('course_modules', ['id' => $cmid], 'id,course,module,instance,visible,deletioninprogress');
         if ($cm === false) {
             $this->finish_stage_module($courseid, $cmid, $instance);
             return $this->advanced(['inputoffset' => (int) $plan->id]);
         }
         $this->require_live_stage_module($plan, $cm, $instance, $courseid);
         if ($waiting) {
-            $this->reject('importdefer_lock', 'stagecmdelete', $cmid);
+            $this->reject('importdefer_nativedelete', 'stagecmdelete', $cmid);
         }
         if ($plan->cmid === null) {
             $this->reject('lessontargetchanged', 'stagecmowner', (int) $plan->id);
@@ -398,12 +398,15 @@ final class finalization {
         global $DB;
 
         $cmid = (int) $cm->id;
-        deletion_fence::request_stage_module_deletion((int) $cm->course, $cmid);
+        // После аварийного завершения Core мог уже принять удаление до записи курсора.
+        if ((int) $cm->deletioninprogress === 0) {
+            deletion_fence::request_stage_module_deletion((int) $cm->course, $cmid);
+        }
         if (!$DB->record_exists('course_modules', [
             'id' => $cmid, 'course' => $cm->course, 'module' => $cm->module, 'instance' => $cm->instance,
             'visible' => 0, 'deletioninprogress' => 1,
         ])) {
-            $this->reject('importdefer_lock', 'stagecmdelete', $cmid);
+            $this->reject('importdefer_nativedelete', 'stagecmdelete', $cmid);
         }
         return $this->advanced([
             'importlessonid' => (int) $plan->id,
@@ -424,7 +427,7 @@ final class finalization {
         global $DB;
 
         if ($cmid !== null && $DB->record_exists('context', ['contextlevel' => module::LEVEL, 'instanceid' => $cmid])) {
-            $this->reject('importdefer_lock', 'stagecmdelete', $cmid);
+            $this->reject('importdefer_nativedelete', 'stagecmdelete', $cmid);
         }
         if ($instance === false) {
             return;
@@ -434,7 +437,7 @@ final class finalization {
             throw new coding_exception('Missing original course module ID for staged instance');
         }
         if (!cleanup::finish_deleted_module($courseid, $cmid, $instanceid)) {
-            $this->reject('importdefer_lock', 'stagecmdelete', $cmid);
+            $this->reject('importdefer_nativedelete', 'stagecmdelete', $cmid);
         }
     }
 
@@ -462,6 +465,24 @@ final class finalization {
      * @return Result Продолжение по вложениям или следующему уроку.
      */
     private function clean_asset(stdClass $plan): array {
+        global $DB;
+
+        // Устаревшая запись постоянной области не подтверждает наличие независимой копии.
+        $DB->mark_tables_for_primary(
+            'smoothlingua_asset',
+            'smoothlingua_data',
+            'smoothlingua_nodecontent',
+            'smoothlingua_content',
+            'smoothlingua_imp_lesson',
+            'smoothlingua_import',
+            'smoothlingua_lesson',
+            'smoothlingua',
+            'course_modules',
+            'modules',
+            'context',
+            'files',
+            'files_reference',
+        );
         $afterid = (int) $this->piece->outputoffset;
         $assetid = $this->next_asset_id($plan, $afterid);
         if ($assetid !== null && (int) $this->piece->assetid === $assetid) {
@@ -513,9 +534,7 @@ final class finalization {
      * @return Result Подтверждение удаления, перенос или переход к ZIP.
      */
     private function clean_spool(): array {
-        global $CFG;
-
-        $path = rtrim($CFG->dataroot, '/') . '/mod_smoothlingua/imports/' . (int) $this->job->id;
+        $path = workspace_path::job((int) $this->job->id);
         $reader = new package_reader($path, $this->profile);
         return match ($reader->cleanup($this->deadlinens)) {
             'done' => $this->done(),
@@ -530,11 +549,15 @@ final class finalization {
      * @return Result Переход к отдельному подтверждению итога.
      */
     private function clean_zip(): array {
+        global $DB;
+
         $storage = get_file_storage();
         $contextid = system::instance()->id;
-        $storage->delete_area_files($contextid, 'mod_smoothlingua', 'importzip', (int) $this->job->id);
-        if (!$storage->is_area_empty($contextid, 'mod_smoothlingua', 'importzip', (int) $this->job->id, false)) {
-            $this->reject('importio', 'zipdelete', (int) $this->job->id);
+        $importid = (int) $this->job->id;
+        $DB->mark_tables_for_primary('files', 'files_reference');
+        $storage->delete_area_files($contextid, 'mod_smoothlingua', 'importzip', $importid);
+        if ($storage->get_area_files($contextid, 'mod_smoothlingua', 'importzip', $importid, '', true, 0, 0, 1) !== []) {
+            $this->reject('importio', 'zipdelete', $importid);
         }
         return $this->done();
     }
@@ -547,10 +570,10 @@ final class finalization {
     private function finish(): array {
         global $DB;
 
-        if ($this->job->timecleaned === null) {
+        if ((int) $this->job->timecleaned <= 0) {
             $this->reject('importio', 'cleanupunconfirmed', (int) $this->job->id);
         }
-        if ($this->job->terminaltarget === 'failed') {
+        if ($this->job->terminaltarget !== 'done') {
             return $this->done();
         }
 

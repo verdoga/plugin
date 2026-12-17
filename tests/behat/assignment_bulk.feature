@@ -354,7 +354,7 @@ Feature: Preview and apply changes to SmoothLingua targets
     And I press "Apply changes"
     And I log out
     And I am on the "Revision workshop" "smoothlingua activity" page logged in as "robin"
-    And I click on "Pair Alder" "link" in the "//*[@data-sl-variant-content][*[@data-sl-title][normalize-space(.)='Stable routes']]" "xpath_element"
+    And I click on "Pair Alder" "link" in the "//*[@data-sl-title][normalize-space(.)='Stable routes'][@id=concat(ancestor::*[@data-sl-variant][1]/@id,'-title')]/ancestor::*[@data-sl-variant-content][1]/*[@data-sl-assignment-row]" "xpath_element"
     And I submit "red" in SmoothLingua branch work "1"
     And I reload the page
     And I remember the SmoothLingua work history link for "Pair Alder · Pass 1"

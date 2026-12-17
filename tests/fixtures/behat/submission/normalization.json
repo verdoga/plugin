@@ -1,0 +1,163 @@
+{
+  "id": "SLN1",
+  "subtitle": null,
+  "pages": [
+    {
+      "id": "main",
+      "title": "Normalization",
+      "nodes": [
+        {
+          "id": "norm-owner",
+          "type": "task",
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Norm",
+              "hint": "",
+              "answers": []
+            }
+          ],
+          "nodes": [
+            {
+              "id": "norm-unicode",
+              "type": "question",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "Norm unicode",
+                  "hint": "",
+                  "answers": [
+                    "зелёный лес"
+                  ]
+                }
+              ],
+              "nodes": [],
+              "flags": {
+                "checkable": true
+              }
+            },
+            {
+              "id": "norm-punct",
+              "type": "question",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "Norm punct",
+                  "hint": "",
+                  "answers": [
+                    "hello world"
+                  ]
+                }
+              ],
+              "nodes": [],
+              "flags": {
+                "checkable": true
+              }
+            },
+            {
+              "id": "norm-exact",
+              "type": "question",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "Norm exact",
+                  "hint": "",
+                  "answers": [
+                    "!!!"
+                  ]
+                }
+              ],
+              "nodes": [],
+              "flags": {
+                "checkable": true
+              }
+            },
+            {
+              "id": "norm-other",
+              "type": "question",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "Norm other",
+                  "hint": "",
+                  "answers": [
+                    "cedar"
+                  ]
+                }
+              ],
+              "nodes": [],
+              "flags": {
+                "checkable": true
+              }
+            },
+            {
+              "id": "norm-accent",
+              "type": "question",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "Norm accent",
+                  "hint": "",
+                  "answers": [
+                    "café"
+                  ]
+                }
+              ],
+              "nodes": [],
+              "flags": {
+                "checkable": true
+              }
+            },
+            {
+              "id": "norm-digit",
+              "type": "question",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "Norm digit",
+                  "hint": "",
+                  "answers": [
+                    "Unit 2"
+                  ]
+                }
+              ],
+              "nodes": [],
+              "flags": {
+                "checkable": true
+              }
+            },
+            {
+              "id": "norm-symbol",
+              "type": "question",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "Norm symbol",
+                  "hint": "",
+                  "answers": [
+                    "A+B"
+                  ]
+                }
+              ],
+              "nodes": [],
+              "flags": {
+                "checkable": true
+              }
+            }
+          ],
+          "flags": {
+            "stepped": false
+          }
+        }
+      ]
+    }
+  ]
+}

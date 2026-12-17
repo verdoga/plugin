@@ -33,10 +33,11 @@ use stored_file;
  */
 #[CoversClass(recover_imports::class)]
 final class recover_imports_test extends \advanced_testcase {
-    /** Готовит изолированные записи импорта и файловые области. */
+    /** Готовит изолированные данные для запуска задачи вне транзакции. */
     protected function setUp(): void {
         parent::setUp();
         $this->resetAfterTest();
+        $this->preventResetByRollback();
     }
 
     /** Проверяет регистрацию и ежеминутное расписание через Task API. */
@@ -78,14 +79,11 @@ final class recover_imports_test extends \advanced_testcase {
         }
     }
 
-    /** В пределах оставшихся 200 мс задача пропускает уборку, на свежем запуске файл удаляется. */
-    public function test_low_remaining_budget_defers_reclaim(): void {
+    /** Старый запрос cron не расходует рабочее окно новой задачи. */
+    public function test_old_cron_request_does_not_defer_reclaim(): void {
         $orphan = $this->reference(301, time() - 3 * DAYSECS);
-        $this->execute_task(3.95);
-        $fs = get_file_storage();
-        $this->assertInstanceOf(stored_file::class, $fs->get_file_by_id($orphan->get_id()));
-        $this->execute_task();
-        $this->assertFalse($fs->get_file_by_id($orphan->get_id()));
+        $this->execute_task(120.0);
+        $this->assertFalse(get_file_storage()->get_file_by_id($orphan->get_id()));
     }
 
     /** Порция до 128 просмотренных записей продвигается мимо молодых файлов к старому остатку. */
@@ -128,7 +126,7 @@ final class recover_imports_test extends \advanced_testcase {
         ]);
         $DB->set_field('smoothlingua_import', 'activepieceid', $pieceid, ['id' => $jobid]);
 
-        $this->execute_task();
+        $this->execute_task(120.0);
         $this->assertFalse(get_file_storage()->get_file_by_id($orphan->get_id()));
         $piece = $DB->get_record('smoothlingua_imp_piece', ['id' => $pieceid, 'importid' => $jobid], '*', MUST_EXIST);
         $this->assertSame('multifill-v1', $piece->cursorstate);

@@ -340,14 +340,17 @@ Feature: SmoothLingua learners work in their own assignment and pass
     And I press "Apply changes"
     And I am on the "Fieldwork" "smoothlingua activity" page
     When I press "North"
-    And I submit "red" in SmoothLingua branch work "1"
+    Then SmoothLingua branch work "1" should be ready to submit as "northjob"
+    When I submit "red" in SmoothLingua branch work "1"
     And I open Answers in SmoothLingua branch work "1"
     And I use "Redo" in SmoothLingua branch work "1"
     And I press "South"
-    And I submit "red" in SmoothLingua branch work "1"
+    Then SmoothLingua branch work "1" should be ready to submit as "southjob"
+    When I submit "red" in SmoothLingua branch work "1"
     And I reload the page
     And I press "South"
-    Then SmoothLingua branch work "1" should be editable with value ""
+    Then SmoothLingua branch work "1" should be ready to submit as "southjob"
+    And SmoothLingua branch work "1" should be editable with value ""
     And SmoothLingua page "Field" should be not completed in both page navigations
     And "Swap roles" "button" should not exist
     And "a[href*='workhistory.php']" "css_element" should not exist

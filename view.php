@@ -67,6 +67,12 @@ $instance = $DB->get_record('smoothlingua', ['id' => $cm->instance, 'course' => 
 
 try {
     $route = page_view::parse_request($_GET);
+    // Проверяем курсор до создания интерактивного просмотра в сеансе.
+    $rawbefore = $_GET['historybefore'] ?? null;
+    if ($rawbefore !== null && (!is_string($rawbefore) || (string) (int) $rawbefore !== $rawbefore || (int) $rawbefore <= 0)) {
+        throw new moodle_exception('invalidrequest');
+    }
+    $before = $rawbefore === null ? null : (int) $rawbefore;
     $prepared = page_view::prepare($cm, $context, (int) $USER->id, $route, openview: true);
 } catch (moodle_exception $exception) {
     $diagnosis = $exception->module === 'mod_smoothlingua' ? match ($exception->errorcode) {
@@ -112,12 +118,8 @@ if ($page !== null) {
         $urlparams['assignment'] = page_view::encode_choices($page['assignmentchoices']);
     }
 }
-$before = $_GET['historybefore'] ?? null;
-if ($before !== null && (!is_string($before) || (string) (int) $before !== $before || (int) $before <= 0)) {
-    throw new moodle_exception('invalidrequest');
-}
 if ($before !== null) {
-    $urlparams['historybefore'] = (int) $before;
+    $urlparams['historybefore'] = $before;
 }
 
 $PAGE->set_url($viewurl, $urlparams);
@@ -133,7 +135,7 @@ filter_manager::instance()->setup_page_for_filters($PAGE, $context);
 $output = $PAGE->get_renderer('core');
 $templatecontext = lesson::export($output, $cmid, $courseurl, $prepared, $preferences);
 
-$history = isguestuser() ? [] : work::list_history($cm, (int) $USER->id, $before === null ? null : (int) $before, 21);
+$history = isguestuser() ? [] : work::list_history($cm, (int) $USER->id, $before, 21);
 $templatecontext['hasacceptedhistory'] = $history !== [];
 $templatecontext['acceptedhistory'] = [];
 $lastid = null;

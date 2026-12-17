@@ -259,6 +259,7 @@ function smoothlingua_assignment_changes(?int $groupingid): array {
     if (!$nodeids || !is_array($expected) || count($expected) > SMOOTHLINGUA_ASSIGNMENT_PERPAGE
             || !in_array($mode, ['individual', 'pair', 'group'], true)
             || !in_array($operation, ['individual', 'add', 'remove', 'replace'], true)
+            || ($operation !== 'individual' && $mode === 'individual')
             || !in_array($swap, ['0', '1'], true)) {
         throw new moodle_exception('assignmentinvalidselection', 'mod_smoothlingua');
     }

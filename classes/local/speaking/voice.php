@@ -18,6 +18,7 @@ declare(strict_types=1);
 
 namespace mod_smoothlingua\local\speaking;
 
+use core\antivirus\manager as antivirus_manager;
 use core\exception\moodle_exception;
 use core\session\manager;
 use stdClass;
@@ -110,6 +111,7 @@ final class voice {
         if ($size < 1 || $size > $limit || filesize($path) !== $size) {
             throw new moodle_exception('speakinginvalidvoice', 'mod_smoothlingua');
         }
+        antivirus_manager::scan_file($path, 'recording', true);
         return self::validate_path($path, $limit);
     }
 

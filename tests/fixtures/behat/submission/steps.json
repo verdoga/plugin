@@ -1,0 +1,504 @@
+{
+  "id": "SLS1",
+  "subtitle": null,
+  "pages": [
+    {
+      "id": "main",
+      "title": "Steps",
+      "nodes": [
+        {
+          "id": "intermediate-owner",
+          "type": "task",
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Intermediate",
+              "hint": "",
+              "answers": []
+            }
+          ],
+          "nodes": [
+            {
+              "id": "intermediate-first",
+              "type": "step",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "title",
+                  "value": "Intermediate first",
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "nodes": [
+                {
+                  "id": "middle-1",
+                  "type": "question",
+                  "data": [
+                    {
+                      "type": "text",
+                      "role": "body",
+                      "value": "Middle 1",
+                      "hint": "",
+                      "answers": [
+                        "cedar"
+                      ]
+                    }
+                  ],
+                  "nodes": [],
+                  "flags": {
+                    "checkable": true
+                  }
+                },
+                {
+                  "id": "middle-2",
+                  "type": "question",
+                  "data": [
+                    {
+                      "type": "text",
+                      "role": "body",
+                      "value": "Middle 2",
+                      "hint": "",
+                      "answers": [
+                        "cedar"
+                      ]
+                    }
+                  ],
+                  "nodes": [],
+                  "flags": {
+                    "checkable": true
+                  }
+                },
+                {
+                  "id": "middle-3",
+                  "type": "question",
+                  "data": [
+                    {
+                      "type": "text",
+                      "role": "body",
+                      "value": "Middle 3",
+                      "hint": "",
+                      "answers": [
+                        "cedar"
+                      ]
+                    }
+                  ],
+                  "nodes": [],
+                  "flags": {
+                    "checkable": true
+                  }
+                },
+                {
+                  "id": "middle-4",
+                  "type": "question",
+                  "data": [
+                    {
+                      "type": "text",
+                      "role": "body",
+                      "value": "Middle 4",
+                      "hint": "",
+                      "answers": [
+                        "cedar"
+                      ]
+                    }
+                  ],
+                  "nodes": [],
+                  "flags": {
+                    "checkable": true
+                  }
+                },
+                {
+                  "id": "intermediate-key",
+                  "type": "answerKey",
+                  "data": [
+                    {
+                      "type": "text",
+                      "role": "body",
+                      "value": "First step author key",
+                      "hint": "",
+                      "answers": []
+                    }
+                  ],
+                  "nodes": [],
+                  "flags": {}
+                }
+              ],
+              "flags": {}
+            },
+            {
+              "id": "intermediate-second",
+              "type": "step",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "title",
+                  "value": "Intermediate second",
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "nodes": [
+                {
+                  "id": "next-input",
+                  "type": "question",
+                  "data": [
+                    {
+                      "type": "text",
+                      "role": "body",
+                      "value": "Next prompt",
+                      "hint": "",
+                      "answers": [
+                        "cedar"
+                      ]
+                    }
+                  ],
+                  "nodes": [],
+                  "flags": {
+                    "checkable": true
+                  }
+                }
+              ],
+              "flags": {}
+            },
+            {
+              "id": "whole-key",
+              "type": "answerKey",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "Whole exercise author key",
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "nodes": [],
+              "flags": {}
+            }
+          ],
+          "flags": {
+            "stepped": true
+          }
+        },
+        {
+          "id": "final-owner",
+          "type": "task",
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Final",
+              "hint": "",
+              "answers": []
+            }
+          ],
+          "nodes": [
+            {
+              "id": "common-instruction",
+              "type": "instruction",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "Common instruction",
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "nodes": [],
+              "flags": {}
+            },
+            {
+              "id": "final-first",
+              "type": "step",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "title",
+                  "value": "Final first",
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "nodes": [
+                {
+                  "id": "final-start",
+                  "type": "question",
+                  "data": [
+                    {
+                      "type": "text",
+                      "role": "body",
+                      "value": "Final start",
+                      "hint": "",
+                      "answers": [
+                        "cedar"
+                      ]
+                    }
+                  ],
+                  "nodes": [],
+                  "flags": {
+                    "checkable": true
+                  }
+                }
+              ],
+              "flags": {}
+            },
+            {
+              "id": "final-last",
+              "type": "step",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "title",
+                  "value": "Final last",
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "nodes": [
+                {
+                  "id": "final-left",
+                  "type": "question",
+                  "data": [
+                    {
+                      "type": "text",
+                      "role": "body",
+                      "value": "Final left",
+                      "hint": "",
+                      "answers": [
+                        "cedar"
+                      ]
+                    }
+                  ],
+                  "nodes": [],
+                  "flags": {
+                    "checkable": true
+                  }
+                },
+                {
+                  "id": "final-right",
+                  "type": "question",
+                  "data": [
+                    {
+                      "type": "text",
+                      "role": "body",
+                      "value": "Final right",
+                      "hint": "",
+                      "answers": [
+                        "cedar"
+                      ]
+                    }
+                  ],
+                  "nodes": [],
+                  "flags": {
+                    "checkable": true
+                  }
+                },
+                {
+                  "id": "final-step-key",
+                  "type": "answerKey",
+                  "data": [
+                    {
+                      "type": "text",
+                      "role": "body",
+                      "value": "Last step author key",
+                      "hint": "",
+                      "answers": []
+                    }
+                  ],
+                  "nodes": [],
+                  "flags": {}
+                }
+              ],
+              "flags": {}
+            },
+            {
+              "id": "final-exercise-key",
+              "type": "answerKey",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "Final exercise author key",
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "nodes": [],
+              "flags": {}
+            }
+          ],
+          "flags": {
+            "stepped": true
+          }
+        },
+        {
+          "id": "free-owner",
+          "type": "task",
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Free confirmation",
+              "hint": "",
+              "answers": []
+            }
+          ],
+          "nodes": [
+            {
+              "id": "free-first",
+              "type": "step",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "title",
+                  "value": "Free first",
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "nodes": [
+                {
+                  "id": "free-prior",
+                  "type": "question",
+                  "data": [
+                    {
+                      "type": "text",
+                      "role": "body",
+                      "value": "Free prior",
+                      "hint": "",
+                      "answers": [
+                        "cedar"
+                      ]
+                    }
+                  ],
+                  "nodes": [],
+                  "flags": {
+                    "checkable": true
+                  }
+                }
+              ],
+              "flags": {}
+            },
+            {
+              "id": "free-last",
+              "type": "step",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "title",
+                  "value": "Free last",
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "nodes": [
+                {
+                  "id": "steps-audio",
+                  "type": "media",
+                  "data": [
+                    {
+                      "type": "text",
+                      "role": "title",
+                      "value": "Recording",
+                      "hint": "",
+                      "answers": []
+                    },
+                    {
+                      "type": "media",
+                      "role": "body",
+                      "value": {
+                        "source": "pcm",
+                        "mimeType": "audio/wav",
+                        "fileName": "steps.wav"
+                      },
+                      "hint": "",
+                      "answers": []
+                    },
+                    {
+                      "type": "text",
+                      "role": "script",
+                      "value": "Read the journal.",
+                      "hint": "",
+                      "answers": []
+                    }
+                  ],
+                  "nodes": [],
+                  "flags": {}
+                },
+                {
+                  "id": "free-last-input",
+                  "type": "multifill",
+                  "data": [
+                    {
+                      "type": "text",
+                      "role": "body",
+                      "value": "Start here:\n_____",
+                      "hint": "",
+                      "answers": []
+                    }
+                  ],
+                  "nodes": [],
+                  "flags": {}
+                },
+                {
+                  "id": "free-step-key",
+                  "type": "answerKey",
+                  "data": [
+                    {
+                      "type": "text",
+                      "role": "body",
+                      "value": "Free step author key",
+                      "hint": "",
+                      "answers": []
+                    }
+                  ],
+                  "nodes": [],
+                  "flags": {}
+                }
+              ],
+              "flags": {}
+            }
+          ],
+          "flags": {
+            "stepped": true
+          }
+        },
+        {
+          "id": "empty-owner",
+          "type": "task",
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Empty",
+              "hint": "",
+              "answers": []
+            }
+          ],
+          "nodes": [
+            {
+              "id": "empty-instruction",
+              "type": "instruction",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "Read before continuing.",
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "nodes": [],
+              "flags": {}
+            }
+          ],
+          "flags": {
+            "stepped": false
+          }
+        }
+      ]
+    }
+  ]
+}

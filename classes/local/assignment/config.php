@@ -23,7 +23,6 @@ use context_course;
 use core\lock\lock_config;
 use mod_smoothlingua\event\assignment_settings_changed;
 use mod_smoothlingua\local\content\deletion_fence;
-use mod_smoothlingua\local\content\reader;
 use mod_smoothlingua\local\content\text_storage;
 use stdClass;
 use Throwable;
@@ -59,16 +58,13 @@ final class config {
         $matchedlesson = false;
         foreach ($modinfo->get_instances_of('smoothlingua') as $entry) {
             $cm = context::visible_cm((int) $entry->id, $courseid, $userid);
-            if ($cm === null) {
+            $lesson = $cm === null ? null : course_hierarchy::assignment_lesson($cm);
+            if ($lesson === null) {
                 continue;
             }
-            $publication = reader::read_display_publication($cm, true);
-            if ($publication === null || $publication['format'] === null
-                    || ($selectedlesson !== null && $publication['lessonid'] !== $selectedlesson)) {
-                continue;
-            }
-            $path = course_hierarchy::lesson_path($cm);
-            if (!self::lesson_matches($path, $filters)) {
+            [$path, $publication] = $lesson;
+            if (($selectedlesson !== null && $publication['lessonid'] !== $selectedlesson)
+                    || !self::lesson_matches($path, $filters)) {
                 continue;
             }
             $matchedlesson = true;
@@ -82,13 +78,16 @@ final class config {
             $targets = targets::from_publication($publication);
             foreach ($targets + array_fill_keys(array_keys($settings), null) as $nodeid => $target) {
                 $cfg = $settings[$nodeid] ?? false;
+                $bindings = self::bindings($cfg);
                 if (self::kind_changed($target, $cfg)) {
-                    $previous = self::row($cm, $publication, $userid, (int) $nodeid, null, $cfg, $path, previouskind: true);
+                    $previous = self::row($cm, $publication, $userid, (int) $nodeid, null, $cfg, $bindings, $path, previouskind: true);
                     if (self::row_matches($previous, $filters)) {
                         $rows[] = $previous;
                     }
                 }
-                $row = self::row($cm, $publication, $userid, (int) $nodeid, $target, $cfg, $path, (int) ($filters['groupingid'] ?? 0));
+                $row = self::row(
+                    $cm, $publication, $userid, (int) $nodeid, $target, $cfg, $bindings, $path, (int) ($filters['groupingid'] ?? 0),
+                );
                 if (self::row_matches($row, $filters)) {
                     $rows[] = $row;
                 }
@@ -113,10 +112,12 @@ final class config {
         $options = ['sectionid' => [], 'subsectionid' => [], 'lessonid' => [], 'groupingid' => []];
         foreach (get_fast_modinfo($courseid, $userid)->get_instances_of('smoothlingua') as $entry) {
             $cm = context::visible_cm((int) $entry->id, $courseid, $userid);
-            if ($cm === null || (reader::read_display_publication($cm, true)['format'] ?? null) === null) {
+            $lesson = $cm === null ? null : course_hierarchy::assignment_lesson($cm);
+            if ($lesson === null) {
                 continue;
             }
-            foreach (course_hierarchy::lesson_path($cm) as $level) {
+            [$path] = $lesson;
+            foreach ($path as $level) {
                 $key = $level['level'] . 'id';
                 if (isset($options[$key])) {
                     $options[$key][$level['scopeid']] = $level['label'];
@@ -163,7 +164,7 @@ final class config {
                 $plan = self::plan($source, $userid, $change);
                 $item = array_replace($item, $plan['preview']);
                 $item['confirmtoken'] = self::remember($courseid, $userid, $nodeid, $change, $row['expected'], $plan, self::revision($source));
-            } catch (\dml_exception | \moodle_exception $exception) {
+            } catch (\moodle_exception $exception) {
                 $item = array_replace($item, ['status' => 'failed', 'reason' => 'technical_failure']);
             }
             $result[] = $item;
@@ -195,7 +196,7 @@ final class config {
             }
             try {
                 $result[] = self::apply_row($courseid, $userid, $id, $saved);
-            } catch (\dml_exception | \moodle_exception $exception) {
+            } catch (\moodle_exception $exception) {
                 $result[] = self::outcome($id, 'failed', 'technical_failure');
             }
         }
@@ -223,18 +224,20 @@ final class config {
         if ($cmid === false || ($cm = context::visible_cm((int) $cmid, $courseid, $userid)) === null) {
             return null;
         }
-        $publication = reader::read_display_publication($cm, true);
-        if ($publication === null || $publication['format'] === null) {
+        $lesson = course_hierarchy::assignment_lesson($cm);
+        if ($lesson === null) {
             return null;
         }
+        [$path, $publication] = $lesson;
         $target = targets::from_publication($publication)[$nodeid] ?? null;
         $cfg = $DB->get_record('smoothlingua_groupcfg', ['nodeid' => $nodeid]);
         if ($target === null && $cfg === false) {
             return null;
         }
-        $row = self::row($cm, $publication, $userid, $nodeid, $target, $cfg);
+        $bindings = self::bindings($cfg);
+        $row = self::row($cm, $publication, $userid, $nodeid, $target, $cfg, $bindings, $path);
         return [
-            'cm' => $cm, 'publication' => $publication, 'target' => $target, 'cfg' => $cfg, 'row' => $row,
+            'cm' => $cm, 'publication' => $publication, 'target' => $target, 'cfg' => $cfg, 'bindings' => $bindings, 'row' => $row,
             'kindchanged' => self::kind_changed($target, $cfg),
         ];
     }
@@ -259,6 +262,7 @@ final class config {
      * @param int $nodeid Постоянная цель.
      * @param array|null $target Цель в текущем дереве.
      * @param stdClass|false $cfg Настройка.
+     * @param array<int,stdClass> $binds Связи одной версии настройки.
      * @param array $path Путь Moodle.
      * @param int $groupingid Необязательный фильтр предложений.
      * @param bool $previouskind Строка прежней настройки при смене типа на той же ноде.
@@ -271,7 +275,8 @@ final class config {
         int $nodeid,
         ?array $target,
         stdClass|false $cfg,
-        array $path = [],
+        array $binds,
+        array $path,
         int $groupingid = 0,
         bool $previouskind = false,
     ): array {
@@ -298,7 +303,6 @@ final class config {
             $mode !== 'individual' && $groupmode === NOGROUPS => 'moodle_no_groups',
             default => $cfg->reason ?? null,
         };
-        $binds = self::bindings($cfg);
         $assigned = false;
         foreach ($kindchanged ? [] : $binds as $groupid => $bind) {
             $name = self::visible_binding_name($cm, $userid, $bind);
@@ -407,7 +411,8 @@ final class config {
         $preview = ['mode' => $mode, 'swaproles' => $swap, 'status' => 'ready', 'reason' => null];
         $groupingid = $change['groupingid'] ?? 0;
         if ((!is_int($groupingid) || $groupingid < 0) || !in_array($operation, ['individual', 'replace', 'add', 'remove'], true)
-                || !in_array($mode, ['individual', 'pair', 'group'], true) || !is_array($change['groupids'] ?? null)) {
+                || ($operation !== 'individual' && !in_array($mode, ['pair', 'group'], true))
+                || !is_array($change['groupids'] ?? null)) {
             return ['preview' => array_replace($preview, ['status' => 'skipped', 'reason' => 'stale_settings'])];
         }
         if ($row['groupmode'] === NOGROUPS && $mode !== 'individual') {
@@ -417,7 +422,7 @@ final class config {
             return ['preview' => array_replace($preview, ['status' => 'skipped', 'reason' => 'branch_count'])];
         }
 
-        $bindings = self::bindings($source['cfg']);
+        $bindings = $source['bindings'];
         if ($source['kindchanged']) {
             foreach ($bindings as $binding) {
                 if (self::visible_binding_name($source['cm'], $userid, $binding) === null) {
@@ -483,8 +488,11 @@ final class config {
         $selected = array_map(self::positive_id(...), $change['groupids']);
         foreach ($wanted as $groupid) {
             if (isset($hidden[$groupid])) {
-                $desired[$groupid] = ['preserve' => true, 'assignmentid' => $hidden[$groupid]->assignmentid];
-                $usable = $usable || $hidden[$groupid]->assignmentid !== null;
+                $binding = $hidden[$groupid];
+                $desired[$groupid] = ['preserve' => true, 'assignmentid' => $binding->assignmentid];
+                $valid = self::reusable_binding($source, $binding);
+                $facts[$groupid] = [$valid];
+                $usable = $usable || $valid;
                 continue;
             }
 
@@ -546,7 +554,8 @@ final class config {
         if ($reason === null && $allowed === null) {
             $reason = 'group_unavailable';
         }
-        $users = $reason === null ? groups::eligible_members($cm->context, $groupid) : [];
+        $users = $reason === null && groups::permits_explicit_group($cm, $userid, $groupid, true)
+            ? groups::assignment_members($cm, $groupid) : [];
         $count = count($users);
         $branches = $source['target']['branches'];
         $reason ??= match (true) {
@@ -556,15 +565,27 @@ final class config {
             default => null,
         };
         $id = null;
-        if ($reason === null && $binding !== null && $binding->assignmentid !== null
+        if ($reason === null && $binding !== null
                 && $source['row']['mode'] === $preview['mode'] && $source['row']['swaproles'] === $preview['swaproles']
-                && ($source['cfg']->reason ?? null) === null && self::binding_reason($cm, $source['target'], $binding) === null) {
+                && self::reusable_binding($source, $binding)) {
             $id = (int) $binding->assignmentid;
         }
         return [
             'reason' => $reason, 'visible' => $name !== null, 'facts' => [$reason, $users],
             'desired' => ['assignmentid' => $id, 'groupname' => $name, 'users' => $users],
         ];
+    }
+
+    /**
+     * Проверяет, даёт ли сохранённая связь действующее назначение.
+     *
+     * @param array $source Факты текущей цели.
+     * @param stdClass $binding Сохранённая связь.
+     * @return bool Назначение соответствует фактическому составу и настройке.
+     */
+    private static function reusable_binding(array $source, stdClass $binding): bool {
+        return $binding->assignmentid !== null && ($source['cfg']->reason ?? null) === null
+            && self::binding_reason($source['cm'], $source['target'], $binding) === null;
     }
 
     /**
@@ -584,29 +605,23 @@ final class config {
         $lessonlock = false;
         $assignments = [];
         try {
-            $source = self::source($courseid, $userid, $nodeid);
-            if ($source === null) {
+            $scope = self::discover_lock_scope($courseid, $userid, $nodeid);
+            if ($scope === null) {
                 return self::outcome($nodeid, 'denied', 'group_unavailable');
             }
             $lessonlock = lock_config::get_lock_factory('mod_smoothlingua_import')
-                ->get_lock('lesson:' . $source['publication']['sourcekey'], 0, 30);
+                ->get_lock('lesson:' . $scope['sourcekey'], 0, 30);
             if ($lessonlock === false) {
                 return self::outcome($nodeid, 'failed', 'technical_failure');
             }
-            $ids = array_filter(array_column(self::bindings($source['cfg']), 'assignmentid'));
-            sort($ids, SORT_NUMERIC);
-            foreach ($ids as $id) {
-                $item = cycle::lock_assignment((int) $id);
+            foreach ($scope['assignmentids'] as $id) {
+                $item = cycle::lock_assignment($id);
                 if ($item === false) {
                     return self::outcome($nodeid, 'failed', 'technical_failure');
                 }
                 $assignments[] = $item;
             }
-            self::require_manager($courseid, $userid);
-            $fresh = self::source($courseid, $userid, $nodeid);
-            return $fresh === null
-                ? self::outcome($nodeid, 'denied', 'group_unavailable')
-                : self::apply_locked($fresh, $userid, $saved);
+            return self::apply_transaction($courseid, $userid, $nodeid, $scope, $saved);
         } finally {
             foreach (array_reverse($assignments) as $assignment) {
                 $assignment->release();
@@ -616,6 +631,85 @@ final class config {
             }
             $lock->release();
         }
+    }
+
+    /**
+     * Читает область блокировок с основного подключения до захвата ресурсов урока и назначений.
+     *
+     * @param int $courseid Курс.
+     * @param int $userid Инициатор.
+     * @param int $nodeid Цель.
+     * @return array|null Текущие ресурсы или отказ в доступе.
+     */
+    private static function discover_lock_scope(int $courseid, int $userid, int $nodeid): ?array {
+        global $DB;
+        if (!$DB->want_read_replica() || $DB->is_transaction_started()) {
+            return self::lock_scope(self::source($courseid, $userid, $nodeid));
+        }
+        $transaction = $DB->start_delegated_transaction();
+        try {
+            $scope = self::lock_scope(self::source($courseid, $userid, $nodeid));
+        } catch (Throwable $exception) {
+            $transaction->rollback($exception);
+        }
+        $transaction->allow_commit();
+        return $scope;
+    }
+
+    /**
+     * Выделяет идентификаторы для захвата и последующей сверки блокировок.
+     *
+     * @param array|null $source Допущенная цель и её текущие связи.
+     * @return array|null Ресурсы блокировок.
+     */
+    private static function lock_scope(?array $source): ?array {
+        if ($source === null) {
+            return null;
+        }
+        $assignmentids = array_unique(array_map('intval', array_filter(array_column($source['bindings'], 'assignmentid'))));
+        sort($assignmentids, SORT_NUMERIC);
+        return [
+            'cmid' => (int) $source['cm']->id, 'lessonid' => $source['publication']['lessonid'],
+            'sourcekey' => $source['publication']['sourcekey'], 'cfgid' => $source['cfg']->id ?? null,
+            'assignmentids' => $assignmentids,
+        ];
+    }
+
+    /**
+     * Сверяет факты и сохраняет одну строку в общей транзакции на основном подключении.
+     *
+     * @param int $courseid Курс.
+     * @param int $userid Инициатор.
+     * @param int $nodeid Цель.
+     * @param array $scope Захваченные ресурсы.
+     * @param array $saved Сессионное подтверждение.
+     * @return array Итог строки.
+     */
+    private static function apply_transaction(int $courseid, int $userid, int $nodeid, array $scope, array $saved): array {
+        global $DB;
+        $transaction = $DB->start_delegated_transaction();
+        try {
+            self::require_manager($courseid, $userid);
+            $source = self::source($courseid, $userid, $nodeid);
+            $result = match (true) {
+                $source === null => self::outcome($nodeid, 'denied', 'group_unavailable'),
+                self::lock_scope($source) !== $scope => self::outcome($nodeid, 'stale', 'stale_settings', $source['row']),
+                default => self::apply_locked($source, $userid, $saved),
+            };
+        } catch (Throwable $exception) {
+            $transaction->rollback($exception);
+        }
+        $transaction->allow_commit();
+        if ($result['status'] !== 'saved') {
+            return $result;
+        }
+        try {
+            $fresh = self::source($courseid, $userid, $nodeid);
+        } catch (\moodle_exception | \UnexpectedValueException $exception) {
+            // Сбой повторного чтения не меняет итог уже зафиксированной записи.
+            $fresh = null;
+        }
+        return self::outcome($nodeid, 'saved', null, $fresh['row'] ?? []);
     }
 
     /**
@@ -649,8 +743,7 @@ final class config {
             return self::outcome($id, 'stale', 'stale_settings', $row);
         }
         self::save($source, $userid, $plan);
-        $fresh = self::source((int) $source['cm']->course, $userid, $id);
-        return self::outcome($id, 'saved', null, $fresh['row'] ?? $row);
+        return self::outcome($id, 'saved', null);
     }
 
     /**
@@ -663,7 +756,7 @@ final class config {
      */
     private static function satisfied(array $source, array $plan, array $original): bool {
         $row = $source['row'];
-        $binds = self::bindings($source['cfg']);
+        $binds = $source['bindings'];
         if (!$row['explicit'] || ($source['cfg']->reason ?? null) !== null || $row['mode'] !== $plan['preview']['mode']
                 || $row['swaproles'] !== $plan['preview']['swaproles'] || $plan['preview']['add'] !== []
                 || array_keys($plan['desired']) !== array_keys($original['desired'])
@@ -679,34 +772,27 @@ final class config {
     }
 
     /**
-     * Сохраняет настройку и все изменения связей одной делегированной транзакцией.
+     * Сохраняет настройку и все изменения связей в транзакции вызывающей стороны.
      *
      * @param array $source Факты цели.
      * @param int $userid Инициатор.
      * @param array $plan Проверенный план.
      */
     private static function save(array $source, int $userid, array $plan): void {
-        global $DB;
-        $transaction = $DB->start_delegated_transaction();
-        try {
-            $cfgid = self::write_setting($source, $userid, $plan['preview']);
-            $users = self::write_bindings($source, $cfgid, $plan);
-            $cmid = (int) $source['cm']->id;
-            if (($source['row']['mode'] === 'individual') !== ($plan['preview']['mode'] === 'individual')) {
-                cycle::queue_refresh($cmid, null);
-            } else {
-                foreach (array_unique($users) as $user) {
-                    cycle::queue_refresh($cmid, $user);
-                }
+        $cfgid = self::write_setting($source, $userid, $plan['preview']);
+        $users = self::write_bindings($source, $cfgid, $plan);
+        $cmid = (int) $source['cm']->id;
+        if (($source['row']['mode'] === 'individual') !== ($plan['preview']['mode'] === 'individual')) {
+            cycle::queue_refresh($cmid, null);
+        } else {
+            foreach (array_unique($users) as $user) {
+                cycle::queue_refresh($cmid, $user);
             }
-            assignment_settings_changed::create([
-                'context' => $source['cm']->context, 'objectid' => $cfgid,
-                'other' => ['nodeid' => $source['row']['nodeid'], 'result' => 'saved'],
-            ])->trigger();
-            $transaction->allow_commit();
-        } catch (Throwable $exception) {
-            $transaction->rollback($exception);
         }
+        assignment_settings_changed::create([
+            'context' => $source['cm']->context, 'objectid' => $cfgid,
+            'other' => ['nodeid' => $source['row']['nodeid'], 'result' => 'saved'],
+        ])->trigger();
     }
 
     /**
@@ -750,13 +836,15 @@ final class config {
      */
     private static function write_bindings(array $source, int $cfgid, array $plan): array {
         global $DB;
-        $bindings = self::bindings($source['cfg']);
+        $bindings = $source['bindings'];
         $users = [];
         foreach ($bindings as $id => $binding) {
             if (isset($plan['desired'][$id])) {
                 continue;
             }
-            $users = array_merge($users, reconcile::close($source['cm'], $binding, $source['row']['nodeid'], 'removed'));
+            $users = array_merge($users, reconcile::close(
+                $source['cm'], $binding, $source['row']['nodeid'], 'removed', publication: $source['publication'],
+            ));
             $DB->delete_records('smoothlingua_groupbind', ['id' => $binding->id]);
         }
         foreach ($plan['desired'] as $id => $desired) {
@@ -765,7 +853,8 @@ final class config {
             }
             $binding = $bindings[$id] ?? null;
             if ($binding !== null) {
-                $users = array_merge($users, reconcile::close($source['cm'], $binding, $source['row']['nodeid'], 'replaced'));
+                $reason = self::replacement_reason($source, $binding, $plan['preview']);
+                $users = array_merge($users, reconcile::close($source['cm'], $binding, $source['row']['nodeid'], $reason));
             }
             $assignmentid = cycle::open(
                 $cfgid, $id, $desired['groupname'], $plan['preview']['mode'], $plan['preview']['swaproles'],
@@ -781,6 +870,28 @@ final class config {
             $users = array_merge($users, $desired['users']);
         }
         return $users;
+    }
+
+    /**
+     * Сохраняет объективную причину для переподтверждения той же совместной цели и группы.
+     *
+     * @param array $source Факты цели до записи настроек.
+     * @param stdClass $binding Заменяемая связь.
+     * @param array $preview Подтверждённый режим и обмен ролями.
+     * @return string Причина закрытия исходного снимка.
+     */
+    private static function replacement_reason(array $source, stdClass $binding, array $preview): string {
+        if ($binding->assignmentid !== null && !$source['kindchanged'] && ($source['cfg']->reason ?? null) === null) {
+            $reason = self::binding_reason($source['cm'], $source['target'], $binding);
+            if ($reason === 'membership_changed') {
+                return $reason;
+            }
+            if ($reason === null && $source['row']['mode'] === $preview['mode']
+                    && $source['row']['swaproles'] !== $preview['swaproles']) {
+                return 'roles_changed';
+            }
+        }
+        return 'replaced';
     }
 
     /**

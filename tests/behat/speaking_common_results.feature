@@ -103,12 +103,14 @@ Feature: Reading published and historical SmoothLingua conversations
     And I open the player speaking chat for "pair"
     And I send speaking entries "1" to "50"
     And I press speaking "Done"
+    Then the speaking status should show "Speaking work submitted."
     And I remember the speaking address as "published slice"
     And I log out
     And I log in as "wren"
     And I visit the remembered speaking address "published slice"
     And I send the speaking text "public edge"
     And I press speaking "Done"
+    Then the speaking status should show "Speaking work submitted."
     And I log out
     And I log in as "teacher"
     And I open the speaking list in course "SPEECH"
@@ -136,7 +138,8 @@ Feature: Reading published and historical SmoothLingua conversations
     And I log in as "robin"
     And I visit the remembered speaking address "published slice"
     And I press speaking "Done"
-    Then the speaking history should show these texts once in order "public edge|new Robin repeat|new Wren repeat"
+    Then the speaking status should show "Speaking work submitted."
+    And the speaking history should show these texts once in order "public edge|new Robin repeat|new Wren repeat"
     When I log out
     And I log in as "wren"
     And I open the speaking list in course "SPEECH"

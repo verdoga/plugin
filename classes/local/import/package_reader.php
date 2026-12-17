@@ -32,8 +32,6 @@ use ZipArchive;
  * @phpstan-type CatalogEntry array{index:int,name:string,size:int,comp_size:int,crc:int,comp_method:int}
  */
 final class package_reader {
-    /** @var int Предельный размер входного архива в байтах. */
-    private const int ZIP_LIMIT = 268435456;
     /** @var int Размер блока чтения и записи. */
     private const int BLOCK_BYTES = 1048576;
     /** @var int Предел строки каталога с именем XMLDB C(255). */
@@ -52,21 +50,25 @@ final class package_reader {
     private const int REGULAR_FILE = 0100000;
     /** @var int Каталог. */
     private const int DIRECTORY = 0040000;
+    /** @var string Нормализованный путь, ожидаемый для каталога задания. */
+    private readonly string $workdir;
+
     /** @var int Символическая ссылка. */
     private const int SYMLINK = 0120000;
 
     /**
-     * Принимает проверенный B локатор задания. Вызывающая сторона удерживает блокировку задания.
+     * Принимает локатор задания внутри spool. Вызывающая сторона удерживает блокировку задания.
      *
      * @param string $workdir Абсолютный путь рабочего каталога задания.
      * @param array $profile Неизменяемые пределы и минимальные допуски для фаз импорта.
      */
     public function __construct(
-        private readonly string $workdir,
+        string $workdir,
         private readonly array $profile,
     ) {
-        if (preg_match('~\A/(?:[^/\x00]+/)*[^/\x00]+\z~D', $workdir) !== 1 ||
-                preg_match('~(?:^|/)\.{1,2}(?:/|$)~D', $workdir) === 1) {
+        $this->workdir = workspace_path::normalize($workdir);
+        if (workspace_path::parent($this->workdir) !== workspace_path::spool() ||
+                preg_match('/\A[1-9][0-9]*\z/', basename($this->workdir)) !== 1) {
             $this->fail('importworkspacemissing', 'workspace', 'path');
         }
     }
@@ -82,9 +84,10 @@ final class package_reader {
     public function copy_zip(\stored_file $archive, array $cursor, int $deadline): array {
         $operation = 'copyzip';
         $size = (int) $archive->get_filesize();
-        if ($size < 1 || $size > self::ZIP_LIMIT) {
-            $this->fail('zipentrysize', $operation, 'archivesize', limit: self::ZIP_LIMIT, actual: $size);
+        if ($size < 1) {
+            $this->fail('zipentrysize', $operation, 'archivesize', limit: deadline::MAX_ZIP_BYTES, actual: $size);
         }
+        $this->check_archive_size($size, $operation);
         $offset = $cursor['inputoffset'];
         if ($offset !== $cursor['outputoffset'] || $offset < 0 || $offset > $size) {
             $this->fail('importworkspacemissing', $operation, 'cursor');
@@ -96,7 +99,7 @@ final class package_reader {
         $this->require_workspace($operation);
         $path = $this->workdir . '/package.zip';
         $digest = $archive->get_contenthash();
-        $sealed = $this->path_stat($path) !== null;
+        $sealed = workspace_path::file($path, $operation) !== false;
         if (!$sealed && $cursor['done']) {
             $this->fail('importworkspacemissing', $operation, 'seal');
         }
@@ -157,7 +160,7 @@ final class package_reader {
             }
             $statepath = $this->workdir . '/checkpoint/zip-index.bin';
             $sourceid = $this->file_stat($source, $operation);
-            $sealed = $this->path_stat($path) !== null;
+            $sealed = workspace_path::file($path, $operation) !== false;
             $this->require_checkpoint_directory($operation, !$sealed && $index === 0 && !$cursor['done']);
             if ($sealed) {
                 $size = $this->replay_sealed_catalog($path, $statepath, $sourceid, $directory, $index, $offset);
@@ -167,7 +170,7 @@ final class package_reader {
                     $this->fail('importworkspacemissing', $operation, 'seal');
                 }
                 $this->check_deadline($deadline, $operation);
-                $zip = $this->open_zip($archive, $count, $operation);
+                $zip = $this->open_zip($archive, $sourceid, $count, $operation);
                 try {
                     $result = $this->index_catalog_slice($source, $zip, $directory, $sourceid, $cursor, $deadline, $reserve);
                 } finally {
@@ -204,15 +207,16 @@ final class package_reader {
         $source = $this->open_file($archive, 'rb', $operation, $entryname);
         try {
             $directory = $this->central_directory($source, $operation, $entryname);
+            $sourceid = $this->file_stat($source, $operation, $entryname);
         } finally {
             $this->close_file($source, $operation, $entryname);
         }
         $entry = $this->find_catalog_entry($entryname, $directory['entries'], $deadline, $operation);
-        $zip = $this->open_zip($archive, $directory['entries'], $operation, $entryname);
+        $zip = $this->open_zip($archive, $sourceid, $directory['entries'], $operation, $entryname);
         try {
             $this->verify_zip_entry($zip, $entry, $operation);
             $path = $this->extraction_path($entry, $operation);
-            if ($this->path_stat($path) !== null) {
+            if (workspace_path::file($path, $operation) !== false) {
                 $this->verify_file(
                     $path, $entry['size'], 'crc32b', sprintf('%08x', $entry['crc']), $deadline, $operation, $entryname,
                 );
@@ -239,13 +243,13 @@ final class package_reader {
      */
     public function cleanup(int $deadline): string {
         $operation = 'cleanspool';
-        $root = $this->workspace_stat($operation);
-        if ($root === null) {
-            return 'done';
-        }
         $reserve = $this->admission($operation);
         if ($deadline - hrtime(true) < $reserve) {
             return 'deferred';
+        }
+        $root = $this->workspace_stat($operation, $deadline);
+        if ($root === null) {
+            return 'done';
         }
         $remaining = $this->limit('maxslicefileops', $operation);
         $removed = false;
@@ -254,10 +258,17 @@ final class package_reader {
                 return 'advanced';
             }
             $this->check_deadline($deadline, $operation);
-            $this->remove_item($path, $stat, $operation);
+            $current = workspace_path::node($path, $operation, $deadline);
+            if ($current !== null) {
+                if (($current['mode'] & self::FILE_TYPE) !== ($stat['mode'] & self::FILE_TYPE) ||
+                        $current['dev'] !== $stat['dev'] || $current['ino'] !== $stat['ino']) {
+                    $this->fail('importworkspacemissing', $operation, 'workspacestat');
+                }
+                workspace_path::remove($path, $current, $operation);
+            }
             $this->check_deadline($deadline, $operation);
             if ($path === $this->workdir) {
-                return $this->path_stat($this->workdir) === null ? 'done' : 'advanced';
+                return workspace_path::node($this->workdir, $operation, $deadline) === null ? 'done' : 'advanced';
             }
             $remaining--;
             $removed = true;
@@ -389,9 +400,7 @@ final class package_reader {
             $this->close_file($stream, $operation);
         }
         $this->check_deadline($deadline, $operation);
-        if (!@rename($part, $path)) {
-            $this->fail('importio', $operation, 'copystate');
-        }
+        $this->rename_file($part, $path, $operation);
         $this->check_deadline($deadline, $operation);
     }
 
@@ -523,9 +532,10 @@ final class package_reader {
      */
     private function central_directory($stream, string $operation, ?string $entryname = null): array {
         $size = $this->file_stat($stream, $operation, $entryname)['size'];
-        if ($size < 22 || $size > self::ZIP_LIMIT) {
+        if ($size < 22) {
             $this->fail('badzip', $operation, 'archivesize', $entryname);
         }
+        $this->check_archive_size($size, $operation, $entryname);
         $tailoffset = max(0, $size - 65557);
         $tail = $this->read_zip_bytes($stream, $tailoffset, $size - $tailoffset, $operation, $entryname);
         $position = $this->eocd_position($tail, $operation, $entryname);
@@ -771,12 +781,23 @@ final class package_reader {
      * Открывает только предварительно ограниченный ZIP и проверяет число физических записей.
      *
      * @param string $path Рабочая копия ZIP.
+     * @param array $sourceid Метаданные проверенного дескриптора ZIP.
      * @param int $count Подтверждённое число записей из EOCD.
      * @param string $operation Фаза диагностики.
      * @param string|null $entryname Проверенное имя записи при извлечении.
      * @return ZipArchive Архив, открытый на чтение.
      */
-    private function open_zip(string $path, int $count, string $operation, ?string $entryname = null): ZipArchive {
+    private function open_zip(
+        string $path,
+        array $sourceid,
+        int $count,
+        string $operation,
+        ?string $entryname = null,
+    ): ZipArchive {
+        $stat = workspace_path::file($path, $operation);
+        if ($stat === false || !workspace_path::same_file($sourceid, $stat) || $stat['size'] !== $sourceid['size']) {
+            $this->fail('importworkspacemissing', $operation, 'artifactorigin', $entryname);
+        }
         $zip = new ZipArchive();
         $result = @$zip->open($path, ZipArchive::RDONLY | ZipArchive::CHECKCONS);
         if ($result !== true) {
@@ -1272,9 +1293,9 @@ final class package_reader {
             return $this->workdir . '/manifest.json';
         }
         $lessons = $this->workdir . '/lessons';
-        $this->ensure_directory($lessons, $operation, $entry['name']);
+        workspace_path::create_directory($lessons, $operation);
         $lesson = $lessons . '/' . $entry['index'];
-        $this->ensure_directory($lesson, $operation, $entry['name']);
+        workspace_path::create_directory($lesson, $operation);
         return $lesson . '/lesson.json';
     }
 
@@ -1407,24 +1428,19 @@ final class package_reader {
      * Сверяет путь от корня файловой системы до каталога задания, не следуя ссылкам.
      *
      * @param string $operation Фаза диагностики.
+     * @param int $deadline Граница проверки отсутствия.
      * @return array|null Lstat каталога задания или отсутствие части пути.
      */
-    private function workspace_stat(string $operation): ?array {
-        $path = '';
-        foreach (explode('/', substr($this->workdir, 1)) as $segment) {
-            $path .= '/' . $segment;
-            $stat = $this->path_stat($path);
-            if ($stat === null) {
-                return null;
-            }
-            if ($path !== $this->workdir) {
-                if (($stat['mode'] & self::FILE_TYPE) !== self::DIRECTORY) {
-                    $this->fail('importworkspacemissing', $operation, 'workspacepath');
-                }
-                if (!is_executable($path)) {
-                    $this->fail('importio', $operation, 'workspaceaccess');
-                }
-            }
+    private function workspace_stat(string $operation, int $deadline): ?array {
+        $stat = workspace_path::node($this->workdir, $operation, $deadline);
+        if ($stat === null) {
+            return null;
+        }
+        $type = $stat['mode'] & self::FILE_TYPE;
+        if ($type === self::DIRECTORY) {
+            workspace_path::check_directory($this->workdir, $stat, $operation);
+        } else if ($type !== self::SYMLINK) {
+            $this->fail('importworkspacemissing', $operation, 'workspacepath');
         }
         return $stat;
     }
@@ -1435,12 +1451,8 @@ final class package_reader {
      * @param string $operation Фаза диагностики.
      */
     private function require_workspace(string $operation): void {
-        $stat = $this->workspace_stat($operation);
-        if ($stat === null || ($stat['mode'] & self::FILE_TYPE) !== self::DIRECTORY) {
+        if (workspace_path::directory($this->workdir, $operation) === null) {
             $this->fail('importworkspacemissing', $operation, 'workspacepath');
-        }
-        if (!is_executable($this->workdir)) {
-            $this->fail('importio', $operation, 'workspaceaccess');
         }
     }
 
@@ -1452,38 +1464,10 @@ final class package_reader {
      */
     private function require_checkpoint_directory(string $operation, bool $create): void {
         $path = $this->workdir . '/checkpoint';
-        $stat = $this->path_stat($path);
-        if ($stat === null && $create) {
-            if (!@mkdir($path, 0700)) {
-                $this->fail('importio', $operation, 'mkdir');
-            }
-            return;
-        }
-        if ($stat === null || ($stat['mode'] & self::FILE_TYPE) !== self::DIRECTORY) {
+        if ($create) {
+            workspace_path::create_directory($path, $operation);
+        } else if (workspace_path::directory($path, $operation) === null) {
             $this->fail('importworkspacemissing', $operation, 'checkpointpath');
-        }
-        if (!is_executable($path)) {
-            $this->fail('importio', $operation, 'workspaceaccess');
-        }
-    }
-
-    /**
-     * Проверяет или создаёт родительский каталог канонического файла урока.
-     *
-     * @param string $path Локатор из фиксированной части и физического индекса.
-     * @param string $operation Фаза диагностики.
-     * @param string $entryname Проверенное имя записи.
-     */
-    private function ensure_directory(string $path, string $operation, string $entryname): void {
-        $stat = $this->path_stat($path);
-        if ($stat === null) {
-            if (!@mkdir($path, 0700)) {
-                $this->fail('importio', $operation, 'mkdir', $entryname);
-            }
-            return;
-        }
-        if (($stat['mode'] & self::FILE_TYPE) !== self::DIRECTORY) {
-            $this->fail('importworkspacemissing', $operation, 'entrypath', $entryname);
         }
     }
 
@@ -1502,6 +1486,7 @@ final class package_reader {
             return;
         }
         if (($stat['mode'] & self::FILE_TYPE) === self::DIRECTORY && $level !== 'unknown') {
+            workspace_path::check_directory($path, $stat, $operation);
             $directory = @opendir($path);
             if ($directory === false) {
                 $this->fail('importio', $operation, 'workspaceopen');
@@ -1512,7 +1497,7 @@ final class package_reader {
                         continue;
                     }
                     $child = $path . '/' . $name;
-                    $childstat = $this->path_stat($child);
+                    $childstat = workspace_path::entry($child, $operation, $deadline);
                     if ($childstat === null) {
                         $this->fail('importio', $operation, 'workspacestat');
                     }
@@ -1564,8 +1549,8 @@ final class package_reader {
         ?string $sidecar = null,
     ): int {
         $cap = $this->limit('maxworkbytes', $operation);
-        $root = $this->path_stat($this->workdir);
-        if ($root === null || ($root['mode'] & self::FILE_TYPE) !== self::DIRECTORY) {
+        $root = workspace_path::directory($this->workdir, $operation);
+        if ($root === null) {
             $this->fail('importworkspacemissing', $operation, 'workspacepath', $entryname);
         }
         $used = 0;
@@ -1600,24 +1585,6 @@ final class package_reader {
     }
 
     /**
-     * Удаляет один объект, обрабатывая ссылку как самостоятельный файл.
-     *
-     * @param string $path Локатор внутри задания.
-     * @param array $stat Результат lstat объекта.
-     * @param string $operation Фаза диагностики.
-     */
-    private function remove_item(string $path, array $stat, string $operation): void {
-        $type = $stat['mode'] & self::FILE_TYPE;
-        if ($path === $this->workdir && $type !== self::DIRECTORY && $type !== self::SYMLINK) {
-            $this->fail('importworkspacemissing', $operation, 'workspacepath');
-        }
-        $removed = $type === self::DIRECTORY ? @rmdir($path) : @unlink($path);
-        if (!$removed) {
-            $this->fail('importio', $operation, 'workspaceremove');
-        }
-    }
-
-    /**
      * Открывает обычный локальный файл, сверяя дескриптор с проверенным путём.
      *
      * @param string $path Путь к артефакту задания.
@@ -1627,24 +1594,12 @@ final class package_reader {
      * @return resource Открытый поток файла.
      */
     private function open_file(string $path, string $mode, string $operation, ?string $entryname = null) {
-        $stat = $this->path_stat($path);
-        if ($stat === null || ($stat['mode'] & self::FILE_TYPE) !== self::REGULAR_FILE || $stat['nlink'] !== 1) {
-            $this->fail('importworkspacemissing', $operation, 'artifactpath', $entryname);
+        try {
+            return workspace_path::open($path, $mode, $operation);
+        } catch (\moodle_exception $failure) {
+            $failure->a->entryname = $entryname;
+            throw $failure;
         }
-        $stream = @fopen($path, $mode);
-        if ($stream === false) {
-            $this->fail('importio', $operation, 'open', $entryname);
-        }
-        $opened = @fstat($stream);
-        if ($opened === false) {
-            fclose($stream);
-            $this->fail('importio', $operation, 'stat', $entryname);
-        }
-        if ($opened['dev'] !== $stat['dev'] || $opened['ino'] !== $stat['ino']) {
-            fclose($stream);
-            $this->fail('importworkspacemissing', $operation, 'artifactorigin', $entryname);
-        }
-        return $stream;
     }
 
     /**
@@ -1702,12 +1657,9 @@ final class package_reader {
      * @return resource Поток в позиции продолжения записи.
      */
     private function open_part(string $path, int $offset, string $operation, ?string $entryname = null) {
-        if ($offset === 0 && $this->path_stat($path) === null) {
-            $stream = @fopen($path, 'x+b');
-            if ($stream === false) {
-                $this->fail('importio', $operation, 'create', $entryname);
-            }
-            if (!@chmod($path, 0600)) {
+        if ($offset === 0 && workspace_path::file($path, $operation) === false) {
+            $stream = $this->open_file($path, 'x+b', $operation, $entryname);
+            if (PHP_OS_FAMILY !== 'Windows' && !@chmod($path, 0600)) {
                 fclose($stream);
                 $this->fail('importio', $operation, 'permissions', $entryname);
             }
@@ -1770,27 +1722,29 @@ final class package_reader {
      */
     private function seal(string $part, string $path, int $deadline, string $operation, ?string $entryname = null): void {
         $this->check_deadline($deadline, $operation, $entryname);
-        if (!@rename($part, $path)) {
-            $this->fail('importio', $operation, 'seal', $entryname);
-        }
+        $this->rename_file($part, $path, $operation, $entryname);
         if (hrtime(true) >= $deadline) {
-            if (!@rename($path, $part)) {
-                $this->fail('importio', $operation, 'unseal', $entryname);
-            }
+            $this->rename_file($path, $part, $operation, $entryname);
             $this->fail('importprofilelimit', $operation, 'budget', $entryname);
         }
     }
 
     /**
-     * Получает актуальные метаданные объекта без перехода по символической ссылке.
+     * Переименовывает закрытый файл между двумя проверенными именами одного каталога.
      *
-     * @param string $path Проверяемый путь.
-     * @return array|null Результат lstat или отсутствие объекта.
+     * @param string $from Исходный файл.
+     * @param string $to Новое имя.
+     * @param string $operation Фаза импорта.
+     * @param string|null $entryname Проверенное имя записи ZIP.
      */
-    private function path_stat(string $path): ?array {
-        clearstatcache(true, $path);
-        $stat = @lstat($path);
-        return $stat === false ? null : $stat;
+    private function rename_file(string $from, string $to, string $operation, ?string $entryname = null): void {
+        if (workspace_path::file($from, $operation) === false) {
+            $this->fail('importworkspacemissing', $operation, 'seal', $entryname);
+        }
+        workspace_path::file($to, $operation);
+        if (!@rename($from, $to)) {
+            $this->fail('importio', $operation, 'rename', $entryname);
+        }
     }
 
     /**
@@ -1846,6 +1800,20 @@ final class package_reader {
             $this->fail('importprofilelimit', $operation, $key);
         }
         return $value;
+    }
+
+    /**
+     * Проверяет абсолютный и профильный пределы ZIP до чтения байтов архива.
+     *
+     * @param int $size Размер исходного ZIP.
+     * @param string $operation Фаза диагностики.
+     * @param string|null $entryname Проверенное имя записи для диагностики извлечения.
+     */
+    private function check_archive_size(int $size, string $operation, ?string $entryname = null): void {
+        if ($size > deadline::MAX_ZIP_BYTES) {
+            $this->fail('zipentrysize', $operation, 'archivesize', $entryname, deadline::MAX_ZIP_BYTES, $size);
+        }
+        $this->check_profile_value($size, 'maxzipbytes', $operation, $entryname);
     }
 
     /**

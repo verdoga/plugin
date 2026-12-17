@@ -176,6 +176,8 @@ final class provider_test extends provider_testcase {
 
     /** Пустой и чужой списки, групповое и полное стирание имеют различный охват. */
     public function test_bulk_and_all_users_in_approved_module(): void {
+        global $DB;
+
         $this->resetAfterTest();
         $this->setAdminUser();
         $generator = $this->getDataGenerator();
@@ -186,6 +188,19 @@ final class provider_test extends provider_testcase {
         $ids = array_map(static fn(stdClass $user): int => (int) $user->id, $users);
         $histories = array_map(fn(stdClass $user): array => $this->attempt($main, $user), $users);
         $control = $this->attempt($other, $users[0]);
+        $storage = get_file_storage();
+        $snapshots = [];
+        foreach ([[$main, $histories[0]], [$main, $histories[2]], [$other, $control]] as [$owner, $history]) {
+            $attemptid = $history['smoothlingua_attempt'];
+            $partid = $DB->insert_record('smoothlingua_attemptpart', [
+                'attemptid' => $attemptid, 'partno' => 1, 'payload' => '{}',
+            ]);
+            $file = $storage->create_file_from_string([
+                'contextid' => $owner->context->id, 'component' => self::COMPONENT, 'filearea' => 'attemptasset',
+                'itemid' => $attemptid, 'filepath' => '/', 'filename' => 'a1.png',
+            ], 'Shared bytes');
+            $snapshots[] = [$partid, $file];
+        }
 
         provider::delete_data_for_users(new approved_userlist($main->context, self::COMPONENT, []));
         provider::delete_data_for_users(new approved_userlist($main->context, 'mod_page', $ids));
@@ -199,6 +214,19 @@ final class provider_test extends provider_testcase {
         $this->assert_history($histories[1], false);
         $this->assert_history($histories[2], true);
         $this->assert_history($control, true);
+        foreach ($snapshots as $index => [$partid, $file]) {
+            self::assertSame($index !== 0, $DB->record_exists('smoothlingua_attemptpart', ['id' => $partid]));
+            $stored = $storage->get_file_by_id($file->get_id());
+            if ($index === 0) {
+                self::assertFalse($stored);
+                self::assertFalse($storage->file_exists(
+                    $main->context->id, self::COMPONENT, 'attemptasset', $file->get_itemid(), '/', '.',
+                ));
+            } else {
+                self::assertInstanceOf(\stored_file::class, $stored);
+                self::assertSame('Shared bytes', $stored->get_content());
+            }
+        }
 
         $stale = new approved_userlist($main->context, self::COMPONENT, [$ids[2]]);
         $cmid = (int) $main->context->instanceid;
@@ -209,7 +237,12 @@ final class provider_test extends provider_testcase {
         provider::delete_data_for_all_users_in_context($main->context);
         $this->assert_history($histories[2], true);
 
+        $leftover = $storage->create_file_from_string([
+            'contextid' => $replacement->id, 'component' => self::COMPONENT, 'filearea' => 'attemptasset',
+            'itemid' => $histories[0]['smoothlingua_attempt'], 'filepath' => '/', 'filename' => 'leftover.png',
+        ], 'Residual file bytes');
         provider::delete_data_for_all_users_in_context($replacement);
+        self::assertFalse($storage->get_file_by_id($leftover->get_id()));
         $this->assert_history($histories[2], false);
         $this->assert_history($control, true);
     }

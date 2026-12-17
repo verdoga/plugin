@@ -1,0 +1,13 @@
+{
+    "interleaved-prefix": "Œ &amp; <x>  \n ",
+    "interleaved-middle": "Middle &amp; <b>literal</b>.",
+    "textarea-first": "\n  One \\__ &amp;",
+    "textarea-last": "<em>three</em>.",
+    "nested-textarea-first": "\nFirst \\_____",
+    "nested-textarea-last": "Last line",
+    "obsolete-first": "obsolete attempt",
+    "obsolete-second": "obsolete second",
+    "current-second": "current second",
+    "unsubmitted": "unsubmitted attempt",
+    "different-user": "other student"
+}

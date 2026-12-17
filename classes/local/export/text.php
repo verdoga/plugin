@@ -18,7 +18,7 @@ declare(strict_types=1);
 
 namespace mod_smoothlingua\local\export;
 
-use mod_smoothlingua\local\player\submission;
+use mod_smoothlingua\local\player\widget_input;
 
 /**
  * Собирает читаемый текст из допущенных карточек и их принятых значений.
@@ -46,16 +46,17 @@ final class text {
      * @return string Файл с переносами LF в UTF-8.
      */
     public static function render(string $coursetitle, string $lessontitle, array $cards): string {
-        if ($cards === []) {
-            return '';
-        }
-        $blocks = [];
+        $text = '';
         foreach ($cards as $card) {
             $titles = [$coursetitle, $lessontitle, $card['pagetitle'], $card['tasktitle']];
             $path = implode(self::PATH_SEPARATOR, array_map(self::path_component(...), $titles));
-            $blocks[] = self::block($path, $card['instructions'], $card['fields']);
+            if ($text !== '') {
+                $text .= "\n";
+            }
+            $text .= self::block($path, $card['instructions'], $card['fields']);
+            $text .= "\n";
         }
-        return implode("\n\n", $blocks) . "\n";
+        return $text;
     }
 
     /**
@@ -66,7 +67,7 @@ final class text {
      */
     private static function path_component(string $title): string {
         // Раздельная замена сохраняет общий пробел двух соседних стрелок как неразрывный.
-        return str_replace(["\n", ' →', '→ '], [' ', "\u{00A0}→", "→\u{00A0}"], submission::normalize_lines($title));
+        return str_replace(["\n", ' →', '→ '], [' ', "\u{00A0}→", "→\u{00A0}"], widget_input::normalize_lines($title));
     }
 
     /**
@@ -80,7 +81,7 @@ final class text {
     private static function block(string $path, array $instructions, array $fields): string {
         $lines = [$path];
         if ($instructions !== []) {
-            array_push($lines, ...array_map(submission::normalize_lines(...), $instructions));
+            array_push($lines, ...array_map(widget_input::normalize_lines(...), $instructions));
             $lines[] = '';
         }
         foreach ($fields as $index => $field) {
@@ -125,8 +126,8 @@ final class text {
      * @return string Строка ответа с нормализованными переносами.
      */
     private static function line(?string $key, int $number, string $value): string {
-        $label = $key === null || $key === '' ? (string) $number : submission::normalize_lines($key);
-        return $label . ($value === '' ? ':' : ': ' . submission::normalize_lines($value));
+        $label = $key === null || $key === '' ? (string) $number : widget_input::normalize_lines($key);
+        return $label . ($value === '' ? ':' : ': ' . widget_input::normalize_lines($value));
     }
 
     /**
@@ -237,7 +238,7 @@ final class text {
             foreach ($segments as $segment) {
                 $body .= $segment['text'] ?? '_' . self::text_value($byinput[$segment['inputindex']] ?? []) . '_';
             }
-            $lines[] = submission::normalize_lines($body);
+            $lines[] = widget_input::normalize_lines($body);
         }
         return $lines;
     }

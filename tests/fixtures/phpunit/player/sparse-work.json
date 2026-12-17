@@ -1,0 +1,38 @@
+{
+    "last": [
+        8,
+        7,
+        {
+            "choiceindex": 2,
+            "placeindex": 1,
+            "choicelabel": "",
+            "iscorrect": true
+        }
+    ],
+    "first": [
+        0,
+        4,
+        {
+            "choiceindex": 2,
+            "placeindex": 2,
+            "itemlabel": "A\u0000B",
+            "iscorrect": false
+        }
+    ],
+    "middle": [
+        3,
+        5,
+        {
+            "choiceindex": 4,
+            "placeindex": 1,
+            "itemlabel": "0"
+        }
+    ],
+    "text": [
+        0,
+        1,
+        {
+            "textvalue": "hello"
+        }
+    ]
+}

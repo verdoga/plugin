@@ -1,0 +1,12 @@
+{
+    "common": "Common",
+    "second-title": "Second choice",
+    "first-title": "First choice",
+    "variant-contents": "Only inside first",
+    "nested-contents": "Nested",
+    "initial-body": "Old body",
+    "replacement-body": "New body",
+    "good-body": "Unaffected",
+    "bad-body": "_____{PRIVATE_EXPECTED_VALUE}",
+    "literal-body": "@answer example"
+}

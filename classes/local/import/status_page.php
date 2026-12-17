@@ -20,8 +20,6 @@ namespace mod_smoothlingua\local\import;
 
 use core\context\course;
 use core\context\coursecat;
-use core\context\module;
-use core\context\system;
 use core_course_category;
 use invalid_parameter_exception;
 use mod_smoothlingua\local\content\text_storage;
@@ -36,8 +34,9 @@ use stdClass;
  * @license https://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
  *
  * @phpstan-type Summary array{id:int,zipname:string,zipbytes:int,courseid:?int,coursetitle:?string,
- *     mode:'add'|'replace'|null,phase:string,status:string,timecreated:int,timemodified:int,timefinished:?int}
- * @phpstan-type Option array{id:int,title:string,categorypath:?string,shortname:?string,parenttitle:?string}
+ *     mode:'add'|'replace'|null,phase:string,status:string,cleanupstate:'requested'|'blocked'|null,
+ *     timecreated:int,timemodified:int,timefinished:?int}
+ * @phpstan-type Option array{id:int,title:string,categorypath:?string,shortname:?string,parenttitle:?string,categoryvisible?:bool}
  * @phpstan-type Pending array{type:'course'|'createcourse'|'root'|'scope',choiceversion:int,planscopeid:?int,
  *     defaultshortname:?string,defaultvisible:?bool,options:list<Option>,afterchoiceid:int,nextafterchoiceid:?int}
  * @phpstan-type Diagnostic array{code:string,params:array{operation:?string,entryname:?string,pointer:?string,
@@ -52,7 +51,7 @@ final class status_page {
     private const int MAX_PAGE_SIZE = 100;
 
     /** @var string Поля задания в обзорном списке. */
-    private const string SUMMARY_FIELDS = 'id,zipname,zipbytes,courseid,coursetitle,mode,phase,status,'
+    private const string SUMMARY_FIELDS = 'id,zipname,zipbytes,courseid,coursetitle,mode,phase,status,terminaltarget,'
         . 'timecreated,timemodified,timefinished';
 
     /** @var array Поля и этапы диагностик, которые принимает интерфейс. */
@@ -82,9 +81,9 @@ final class status_page {
     private const array DIAGNOSTIC_CODES = [
         'activecontentcleanup', 'assetmismatch', 'assetnameinvalid', 'badzip', 'base64invalid',
         'coursematchunavailable', 'coursetargetchanged', 'coursevisibilitychanged', 'duplicateid', 'identitycollision',
-        'importactorunavailable', 'importcoursechoicerequired', 'importdefer_budget', 'importdefer_lock', 'importdefer_reservation',
-        'importio',
-        'importpermissiondenied', 'importprofilelimit', 'importretryexhausted', 'importworkspacemissing',
+        'importactorunavailable', 'importcoursechoicerequired', 'importdefer_budget', 'importdefer_lock', 'importdefer_nativedelete',
+        'importdefer_reservation', 'importio', 'importnativedeletetimeout', 'importpermissiondenied', 'importprofilelimit',
+        'importpurgeconflict', 'importpurgefailed', 'importretryexhausted', 'importworkspacemissing',
         'invalidcontentlink',
         'invalidmoodlename', 'jsoninvalid', 'jsonschemainvalid', 'lessondifferentcourse', 'lessontargetchanged', 'manifestorder',
         'manifestsectionduplicate', 'metadatamismatch', 'mixedimportmode', 'moodlenameoverflow', 'multifillmarkup',
@@ -106,17 +105,18 @@ final class status_page {
      * @param int $afterchoiceid Нижняя исключительная граница ID кандидатов.
      * @param int $choicepagesize Число проверяемых кандидатов, до 100.
      * @return array{summary:Summary,lessons:array{planned:int,prepared:int,published:int},pieces:array{planned:int,done:int},
-     *     pending:?Pending,diagnostic:?Diagnostic,cleanupdiagnostic:?Diagnostic,timecleaned:?int}
+     *     pending:?Pending,diagnostic:?Diagnostic,cleanupdiagnostic:?Diagnostic,timecleaned:?int,
+     *     actions:list<'pause'|'resume'|'cleanup'>}
      */
     public static function get(int $importid, int $userid, int $afterchoiceid = 0, int $choicepagesize = 25): array {
         global $DB;
 
-        $conditions = self::reader_conditions($userid);
+        $conditions = workflow::access_conditions($userid);
         if ($importid <= 0) {
             throw new invalid_parameter_exception();
         }
         $job = $DB->get_record('smoothlingua_import', $conditions + ['id' => $importid], self::SUMMARY_FIELDS
-            . ',userid,createdcourse,activepieceid,terminaltarget,pendingaction,choicescopeid,choiceversion,'
+            . ',userid,createdcourse,activepieceid,pendingaction,choicescopeid,choiceversion,'
             . 'newshortname,coursevisible,errorcode,errorparams,timecleaned');
         if ($job === false) {
             throw new moodle_exception('nopermissions', 'error', '', get_string('smoothlingua:import', 'mod_smoothlingua'));
@@ -124,7 +124,13 @@ final class status_page {
 
         $course = $job->courseid === null ? false : (self::live_courses([$job->courseid])[$job->courseid] ?? false);
         $diagnostic = self::diagnostic($job->errorcode, $job->errorparams);
-        $cleanup = self::cleanup_diagnostic($job);
+        if ($job->status === 'cleanupblocked' && $job->terminaltarget === 'purged' && $job->activepieceid === null
+                && in_array($job->errorcode, ['importpurgeconflict', 'importpurgefailed'], true)) {
+            $cleanup = $diagnostic;
+            $diagnostic = null;
+        } else {
+            $cleanup = self::cleanup_diagnostic($job);
+        }
         return [
             'summary' => self::summary($job, $course, $userid),
             'lessons' => self::lesson_progress($importid),
@@ -133,6 +139,7 @@ final class status_page {
             'diagnostic' => $diagnostic,
             'cleanupdiagnostic' => $cleanup === $diagnostic ? null : $cleanup,
             'timecleaned' => $job->timecleaned === null ? null : (int) $job->timecleaned,
+            'actions' => workflow::available_actions($job->status, $job->terminaltarget),
         ];
     }
 
@@ -147,7 +154,7 @@ final class status_page {
     public static function list(int $userid, int $page, int $perpage): array {
         global $DB;
 
-        $conditions = self::reader_conditions($userid);
+        $conditions = workflow::access_conditions($userid);
         $page = max(0, $page);
         $perpage = self::page_size($perpage);
         $total = $DB->count_records('smoothlingua_import', $conditions);
@@ -163,22 +170,6 @@ final class status_page {
             }
         }
         return ['items' => $items, 'total' => $total, 'page' => $page, 'perpage' => $perpage];
-    }
-
-    /**
-     * Проверяет системный доступ до запросов журнала и вычисляет фильтр владельца.
-     *
-     * @param int $userid Идентификатор зрителя.
-     * @return array{}|array{userid:int} Условия чтения заданий.
-     */
-    private static function reader_conditions(int $userid): array {
-        if ($userid <= 0) {
-            throw new invalid_parameter_exception();
-        }
-        $context = system::instance();
-        require_capability('moodle/site:config', $context, $userid);
-        require_capability('mod/smoothlingua:import', $context, $userid);
-        return is_siteadmin($userid) ? [] : ['userid' => $userid];
     }
 
     /**
@@ -232,6 +223,11 @@ final class status_page {
             'mode' => $job->mode,
             'phase' => $job->phase,
             'status' => $job->status,
+            'cleanupstate' => match (true) {
+                $job->status === 'cleanupblocked' => 'blocked',
+                $job->status === 'purging' || $job->terminaltarget === 'purged' => 'requested',
+                default => null,
+            },
             'timecreated' => (int) $job->timecreated,
             'timemodified' => (int) $job->timemodified,
             'timefinished' => $job->timefinished === null ? null : (int) $job->timefinished,
@@ -397,7 +393,9 @@ final class status_page {
                 return null;
             }
             $path = self::category_path($row, $userid);
-            return $path === null ? null : self::option((int) $row->id, $row->name, $path);
+            return $path === null ? null : self::option((int) $row->id, $row->name, $path) + [
+                'categoryvisible' => (int) $row->visible === 1,
+            ];
         });
     }
 
@@ -499,9 +497,9 @@ final class status_page {
             $params['title'] = $title;
         }
         $rows = $DB->get_records_select('course_sections', $select, $params, 'id ASC', 'id,name,section,visible', 0, $size + 1);
-        $hidden = has_capability('moodle/course:viewhiddensections', $context, $userid);
-        return self::option_page($rows, $size, static function (stdClass $row) use ($title, $hidden): ?array {
-            if (($title !== null && $row->name !== $title) || (empty($row->visible) && !$hidden)) {
+        return self::option_page($rows, $size, static function (stdClass $row) use ($title, $context, $userid): ?array {
+            if (($title !== null && $row->name !== $title)
+                    || !placement::can_view_section((bool) $row->visible, $context, $userid)) {
                 return null;
             }
             return self::option((int) $row->id, self::section_title($row));
@@ -528,22 +526,17 @@ final class status_page {
         int $size,
     ): array {
         $parent = self::subsection_parent($scope, (int) $context->instanceid);
-        $hidden = has_capability('moodle/course:viewhiddensections', $context, $userid);
-        if ($parent === false || (empty($parent->visible) && !$hidden)) {
+        if ($parent === false || !placement::can_view_section((bool) $parent->visible, $context, $userid)) {
             return [[], null];
         }
         $rows = self::subsection_rows((int) $context->instanceid, (int) $parent->id, $title, $afterid, $size);
         $sequence = array_fill_keys(explode(',', (string) $parent->sequence), true);
         $parenttitle = self::section_title($parent);
-        $tooption = static function (stdClass $row) use ($title, $hidden, $sequence, $parenttitle, $userid): ?array {
-            if ($row->name !== $title || !isset($sequence[$row->cmid]) || (empty($row->visible) && !$hidden)) {
+        $tooption = static function (stdClass $row) use ($title, $context, $sequence, $parenttitle, $userid): ?array {
+            if ($row->name !== $title || !isset($sequence[$row->cmid])
+                    || !placement::can_view_section((bool) $row->visible, $context, $userid)
+                    || !placement::can_view_subsection_module((bool) $row->cmvisible, (int) $row->cmid, $userid)) {
                 return null;
-            }
-            if (empty($row->cmvisible)) {
-                $context = module::instance((int) $row->cmid, IGNORE_MISSING);
-                if ($context === false || !has_capability('moodle/course:viewhiddenactivities', $context, $userid)) {
-                    return null;
-                }
             }
             return self::option((int) $row->id, $row->name, parenttitle: $parenttitle);
         };
@@ -676,7 +669,8 @@ final class status_page {
     private static function cleanup_diagnostic(stdClass $job): ?array {
         global $DB;
 
-        if ($job->phase !== 'cleaning' || ($job->activepieceid === null && $job->status !== 'failed')) {
+        if ($job->phase !== 'cleaning'
+                || ($job->activepieceid === null && !in_array($job->status, ['failed', 'cleanupblocked'], true))) {
             return null;
         }
         [$phasein, $params] = $DB->get_in_or_equal(self::CLEANUP_PHASES, SQL_PARAMS_NAMED, 'cleanphase');

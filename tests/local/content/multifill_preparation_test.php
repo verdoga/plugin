@@ -125,7 +125,7 @@ final class multifill_preparation_test extends \advanced_testcase {
                 $this->contentid,
                 $cursor,
                 deadline::profile(),
-                $until ?? deadline::from_cli_request(microtime(true)),
+                $until ?? deadline::for_cli_task(),
             );
         } catch (\Throwable $exception) {
             $transaction?->rollback($exception);
@@ -551,7 +551,7 @@ final class multifill_preparation_test extends \advanced_testcase {
         foreach ($requests as [$planid, $checkpoint]) {
             try {
                 multifill_preparation::advance($planid, $this->contentid, $checkpoint, deadline::profile(),
-                    deadline::from_cli_request(microtime(true)));
+                    deadline::for_cli_task());
                 $this->fail('A checkpoint outside the processing scope was accepted.');
             } catch (moodle_exception $exception) {
                 $this->assertSame('invalidcontentlink', $exception->errorcode);

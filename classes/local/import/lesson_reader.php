@@ -66,8 +66,8 @@ final class lesson_reader {
         if (!$this->has_time($deadline, $minimum)) {
             return [...$cursor, 'done' => false, 'status' => 'deferred'];
         }
-        $this->source_resource($jsonpath, $operation, $name);
-        $document = new json_document($jsonpath, $this->profile);
+        $resource = $this->source_resource($jsonpath, $operation, $name);
+        $document = new json_document($resource['source'], $this->profile);
         try {
             $result = $this->validator->validate($document, 'lesson', $cursor, $pieceid, $deadline);
         } catch (\moodle_exception $exception) {
@@ -103,7 +103,7 @@ final class lesson_reader {
             return [...$cursor, 'done' => false, 'status' => 'deferred', ...$empty];
         }
         $resource = $this->source_resource($jsonpath, $operation, $name);
-        $document = new json_document($jsonpath, $this->profile);
+        $document = new json_document($resource['source'], $this->profile);
         $identity = $this->document_identity($resource, $operation, $name);
         if (!$cursor['done'] && ($pieceid < 1 || ($cursor['snapshotpieceid'] !== null && $pieceid <= $cursor['snapshotpieceid']))) {
             $this->fail('importworkspacemissing', $operation, 'checkpoint', $name);
@@ -150,7 +150,7 @@ final class lesson_reader {
         }
         $resource = $this->source_resource($jsonpath, $operation, $name);
         $this->check_asset_cursor($resource, $assetid, $start, $end, $cursor, $name);
-        $input = $this->open_file($jsonpath, 'rb', $operation, $name);
+        $input = $this->open_file($resource['source'], 'rb', $operation, $name);
         try {
             $this->check_asset_bounds($input, $start, $end, $name);
             return $this->decode_file($input, $resource, $assetid, $end, $cursor, $minimum, $deadline, $name);
@@ -906,20 +906,20 @@ final class lesson_reader {
      * @return array Признаки источника и канонические имена каталогов.
      */
     private function source_resource(string $jsonpath, string $operation, string $name): array {
+        $jsonpath = workspace_path::normalize($jsonpath, $operation);
+        $layout = workspace_path::lesson($jsonpath, $operation);
         $source = $this->file_stat($jsonpath, $operation, $name);
-        if ($source === false || realpath($jsonpath) !== $jsonpath) {
+        if ($source === false) {
             $this->fail('importworkspacemissing', $operation, 'source', $name);
         }
-        $lessondir = dirname($jsonpath);
-        $managed = basename(dirname($lessondir)) === 'lessons' && ctype_digit(basename($lessondir));
-        $workdir = $managed ? dirname($lessondir, 2) : $lessondir;
+        $lessondir = workspace_path::parent($jsonpath, $operation);
         $limit = $this->profile['maxentrybytes'] ?? PHP_INT_MAX;
         if ($source['size'] > $limit) {
             $this->fail('importprofilelimit', $operation, 'maxentrybytes', $name, $limit);
         }
-        return [
-            'source' => $jsonpath, 'index' => $lessondir . '/lesson-index.bin', 'size' => $source['size'], 'sourceinfo' => $source,
-            'workdir' => $workdir, 'managed' => $managed, 'lesson' => $managed ? basename($lessondir) : basename($jsonpath),
+        return $layout + [
+            'source' => $jsonpath, 'index' => rtrim($lessondir, '/') . '/lesson-index.bin',
+            'size' => $source['size'], 'sourceinfo' => $source,
         ];
     }
 
@@ -954,16 +954,10 @@ final class lesson_reader {
      * @return string Локальный путь.
      */
     private function work_directory(string $workdir, string $subdir, bool $create, string $operation, string $name): string {
-        $path = $workdir . '/' . $subdir;
-        clearstatcache(true, $path);
-        $stat = @lstat($path);
-        if ($stat === false && $create) {
-            if (!@mkdir($path, 0700)) {
-                $this->fail('importio', $operation, 'directory', $name);
-            }
-            return $path;
-        }
-        if ($stat === false || ($stat['mode'] & 0170000) !== 0040000 || realpath($path) !== $path) {
+        $path = rtrim($workdir, '/') . '/' . $subdir;
+        if ($create) {
+            workspace_path::create_directory($path, $operation);
+        } else if (workspace_path::directory($path, $operation) === null) {
             $this->fail('importworkspacemissing', $operation, 'directory', $name);
         }
         return $path;
@@ -1048,8 +1042,8 @@ final class lesson_reader {
     ): array {
         $operation = 'decodeasset';
         $create = $cursor['outputoffset'] === 0 && !$cursor['done'];
-        $dir = $this->work_directory($resource['workdir'], 'assets', $create, $operation, $name);
-        $path = $dir . '/' . $assetid . '.bin';
+        $this->work_directory($resource['workdir'], 'assets', $create, $operation, $name);
+        $path = workspace_path::asset($resource['workdir'], $assetid);
         $part = $path . '.part';
         $sealed = $this->file_stat($path, $operation, $name) !== false;
         if ($cursor['done']) {
@@ -1358,7 +1352,10 @@ final class lesson_reader {
      */
     private function subtract_assets(string $current, int &$bytes, int &$count, int $deadline, string $name): void {
         $operation = 'decodeasset';
-        $dir = dirname($current);
+        $dir = workspace_path::parent($current, $operation);
+        if (workspace_path::directory($dir, $operation) === null) {
+            $this->fail('importworkspacemissing', $operation, 'workspacepath', $name);
+        }
         $handle = @opendir($dir);
         if ($handle === false) {
             $this->fail('importio', $operation, 'directory', $name);
@@ -1407,8 +1404,9 @@ final class lesson_reader {
         if ($resource['managed']) {
             $paths = [$resource['workdir'] => 3];
         } else {
+            $workdir = rtrim($resource['workdir'], '/');
             $paths = [$resource['source'] => 0, $resource['index'] => 0,
-                $resource['workdir'] . '/assets' => 1, $resource['workdir'] . '/checkpoint' => 1];
+                $workdir . '/assets' => 1, $workdir . '/checkpoint' => 1];
         }
         foreach ($paths as $path => $depth) {
             $this->subtract_work_bytes($path, $excluded, $depth, $remaining, $deadline, $operation, $name);
@@ -1440,9 +1438,8 @@ final class lesson_reader {
         if ($path === $excluded) {
             return;
         }
-        clearstatcache(true, $path);
-        $stat = @lstat($path);
-        if ($stat === false) {
+        $stat = workspace_path::node($path, $operation);
+        if ($stat === null) {
             return;
         }
         $type = $stat['mode'] & 0170000;
@@ -1456,6 +1453,7 @@ final class lesson_reader {
         if ($type !== 0040000 || $depth === 0) {
             $this->fail('importworkspacemissing', $operation, 'workspacepath', $name);
         }
+        workspace_path::check_directory($path, $stat, $operation);
         $dir = @opendir($path);
         if ($dir === false) {
             $this->fail('importio', $operation, 'directory', $name);
@@ -1481,12 +1479,12 @@ final class lesson_reader {
      * @return array|false Метаданные либо отсутствие файла.
      */
     private function file_stat(string $path, string $operation, string $name): array|false {
-        clearstatcache(true, $path);
-        $stat = @lstat($path);
-        if ($stat !== false && (($stat['mode'] & 0170000) !== 0100000 || $stat['nlink'] !== 1)) {
-            $this->fail('importworkspacemissing', $operation, 'filetype', $name);
+        try {
+            return workspace_path::file($path, $operation);
+        } catch (\moodle_exception $failure) {
+            $failure->a->entryname = $name;
+            throw $failure;
         }
-        return $stat;
     }
 
     /**
@@ -1499,21 +1497,12 @@ final class lesson_reader {
      * @return resource Открытый дескриптор.
      */
     private function open_file(string $path, string $mode, string $operation, string $name) {
-        $stat = $this->file_stat($path, $operation, $name);
-        if ($stat === false && $mode !== 'x+b') {
-            $this->fail('importworkspacemissing', $operation, 'missingfile', $name);
+        try {
+            return workspace_path::open($path, $mode, $operation);
+        } catch (\moodle_exception $failure) {
+            $failure->a->entryname = $name;
+            throw $failure;
         }
-        $stream = @fopen($path, $mode);
-        if ($stream === false) {
-            $this->fail('importio', $operation, 'open', $name);
-        }
-        $opened = fstat($stream);
-        if ($opened === false || ($opened['mode'] & 0170000) !== 0100000 || $opened['nlink'] !== 1
-                || ($stat !== false && ($opened['dev'] !== $stat['dev'] || $opened['ino'] !== $stat['ino']))) {
-            fclose($stream);
-            $this->fail('importworkspacemissing', $operation, 'fileorigin', $name);
-        }
-        return $stream;
     }
 
     /**
@@ -1588,6 +1577,10 @@ final class lesson_reader {
      */
     private function seal(string $partial, string $target, int $deadline, string $operation, string $name): void {
         $this->check_deadline($deadline, $operation, $name);
+        if ($this->file_stat($partial, $operation, $name) === false) {
+            $this->fail('importworkspacemissing', $operation, 'seal', $name);
+        }
+        $this->file_stat($target, $operation, $name);
         if (!@rename($partial, $target)) {
             $this->fail('importio', $operation, 'seal', $name);
         }

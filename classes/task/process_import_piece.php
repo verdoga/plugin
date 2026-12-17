@@ -55,8 +55,7 @@ final class process_import_piece extends adhoc_task {
             return;
         }
 
-        $requeststart = $_SERVER['REQUEST_TIME_FLOAT'] ?? null;
-        $deadlinens = deadline::from_cli_request(is_float($requeststart) ? $requeststart : 0.0);
+        $deadlinens = deadline::for_cli_task();
         worker::run($data->pieceid, $taskid, $deadlinens);
     }
 }

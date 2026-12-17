@@ -33,7 +33,7 @@ final class lesson_action_failed extends base {
     /** @var list<string> Безопасные коды исхода для журнала. */
     public const array REASONS = [
         'invalidrequest', 'invalidsesskey', 'accessdenied', 'viewexpired', 'lessonchanged', 'workchanged',
-        'requestconflict', 'invalidcontentlink', 'temporarilyunavailable', 'inputrejected',
+        'requestconflict', 'assignmentstale', 'invalidcontentlink', 'temporarilyunavailable', 'inputrejected',
     ];
 
     /** @var array<string,list<string>> Допустимые значения диагностики. */

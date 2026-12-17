@@ -1,0 +1,27 @@
+{
+  "id": "SLV1",
+  "subtitle": null,
+  "pages": [
+    {
+      "id": "main",
+      "title": "Theory",
+      "nodes": [
+        {
+          "id": "theory-note",
+          "type": "text",
+          "data": [
+            {
+              "type": "text",
+              "role": "body",
+              "value": "A cedar is a tree.",
+              "hint": "",
+              "answers": []
+            }
+          ],
+          "nodes": [],
+          "flags": {}
+        }
+      ]
+    }
+  ]
+}

@@ -124,8 +124,8 @@ final class multifill_markup {
         $gaps = [];
         foreach ($bodies as $index) {
             $text = $parts[$index]['value'] ?? '';
-            if (!is_string($text) || preg_match('/(?:\A|[\r\n])[ \t]*@answer(?=\p{White_Space}|\z)/iur', $text) !== 0) {
-                throw new \UnexpectedValueException('Invalid SmoothLingua multifill body or answer directive.');
+            if (!is_string($text) || !mb_check_encoding($text, 'UTF-8')) {
+                throw new \UnexpectedValueException('Invalid SmoothLingua multifill body.');
             }
             self::validate_prepared_body($text, $offsets, $inline);
             $projected = self::project_body($text, $offsets, indentedanswer: true);
@@ -484,12 +484,13 @@ final class multifill_markup {
      * @return array{reason:string,byteoffset:int,line:int,column:int}
      */
     private static function diagnostic(string $text, string $reason, int $offset): array {
-        $prefix = substr($text, 0, $offset);
+        $prefix = str_replace(["\r\n", "\r"], "\n", substr($text, 0, $offset));
         $lastlf = strrpos($prefix, "\n");
+        $length = strlen($prefix);
         $column = 1;
-        for ($position = $lastlf === false ? 0 : $lastlf + 1; $position < $offset; $position++) {
+        for ($position = $lastlf === false ? 0 : $lastlf + 1; $position < $length; $position++) {
             // Продолжающие байты UTF-8 принадлежат уже посчитанному символу.
-            if ((ord($text[$position]) & 0xc0) !== 0x80) {
+            if ((ord($prefix[$position]) & 0xc0) !== 0x80) {
                 $column++;
             }
         }

@@ -36,8 +36,16 @@ use Throwable;
  * @license https://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
  */
 final class submissions {
-    /** @var int Предельный размер исходного ZIP в байтах. */
-    private const int MAX_ZIP_BYTES = 268435456;
+    /**
+     * Учитывает пределы профиля импорта, настроек сайта и PHP при приёме нового ZIP.
+     *
+     * @return int Действующий предел загрузки в байтах.
+     */
+    public static function upload_limit(): int {
+        global $CFG;
+
+        return min(deadline::profile()['maxzipbytes'], get_max_upload_file_size((int) $CFG->maxbytes));
+    }
 
     /**
      * Принимает архив действующего пользователя после проверки формы Moodle.
@@ -63,6 +71,7 @@ final class submissions {
             throw new moodle_exception('locktimeout');
         }
         try {
+            $DB->mark_tables_for_primary('smoothlingua_import');
             $importid = $DB->get_field('smoothlingua_import', 'id', ['userid' => $userid, 'draftitemid' => $draftitemid]);
             if ($importid !== false) {
                 return (int) $importid;
@@ -99,9 +108,10 @@ final class submissions {
      * @return stored_file Допущенный исходный архив.
      */
     private static function draft_archive(int $userid, int $draftitemid): stored_file {
-        global $CFG;
+        global $DB;
 
         $context = user::instance($userid);
+        $DB->mark_tables_for_primary('files', 'files_reference');
         $files = get_file_storage()->get_area_files($context->id, 'user', 'draft', $draftitemid, '', false, 0, 0, 2);
         if (count($files) !== 1) {
             throw new moodle_exception('badzip', 'mod_smoothlingua');
@@ -110,11 +120,11 @@ final class submissions {
         if ($archive->is_external_file() || $archive->get_referencefileid() !== null) {
             throw new moodle_exception('importzipreference', 'mod_smoothlingua');
         }
-        if ($archive->get_filepath() !== '/' || !str_ends_with(strtolower($archive->get_filename()), '.zip')
-                || (int) $archive->get_filesize() < 1) {
+        $bytes = (int) $archive->get_filesize();
+        if ($archive->get_filepath() !== '/' || !str_ends_with(strtolower($archive->get_filename()), '.zip') || $bytes < 1) {
             throw new moodle_exception('badzip', 'mod_smoothlingua');
         }
-        if ((int) $archive->get_filesize() > min(self::MAX_ZIP_BYTES, get_max_upload_file_size($CFG->maxbytes))) {
+        if ($bytes > self::upload_limit()) {
             throw new moodle_exception('importprofilelimit', 'mod_smoothlingua');
         }
         return $archive;

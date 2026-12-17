@@ -1519,6 +1519,22 @@ JS);
     }
 
     /**
+     * Проверяет единственное объявление об изменении ответа после ухода из поля.
+     *
+     * @Then /^I should receive one SmoothLingua answer changed announcement$/
+     */
+    public function answer_changed_announcement(): void {
+        $expected = get_string('playeranswerchanged', 'mod_smoothlingua');
+        $literal = json_encode($expected, JSON_THROW_ON_ERROR);
+        $this->check(
+            $this->getSession()->wait(3000, "document.querySelector('[data-sl-status]')?.textContent.trim() === $literal"),
+            'The lesson did not announce the changed answer.',
+        );
+        $notes = $this->evaluate_script('window.slBehatAV.notes');
+        $this->check($notes === [$expected], 'Expected one answer changed announcement: ' . json_encode($notes));
+    }
+
+    /**
      * @Then /^I should receive one SmoothLingua material announcement for "([^"]+)" on node "([^"]+)"$/
      */
     public function announcement(string $action, string $id): void {

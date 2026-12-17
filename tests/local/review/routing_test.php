@@ -20,10 +20,15 @@ namespace mod_smoothlingua\local\review;
 
 use advanced_testcase;
 use context_course;
+use core\task\manager;
 use core_privacy\local\request\approved_contextlist;
+use mod_smoothlingua\event\review_action_failed;
 use mod_smoothlingua\local\assignment\peer_rules;
+use mod_smoothlingua\local\player\snapshot;
+use mod_smoothlingua\local\player\submission;
 use mod_smoothlingua\local\speaking\speaking_fixture;
 use mod_smoothlingua\privacy\provider as privacy_provider;
+use mod_smoothlingua\task\reconcile_reviews;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
 
@@ -41,6 +46,8 @@ require_once(__DIR__ . '/../speaking/speaking_fixture.php');
 #[CoversClass(result::class)]
 #[CoversClass(confirmation::class)]
 #[CoversClass(access::class)]
+#[CoversClass(reviewer::class)]
+#[CoversClass(reconcile_reviews::class)]
 final class routing_test extends advanced_testcase {
     use speaking_fixture;
 
@@ -128,6 +135,195 @@ final class routing_test extends advanced_testcase {
         self::assertSame('peer_no_pairs', $result['stages']['peer']['reason']);
         self::assertSame('pending', $result['stages']['teacher']['state']);
         self::assertSame(1, $this->review_queue($this->teacherid, 'teacher')['total']);
+    }
+
+    /** Повреждённая граница переписки закрывает доступ только к одной работе. */
+    public function test_missing_speaking_boundary_isolated_in_queue_and_reconciliation(): void {
+        global $DB, $USER;
+
+        $this->resetAfterTest();
+        $this->preventResetByRollback();
+        $this->create_assignment_activity(NOGROUPS);
+        $node = $this->publish_assignment_revision([['speaking-boundary', 'task', null, true]])['speaking-boundary'];
+        $this->enable_routes();
+        $reviews = [];
+        foreach ($this->assignment_users(65) as $author) {
+            $attempt = $this->accepted_text($author, $node);
+            $reviews[$attempt] = $this->open_route($attempt);
+        }
+        $attempt = array_key_first($reviews);
+        $badreview = $reviews[$attempt];
+        $lastreview = end($reviews);
+        $oldform = $this->review_form($this->teacherid, $badreview, 'teacher');
+        $source = $DB->get_record('smoothlingua_spwork', ['attemptid' => $attempt], '*', MUST_EXIST);
+        $DB->set_field('smoothlingua_spwork', 'throughmessageid', 0, ['id' => $source->id]);
+
+        $listing = $this->review_queue($this->teacherid, 'teacher');
+        self::assertSame(64, $listing['total']);
+        self::assertNotContains($badreview, array_column($listing['rows'], 'reviewid'));
+        $after = array_intersect_key(end($listing['rows']), ['timequeued' => true, 'positionid' => true]);
+        $next = queue::for_reviewer($this->courseid, $this->teacherid, 'teacher', $this->cmid, 0, 20, $after);
+        self::assertSame([64, 1, $next['rows'][0]['positionid']], [$next['total'], $next['page'], $next['focusid']]);
+        $cm = $this->assignment_cm($this->teacherid);
+        self::assertNull(result::for_review($cm, $this->teacherid, $badreview, 'teacher'));
+        self::assertNull(access::for_source($cm, $this->teacherid, $badreview, 'teacher', $attempt));
+        self::assertNotContains($this->confirm($this->teacherid, $badreview, 'teacher', 'Rejected', $oldform)['status'], [
+            'accepted', 'replayed',
+        ]);
+        self::assertSame(0, (int) $DB->get_field('smoothlingua_attempt', 'isteacherreviewed', ['id' => $attempt]));
+
+        $this->setAdminUser();
+        $sink = $this->redirectEvents();
+        $writes = $DB->perf_get_writes();
+        $overview = queue::overview((int) $USER->id, $this->courseid, 'closed', 0, 20);
+        self::assertSame([$badreview], array_column($overview['rows'], 'reviewid'));
+        self::assertSame(1, $overview['total']);
+        self::assertSame('source_unavailable', $overview['rows'][0]['reason']);
+        self::assertArrayNotHasKey('operationkey', $overview['rows'][0]);
+        $lastpage = queue::overview((int) $USER->id, $this->courseid, null, 64, 25);
+        self::assertSame(['rows' => $overview['rows'], 'total' => 65, 'page' => 2, 'focusid' => null], $lastpage);
+        self::assertSame($writes, $DB->perf_get_writes());
+        self::assertSame([], $sink->get_events());
+        $sink->close();
+
+        $this->assert_reconciliation_continues($badreview, $lastreview);
+        $DB->set_field('smoothlingua_spwork', 'throughmessageid', $source->throughmessageid, ['id' => $source->id]);
+        $DB->set_field('user', 'suspended', 0, ['id' => $this->teacherid]);
+        intake::reconcile($badreview, null);
+        $restored = $this->review_form($this->teacherid, $badreview, 'teacher');
+        self::assertSame($oldform['operationkey'], $restored['operationkey']);
+        self::assertSame(1, $DB->count_records('smoothlingua_reviewdecision', ['workid' => $badreview, 'kind' => 'teacher']));
+    }
+
+    /** Посторонняя незамкнутая связь не делает укороченный состав версии допустимым. */
+    public function test_overview_counts_invalid_members_before_projecting_routes(): void {
+        global $DB, $USER;
+
+        $this->resetAfterTest();
+        $this->preventResetByRollback();
+        $this->create_assignment_activity(NOGROUPS);
+        [$author] = $this->assignment_users(1);
+        $node = $this->publish_assignment_revision([['review-speech', 'task', null, true]])['review-speech'];
+        $this->enable_routes();
+        $attempt = $this->accepted_text($author, $node);
+        $reviewid = $this->open_route($attempt);
+        $extra = (int) $DB->get_field_sql('SELECT MAX(id) FROM {smoothlingua_attempt}') + 1;
+        $this->setAdminUser();
+        self::assertSame([$reviewid], array_column(queue::overview((int) $USER->id, null, 'open', 0, 25)['rows'], 'reviewid'));
+
+        $DB->insert_record('smoothlingua_reviewattempt', ['workid' => $reviewid, 'attemptid' => $extra, 'requiresreview' => 0]);
+        $listing = queue::overview((int) $USER->id, null, 'closed', 0, 25);
+        self::assertSame([$reviewid], array_column($listing['rows'], 'reviewid'));
+        self::assertSame('source_unavailable', $listing['rows'][0]['reason']);
+        self::assertSame(0, queue::overview((int) $USER->id, null, 'open', 0, 25)['total']);
+        self::assertSame(['rows' => [], 'total' => 0, 'page' => 0, 'focusid' => null], queue::overview($author, null, null, 0, 25));
+    }
+
+    /** Утрата части обычного снимка закрывает review, сохраняя разрешённые авторские метаданные. */
+    public function test_missing_exercise_snapshot_is_reported_to_its_author(): void {
+        global $DB;
+
+        $this->resetAfterTest();
+        $this->preventResetByRollback();
+        $this->create_assignment_activity(NOGROUPS);
+        [$author] = $this->assignment_users(1);
+        $nodes = $this->publish_assignment_revision([['exercise', 'task', null], ['prompt', 'question', 'exercise']]);
+        $placement = ['nodeid' => $nodes['prompt'], 'contentid' => $this->contentid];
+        $DB->set_field('smoothlingua_nodecontent', 'checkable', 0, $placement);
+        $DB->insert_record('smoothlingua_data', [
+            'nodecontentid' => $DB->get_field('smoothlingua_nodecontent', 'id', $placement, MUST_EXIST),
+            'sortindex' => 0, 'datatype' => 'text', 'datarole' => 'body', 'textvalue' => 'Manual feedback.', 'hint' => '',
+        ]);
+        $this->enable_routes();
+        $this->setUser($author);
+        $cm = $this->assignment_cm($author);
+        $view = snapshot::read($cm, $cm->context, $author, true);
+        $page = $view->page('Page')['locator'];
+        $accepted = submission::execute($view, [
+            'operation' => 'submit', 'page' => $page, 'contentid' => $this->contentid, 'ownerid' => $nodes['exercise'],
+            'managedchoices' => [], 'freechoices' => [], 'viewnonce' => $view->open_view($page), 'workversion' => 0,
+            'requestid' => bin2hex(random_bytes(16)),
+            'input' => [['nodeid' => 'prompt', 'values' => [['inputindex' => 1, 'textvalue' => 'Saved response.']]]],
+        ]);
+        self::assertSame('accepted', $accepted['state']);
+        $attempt = (int) $accepted['attemptid'];
+        $review = $this->open_route($attempt);
+        self::assertSame(1, $this->review_queue($this->teacherid, 'teacher')['total']);
+        $DB->delete_records('smoothlingua_attemptpart', ['attemptid' => $attempt, 'partno' => 1]);
+
+        self::assertSame(0, $this->review_queue($this->teacherid, 'teacher')['total']);
+        $this->setUser($author);
+        $details = result::for_attempt($cm, $author, $attempt, $review);
+        self::assertSame([$review, 'closed', 'source_unavailable'], [$details['workid'], $details['state'], $details['reason']]);
+        self::assertSame([], $details['stages']['teacher']['confirmations']);
+    }
+
+    /**
+     * Проверяет диагностическое событие, состояние повреждённой работы и продолжение по следующему ID.
+     *
+     * @param int $badreview Работа с повреждённым источником.
+     * @param int $lastreview Работа за пределами первой порции.
+     */
+    private function assert_reconciliation_continues(int $badreview, int $lastreview): void {
+        global $DB;
+
+        $DB->set_field('user', 'suspended', 1, ['id' => $this->teacherid]);
+        $sink = $this->redirectEvents();
+        $task = new reconcile_reviews();
+        $task->set_custom_data(['courseid' => $this->courseid, 'cmid' => $this->cmid, 'cursor' => 0]);
+        $task->execute();
+        $errors = array_filter($sink->get_events(), static fn(\core\event\base $event): bool => $event instanceof review_action_failed);
+        $sink->close();
+        self::assertCount(1, $errors);
+        self::assertSame(
+            ['operation' => 'reconcile', 'kind' => 'work', 'reason' => 'technical_failure'],
+            reset($errors)->other,
+        );
+        self::assertSame('open', work::record($badreview)->state);
+        self::assertSame('open', work::record($lastreview)->state);
+        $continuations = array_filter(
+            manager::get_adhoc_tasks(reconcile_reviews::class),
+            fn(reconcile_reviews $task): bool => (int) ($task->get_custom_data()->courseid ?? 0) === $this->courseid
+                && (int) ($task->get_custom_data()->cmid ?? 0) === $this->cmid
+                && ($task->get_custom_data()->cursor ?? 0) > 0,
+        );
+        self::assertCount(1, $continuations);
+        reset($continuations)->execute();
+        self::assertSame('blocked', work::record($lastreview)->state);
+    }
+
+    /** Подбор проверяющего использует границы зачисления с точностью до секунды. */
+    public function test_teacher_route_uses_exact_enrolment_window(): void {
+        global $DB;
+
+        $this->resetAfterTest();
+        $this->preventResetByRollback();
+        $this->create_assignment_activity(NOGROUPS);
+        [$author] = $this->assignment_users(1);
+        $node = $this->publish_assignment_revision([['teacher-enrolment', 'task', null, true]])['teacher-enrolment'];
+        $this->enable_routes();
+        $review = $this->open_route($this->accepted_text($author, $node));
+        $enrolid = $DB->get_field('enrol', 'id', ['courseid' => $this->courseid, 'enrol' => 'manual'], MUST_EXIST);
+        $enrolment = $DB->get_record('user_enrolments', ['enrolid' => $enrolid, 'userid' => $this->teacherid], '*', MUST_EXIST);
+        $now = time();
+        $rounded = (int) round($now, -2);
+        $enrolment->timestart = $rounded <= $now ? $now : $now - 100;
+        $enrolment->timeend = $rounded > $now + 5 ? $rounded : 0;
+        $DB->update_record('user_enrolments', $enrolment);
+        self::assertSame([$review], array_column($this->review_queue($this->teacherid, 'teacher')['rows'], 'reviewid'));
+
+        $enrolment->timestart = $now + 100;
+        $enrolment->timeend = 0;
+        $DB->update_record('user_enrolments', $enrolment);
+        self::assertSame(0, $this->review_queue($this->teacherid, 'teacher')['total']);
+        $enrolment->timestart = $now - 100;
+        $enrolment->timeend = $now - 1;
+        $DB->update_record('user_enrolments', $enrolment);
+        self::assertSame(0, $this->review_queue($this->teacherid, 'teacher')['total']);
+        $enrolment->timeend = 0;
+        $enrolment->status = ENROL_USER_SUSPENDED;
+        $DB->update_record('user_enrolments', $enrolment);
+        self::assertSame(0, $this->review_queue($this->teacherid, 'teacher')['total']);
     }
 
     /** Проверяет потерю единственного доказательства и сохранение независимой стадии. */

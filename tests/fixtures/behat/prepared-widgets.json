@@ -1,0 +1,111 @@
+{
+  "id": "widgetlab",
+  "subtitle": null,
+  "pages": [
+    {
+      "id": "field",
+      "title": "Field notebook",
+      "nodes": [
+        {
+          "id": "prepared-journal",
+          "type": "task",
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Prepared journal",
+              "hint": "",
+              "answers": []
+            }
+          ],
+          "nodes": [
+            {
+              "id": "prepared-journal-input",
+              "type": "multifill",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "\\_____ \\{literal\\} _____{PROJECTION-KEY-ONE} _____",
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "nodes": [],
+              "flags": {}
+            }
+          ],
+          "flags": {
+            "stepped": false
+          }
+        },
+        {
+          "id": "prepared-inline",
+          "type": "task",
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Prepared inline",
+              "hint": "",
+              "answers": []
+            }
+          ],
+          "nodes": [
+            {
+              "id": "prepared-inline-input",
+              "type": "multifill",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "First _____{PROJECTION-KEY-ONE} then _____{PROJECTION-KEY-TWO}.",
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "nodes": [],
+              "flags": {}
+            }
+          ],
+          "flags": {
+            "stepped": false
+          }
+        },
+        {
+          "id": "broken-blanks",
+          "type": "task",
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Broken blanks",
+              "hint": "",
+              "answers": []
+            }
+          ],
+          "nodes": [
+            {
+              "id": "broken-blanks-input",
+              "type": "multifill",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "Missing _____{PROJECTION-KEY-TWO}",
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "nodes": [],
+              "flags": {}
+            }
+          ],
+          "flags": {
+            "stepped": false
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -93,6 +93,32 @@ final class retention {
     }
 
     /**
+     * Удаляет часть явно запрошенной истории под блокировкой задания.
+     *
+     * @param stdClass $job Задание с действующим намерением удаления.
+     * @param int $deadlinens Рабочий дедлайн проверки и удаления.
+     * @return string Исход removed, progress, deferred или blocked.
+     */
+    public static function purge_requested(stdClass $job, int $deadlinens): string {
+        if ($job->courseid === null) {
+            return self::purge_locked((int) $job->id, null, 'purging', null, self::JOB_GROUP_LIMIT, $deadlinens)[1];
+        }
+        $courseid = (int) $job->courseid;
+        if ($courseid <= 0) {
+            return 'blocked';
+        }
+        $courselock = deletion_fence::lock_course($courseid, 0, self::LOCK_LIFETIME);
+        if ($courselock === false) {
+            return 'deferred';
+        }
+        try {
+            return self::purge_locked((int) $job->id, $courseid, 'purging', null, self::JOB_GROUP_LIMIT, $deadlinens)[1];
+        } finally {
+            $courselock->release();
+        }
+    }
+
+    /**
      * Обрабатывает страницу и сохраняет позицию последней начатой попытки.
      *
      * @param lock_factory $factory Фабрика блокировок заданий.
@@ -208,7 +234,7 @@ final class retention {
                 return 0;
             }
             if ($owner->courseid === null) {
-                return self::purge_locked($importid, null, $status, $cutoff, $grouplimit);
+                return self::purge_locked($importid, null, $status, $cutoff, $grouplimit, PHP_INT_MAX)[0];
             }
             $courseid = (int) $owner->courseid;
             if ($courseid <= 0) {
@@ -220,7 +246,7 @@ final class retention {
                 return 0;
             }
             try {
-                return self::purge_locked($importid, $courseid, $status, $cutoff, $grouplimit);
+                return self::purge_locked($importid, $courseid, $status, $cutoff, $grouplimit, PHP_INT_MAX)[0];
             } finally {
                 $courselock->release();
             }
@@ -230,48 +256,69 @@ final class retention {
     }
 
     /**
-     * Перепроверяет пригодность задания и подтверждает его группы под блокировками.
+     * Перепроверяет пригодность задания и подтверждает группы под блокировками.
      *
      * @param int $importid ID кандидата.
      * @param int|null $courseid ID курса исходного чтения или SQL NULL.
-     * @param string $status Ожидаемый терминальный статус.
-     * @param int $cutoff Порог очистки.
+     * @param string $status Ожидаемый статус.
+     * @param int|null $cutoff Порог обычной очистки, либо NULL для явного удаления.
      * @param int $grouplimit Остаток допуска групп.
-     * @return int Число подтверждённых групп.
+     * @param int $deadlinens Рабочий дедлайн.
+     * @return array{int,string} Число подтверждённых групп и исход шага.
      */
-    private static function purge_locked(int $importid, ?int $courseid, string $status, int $cutoff, int $grouplimit): int {
+    private static function purge_locked(
+        int $importid,
+        ?int $courseid,
+        string $status,
+        ?int $cutoff,
+        int $grouplimit,
+        int $deadlinens,
+    ): array {
         global $DB;
 
         self::mark_guard_reads_for_primary();
-        $job = $DB->get_record(
-            'smoothlingua_import',
-            ['id' => $importid, 'courseid' => $courseid],
-            'id, status, courseid, activepieceid, pendingaction, choicescopeid, timefinished, timecleaned',
-        );
+        $job = $DB->get_record('smoothlingua_import', ['id' => $importid, 'courseid' => $courseid],
+            'id, status, phase, terminaltarget, courseid, activepieceid, pendingaction, choicescopeid, timefinished, timecleaned');
         if ($job === false || $job->status !== $status || $job->activepieceid !== null || $job->pendingaction !== null
-                || $job->choicescopeid !== null || (int) $job->timefinished <= 0 || (int) $job->timefinished >= $cutoff
-                || (int) $job->timecleaned <= 0 || (int) $job->timecleaned >= $cutoff) {
-            return 0;
+                || $job->choicescopeid !== null || (int) $job->timefinished <= 0 || (int) $job->timecleaned <= 0
+                || ($cutoff !== null && ((int) $job->timefinished >= $cutoff || (int) $job->timecleaned >= $cutoff))
+                || ($cutoff === null && ($job->phase !== 'cleaning' || $job->terminaltarget !== 'purged'))) {
+            return [0, 'blocked'];
         }
-        if (self::has_unsafe_links($job)) {
+        if (self::has_deleting_course($importid)
+                || ($cutoff === null && $courseid !== null && !$DB->record_exists('course', ['id' => $courseid]))) {
+            // Восстановитель независимо снимает подтверждённые ссылки на удалённый курс.
+            return [0, 'deferred'];
+        }
+        if (self::has_unsafe_links($job) || self::has_zip($importid)) {
             mtrace(get_string('importlogpurgeskipped', 'mod_smoothlingua', $importid));
-            return 0;
-        }
-        if (self::has_zip($importid)) {
-            return 0;
+            return [0, 'blocked'];
         }
 
+        return self::purge_groups($importid, $grouplimit, $deadlinens, $cutoff === null);
+    }
+
+    /**
+     * Удаляет ограниченное число групп и подтверждает продвижение рядом с записью.
+     *
+     * @param int $importid Задание под блокировками.
+     * @param int $grouplimit Количество допустимых групп.
+     * @param int $deadlinens Рабочий дедлайн.
+     * @param bool $explicit Нужна отметка продвижения явно запрошенного удаления.
+     * @return array{int,string} Число подтверждённых групп и исход шага.
+     */
+    private static function purge_groups(int $importid, int $grouplimit, int $deadlinens, bool $explicit): array {
         $assetchecks = self::ASSET_CHECK_LIMIT;
-        for ($groups = 0; $groups < $grouplimit; $groups++) {
-            $finished = self::purge_group($importid, $groups === 0, $assetchecks);
-            if ($finished === null) {
-                return $groups;
+        for ($groups = 0; $groups < $grouplimit && hrtime(true) < $deadlinens; $groups++) {
+            $finished = self::purge_group($importid, $groups === 0, $assetchecks, $explicit);
+            if ($finished === true) {
+                return [$groups + 1, 'removed'];
             }
-            if ($finished) {
-                return $groups + 1;
+            if (is_string($finished)) {
+                return [$groups, $finished === 'deferred' && $groups > 0 ? 'progress' : $finished];
             }
         }
-        return $groups;
+        return [$groups, $groups > 0 ? 'progress' : 'deferred'];
     }
 
     /** Направляет критичные проверки текущих записей на основной сервер БД. */
@@ -306,7 +353,7 @@ final class retention {
      */
     private static function has_unsafe_links(stdClass $job): bool {
         $importid = (int) $job->id;
-        if (self::has_deleting_course($importid) || self::has_unsafe_plan_links($importid)
+        if (self::has_unsafe_plan_links($importid)
                 || self::has_unsafe_scope_links($importid) || self::has_unsafe_asset_receipts($importid)
                 || ($job->courseid === null && self::has_live_piece_links($importid))) {
             return true;
@@ -541,23 +588,23 @@ final class retention {
      * @param int $assetchecks Остаток допуска обращений к File API.
      * @param string|null $table Таблица удаляемых локаторов, NULL для всех локаторов задания.
      * @param int[] $ids ID строк текущей группы при проверке одной таблицы.
-     * @return bool Найден файловый остаток или текущего допуска недостаточно для проверки.
+     * @return string|null Причина отказа или подтверждённое отсутствие рабочих файлов.
      */
-    private static function has_staged_assets(int $importid, int &$assetchecks, ?string $table = null, array $ids = []): bool {
+    private static function staged_asset_issue(int $importid, int &$assetchecks, ?string $table = null, array $ids = []): ?string {
         global $DB;
 
         $itemids = self::staged_itemids($importid, $table, $ids);
         if (count($itemids) > self::ASSET_LIMIT) {
             mtrace(get_string('importlogpurgeskipped', 'mod_smoothlingua', $importid));
-            return true;
+            return 'blocked';
         }
         if ($itemids === []) {
-            return false;
+            return null;
         }
         $groups = array_chunk($itemids, self::GROUP_SIZE);
         if (count($groups) > $assetchecks) {
             // Сохраняем локаторы до следующего полного обхода с новым допуском.
-            return true;
+            return 'deferred';
         }
         $systemid = context_system::instance()->id;
         $storage = get_file_storage();
@@ -566,10 +613,10 @@ final class retention {
             $DB->mark_tables_for_primary('files', 'files_reference');
             if ($storage->get_area_files($systemid, 'mod_smoothlingua', 'importasset', $itemgroup, '', true, 0, 0, 1) !== []) {
                 mtrace(get_string('importlogpurgestagedremains', 'mod_smoothlingua', $importid));
-                return true;
+                return 'blocked';
             }
         }
-        return false;
+        return null;
     }
 
     /**
@@ -614,24 +661,25 @@ final class retention {
      * @param int $importid ID задания под блокировками.
      * @param bool $firstgroup Перед первой записью нужна проверка всех рабочих локаторов.
      * @param int $assetchecks Остаток допуска обращений к File API.
-     * @return bool|null Завершено задание, завершена дочерняя группа или группа защищена.
+     * @param bool $explicit Сохраняет продвижение явно запрошенного удаления.
+     * @return bool|string Завершено задание, завершена дочерняя группа или причина отказа.
      */
-    private static function purge_group(int $importid, bool $firstgroup, int &$assetchecks): ?bool {
+    private static function purge_group(int $importid, bool $firstgroup, int &$assetchecks, bool $explicit): bool|string {
         global $DB;
 
         self::mark_guard_reads_for_primary();
         if (self::has_deleting_course($importid)) {
             mtrace(get_string('importlogpurgeskipped', 'mod_smoothlingua', $importid));
-            return null;
+            return 'deferred';
         }
         foreach (self::CHILD_ORDER as $table => $order) {
             $records = $DB->get_records($table, ['importid' => $importid], $order, 'id', 0, self::GROUP_SIZE);
             if ($records !== []) {
-                return self::purge_children($importid, $table, array_keys($records), $firstgroup, $assetchecks);
+                return self::purge_children($importid, $table, array_keys($records), $firstgroup, $assetchecks, $explicit);
             }
         }
         if (self::has_zip($importid)) {
-            return null;
+            return 'blocked';
         }
         self::commit_group('smoothlingua_import', [$importid]);
         return true;
@@ -645,7 +693,8 @@ final class retention {
      * @param int[] $ids ID строк группы.
      * @param bool $firstgroup Перед первой записью нужна проверка всех рабочих локаторов.
      * @param int $assetchecks Остаток допуска обращений к File API.
-     * @return false|null Дочерняя группа подтверждена или защищена.
+     * @param bool $explicit Сохраняет продвижение явно запрошенного удаления.
+     * @return false|string Дочерняя группа подтверждена или причина отказа.
      */
     private static function purge_children(
         int $importid,
@@ -653,21 +702,24 @@ final class retention {
         array $ids,
         bool $firstgroup,
         int &$assetchecks,
-    ): false|null {
+        bool $explicit,
+    ): false|string {
         if (self::has_incoming_reference($importid, $table, $ids)
                 || ($table === 'smoothlingua_imp_lesson' && self::has_unsafe_plan_links($importid, $ids))) {
             mtrace(get_string('importlogpurgeskipped', 'mod_smoothlingua', $importid));
-            return null;
+            return 'blocked';
         }
-        if ($table !== 'smoothlingua_imp_scope'
-                && self::has_staged_assets($importid, $assetchecks, $firstgroup ? null : $table, $ids)) {
-            return null;
+        if ($table !== 'smoothlingua_imp_scope') {
+            $issue = self::staged_asset_issue($importid, $assetchecks, $firstgroup ? null : $table, $ids);
+            if ($issue !== null) {
+                return $issue;
+            }
         }
         if ($table === 'smoothlingua_imp_piece' && self::has_unsafe_asset_receipts($importid, $ids)) {
             mtrace(get_string('importlogpurgeskipped', 'mod_smoothlingua', $importid));
-            return null;
+            return 'blocked';
         }
-        self::commit_group($table, $ids);
+        self::commit_group($table, $ids, $explicit ? $importid : null);
         return false;
     }
 
@@ -676,8 +728,9 @@ final class retention {
      *
      * @param string $table Собственная таблица истории импорта.
      * @param int[] $ids Проверенные ID группы.
+     * @param int|null $progressid Отметка продвижения задания при явном удалении.
      */
-    private static function commit_group(string $table, array $ids): void {
+    private static function commit_group(string $table, array $ids, ?int $progressid = null): void {
         global $DB;
 
         $transaction = $DB->start_delegated_transaction();
@@ -693,6 +746,9 @@ final class retention {
                 );
             }
             $DB->delete_records_list($table, 'id', $ids);
+            if ($progressid !== null) {
+                $DB->set_field('smoothlingua_import', 'timemodified', time(), ['id' => $progressid]);
+            }
             $transaction->allow_commit();
         } catch (Throwable $exception) {
             if (!$transaction->is_disposed()) {

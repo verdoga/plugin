@@ -564,7 +564,8 @@ final class lesson {
             'hasfields' => $widget,
             'body' => $appearance['body'],
             'hasbody' => $appearance['body'] !== false,
-            'menuhtml' => $owner ? $this->export_menu($node, $domid) : $appearance['menuhtml'],
+            'menuhtml' => $owner ? $this->work_menu($node, $domid, $appearance['title'] !== '') : $appearance['menuhtml'],
+            'untitledmeetingmenu' => $owner && $appearance['title'] === '' && isset($node['meetingurl']),
             'fields' => $widget ? exercise_fields::export($node, $domid, $this->context) : false,
             'completed' => $completed,
             'completedvalue' => $completed ? 'true' : 'false',
@@ -586,7 +587,7 @@ final class lesson {
             'workassignment' => $node['workassignment'] ?? [],
             'workstep' => $type === 'step' ? $node['nodeid'] : false,
             'activeworkstep' => $type === 'step' && empty($state['finalized']) && ($state['stepid'] ?? null) === $node['nodeid'],
-            'nodeid' => $sourceid,
+            'nodeidhtml' => self::literal($sourceid),
             'hassourceid' => $sourceid !== '',
             'interactivewidget' => $widget,
             'answerkey' => $type === 'answerKey',
@@ -596,15 +597,30 @@ final class lesson {
     }
 
     /**
-     * Добавляет команды для подтверждённой страницы и владельца.
+     * Объединяет разрешённые действия работы в штатном меню.
      *
      * @param array $node Допущенный владелец карточки.
      * @param string $domid Постоянный DOM ID карточки.
+     * @param bool $hasheading У карточки есть авторский заголовок.
      * @return string HTML штатного меню либо пустая строка.
      */
-    private function export_menu(array $node, string $domid): string {
+    private function work_menu(array $node, string $domid, bool $hasheading): string {
+        $actions = $this->export_actions($node);
+        if (isset($node['meetingurl'])) {
+            $actions[] = self::meeting_action($node['meetingurl']);
+        }
+        return card_menu::render($this->output, $actions, $domid, get_string('actions'), $hasheading ? "$domid-title" : '');
+    }
+
+    /**
+     * Готовит команды экспорта для подтверждённой страницы и владельца.
+     *
+     * @param array $node Допущенный владелец карточки.
+     * @return list<link_secondary> Доступные команды экспорта.
+     */
+    private function export_actions(array $node): array {
         if (!($this->page['exportlesson'] ?? false)) {
-            return '';
+            return [];
         }
         $params = [
             'id' => $this->cmid,
@@ -630,7 +646,17 @@ final class lesson {
             null,
             self::literal(get_string('exportlessonanswers', 'mod_smoothlingua')),
         );
-        return card_menu::render($this->output, $actions, $domid, get_string('actions'), "$domid-title");
+        return $actions;
+    }
+
+    /**
+     * Готовит пункт перехода к планированию из карточки.
+     *
+     * @param moodle_url $url Уже проверенный адрес.
+     * @return link_secondary Действие штатного меню.
+     */
+    private static function meeting_action(moodle_url $url): link_secondary {
+        return new link_secondary($url, null, self::literal(get_string('meetingplan', 'mod_smoothlingua')));
     }
 
     /**
@@ -711,7 +737,9 @@ final class lesson {
             $actions[] = [
                 'action' => $action,
                 'label' => $label,
-                'name' => get_string('playerworkactionname', 'mod_smoothlingua', (object) ['action' => $label, 'title' => $title]),
+                'namehtml' => self::literal(get_string(
+                    'playerworkactionname', 'mod_smoothlingua', (object) ['action' => $label, 'title' => $title],
+                )),
                 'collect' => $action === 'check' || ($action === 'submit' && !$stepped),
             ];
         }
@@ -911,6 +939,8 @@ final class lesson {
                 $panel['tabid'] = $selectedrow['linkid'];
                 $panel['assignmentpanel'] = true;
                 $panel['materialform'] = $selectedrow['materialform'];
+            } else if ($assignmentrows !== []) {
+                $panel['tabid'] = '';
             }
             $panels[] = $panel;
         }
@@ -920,12 +950,18 @@ final class lesson {
         $activescope = $this->active_scope($items, $commonscope);
         $title = self::node_title($node);
         $body = $this->structural_body($node, $domid);
+        $menu = isset($node['meetingurl']) ? card_menu::render(
+            $this->output, [self::meeting_action($node['meetingurl'])], $domid, get_string('actions'), "$domid-title",
+        ) : '';
         return [
             'blockid' => $block,
             'domid' => $domid,
             'headingid' => "$domid-title",
             'titlehtml' => self::literal($title === '' ? get_string('playervariants', 'mod_smoothlingua') : $title),
             'hasheading' => $title !== '',
+            'hasheader' => $title !== '' || $menu !== '',
+            'hiddenheading' => $title === '' && ($tabs !== [] || $menu !== ''),
+            'menuhtml' => $menu,
             'h4' => $level === 4,
             'h5' => $level === 5,
             'h6' => $level === 6,
@@ -1024,6 +1060,8 @@ final class lesson {
             'tabid' => $this->tab_id($block, $branch),
             'selected' => $active,
             'hidden' => !$active,
+            'assignmentpanel' => false,
+            'materialform' => null,
             'body' => $body,
             'children' => $children,
             'visibleitems' => $body !== false || $scope['visible'],
@@ -1274,6 +1312,9 @@ final class lesson {
         $branch = $assignment['branchnodeid'];
         $linkid = $this->node_id($target) . "-assignment-$id";
         $choices = [$target => $id] + ($this->page['assignmentchoices'] ?? []);
+        if ($branch !== null) {
+            $routes[$target] = $branch;
+        }
         $url = $this->view_url($this->page['locator'], $routes, $linkid);
         $url->param('assignment', page_view::encode_choices($choices));
         $state = match ($assignment['swapstate']) {
@@ -1404,16 +1445,11 @@ final class lesson {
     private static function speaking_links(array $links, string $label): array {
         $result = [];
         foreach ($links as $link) {
-            $key = match ($link['kind']) {
-                'chat' => 'playerspeakingchat',
-                'meeting' => 'playerspeakingmeeting',
-                default => null,
-            };
-            if ($key !== null) {
+            if ($link['kind'] === 'chat') {
                 $result[] = [
-                    'labelhtml' => self::literal(get_string($key, 'mod_smoothlingua', $label)),
+                    'labelhtml' => self::literal(get_string('playerspeakingchat', 'mod_smoothlingua', $label)),
                     'url' => $link['url']->out(false),
-                    'newtab' => $link['kind'] === 'chat',
+                    'newtab' => true,
                 ];
             }
         }

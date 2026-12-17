@@ -110,7 +110,11 @@ class SpeakingChat {
         this.input = this.forms.send.elements.message;
         this.history = new SpeakingHistory(this.element('history'), this.element('earlier'), this.element('jump'), options);
         this.recorder = new SpeakingRecorder(this.forms.send, options.maxbytes, key => this.announce(key),
-            key => this.report(this.labels[key] ?? ''));
+            key => this.report(this.labels[key] ?? ''), recording => {
+                if (this.retryAction?.recording === recording) {
+                    this.forgetRetry();
+                }
+            });
         this.queue = Promise.resolve();
         this.closed = false;
         this.polling = false;
@@ -419,12 +423,22 @@ class SpeakingChat {
     }
 
     /**
+     * Проверяет, осталась ли голосовая запись команды в текущем черновике.
+     *
+     * @param {Object} command Подготовленная команда.
+     * @returns {boolean} Команда без аудио или с актуальной записью.
+     */
+    matchesRecording(command) {
+        return command.recording === null || command.recording === this.recorder.recording;
+    }
+
+    /**
      * Отправляет неизменяемый снимок команды и сохраняет его до подтверждения.
      *
      * @param {Object|null} command Подготовленная команда.
      */
     send(command) {
-        if (this.closed || this.sending || command === null) {
+        if (this.closed || this.sending || command === null || !this.matchesRecording(command)) {
             return;
         }
         this.sending = true;
@@ -440,6 +454,9 @@ class SpeakingChat {
      * @param {Object} command Подготовленная команда.
      */
     async perform(command) {
+        if (!this.matchesRecording(command)) {
+            return;
+        }
         let result;
         try {
             result = await request(this.endpoint(command.url, 'after'), command.body);
@@ -456,7 +473,7 @@ class SpeakingChat {
         const stale = status === 409 && data?.status === 'stale';
         const accepted = status === 200 && ['applied', 'replayed'].includes(data?.status);
         if (!stale && !accepted) {
-            this.offerRetry(command, data?.error ?? this.labels.speakingnetwork);
+            this.offerRetry(command, data?.error ?? this.labels.speakingnetwork, status !== 400 || command.recording === null);
             return;
         }
 
@@ -488,15 +505,23 @@ class SpeakingChat {
     }
 
     /**
-     * Показывает обратимый сбой и сохраняет операцию для сетевого повтора.
+     * Показывает сбой актуальной команды и сохраняет операцию при возможности повтора.
      *
      * @param {Object} command Сохранённая команда.
      * @param {string} message Локализованная причина.
+     * @param {boolean} retryable Допускает ли результат повтор той же команды.
      */
-    offerRetry(command, message) {
+    offerRetry(command, message, retryable = true) {
+        if (!this.matchesRecording(command)) {
+            return;
+        }
+        this.report(message);
+        if (!retryable) {
+            this.forgetRetry();
+            return;
+        }
         this.retryAction = command;
         this.retry.hidden = false;
-        this.report(message);
     }
 
     /** Завершает повтор после определённого результата сервера. */

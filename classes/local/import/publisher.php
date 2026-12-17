@@ -27,8 +27,11 @@ use core_courseformat\formatactions;
 use dml_missing_record_exception;
 use dml_multiple_records_exception;
 use mod_smoothlingua\local\assignment\reconcile;
+use mod_smoothlingua\local\assignment\targets;
 use mod_smoothlingua\local\content\publication;
 use mod_smoothlingua\local\content\reader;
+use mod_smoothlingua\local\meeting\erasure;
+use mod_smoothlingua\task\reconcile_meetings;
 use mod_smoothlingua\task\reconcile_reviews;
 use moodle_exception;
 use stdClass;
@@ -100,7 +103,12 @@ final class publisher {
             'SELECT 1 FROM {smoothlingua_groupcfg} c JOIN {smoothlingua_node} n ON n.id = c.nodeid WHERE n.lessonid = ?',
             [$plan->lessonid],
         );
-        $displaycm = $withassignments ? get_fast_modinfo($course, $userid)->get_cm($cmid) : null;
+        $withmeetings = $DB->record_exists_sql(
+            'SELECT 1 FROM {smoothlingua_meetgoal} g JOIN {smoothlingua_meet} m ON m.id = g.meetingid
+              WHERE g.cmid = ? AND m.courseid = ?',
+            [$cmid, $plan->courseid],
+        );
+        $displaycm = $withassignments || $withmeetings ? get_fast_modinfo($course, $userid)->get_cm($cmid) : null;
         $before = $displaycm === null ? null : reader::read_display_publication($displaycm, true);
         $current = $DB->get_field('smoothlingua_lesson', 'currentcontentid', ['id' => $plan->lessonid]);
         $previousid = publication::switch_current($importlessonid, $cmid);
@@ -108,11 +116,28 @@ final class publisher {
         if ($current !== $published) {
             reconcile_reviews::queue((int) $plan->courseid, $cmid, $userid);
         }
-        if ($displaycm !== null) {
-            self::reconcile_assignments($displaycm, $plan, $before, $previousid, $deadlinens);
+        $after = null;
+        $invalidatedareas = [];
+        if ($displaycm !== null && $current !== $published) {
+            $after = self::switched_publication($displaycm, $plan, $before, $previousid);
+            if ($withassignments) {
+                $assignmentchanges = reconcile::publication($displaycm, $before, $after, $deadlinens);
+                $invalidatedareas = array_column($assignmentchanges['targets'], 'nodeid');
+            }
         }
         if ($section !== null) {
             self::apply_visibility($course, $cm, (int) $section->visible);
+        }
+        if ($current !== $published) {
+            if ($withmeetings && $before !== null && $after !== null) {
+                self::remove_invalidated_meeting_goals((int) $plan->courseid, $cmid, $before, $after, $invalidatedareas);
+            }
+            reconcile_meetings::queue(
+                (int) $plan->courseid,
+                ['kind' => 'module', 'id' => $cmid, 'nodeid' => null],
+                'source_publication',
+                substr(hash('sha256', 'publication:' . $importlessonid . ':' . $published), 0, 32),
+            );
         }
         $DB->update_record('smoothlingua_imp_lesson', [
             'id' => $importlessonid,
@@ -123,34 +148,88 @@ final class publisher {
     }
 
     /**
-     * Сверяет обе стороны переключения и активные проходы под блокировками worker.
+     * Перечитывает обе стороны переключения под блокировками worker.
      *
      * @param \cm_info $cm Элемент урока.
      * @param stdClass $plan Подтверждённый план.
      * @param array|null $before Прежняя публикация.
      * @param int|null $previousid Вытесненная публикация.
-     * @param int $deadlinens Дедлайн порции.
+     * @return array Проверенная новая публикация.
      */
-    private static function reconcile_assignments(
+    private static function switched_publication(
         \cm_info $cm,
         stdClass $plan,
         ?array $before,
         ?int $previousid,
-        int $deadlinens,
-    ): void {
+    ): array {
         $after = reader::read_display_publication($cm, true);
         if ($after === null || $after['lessonid'] !== (int) $plan->lessonid || $after['courseid'] !== (int) $plan->courseid
                 || $after['cmid'] !== (int) $cm->id || $after['contentversion'] !== (int) $plan->version
                 || $after['sourcekey'] !== $plan->sourcekey) {
             throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');
         }
-        if (($before['contentid'] ?? null) === $after['contentid']) {
-            return;
-        }
         if (($before['contentid'] ?? null) !== $previousid) {
             throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');
         }
-        reconcile::publication($cm, $before, $after, $deadlinens);
+        return $after;
+    }
+
+    /**
+     * Снимает окончательно утраченные открытые привязки в транзакции публикации.
+     *
+     * @param int $courseid Курс под блокировкой.
+     * @param int $cmid Проверенный элемент урока.
+     * @param array $before Прежняя публикация.
+     * @param array $after Новая публикация.
+     * @param list<int> $invalidatedareas Несовместимые области по сверке назначений.
+     */
+    private static function remove_invalidated_meeting_goals(
+        int $courseid,
+        int $cmid,
+        array $before,
+        array $after,
+        array $invalidatedareas,
+    ): void {
+        $previous = self::published_meeting_goals($before);
+        $current = self::published_meeting_goals($after);
+        $removed = [];
+        $invalidated = array_fill_keys($invalidatedareas, true);
+        foreach ($previous as $id => $goal) {
+            if (($current[$id] ?? null) !== $goal || isset($invalidated[$goal[1]])) {
+                $removed[] = $id;
+            }
+        }
+        erasure::invalidated_goals_fenced($courseid, $cmid, $removed, null, 'source_deleted');
+    }
+
+    /**
+     * Выделяет осмысленные цели и их общие области по стабильным идентификаторам.
+     *
+     * @param array $publication Проверенная публикация урока.
+     * @return array<int, array{string, int}> Тип цели и корень совместной области.
+     */
+    private static function published_meeting_goals(array $publication): array {
+        if ($publication['format'] === null) {
+            return [];
+        }
+        $areas = targets::areas($publication);
+        $targets = targets::from_publication($publication, false);
+        $goals = [];
+        foreach ($publication['placements'] as $node) {
+            $id = (int) $node['nodeid'];
+            $owner = $areas[$id]['targetnodeid'] ?? null;
+            if ($owner === null || !($targets[$owner]['compatible'] ?? false)) {
+                continue;
+            }
+            if ($node['nodetype'] === 'variants' && $id === $owner) {
+                $goals[$id] = ['variants', $owner];
+            } else if ($node['nodetype'] === 'task' && $node['speaking'] === true
+                    && ($owner === $id ? in_array($targets[$owner]['mode'], ['pair', 'group'], true)
+                        : $areas[$id]['branchnodeid'] !== null)) {
+                $goals[$id] = ['speaking', $owner];
+            }
+        }
+        return $goals;
     }
 
     /**
@@ -323,8 +402,13 @@ final class publisher {
             throw new moodle_exception('placementchanged', 'mod_smoothlingua');
         }
         $section = self::physical_section((int) $scope->sectionid, (int) $plan->courseid, 'placementchanged');
+        $context = course_context::instance((int) $plan->courseid);
+        $userid = (int) $plan->userid;
+        if (!placement::can_view_section((bool) $section->visible, $context, $userid)) {
+            throw new moodle_exception('importpermissiondenied', 'mod_smoothlingua');
+        }
         if ($scope->kind === 'section') {
-            self::check_subsection($scope, $section, (int) $plan->importid);
+            self::check_subsection($scope, $section, (int) $plan->importid, $context, $userid);
         } else if (!in_array($scope->kind, ['root', 'unit'], true) || !empty($section->component)
                 || ($scope->kind === 'unit' && (int) $section->section === 0)) {
             throw new moodle_exception('placementchanged', 'mod_smoothlingua');
@@ -338,11 +422,19 @@ final class publisher {
      * @param stdClass $scope Подтверждённое место с двумя ссылками на родителя.
      * @param stdClass $section Делегированный физический раздел.
      * @param int $importid Задание, которому принадлежат оба места плана.
+     * @param course_context $context Контекст подтверждённого курса.
+     * @param int $userid Инициатор импорта.
      */
-    private static function check_subsection(stdClass $scope, stdClass $section, int $importid): void {
+    private static function check_subsection(
+        stdClass $scope,
+        stdClass $section,
+        int $importid,
+        course_context $context,
+        int $userid,
+    ): void {
         global $DB;
 
-        $sql = "SELECT cm.id, cm.section
+        $sql = "SELECT cm.id, cm.section, cm.visible
                   FROM {subsection} sub
                   JOIN {course_modules} cm ON cm.instance = sub.id AND cm.course = sub.course
                   JOIN {modules} m ON m.id = cm.module AND m.name = 'subsection'
@@ -365,6 +457,10 @@ final class publisher {
         $parent = self::physical_section((int) $cm->section, (int) $section->course, 'placementchanged');
         if (!empty($parent->component) || !self::contains_module($parent, (int) $cm->id)) {
             throw new moodle_exception('placementchanged', 'mod_smoothlingua');
+        }
+        if (!placement::can_view_section((bool) $parent->visible, $context, $userid)
+                || !placement::can_view_subsection_module((bool) $cm->visible, (int) $cm->id, $userid)) {
+            throw new moodle_exception('importpermissiondenied', 'mod_smoothlingua');
         }
     }
 

@@ -28,6 +28,19 @@ use core\event\base;
  * @license https://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
  */
 final class review_route_changed extends base {
+    /** @var list<string> Состояния работы в очереди. */
+    private const array WORK_STATES = ['open', 'blocked', 'reviewed', 'closed', 'superseded'];
+
+    /** @var list<string> Состояния отдельного этапа проверки. */
+    private const array STAGE_STATES = ['off', 'waiting', 'pending', 'reviewed', 'unavailable', 'cancelled'];
+
+    /** @var list<string|null> Причины перехода, сохраняемые в журнале. */
+    private const array REASONS = [
+        null, 'peer_no_pairs', 'peer_no_eligible', 'peer_access_denied', 'teacher_unavailable', 'waiting_peer', 'already_reviewed',
+        'review_disabled', 'reviewer_erased', 'reviewer_unmapped', 'superseded', 'cycle_not_ready', 'target_unavailable',
+        'source_unavailable', 'assignment_reassigned',
+    ];
+
     /** Задаёт классификацию события Moodle. */
     protected function init(): void {
         $this->data['crud'] = 'u';
@@ -42,9 +55,26 @@ final class review_route_changed extends base {
 
     /** Возвращает локализованное описание без персонального ввода. */
     public function get_description(): string {
-        return get_string('review_route_changed_description', 'mod_smoothlingua', (object) ($this->other + [
-            'userid' => $this->userid, 'objectid' => $this->objectid,
-        ]));
+        $component = 'mod_smoothlingua';
+        $kind = $this->other['kind'] ?? null;
+        $kindkey = match ($kind) {
+            'peer', 'teacher' => 'reviewstage_' . $kind,
+            'work' => 'reviewdetail',
+            default => null,
+        };
+        $state = $this->other['state'] ?? null;
+        $states = $kind === 'work' ? self::WORK_STATES : self::STAGE_STATES;
+        $description = get_string('review_route_changed_description', $component, (object) [
+            'objectid' => $this->objectid,
+            'kind' => $kindkey === null ? get_string('statusunknown') : get_string($kindkey, $component),
+            'state' => in_array($state, $states, true)
+                ? get_string('reviewstate_' . $state, $component) : get_string('statusunknown'),
+        ]);
+        $reason = $this->other['reason'] ?? null;
+        if ($reason !== null && in_array($reason, self::REASONS, true)) {
+            $description .= ' ' . get_string('reviewreason_' . $reason, $component);
+        }
+        return $description;
     }
 
     /** Проверяет точную форму безопасных данных журнала. */
@@ -55,13 +85,8 @@ final class review_route_changed extends base {
                 || !is_array($other) || count($other) !== 3
                 || array_diff(['kind', 'state', 'reason'], array_keys($other)) !== []
                 || !in_array($other['kind'], ['peer', 'teacher', 'work'], true)
-                || !in_array($other['state'], $other['kind'] === 'work'
-                    ? ['open', 'blocked', 'reviewed', 'closed', 'superseded']
-                    : ['off', 'waiting', 'pending', 'reviewed', 'unavailable', 'cancelled'], true)
-                || !in_array($other['reason'], [null, 'peer_no_pairs', 'peer_no_eligible', 'peer_access_denied',
-                    'teacher_unavailable', 'waiting_peer', 'already_reviewed', 'review_disabled', 'reviewer_erased',
-                    'reviewer_unmapped', 'superseded', 'cycle_not_ready', 'target_unavailable', 'source_unavailable',
-                    'assignment_reassigned'], true)
+                || !in_array($other['state'], $other['kind'] === 'work' ? self::WORK_STATES : self::STAGE_STATES, true)
+                || !in_array($other['reason'], self::REASONS, true)
                 || (int) $this->objectid < 1) {
             throw new \coding_exception('Invalid manual review event data.');
         }

@@ -60,8 +60,9 @@ final class package_reader_test extends \advanced_testcase {
     }
 
     /** Профиль принудительно делит копирование и перечисление даже маленького пакета. */
-    private function reader(array $limits = []): package_reader {
+    private function reader(array $limits = [], ?string $workdir = null): package_reader {
         $profile = [
+            'maxzipbytes' => deadline::MAX_ZIP_BYTES,
             'maxentries' => 12,
             'maxcentralbytes' => 8192,
             'maxpackedentrybytes' => 8192,
@@ -80,7 +81,13 @@ final class package_reader_test extends \advanced_testcase {
                 1000000,
             ),
         ];
-        return new package_reader($this->workdir, array_replace($profile, $limits));
+        return new package_reader($workdir ?? $this->workdir, array_replace($profile, $limits));
+    }
+
+    /** Возвращает альтернативное написание пути для повторного открытия в Windows. */
+    private function reopened_reader(): package_reader {
+        $workdir = DIRECTORY_SEPARATOR === '\\' ? str_replace('/', '\\', $this->workdir) : $this->workdir;
+        return $this->reader(workdir: $workdir);
     }
 
     /**
@@ -92,7 +99,7 @@ final class package_reader_test extends \advanced_testcase {
      * @return string Байты архива.
      */
     private function zip(array $entries, int $method = ZipArchive::CM_STORE, ?callable $configure = null): string {
-        $path = make_request_directory() . '/fixture.zip';
+        $path = make_request_directory() . '/fixture package.zip';
         $archive = new ZipArchive();
         self::assertTrue($archive->open($path, ZipArchive::CREATE));
         foreach ($entries as $name => $body) {
@@ -275,7 +282,8 @@ final class package_reader_test extends \advanced_testcase {
         self::assertSame('advanced', $point['status']);
         self::assertSame(1, $point['inputoffset']);
         self::assertFileDoesNotExist($this->workdir . '/zip-index.ndjson');
-        $last = $this->finish($reader->index_zip(...), $point);
+        $reopened = $this->reopened_reader();
+        $last = $this->finish($reopened->index_zip(...), $point);
         $index = $this->workdir . '/zip-index.ndjson';
         self::assertSame(filesize($index), $last['outputoffset']);
         self::assertSame(count($entries), $last['inputoffset']);
@@ -295,9 +303,12 @@ final class package_reader_test extends \advanced_testcase {
         self::assertFileDoesNotExist($this->workdir . '/manifest.json');
         foreach (['manifest.json' => '/manifest.json', 'l999.json' => '/lessons/1/lesson.json'] as $name => $relative) {
             $path = $reader->extract_json($name, self::deadline());
-            self::assertSame($this->workdir . $relative, $path);
+            self::assertIsString($path);
+            $expected = realpath($this->workdir . $relative);
+            self::assertIsString($expected);
+            self::assertSame($expected, realpath($path));
             self::assertSame($entries[$name], file_get_contents($path));
-            self::assertSame($path, $this->reader()->extract_json($name, self::deadline()));
+            self::assertSame($path, $reopened->extract_json($name, self::deadline()));
         }
         self::assertFileDoesNotExist($this->workdir . '/lessons/0/lesson.json');
     }
@@ -337,7 +348,7 @@ final class package_reader_test extends \advanced_testcase {
     /** Проверяет точный префикс, потерю одного байта и запись после последней фиксации. */
     #[DataProvider('prefixchanges')]
     public function test_resume_copy(string $change): void {
-        $bytes = $this->zip(['l008.json' => str_repeat(' ', 400), 'manifest.json' => '{}']);
+        $bytes = $this->zip(['l008.json' => str_repeat("\x00\x1a\xff\r\n", 80), 'manifest.json' => '{}']);
         $file = $this->store($bytes);
         $reader = $this->reader();
         $expired = $reader->copy_zip($file, self::START, hrtime(true) - 1);
@@ -352,27 +363,26 @@ final class package_reader_test extends \advanced_testcase {
         self::assertGreaterThan(0, $offset);
         self::assertLessThanOrEqual(64, $offset);
         $prefix = substr($bytes, 0, $offset);
-        $partial = array_values(array_filter(
-            glob($this->workdir . '/*'),
-            static fn(string $path): bool => is_file($path) && file_get_contents($path) === $prefix,
-        ));
-        self::assertCount(1, $partial);
+        $partial = $this->workdir . '/package.zip.part';
+        self::assertSame($prefix, file_get_contents($partial));
         if ($change === 'short' || $change === 'missing') {
             if ($change === 'missing') {
-                self::assertTrue(unlink($partial[0]));
+                self::assertTrue(unlink($partial));
             } else {
-                self::assertSame($offset - 1, file_put_contents($partial[0], substr($prefix, 0, -1)));
+                self::assertSame($offset - 1, file_put_contents($partial, substr($prefix, 0, -1)));
             }
             $this->reject(['importworkspacemissing'], fn() => $this->reader()->copy_zip($file, $point, self::deadline()));
             self::assertFileDoesNotExist($this->workdir . '/package.zip');
             return;
         }
         if ($change === 'extra') {
-            file_put_contents($partial[0], str_repeat('x', 1000), FILE_APPEND);
+            file_put_contents($partial, str_repeat('x', 1000), FILE_APPEND);
         }
-        $resumed = $this->reader();
-        $this->finish(fn($cursor, $deadline) => $resumed->copy_zip($file, $cursor, $deadline), $point);
-        self::assertSame(hash('sha256', $bytes), hash_file('sha256', $this->workdir . '/package.zip'));
+        $resumed = $this->reopened_reader();
+        $end = $this->finish(fn($cursor, $deadline) => $resumed->copy_zip($file, $cursor, $deadline), $point);
+        self::assertSame($bytes, file_get_contents($this->workdir . '/package.zip'));
+        self::assertFileDoesNotExist($partial);
+        self::assertSame('done', $reader->copy_zip($file, $end, self::deadline())['status']);
     }
 
     /** @return array<string,array{string}> Состояния файла после остановки процесса. */
@@ -400,7 +410,8 @@ final class package_reader_test extends \advanced_testcase {
 
     /** Одна недопустимая запись в конце исключает запечатанный каталог и извлечение. */
     #[DataProvider('badnames')]
-    public function test_reject_invalid_catalogue_member(string $name): void {
+    public function test_reject_invalid_catalogue_member(string $fixture): void {
+        $name = fixture_data::cases('phpunit/import/zip-entry-names.json', [$fixture])[$fixture][0];
         $reader = $this->reader();
         $this->copy($reader, $this->zip(['manifest.json' => '{}', 'l001.json' => '{}', $name => '{}']));
         $this->reject(['zipentryname', 'zipentryunexpected', 'badzip'], fn() => $this->finish($reader->index_zip(...)));
@@ -409,9 +420,9 @@ final class package_reader_test extends \advanced_testcase {
         self::assertFileDoesNotExist($this->workdir . '/lessons/1/lesson.json');
     }
 
-    /** @return array<string,array{string}> Имена, не соответствующие буквальному контракту архива. */
-    public static function badnames(): array {
-        return fixture_data::cases('phpunit/import/zip-entry-names.json', [
+    /** @return iterable<string,array{string}> Сценарии с недопустимыми именами записей. */
+    public static function badnames(): iterable {
+        foreach ([
             'регистр',
             'папка',
             'вложенное имя',
@@ -419,7 +430,9 @@ final class package_reader_test extends \advanced_testcase {
             'лишний файл',
             'нулевой номер',
             'неверное дополнение нулями',
-        ]);
+        ] as $fixture) {
+            yield $fixture => [$fixture];
+        }
     }
 
     /** Режим Unix и шифрование проверяются даже у записи с допустимым буквальным именем. */
@@ -569,6 +582,9 @@ final class package_reader_test extends \advanced_testcase {
     /** Временная недоступность подтверждённого каталога или вывода допускает повтор извлечения. */
     #[DataProvider('extractionpermissions')]
     public function test_retry_extraction_io(string $failure): void {
+        if (DIRECTORY_SEPARATOR === '\\') {
+            self::markTestSkipped('Для этой подмены прав требуется POSIX chmod.');
+        }
         $reader = $this->reader();
         $body = '{"lesson":2}';
         $this->copy($reader, $this->zip(['manifest.json' => '{}', 'l002.json' => $body]));
@@ -601,9 +617,11 @@ final class package_reader_test extends \advanced_testcase {
             chmod($parent, $parentmode);
             chmod($locked, $original);
         }
-        self::assertSame($path, $this->reader()->extract_json('l002.json', self::deadline()));
+        $extracted = $this->reader()->extract_json('l002.json', self::deadline());
+        self::assertIsString($extracted);
+        self::assertSame(realpath($path), realpath($extracted));
         self::assertSame($body, file_get_contents($path));
-        self::assertSame($path, $this->reader()->extract_json('l002.json', self::deadline()));
+        self::assertSame($extracted, $this->reader()->extract_json('l002.json', self::deadline()));
         self::assertSame($body, file_get_contents($path));
     }
 
@@ -695,7 +713,7 @@ final class package_reader_test extends \advanced_testcase {
 
     /** Фиксированный предел архива проверяется по метаданным до открытия потока. */
     public function test_absolute_archive_size_limit(): void {
-        $reader = $this->reader();
+        $reader = $this->reader(['maxzipbytes' => 268435458]);
         $file = $this->createMock(\stored_file::class);
         $file->method('get_filesize')->willReturn(268435457);
         $file->expects(self::never())->method('get_content_file_handle');
@@ -703,6 +721,32 @@ final class package_reader_test extends \advanced_testcase {
         self::assertSame('copyzip', $error->a->operation);
         self::assertSame(268435456, $error->a->limit);
         self::assertNull($error->a->entryname);
+    }
+
+    /** Профиль проверяется до открытия потока Moodle и при перечитывании запечатанного каталога. */
+    public function test_archive_size_limit_applies_to_copy_and_reindex(): void {
+        $bytes = $this->zip(['manifest.json' => '{}']);
+        $size = strlen($bytes);
+        $limit = $size - 1;
+        $restricted = $this->reader(['maxzipbytes' => $limit]);
+        $file = $this->createMock(\stored_file::class);
+        $file->method('get_filesize')->willReturn($size);
+        $file->expects(self::never())->method('get_content_file_handle');
+
+        $error = $this->reject(['importprofilelimit'], fn() => $restricted->copy_zip($file, self::START, self::deadline()));
+        self::assertSame('copyzip', $error->a->operation);
+        self::assertSame('maxzipbytes', $error->a->reason);
+        self::assertSame($limit, $error->a->limit);
+        self::assertFileDoesNotExist($this->workdir . '/package.zip.part');
+
+        $reader = $this->reader(['maxzipbytes' => $size]);
+        $this->copy($reader, $bytes);
+        $sealed = $this->finish($reader->index_zip(...));
+        $error = $this->reject(['importprofilelimit'], fn() => $restricted->index_zip($sealed, self::deadline()));
+        self::assertSame('zipindex', $error->a->operation);
+        self::assertSame('maxzipbytes', $error->a->reason);
+        self::assertSame($limit, $error->a->limit);
+        self::assertSame('done', $reader->index_zip($sealed, self::deadline())['status']);
     }
 
     /** Повреждённые байты STORE сохраняют длину записи, но исключают запечатывание урока. */
@@ -719,45 +763,235 @@ final class package_reader_test extends \advanced_testcase {
         self::assertFileDoesNotExist($this->workdir . '/lessons/1/lesson.json');
     }
 
-    /** Очистка удаляет ссылку в рабочем каталоге, сохраняя целевой файл другого задания. */
-    public function test_cleanup_workspace_symlink(): void {
-        $outside = make_request_directory();
-        file_put_contents($outside . '/lesson.json', 'neighbour');
-        self::assertTrue(mkdir($this->workdir . '/lessons'));
-        self::assertTrue(symlink($outside, $this->workdir . '/lessons/1'));
+    /** Повтор не читает и не усекает связанный файл, а очистка удаляет только локальную запись. */
+    #[DataProvider('filelinks')]
+    public function test_linked_partial_copy(string $linktype): void {
+        $bytes = $this->zip(['manifest.json' => str_repeat(' ', 200)]);
+        $archive = $this->store($bytes);
         $reader = $this->reader();
-        for ($i = 0; $i < 8; $i++) {
+        $point = $reader->copy_zip($archive, self::START, self::deadline());
+        self::assertSame('advanced', $point['status']);
+
+        $partial = $this->workdir . '/package.zip.part';
+        $sibling = $this->workdir . '-link-target';
+        self::assertTrue(mkdir($sibling));
+        $outside = $sibling . '/outside package.zip';
+        $outsidebytes = substr($bytes, 0, $point['outputoffset']) . 'outside';
+        try {
+            if ($linktype === 'symlink') {
+                self::assertSame(strlen($outsidebytes), file_put_contents($outside, $outsidebytes));
+                self::assertTrue(unlink($partial));
+                self::require_link_entry(self::make_symlink($outside, $partial), $partial);
+                self::assertSame($outsidebytes, @file_get_contents($partial), 'Ссылка не открывает целевой файл.');
+                $cursor = self::START;
+            } else {
+                self::assertSame(7, file_put_contents($partial, 'outside', FILE_APPEND));
+                if (!function_exists('link') || !@link($partial, $outside)) {
+                    self::markTestSkipped('Файловая система или процесс не поддерживает жёсткие ссылки.');
+                }
+                $cursor = $point;
+            }
+            $this->reject(['importworkspacemissing'], fn() => $reader->copy_zip($archive, $cursor, self::deadline()));
+            self::assertFileDoesNotExist($this->workdir . '/package.zip');
+            $this->finish_cleanup($reader);
+            self::assertDirectoryDoesNotExist($this->workdir);
+            self::assertSame($outsidebytes, file_get_contents($outside));
+        } finally {
+            @unlink($partial);
+            @unlink($outside);
+            @rmdir($sibling);
+        }
+    }
+
+    /** @return array<string,array{string}> Варианты ссылок на обычный файл. */
+    public static function filelinks(): array {
+        return ['символьная' => ['symlink'], 'жёсткая' => ['link']];
+    }
+
+    /** Извлечение отбрасывает связанный каталог урока, а очистка не обходит его содержимое. */
+    #[DataProvider('directorylinks')]
+    public function test_workspace_directory_link(string $linktype): void {
+        $reader = $this->reader();
+        $lesson = '{"lesson":2}';
+        $this->copy($reader, $this->zip(['manifest.json' => '{}', 'l002.json' => $lesson]));
+        $this->finish($reader->index_zip(...));
+        $outside = make_request_directory();
+        self::assertSame(strlen($lesson), file_put_contents($outside . '/lesson.json', $lesson));
+        self::assertTrue(mkdir($this->workdir . '/lessons'));
+        $link = $this->workdir . '/lessons/1';
+
+        try {
+            $created = $linktype === 'junction'
+                ? self::make_junction($outside, $link)
+                : self::make_symlink($outside, $link);
+            self::require_link_entry($created, $link);
+            self::assertSame($lesson, @file_get_contents($link . '/lesson.json'), 'Ссылка не открывает целевой каталог.');
+            $this->reject(['importworkspacemissing', 'importio'], fn() => $reader->extract_json('l002.json', self::deadline()));
+            $this->finish_cleanup($reader);
+            self::assertDirectoryDoesNotExist($this->workdir);
+        } catch (moodle_exception $exception) {
+            self::assertSame('junction', $linktype);
+            self::assertSame('mod_smoothlingua', $exception->module);
+            self::assertContains($exception->errorcode, ['importworkspacemissing', 'importio']);
+            self::assertDirectoryExists($link);
+        } finally {
+            if (DIRECTORY_SEPARATOR === '\\') {
+                @rmdir($link);
+            } else {
+                @unlink($link);
+            }
+            self::assertSame($lesson, file_get_contents($outside . '/lesson.json'));
+        }
+    }
+
+    /** @return array<string,array{string}> Точки перенаправления, доступные на данной платформе. */
+    public static function directorylinks(): array {
+        $links = ['символьная ссылка' => ['symlink']];
+        if (DIRECTORY_SEPARATOR === '\\') {
+            $links['точка соединения NTFS'] = ['junction'];
+        }
+        return $links;
+    }
+
+    /** Передаёт Windows API оба пути в нативном синтаксисе. */
+    private static function make_symlink(string $target, string $link): bool {
+        if (DIRECTORY_SEPARATOR === '\\') {
+            $target = str_replace('/', '\\', $target);
+            $link = str_replace('/', '\\', $link);
+        }
+        return function_exists('symlink') && @symlink($target, $link);
+    }
+
+    /** Проверяет запись родителя независимо от классификации ссылки в lstat. */
+    private static function require_link_entry(bool $created, string $link): void {
+        if (!$created) {
+            self::markTestSkipped('Среда не поддерживает создание ссылки этого типа.');
+        }
+        clearstatcache(true);
+        $entries = scandir(dirname($link));
+        self::assertIsArray($entries);
+        if (!in_array(basename($link), $entries, true)) {
+            self::markTestSkipped('Среда сообщила о создании ссылки, но в родительском каталоге нет записи.');
+        }
+    }
+
+    /** Создаёт точку соединения для проверки на Windows, если её поддерживает среда теста. */
+    private static function make_junction(string $target, string $link): bool {
+        if (!function_exists('proc_open')) {
+            return false;
+        }
+        $environment = getenv();
+        $environment['SMOOTHLINGUA_JUNCTION_TARGET'] = str_replace('/', '\\', $target);
+        $environment['SMOOTHLINGUA_JUNCTION_LINK'] = str_replace('/', '\\', $link);
+        $command = 'cmd.exe /d /v:off /c mklink /J "%SMOOTHLINGUA_JUNCTION_LINK%" "%SMOOTHLINGUA_JUNCTION_TARGET%"';
+        $process = @proc_open(
+            $command,
+            [1 => ['file', 'NUL', 'w'], 2 => ['file', 'NUL', 'w']],
+            $pipes,
+            null,
+            $environment,
+            ['bypass_shell' => true],
+        );
+        return is_resource($process) && proc_close($process) === 0;
+    }
+
+    /** Подтверждает порционное завершение удаления небольшого рабочего каталога. */
+    private function finish_cleanup(package_reader $reader): void {
+        for ($i = 0; $i < 40; $i++) {
             $result = $reader->cleanup(self::deadline());
             if ($result === 'done') {
-                break;
+                return;
             }
             self::assertSame('advanced', $result);
         }
-        self::assertSame('done', $result);
-        self::assertDirectoryDoesNotExist($this->workdir);
-        self::assertSame('neighbour', file_get_contents($outside . '/lesson.json'));
+        self::fail('Малый рабочий каталог не удалён за ограниченное число порций.');
+    }
+
+    /** Совпадающий префикс каталога не включает его в рабочую область задания. */
+    public function test_cleanup_rejects_same_prefix_sibling(): void {
+        $sibling = make_upload_directory('mod_smoothlingua/imports/' . $this->importid . '-other');
+        $file = $sibling . '/package.zip';
+        self::assertSame(7, file_put_contents($file, 'outside'));
+        try {
+            $this->reject(['importworkspacemissing'], fn() => $this->reader(workdir: $sibling)->cleanup(self::deadline()));
+            self::assertSame('outside', file_get_contents($file));
+        } finally {
+            @unlink($file);
+            @rmdir($sibling);
+        }
+    }
+
+    /** Числовое имя вне spool не даёт разрешения обойти и удалить каталог. */
+    public function test_cleanup_rejects_unmanaged_numeric_directory(): void {
+        $outside = make_request_directory() . '/' . $this->importid;
+        self::assertTrue(mkdir($outside));
+        $file = $outside . '/package.zip';
+        self::assertSame(7, file_put_contents($file, 'outside'));
+
+        $this->reject(['importworkspacemissing'], fn() => $this->reader(workdir: $outside)->cleanup(self::deadline()));
+        self::assertSame('outside', file_get_contents($file));
+    }
+
+    /** Путь очистки не может содержать переходы, NUL или неполный корень Windows. */
+    public function test_cleanup_rejects_invalid_workspace_paths(): void {
+        $paths = [
+            'mod_smoothlingua/imports/' . $this->importid,
+            dirname($this->workdir) . '/./' . $this->importid,
+            $this->workdir . '/../' . $this->importid,
+            $this->workdir . "\x00",
+        ];
+        if (DIRECTORY_SEPARATOR === '\\') {
+            $paths[] = 'C:mod_smoothlingua\\imports\\' . $this->importid;
+            $paths[] = '\\mod_smoothlingua\\imports\\' . $this->importid;
+            $paths[] = '\\\\?\\' . str_replace('/', '\\', $this->workdir);
+            $paths[] = $this->workdir . ':stream';
+        }
+        foreach ($paths as $path) {
+            $this->reject(['importworkspacemissing'], fn() => $this->reader(workdir: $path)->cleanup(self::deadline()));
+        }
+        self::assertDirectoryExists($this->workdir);
+    }
+
+    /** Недоступная рабочая область даёт ошибку ввода-вывода вместо успешной очистки. */
+    public function test_cleanup_reports_inaccessible_workspace(): void {
+        if (DIRECTORY_SEPARATOR === '\\') {
+            self::markTestSkipped('Для этой подмены прав требуется POSIX chmod.');
+        }
+        $mode = fileperms($this->workdir) & 0777;
+        try {
+            self::assertTrue(chmod($this->workdir, 0000));
+            $probe = @opendir($this->workdir);
+            if ($probe !== false) {
+                closedir($probe);
+                self::markTestSkipped('Для проверки отказа доступа нужен непривилегированный пользователь.');
+            }
+            $this->reject(['importio'], fn() => $this->reader()->cleanup(self::deadline()));
+        } finally {
+            chmod($this->workdir, $mode);
+        }
+        $this->finish_cleanup($this->reader());
     }
 
     /** Очистка допускает отсрочку и повтор, ограничивает одну порцию и сохраняет соседнее задание. */
     public function test_incremental_cleanup_is_confined_to_one_job(): void {
         $reader = $this->reader();
         $this->copy($reader, $this->zip(['manifest.json' => '{}', 'l001.json' => '[]']));
-        $this->finish($reader->index_zip(...));
-        $reader->extract_json('l001.json', self::deadline());
+        $point = $reader->index_zip(self::START, self::deadline());
+        self::assertSame('advanced', $point['status']);
+        $reopened = $this->reopened_reader();
+        $this->finish($reopened->index_zip(...), $point);
+        $lesson = $reader->extract_json('l001.json', self::deadline());
+        self::assertIsString($lesson);
+        self::assertSame('[]', file_get_contents($lesson));
+        self::assertSame($lesson, $reopened->extract_json('l001.json', self::deadline()));
         $neighbour = make_upload_directory('mod_smoothlingua/imports/' . ($this->importid + 1));
         file_put_contents($neighbour . '/package.zip', 'neighbour');
         self::assertSame('deferred', $reader->cleanup(hrtime(true) - 1));
         self::assertFileExists($this->workdir . '/lessons/1/lesson.json');
         self::assertSame('advanced', $reader->cleanup(self::deadline()));
-        for ($i = 0; $i < 40; $i++) {
-            $result = $reader->cleanup(self::deadline());
-            self::assertContains($result, ['advanced', 'done']);
-            if ($result === 'done') {
-                break;
-            }
-        }
-        self::assertSame('done', $result);
+        $this->finish_cleanup($reopened);
         self::assertDirectoryDoesNotExist($this->workdir);
+        self::assertSame('deferred', $reader->cleanup(hrtime(true) - 1));
         self::assertSame('done', $reader->cleanup(self::deadline()));
         self::assertSame('neighbour', file_get_contents($neighbour . '/package.zip'));
     }

@@ -1,0 +1,491 @@
+{
+    "урок отсутствует в ZIP": [
+        {
+            "title": "Курс",
+            "lessons": [
+                {
+                    "id": "Straße",
+                    "fileName": "l002.json",
+                    "order": "01",
+                    "title": "Урок",
+                    "subtitle": null,
+                    "lineCount": 0,
+                    "createdAt": "2026-11-04T09:00:00Z",
+                    "version": 1
+                },
+                {
+                    "id": "Second",
+                    "fileName": "l004.json",
+                    "order": "2",
+                    "title": "Урок",
+                    "subtitle": null,
+                    "lineCount": 0,
+                    "createdAt": "2026-11-04T09:00:00Z",
+                    "version": 1
+                }
+            ],
+            "sections": []
+        },
+        [
+            "l002.json"
+        ]
+    ],
+    "лишний урок в ZIP": [
+        {
+            "title": "Курс",
+            "lessons": [
+                {
+                    "id": "Straße",
+                    "fileName": "l002.json",
+                    "order": "01",
+                    "title": "Урок",
+                    "subtitle": null,
+                    "lineCount": 0,
+                    "createdAt": "2026-11-04T09:00:00Z",
+                    "version": 1
+                },
+                {
+                    "id": "Second",
+                    "fileName": "l004.json",
+                    "order": "2",
+                    "title": "Урок",
+                    "subtitle": null,
+                    "lineCount": 0,
+                    "createdAt": "2026-11-04T09:00:00Z",
+                    "version": 1
+                }
+            ],
+            "sections": []
+        },
+        [
+            "l004.json",
+            "l002.json",
+            "l213.json"
+        ]
+    ],
+    "схема веса \"0\"": [
+        {
+            "title": "Курс",
+            "lessons": [
+                {
+                    "id": "Straße",
+                    "fileName": "l002.json",
+                    "order": "01",
+                    "title": "Урок",
+                    "subtitle": null,
+                    "lineCount": 0,
+                    "createdAt": "2026-11-04T09:00:00Z",
+                    "version": 1
+                },
+                {
+                    "id": "Second",
+                    "fileName": "l004.json",
+                    "order": "0",
+                    "title": "Урок",
+                    "subtitle": null,
+                    "lineCount": 0,
+                    "createdAt": "2026-11-04T09:00:00Z",
+                    "version": 1
+                }
+            ],
+            "sections": []
+        },
+        [
+            "l004.json",
+            "l002.json"
+        ]
+    ],
+    "схема веса \"000\"": [
+        {
+            "title": "Курс",
+            "lessons": [
+                {
+                    "id": "Straße",
+                    "fileName": "l002.json",
+                    "order": "01",
+                    "title": "Урок",
+                    "subtitle": null,
+                    "lineCount": 0,
+                    "createdAt": "2026-11-04T09:00:00Z",
+                    "version": 1
+                },
+                {
+                    "id": "Second",
+                    "fileName": "l004.json",
+                    "order": "000",
+                    "title": "Урок",
+                    "subtitle": null,
+                    "lineCount": 0,
+                    "createdAt": "2026-11-04T09:00:00Z",
+                    "version": 1
+                }
+            ],
+            "sections": []
+        },
+        [
+            "l004.json",
+            "l002.json"
+        ]
+    ],
+    "схема веса 1": [
+        {
+            "title": "Курс",
+            "lessons": [
+                {
+                    "id": "Straße",
+                    "fileName": "l002.json",
+                    "order": "01",
+                    "title": "Урок",
+                    "subtitle": null,
+                    "lineCount": 0,
+                    "createdAt": "2026-11-04T09:00:00Z",
+                    "version": 1
+                },
+                {
+                    "id": "Second",
+                    "fileName": "l004.json",
+                    "order": 1,
+                    "title": "Урок",
+                    "subtitle": null,
+                    "lineCount": 0,
+                    "createdAt": "2026-11-04T09:00:00Z",
+                    "version": 1
+                }
+            ],
+            "sections": []
+        },
+        [
+            "l004.json",
+            "l002.json"
+        ]
+    ],
+    "схема веса null": [
+        {
+            "title": "Курс",
+            "lessons": [
+                {
+                    "id": "Straße",
+                    "fileName": "l002.json",
+                    "order": "01",
+                    "title": "Урок",
+                    "subtitle": null,
+                    "lineCount": 0,
+                    "createdAt": "2026-11-04T09:00:00Z",
+                    "version": 1
+                },
+                {
+                    "id": "Second",
+                    "fileName": "l004.json",
+                    "order": null,
+                    "title": "Урок",
+                    "subtitle": null,
+                    "lineCount": 0,
+                    "createdAt": "2026-11-04T09:00:00Z",
+                    "version": 1
+                }
+            ],
+            "sections": []
+        },
+        [
+            "l004.json",
+            "l002.json"
+        ]
+    ],
+    "невозрастающий вес 00001": [
+        {
+            "title": "Курс",
+            "lessons": [
+                {
+                    "id": "Straße",
+                    "fileName": "l002.json",
+                    "order": "00001",
+                    "title": "Урок",
+                    "subtitle": null,
+                    "lineCount": 0,
+                    "createdAt": "2026-11-04T09:00:00Z",
+                    "version": 1
+                },
+                {
+                    "id": "Second",
+                    "fileName": "l004.json",
+                    "order": "1",
+                    "title": "Урок",
+                    "subtitle": null,
+                    "lineCount": 0,
+                    "createdAt": "2026-11-04T09:00:00Z",
+                    "version": 1
+                }
+            ],
+            "sections": []
+        },
+        [
+            "l004.json",
+            "l002.json"
+        ]
+    ],
+    "невозрастающий вес 3": [
+        {
+            "title": "Курс",
+            "lessons": [
+                {
+                    "id": "Straße",
+                    "fileName": "l002.json",
+                    "order": "3",
+                    "title": "Урок",
+                    "subtitle": null,
+                    "lineCount": 0,
+                    "createdAt": "2026-11-04T09:00:00Z",
+                    "version": 1
+                },
+                {
+                    "id": "Second",
+                    "fileName": "l004.json",
+                    "order": "1",
+                    "title": "Урок",
+                    "subtitle": null,
+                    "lineCount": 0,
+                    "createdAt": "2026-11-04T09:00:00Z",
+                    "version": 1
+                }
+            ],
+            "sections": []
+        },
+        [
+            "l004.json",
+            "l002.json"
+        ]
+    ],
+    "повтор имени файла": [
+        {
+            "title": "Курс",
+            "lessons": [
+                {
+                    "id": "Straße",
+                    "fileName": "l002.json",
+                    "order": "01",
+                    "title": "Урок",
+                    "subtitle": null,
+                    "lineCount": 0,
+                    "createdAt": "2026-11-04T09:00:00Z",
+                    "version": 1
+                },
+                {
+                    "id": "Second",
+                    "fileName": "l002.json",
+                    "order": "2",
+                    "title": "Урок",
+                    "subtitle": null,
+                    "lineCount": 0,
+                    "createdAt": "2026-11-04T09:00:00Z",
+                    "version": 1
+                }
+            ],
+            "sections": []
+        },
+        [
+            "l002.json"
+        ]
+    ],
+    "совпадение ID в разных местах": [
+        {
+            "title": "Курс",
+            "lessons": [
+                {
+                    "id": "Straße",
+                    "fileName": "l002.json",
+                    "order": "01",
+                    "title": "Урок",
+                    "subtitle": null,
+                    "lineCount": 0,
+                    "createdAt": "2026-11-04T09:00:00Z",
+                    "version": 1
+                }
+            ],
+            "sections": [
+                {
+                    "title": "Тема",
+                    "lessons": [
+                        {
+                            "id": "STRASSE",
+                            "fileName": "l004.json",
+                            "order": "2",
+                            "title": "Урок",
+                            "subtitle": null,
+                            "lineCount": 0,
+                            "createdAt": "2026-11-04T09:00:00Z",
+                            "version": 1
+                        }
+                    ]
+                }
+            ]
+        },
+        [
+            "l004.json",
+            "l002.json"
+        ]
+    ],
+    "одинаковые секции плоского курса": [
+        {
+            "title": "Книга",
+            "lessons": [],
+            "sections": [
+                {
+                    "title": "Тема",
+                    "lessons": [
+                        {
+                            "id": "Straße",
+                            "fileName": "l002.json",
+                            "order": "01",
+                            "title": "Урок",
+                            "subtitle": null,
+                            "lineCount": 0,
+                            "createdAt": "2026-11-04T09:00:00Z",
+                            "version": 1
+                        }
+                    ]
+                },
+                {
+                    "lessons": [
+                        {
+                            "id": "Straße",
+                            "fileName": "l002.json",
+                            "order": "01",
+                            "title": "Урок",
+                            "subtitle": null,
+                            "lineCount": 0,
+                            "createdAt": "2026-11-04T09:00:00Z",
+                            "version": 1
+                        }
+                    ],
+                    "title": "Тема"
+                }
+            ]
+        },
+        [
+            "l002.json"
+        ]
+    ],
+    "одинаковые секции юнита": [
+        {
+            "title": "Курс",
+            "unit": {
+                "title": "Книга",
+                "lessons": [],
+                "sections": [
+                    {
+                        "title": "Тема",
+                        "lessons": [
+                            {
+                                "id": "Straße",
+                                "fileName": "l002.json",
+                                "order": "01",
+                                "title": "Урок",
+                                "subtitle": null,
+                                "lineCount": 0,
+                                "createdAt": "2026-11-04T09:00:00Z",
+                                "version": 1
+                            }
+                        ]
+                    },
+                    {
+                        "lessons": [
+                            {
+                                "id": "Straße",
+                                "fileName": "l002.json",
+                                "order": "01",
+                                "title": "Урок",
+                                "subtitle": null,
+                                "lineCount": 0,
+                                "createdAt": "2026-11-04T09:00:00Z",
+                                "version": 1
+                            }
+                        ],
+                        "title": "Тема"
+                    }
+                ]
+            }
+        },
+        [
+            "l002.json"
+        ]
+    ],
+    "смесь двух форм": [
+        {
+            "title": "Курс",
+            "lessons": [
+                {
+                    "id": "Straße",
+                    "fileName": "l002.json",
+                    "order": "01",
+                    "title": "Урок",
+                    "subtitle": null,
+                    "lineCount": 0,
+                    "createdAt": "2026-11-04T09:00:00Z",
+                    "version": 1
+                },
+                {
+                    "id": "Second",
+                    "fileName": "l004.json",
+                    "order": "2",
+                    "title": "Урок",
+                    "subtitle": null,
+                    "lineCount": 0,
+                    "createdAt": "2026-11-04T09:00:00Z",
+                    "version": 1
+                }
+            ],
+            "sections": [],
+            "unit": {
+                "title": "Юнит",
+                "lessons": [
+                    {
+                        "id": "Straße",
+                        "fileName": "l002.json",
+                        "order": "01",
+                        "title": "Урок",
+                        "subtitle": null,
+                        "lineCount": 0,
+                        "createdAt": "2026-11-04T09:00:00Z",
+                        "version": 1
+                    }
+                ],
+                "sections": []
+            }
+        },
+        [
+            "l004.json",
+            "l002.json"
+        ]
+    ],
+    "отсутствующий обязательный подзаголовок": [
+        {
+            "title": "Курс",
+            "lessons": [
+                {
+                    "id": "Straße",
+                    "fileName": "l002.json",
+                    "order": "01",
+                    "title": "Урок",
+                    "subtitle": null,
+                    "lineCount": 0,
+                    "createdAt": "2026-11-04T09:00:00Z",
+                    "version": 1
+                },
+                {
+                    "id": "Second",
+                    "fileName": "l004.json",
+                    "order": "2",
+                    "title": "Урок",
+                    "lineCount": 0,
+                    "createdAt": "2026-11-04T09:00:00Z",
+                    "version": 1
+                }
+            ],
+            "sections": []
+        },
+        [
+            "l004.json",
+            "l002.json"
+        ]
+    ]
+}

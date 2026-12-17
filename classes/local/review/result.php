@@ -158,7 +158,7 @@ final class result {
      * @param cm_info $cm Допущенный элемент.
      * @param int $userid Автор.
      * @param int $reviewid Точная версия.
-     * @param int|null $attemptid Выбранная собственная попытка, если запрошена.
+     * @param int|null $attemptid Выбранная попытка с уже подтверждённым авторским доступом.
      * @return array|null Авторизованная версия и её сохранённые связи.
      */
     private static function author_version(cm_info $cm, int $userid, int $reviewid, ?int $attemptid): ?array {
@@ -174,6 +174,9 @@ final class result {
         }
         if ($row->sourcekind === 'cycle') {
             return work::can_read_cycle($cm, $userid, $row, $scope) ? compact('row', 'links') : null;
+        }
+        if ($attemptid !== null) {
+            return compact('row', 'links');
         }
         $ownattemptid = (int) array_key_first($links);
         return player_work::read_history_attempt($cm, $userid, $ownattemptid, details: false) === null
@@ -257,7 +260,7 @@ final class result {
         $row = $selected['row'];
         $links = $selected['links'];
         $decisions = route::decisions($row);
-        $proof = in_array($row->state, ['open', 'blocked'], true) ? work::proof($row, $links) : [];
+        $proof = in_array($row->state, ['open', 'blocked'], true) ? work::read_proof($row, $links) : [];
         $route = route::inspect($cm, $row, $links, $proof, work::modes((int) $cm->course), $decisions);
         $projected = self::projection($row, $route, $decisions);
         $projected['detailsurl'] = self::author_url($row, $attemptid);

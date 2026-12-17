@@ -599,15 +599,26 @@ REGEX;
             }
         }
         $literal = self::literal($name);
-        $native = "<$kind" . html_writer::attributes($attributes) . " aria-label=\"$literal\" title=\"$literal\">"
-            . $source . $tracks . html_writer::end_tag($kind);
+        $opening = "<$kind" . html_writer::attributes($attributes);
+        $body = '>' . $source . $tracks . html_writer::end_tag($kind);
+        $labels = " aria-label=\"$literal\" title=\"$literal\"";
+        $native = $opening . $labels . $body;
         if (!isset(\core\plugininfo\media::get_enabled_plugins()['videojs']) || !class_exists(\media_videojs_plugin::class)) {
             return $native;
         }
         $player = new \media_videojs_plugin();
-        $options = [core_media_manager::OPTION_ORIGINAL_TEXT => $native];
+        // При разборе тега Video.js может принять слова внутри значения за имена атрибутов.
+        $options = [core_media_manager::OPTION_ORIGINAL_TEXT => $opening . ' aria-label="" title=""' . $body];
         $supported = $player->list_supported_urls([$asset['url']], $options);
-        return $supported === [] ? $native : $player->embed($supported, $literal, 0, 0, $options);
+        if ($supported === []) {
+            return $native;
+        }
+        $embedded = $player->embed($supported, '', 0, 0, $options);
+        $rendered = preg_replace_callback(
+            '/(<' . $kind . '\b[^>]*?) aria-label="" title=""/', static fn(array $match): string => $match[1] . $labels,
+            $embedded, 1, $count,
+        );
+        return $count === 1 && $rendered !== null ? $rendered : $native;
     }
 
     /**

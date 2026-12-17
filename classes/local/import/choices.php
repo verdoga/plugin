@@ -66,6 +66,10 @@ final class choices {
             return 'stale';
         }
         try {
+            $DB->mark_tables_for_primary(
+                'smoothlingua_import', 'smoothlingua_imp_piece', 'smoothlingua_imp_scope',
+                'course', 'course_categories', 'course_sections', 'course_modules', 'modules', 'subsection',
+            );
             $job = $DB->get_record('smoothlingua_import', ['id' => $importid, 'userid' => $userid]);
             if ($job === false) {
                 throw new moodle_exception('nopermissions', 'error', '', get_string('smoothlingua:import', 'mod_smoothlingua'));
@@ -103,7 +107,7 @@ final class choices {
     }
 
     /**
-     * Создаёт скрытый курс согласно подтверждённым параметрам или находит актуальную цель.
+     * Создаёт скрытый курс согласно подтверждённым параметрам или запрашивает новый выбор.
      *
      * Рабочий процесс устанавливает сеанс инициатора и удерживает отдельную блокировку
      * создания курса до подтверждения результата и продолжения общей транзакцией.
@@ -128,11 +132,7 @@ final class choices {
         self::require_creation_decision($job);
         $title = self::course_title($job, 'createcourse');
         $target = self::course_target($title, $userid, 'createcourse');
-        if (is_int($target)) {
-            self::bind_existing_course($importid, $target);
-            return $target;
-        }
-        if ($target === 'course') {
+        if (is_int($target) || $target === 'course') {
             self::request_course_choice('course', 'fullname');
         }
         self::require_native_name($title);
@@ -309,7 +309,8 @@ final class choices {
 
         $courseid = (int) $job->courseid;
         $course = $DB->get_record('course', ['id' => $courseid], 'id,category,format,visible,deletioninprogress');
-        if ($course === false || !self::available_course($course, (int) $job->userid, !empty($job->createdcourse))) {
+        $userid = (int) $job->userid;
+        if ($course === false || !self::available_course($course, $userid, !empty($job->createdcourse))) {
             return null;
         }
         $conditions = ['importid' => $job->id, 'status' => 'pending'];
@@ -327,7 +328,7 @@ final class choices {
         $scope = $DB->get_record('smoothlingua_imp_scope', $conditions);
         $section = $DB->get_record('course_sections', ['id' => $choice['sectionid'], 'course' => $courseid]);
         if ($scope === false || $section === false || ($choice['type'] === 'scope' && $scope->kind === 'root')
-                || !self::available_section($scope, $section)) {
+                || !self::available_section($scope, $section, course_context::instance($courseid), $userid)) {
             return null;
         }
         $updates = ['id' => (int) $scope->id, 'sectionid' => (int) $section->id];
@@ -342,15 +343,25 @@ final class choices {
      *
      * @param stdClass $scope Подтверждаемая строка плана.
      * @param stdClass $section Выбранный раздел в целевом курсе.
+     * @param course_context $context Контекст подтверждённого курса.
+     * @param int $userid Инициатор импорта.
      * @return bool Остаётся ли раздел допустимым кандидатом.
      */
-    private static function available_section(stdClass $scope, stdClass $section): bool {
+    private static function available_section(
+        stdClass $scope,
+        stdClass $section,
+        course_context $context,
+        int $userid,
+    ): bool {
+        if (!placement::can_view_section((bool) $section->visible, $context, $userid)) {
+            return false;
+        }
         $title = text_storage::decode($scope->title);
         return match ($scope->kind) {
             'root' => empty($section->component) && (int) $section->section >= 0,
             'unit' => $scope->parentid === null && empty($section->component) && (int) $section->section > 0
                 && $section->name === $title,
-            'section' => $title !== null && self::available_subsection($scope, $section, $title),
+            'section' => $title !== null && self::available_subsection($scope, $section, $title, $context, $userid),
             default => false,
         };
     }
@@ -361,9 +372,17 @@ final class choices {
      * @param stdClass $scope Подтверждаемая строка плана подраздела.
      * @param stdClass $section Делегированный раздел в целевом курсе.
      * @param string $title Точное имя подраздела из манифеста.
+     * @param course_context $context Контекст подтверждённого курса.
+     * @param int $userid Инициатор импорта.
      * @return bool Принадлежит ли действующий подраздел выбранному родителю.
      */
-    private static function available_subsection(stdClass $scope, stdClass $section, string $title): bool {
+    private static function available_subsection(
+        stdClass $scope,
+        stdClass $section,
+        string $title,
+        course_context $context,
+        int $userid,
+    ): bool {
         global $DB;
 
         if ($section->component !== 'mod_subsection' || $section->name !== $title
@@ -376,8 +395,9 @@ final class choices {
             return false;
         }
         $conditions = ['id' => $parent->sectionid, 'course' => $section->course];
-        $parentsection = $DB->get_record('course_sections', $conditions, 'id,component,sequence');
-        if ($parentsection === false || !empty($parentsection->component)) {
+        $parentsection = $DB->get_record('course_sections', $conditions, 'id,component,sequence,visible');
+        if ($parentsection === false || !empty($parentsection->component)
+                || !placement::can_view_section((bool) $parentsection->visible, $context, $userid)) {
             return false;
         }
         if ($DB->record_exists_select(
@@ -388,7 +408,7 @@ final class choices {
             return false;
         }
         $modules = $DB->get_records_sql(
-            "SELECT cm.id
+            "SELECT cm.id, cm.visible
                FROM {course_modules} cm
                JOIN {modules} m ON m.id = cm.module
                JOIN {subsection} s ON s.id = cm.instance AND s.course = cm.course
@@ -405,7 +425,8 @@ final class choices {
             2,
         );
         $module = reset($modules);
-        return count($modules) === 1 && str_contains(',' . $parentsection->sequence . ',', ',' . $module->id . ',');
+        return count($modules) === 1 && str_contains(',' . $parentsection->sequence . ',', ',' . $module->id . ',')
+            && placement::can_view_subsection_module((bool) $module->visible, (int) $module->id, $userid);
     }
 
     /**
@@ -645,7 +666,8 @@ final class choices {
         $context = coursecat::instance((int) $category->id, IGNORE_MISSING);
         return $context !== false && core_course_category::can_view_category($category, $userid)
             && has_capability('moodle/course:create', $context, $userid)
-            && (!$visible || guess_if_creator_will_have_course_capability('moodle/course:visibility', $context, $userid));
+            && (!$visible || ((int) $category->visible === 1
+                && guess_if_creator_will_have_course_capability('moodle/course:visibility', $context, $userid)));
     }
 
     /**
@@ -659,7 +681,7 @@ final class choices {
         global $DB;
 
         $category = $DB->get_record('course_categories', ['id' => $categoryid], 'id,visible');
-        if ($category === false) {
+        if ($category === false || ($visible && (int) $category->visible !== 1)) {
             self::request_course_choice('createcourse', 'category');
         }
         if (!self::can_create_course($category, $userid, $visible)) {

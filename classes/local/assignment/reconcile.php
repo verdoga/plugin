@@ -24,6 +24,7 @@ use mod_smoothlingua\event\group_assignment_closed;
 use mod_smoothlingua\local\content\deletion_fence;
 use mod_smoothlingua\local\content\reader;
 use mod_smoothlingua\local\import\deadline;
+use mod_smoothlingua\local\meeting\erasure;
 use mod_smoothlingua\local\player\work;
 use moodle_exception;
 use stdClass;
@@ -74,11 +75,47 @@ final class reconcile {
             return $reason;
         }
         $roles = $DB->get_records('smoothlingua_grprole', ['assignmentid' => $assignment->id], 'userid', 'userid,branchnodeid');
+        $reason = self::assignment_shape_reason($target, $assignment->mode, $roles);
+        if ($reason !== null) {
+            return $reason;
+        }
+        $eligible = groups::assignment_members($cm, (int) $assignment->groupid);
+        return $eligible !== array_map('intval', array_keys($roles)) ? 'membership_changed' : null;
+    }
+
+    /**
+     * Сверяет сохранённые роли и фактический состав с опубликованными ветвями и режимом.
+     *
+     * @internal Пригодность точной группы предварительно проверяется вызывающим методом.
+     * @param array $target Опубликованная область.
+     * @param string $mode Режим назначения.
+     * @param array<int,stdClass> $roles Роли по ID пользователя.
+     * @param list<int> $eligible Фактические участники по возрастанию.
+     * @return string|null Причина устаревания.
+     */
+    public static function assignment_snapshot_reason(array $target, string $mode, array $roles, array $eligible): ?string {
+        return self::assignment_shape_reason($target, $mode, $roles)
+            ?? ($eligible !== array_map('intval', array_keys($roles)) ? 'membership_changed' : null);
+    }
+
+    /**
+     * Проверяет опубликованные ветви и размер сохранённых ролей для совместного режима.
+     *
+     * @param array $target Опубликованная область.
+     * @param string $mode Режим назначения.
+     * @param array<int,stdClass> $roles Роли по ID пользователя.
+     * @return string|null Причина несовместимости снимка.
+     */
+    private static function assignment_shape_reason(array $target, string $mode, array $roles): ?string {
         if (!$target['compatible'] || self::branch_ids($roles) !== self::branch_ids($target['branches'], 'nodeid')) {
             return 'branches_changed';
         }
-        $eligible = groups::eligible_members($cm->context, (int) $assignment->groupid);
-        return $eligible !== array_map('intval', array_keys($roles)) ? 'membership_changed' : null;
+        $size = count($roles);
+        if (($mode === 'pair' && $size !== 2) || ($mode === 'group' && $size < 3)
+                || ($target['branches'] !== [] && $size !== count($target['branches']))) {
+            return 'stale_settings';
+        }
+        return null;
     }
 
     /**
@@ -89,10 +126,21 @@ final class reconcile {
      * @param int $nodeid Постоянная цель.
      * @param string $reason Установленная причина закрытия.
      * @param int|null $actorid Известный инициатор события.
+     * @param array|null $publication Последняя публикация при окончательном снятии области владельцем назначения.
      * @return list<int> Участники закрытого контекста.
      */
-    public static function close(cm_info $cm, stdClass $binding, int $nodeid, string $reason, ?int $actorid = null): array {
+    public static function close(
+        cm_info $cm,
+        stdClass $binding,
+        int $nodeid,
+        string $reason,
+        ?int $actorid = null,
+        ?array $publication = null,
+    ): array {
         global $DB;
+        if ($publication !== null && !in_array($reason, ['membership_changed', 'replaced', 'roles_changed'], true)) {
+            self::invalidate_meeting_goals($cm, $publication, $nodeid, (int) $binding->groupid, $reason);
+        }
         if ($binding->assignmentid === null) {
             return [];
         }
@@ -100,20 +148,52 @@ final class reconcile {
             'id' => $binding->assignmentid, 'cfgid' => $binding->cfgid, 'groupid' => $binding->groupid, 'timeclosed' => null,
         ], '*', MUST_EXIST);
         $users = $DB->get_fieldset_select('smoothlingua_grprole', 'userid', 'assignmentid = ?', [$assignment->id]);
-        $DB->set_field('smoothlingua_grpassign', 'timeclosed', time(), ['id' => $assignment->id]);
+        $DB->update_record('smoothlingua_grpassign', (object) [
+            'id' => $assignment->id, 'timeclosed' => time(), 'closereason' => $reason,
+        ]);
+        // Подтип преемства нужен встречам, а результат операции назначения сохраняет прежнее значение.
+        $result = $reason === 'roles_changed' ? 'replaced' : $reason;
         $DB->update_record('smoothlingua_groupbind', (object) [
-            'id' => $binding->id, 'assignmentid' => null, 'reason' => $reason,
+            'id' => $binding->id, 'assignmentid' => null, 'reason' => $result,
         ]);
 
         $event = [
             'context' => $cm->context, 'objectid' => (int) $assignment->id,
-            'other' => ['nodeid' => $nodeid, 'passno' => (int) $assignment->currentpass, 'result' => $reason],
+            'other' => ['nodeid' => $nodeid, 'passno' => (int) $assignment->currentpass, 'result' => $result],
         ];
         if ($actorid !== null) {
             $event['userid'] = $actorid;
         }
         group_assignment_closed::create($event)->trigger();
         return array_map('intval', $users);
+    }
+
+    /**
+     * Снимает открытые цели окончательно удаляемой связи, включая ожидающие повторного назначения.
+     *
+     * @param cm_info $cm Подтверждённый элемент.
+     * @param array $publication Публикация с областью назначения.
+     * @param int $nodeid Постоянный ID цели назначения.
+     * @param int $groupid Снимаемая группа.
+     * @param string $reason Установленная причина.
+     */
+    private static function invalidate_meeting_goals(
+        cm_info $cm,
+        array $publication,
+        int $nodeid,
+        int $groupid,
+        string $reason,
+    ): void {
+        $nodeids = [$nodeid];
+        $areas = targets::areas($publication);
+        foreach ($publication['placements'] as $placement) {
+            $id = $placement['nodeid'];
+            if ($id !== $nodeid && $placement['nodetype'] === 'task' && $placement['speaking'] === true
+                    && ($areas[$id]['targetnodeid'] ?? null) === $nodeid) {
+                $nodeids[] = $id;
+            }
+        }
+        erasure::invalidated_goals_fenced((int) $cm->course, (int) $cm->id, $nodeids, $groupid, $reason);
     }
 
     /**
@@ -377,7 +457,7 @@ final class reconcile {
         }
         $transaction = $DB->start_delegated_transaction();
         try {
-            $users = self::close($cm, $binding, (int) $row->nodeid, $reason, $actorid);
+            $users = self::close($cm, $binding, (int) $row->nodeid, $reason, $actorid, $publication);
             foreach ($users as $id) {
                 cycle::queue_refresh((int) $cm->id, $id);
             }

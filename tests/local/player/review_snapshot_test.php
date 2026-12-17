@@ -118,6 +118,89 @@ final class review_snapshot_test extends advanced_testcase {
         self::assertSame([], $validated['files']);
     }
 
+    /** Пакетное чтение сохраняет заголовки шагов и порядок материалов между ними. */
+    public function test_stepped_snapshot_keeps_author_order_across_batches(): void {
+        global $DB;
+
+        $this->resetAfterTest();
+        set_config('sendcoursewelcomemessage', ENROL_DO_NOT_SEND_EMAIL, 'enrol_manual');
+        $this->create_assignment_activity(NOGROUPS);
+        [$student] = $this->assignment_users(1);
+        $materials = array_map(static fn(int $index): string => 'material-' . $index, range(1, 9));
+        $nodes = $this->publish_assignment_revision([
+            ['exercise', 'task', null, null, 'Exercise'], ['intro', 'text', 'exercise'],
+            ['first', 'step', 'exercise', null, 'First section'], ['first-field', 'question', 'first'],
+            ...array_map(static fn(string $id): array => [$id, 'text', 'first'], $materials),
+            ['bridge', 'text', 'exercise'], ['second', 'step', 'exercise', null, 'Second section'],
+            ['second-field', 'question', 'second'], ['tail', 'text', 'exercise'],
+        ]);
+        $DB->set_field('smoothlingua_nodecontent', 'stepped', 1, ['contentid' => $this->contentid, 'nodeid' => $nodes['exercise']]);
+        $this->insert_body($nodes['first-field'], 'First question', 'one');
+        $this->insert_body($nodes['second-field'], 'Second question', 'two');
+        $this->setUser($student);
+        $request = $this->request($student, $nodes['exercise'], [self::answer('first-field', 'one')]);
+        $request = array_replace($request, ['operation' => 'check', 'stepid' => $nodes['first']]);
+        $first = $this->execute($student, $request);
+        self::assertSame((string) $nodes['second'], $first['stepid']);
+        $second = $this->execute($student, array_replace($request, [
+            'stepid' => $nodes['second'], 'workversion' => $first['workversion'], 'requestid' => bin2hex(random_bytes(16)),
+            'input' => [self::answer('second-field', 'two')],
+        ]));
+        self::assertNotNull($second['attemptid']);
+        [$descriptor, $parts] = $this->assert_stored_snapshot((int) $second['attemptid']);
+        self::assertSame('exercise', review_snapshot::validate($descriptor, $parts)['owner']['sourceid']);
+
+        $outline = [];
+        $payload = implode('', array_column($parts, 'payload'));
+        foreach (explode("\n", rtrim($payload, "\n")) as $line) {
+            $record = json_decode($line, true, flags: JSON_THROW_ON_ERROR);
+            if ($record['record'] === 'section') {
+                $outline[] = [$record['stepid'], $record['title']];
+            } else if ($record['record'] === 'item') {
+                $outline[] = $record['sourceid'];
+            }
+        }
+        self::assertSame([
+            ['first', 'First section'], 'exercise', 'intro', 'first', 'first-field', ...$materials, 'bridge',
+            ['second', 'Second section'], 'second', 'second-field', 'tail',
+        ], $outline);
+    }
+
+    /** Повреждение в поздней порции отменяет уже записанные части снимка. */
+    public function test_invalid_material_in_later_batch_rolls_back_snapshot(): void {
+        global $DB;
+
+        $this->resetAfterTest();
+        $this->preventResetByRollback();
+        set_config('sendcoursewelcomemessage', ENROL_DO_NOT_SEND_EMAIL, 'enrol_manual');
+        $this->create_assignment_activity(NOGROUPS);
+        [$student] = $this->assignment_users(1);
+        $nodes = [['exercise', 'task', null], ['field', 'question', 'exercise']];
+        for ($index = 1; $index <= 10; $index++) {
+            $nodes[] = ['paragraph-' . $index, 'text', 'exercise', null, str_repeat('а', 62_000) . $index];
+        }
+        $nodes[] = ['broken', 'text', 'exercise'];
+        $published = $this->publish_assignment_revision($nodes);
+        $this->insert_body($published['field'], 'Question', 'correct');
+        $broken = $DB->get_field('smoothlingua_nodecontent', 'id', [
+            'contentid' => $this->contentid, 'nodeid' => $published['broken'],
+        ], MUST_EXIST);
+        $DB->set_field('smoothlingua_data', 'datarole', 'multifillpart', ['nodecontentid' => $broken]);
+        $this->setUser($student);
+        $request = $this->request($student, $published['exercise'], [self::answer('field', 'correct')]);
+        $before = $DB->count_records('smoothlingua_attemptpart');
+
+        $rejected = $this->execute($student, $request);
+        self::assertSame('invalidcontentlink', $rejected['reason']);
+        self::assertFalse($DB->record_exists('smoothlingua_attempt', ['nodeid' => $published['exercise']]));
+        self::assertSame($before, $DB->count_records('smoothlingua_attemptpart'));
+
+        $DB->set_field('smoothlingua_data', 'datarole', 'body', ['nodecontentid' => $broken]);
+        $accepted = $this->execute($student, $request);
+        self::assertSame('accepted', $accepted['state']);
+        self::assertTrue($DB->record_exists('smoothlingua_attemptpart', ['attemptid' => $accepted['attemptid'], 'partno' => 2]));
+    }
+
     /** @return array<string, array{?string, string, bool}> Начальный текст, сдача и наличие ручного ввода. */
     public static function mixed_manual_input_cases(): array {
         $initial = "Начало\nВторая строка\n終";

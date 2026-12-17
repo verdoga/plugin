@@ -29,6 +29,11 @@ use PHPUnit\Framework\Attributes\CoversClass;
  */
 #[CoversClass(text::class)]
 final class text_test extends \basic_testcase {
+    /** Без карточек экспорт не добавляет даже конечный перенос строки. */
+    public function test_empty_export_has_no_bytes(): void {
+        self::assertSame('', text::render('Course', 'Lesson', []));
+    }
+
     /** Сохраняет авторский порядок, исходные подписи экземпляров, литералы и пустые ответы. */
     public function test_exact_text_for_every_field_type(): void {
         $fields = [

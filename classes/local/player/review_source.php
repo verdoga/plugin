@@ -232,7 +232,6 @@ final class review_source {
                 || $assignment->timeclosed !== null || $assignment->cfgreason !== null || $roster === []
                 || $assignment->mode !== ($assignment->variantmode ?? $target['mode'])
                 || (bool) $assignment->swaproles !== (bool) $assignment->cfgswaproles
-                || groups::joint_group_reason($cm, (int) $assignment->groupid) !== null
                 || !$DB->record_exists('smoothlingua_groupbind', [
                     'assignmentid' => $assignment->id, 'cfgid' => $assignment->cfgid, 'groupid' => $assignment->groupid,
                 ])) {
@@ -247,22 +246,17 @@ final class review_source {
         }
         $groupid = (int) $assignment->groupid;
         $authors = array_keys($roster);
+        sort($authors, SORT_NUMERIC);
+        $DB->mark_tables_for_primary('groups', 'groups_members', 'groupings_groups', 'user_enrolments', 'enrol');
+        if ($authors !== groups::assignment_members($cm, $groupid)) {
+            return false;
+        }
         foreach ($authors as $userid) {
             if (!groups::permits_explicit_group($cm, $userid, $groupid)) {
                 return false;
             }
         }
-        sort($authors, SORT_NUMERIC);
-        [$enrolled, $params] = get_enrolled_sql($cm->context, 'mod/smoothlingua:submit', 0, true);
-        $sql = "SELECT u.id
-                  FROM {user} u
-                  JOIN {groups_members} gm ON gm.userid = u.id
-                  JOIN ($enrolled) e ON e.id = u.id
-                 WHERE gm.groupid = :sourcegroup AND u.deleted = 0 AND u.suspended = 0
-              ORDER BY u.id";
-        $DB->mark_tables_for_primary('groups_members', 'user_enrolments', 'enrol');
-        $members = array_map('intval', $DB->get_fieldset_sql($sql, $params + ['sourcegroup' => $groupid]));
-        return $authors === $members;
+        return true;
     }
 
     /** Определяет, требует ли действующая цель отдельного совместного ключа. */

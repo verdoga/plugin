@@ -35,6 +35,9 @@ final class behat_mod_smoothlingua_assignment_player extends behat_base {
     /** @var string Селектор только показанной ветви. */
     private const PANEL = '[data-sl-variant-panel]:not([hidden])';
 
+    /** @var string Селектор работ, доступных по порядку в показанной ветви. */
+    private const BRANCH_WORK = self::PANEL . ' [data-sl-work-owner][data-sl-node-source]';
+
     /** @var array<string,array{id:string,branch:string,role:int,pass:int}> Снимки состава с экрана. */
     private array $compositions = [];
 
@@ -315,6 +318,37 @@ final class behat_mod_smoothlingua_assignment_player extends behat_base {
         $this->type_in_work($value, $number);
         $this->work_action('Done', $number);
         $this->work_value($number, 'read-only', $value);
+    }
+
+    /**
+     * Дожидается подтверждённой ветви и разрешённой сдачи именно ожидаемой работы.
+     *
+     * @param string $number Номер видимой работы в ветви.
+     * @param string $source Исходный ID ожидаемой работы.
+     * @Then /^SmoothLingua branch work "([1-9]\d*)" should be ready to submit as "([a-z0-9-]+)"$/
+     */
+    public function branch_work_ready(string $number, string $source): void {
+        $selector = json_encode(self::BRANCH_WORK, JSON_THROW_ON_ERROR);
+        $expected = json_encode($source, JSON_THROW_ON_ERROR);
+        $index = (int) $number - 1;
+        $this->spin(
+            fn(): bool => $this->evaluate_script(<<<JS
+                (() => {
+                    const owners = [...document.querySelectorAll($selector)].filter(node => node.getClientRects().length);
+                    const owner = owners[$index];
+                    if (owner?.dataset.slNodeSource !== $expected) {
+                        return false;
+                    }
+                    const panel = owner.closest('[data-sl-variant-panel]');
+                    const block = panel.closest('[data-sl-variant]');
+                    return block && block.dataset.slSelectedBranch === panel.dataset.slBranch
+                        && block.getAttribute('aria-busy') !== 'true'
+                        && [...owner.querySelectorAll('button[data-sl-work-action="submit"]:enabled')]
+                            .some(button => button.closest('[data-sl-work-owner]') === owner);
+                })()
+                JS) === true,
+            exception: new RuntimeException("Expected $source as branch work $number ready to submit."),
+        );
     }
 
     /**
@@ -1280,7 +1314,7 @@ final class behat_mod_smoothlingua_assignment_player extends behat_base {
      * @return string Исходный ID работы для имеющихся шагов сдачи.
      */
     private function open_branch_work(string $number): string {
-        $selector = json_encode(self::PANEL . ' [data-sl-work-owner][data-sl-node-source]', JSON_THROW_ON_ERROR);
+        $selector = json_encode(self::BRANCH_WORK, JSON_THROW_ON_ERROR);
         $index = (int) $number - 1;
         $source = $this->spin(
             fn(): mixed => $this->evaluate_script(

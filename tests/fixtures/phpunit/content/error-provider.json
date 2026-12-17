@@ -1,0 +1,41 @@
+{
+    "two": [
+        "__"
+    ],
+    "three": [
+        "___"
+    ],
+    "four": [
+        "____"
+    ],
+    "six": [
+        "______{x}"
+    ],
+    "ten": [
+        "__________"
+    ],
+    "empty first": [
+        "_____{}"
+    ],
+    "empty third": [
+        "_____{A}{B}{}"
+    ],
+    "nonbreaking space": [
+        "_____{ }"
+    ],
+    "unicode whitespace": [
+        "_____{B}{ \t \u2028 }"
+    ],
+    "nested opening": [
+        "_____{a}{b{c}"
+    ],
+    "line feed": [
+        "_____{a}{b\n}"
+    ],
+    "carriage return": [
+        "_____{a\rb}"
+    ],
+    "crlf": [
+        "_____{a}{b\r\nc}"
+    ]
+}

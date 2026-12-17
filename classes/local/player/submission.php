@@ -26,7 +26,6 @@ declare(strict_types=1);
 
 namespace mod_smoothlingua\local\player;
 
-use completion_info;
 use core\exception\moodle_exception;
 use core\lock\lock;
 use core\lock\lock_config;
@@ -39,7 +38,6 @@ use mod_smoothlingua\local\content\deletion_fence;
 use mod_smoothlingua\local\review\course_settings;
 use mod_smoothlingua\task\process_review_source;
 use mod_smoothlingua\task\refresh_assignment_completion;
-use mod_smoothlingua\local\content\identity;
 use mod_smoothlingua\local\content\reader;
 use mod_smoothlingua\local\content\text_storage;
 use stdClass;
@@ -57,6 +55,12 @@ final class submission {
 
     /** @var int Верхняя граница записей повтора в одном состоянии просмотра. */
     private const int REPLAY_LIMIT = 12;
+
+    /** @var int Максимальное число коротких значений в одном пакете DML. */
+    private const int VALUE_BATCH_SIZE = 32;
+
+    /** @var int Максимальный объём кодированного текста в порции. */
+    private const int VALUE_BATCH_BYTES = 65536;
 
     /**
      * Выполняет одно действие для допущенного текущего пользователя.
@@ -120,11 +124,7 @@ final class submission {
                 $lock = null;
                 throw new moodle_exception('temporarilyunavailable', 'mod_smoothlingua');
             }
-            $context = $snapshot->reload()->material_view_context(
-                $request['viewnonce'], $request['page'], $request['nodeid'], $request['assignmentid'],
-                $request['passno'], $request['marker'],
-            );
-            $result = self::commit_material_view($owner, $context);
+            $result = self::commit_material_view($snapshot, $owner, $request);
         } finally {
             try {
                 $lock?->release();
@@ -145,15 +145,20 @@ final class submission {
     /**
      * Фиксирует изменение прохождения и необходимую задачу одной транзакцией.
      *
+     * @param snapshot $snapshot Снимок для повторного чтения под блокировками.
      * @param array $owner Контекст элемента и учащегося.
-     * @param array $context Повторно проверенная роль.
+     * @param array $request Проверенные поля POST.
      * @return array Результат записи владельца назначения.
      */
-    private static function commit_material_view(array $owner, array $context): array {
+    private static function commit_material_view(snapshot $snapshot, array $owner, array $request): array {
         global $DB;
 
         $transaction = $DB->start_delegated_transaction();
         try {
+            $context = $snapshot->reload()->material_view_context(
+                $request['viewnonce'], $request['page'], $request['nodeid'], $request['assignmentid'],
+                $request['passno'], $request['marker'],
+            );
             $result = cycle::record_completion($context, true, time());
             if ($result['changed']) {
                 self::queue_completion($owner);
@@ -249,6 +254,7 @@ final class submission {
         if ($owner['mode'] !== 'learner') {
             return null;
         }
+        $DB->mark_tables_for_primary('smoothlingua_attempt');
         $attempt = $DB->get_record('smoothlingua_attempt', [
             'nodeid' => $request['ownerid'],
             'userid' => $owner['userid'],
@@ -696,22 +702,22 @@ final class submission {
         $initial = null;
         foreach ($widgets as $address => $widget) {
             try {
-                $form = self::widget_form($widget);
+                $form = widget_input::form($widget);
             } catch (UnexpectedValueException) {
                 return self::error('lessonerror', 'invalidwidgetdata') + ['nodeid' => $widget['sourceid']];
             }
             $count += count($form['items']);
-            $rows = self::widget_values($widget['nodetype'], $form, $answers[$address] ?? []);
-            if (isset($rows['kind'])) {
-                return $rows + ['nodeid' => $widget['sourceid']];
+            $rows = widget_input::values($widget['nodetype'], $form, $answers[$address] ?? []);
+            if (isset($rows['reason'])) {
+                return self::error('requesterror', $rows['reason']) + $rows + ['nodeid' => $widget['sourceid']];
             }
             $values[$address] = $rows;
             foreach ($rows as $row) {
                 $text = $row['textvalue'];
-                $actual = $actual || $text === null || self::has_nonblank_text($text);
+                $actual = $actual || $text === null || widget_input::has_nonblank_text($text);
                 if ($form['initial'] !== null && $text !== null) {
                     $initial = $form['initial'];
-                    $changed = self::normalize_lines($text) !== self::normalize_lines($initial);
+                    $changed = widget_input::normalize_lines($text) !== widget_input::normalize_lines($initial);
                 }
             }
         }
@@ -719,179 +725,6 @@ final class submission {
             return $values;
         }
         return self::error('requesterror', 'emptyinput');
-    }
-
-    /** Определяет, есть ли в поле содержательный текст по правилу плеера. */
-    public static function has_nonblank_text(string $text): bool {
-        return preg_match('/[^\s\p{Z}]/u', $text) === 1;
-    }
-
-    /**
-     * Сверяет авторские поля и подписи с проекцией допущенного виджета.
-     *
-     * @param array $widget Виджет с исходным типом и плеерными данными.
-     * @return array Контракт координат и подписей конкретной формы.
-     */
-    public static function widget_form(array $widget): array {
-        $display = $widget['displaydata'];
-        $data = $display['data'];
-        if ($display['widgeterror']) {
-            throw new UnexpectedValueException('Invalid widget data');
-        }
-        $type = $widget['nodetype'];
-        $form = ['items' => [], 'options' => [], 'initial' => null, 'named' => false];
-        if ($type === 'question' || $type === 'multifill') {
-            return self::text_form($type, $widget['checkable'] === true, $display) + $form;
-        }
-        if ($type === 'singleChoice' || $type === 'multipleChoice' || $type === 'matching') {
-            $form['items'] = $type === 'matching' ? self::collection($data, 'items', 'item', 1) : [1 => null];
-            $form['options'] = self::collection($data, 'options', 'option', 2);
-            return $form;
-        }
-        $form['items'] = self::collection($data, 'items', 'item', 2);
-        $positions = self::collection($data, 'positions', 'position', 2, optional: true);
-        $form['options'] = $positions ?? array_fill(1, count($form['items']), null);
-        $form['named'] = $positions !== null;
-        return $form;
-    }
-
-    /**
-     * Определяет адреса текстовых полей и исходный текст textarea.
-     *
-     * @param string $type Тип текстового виджета.
-     * @param bool $checkable Флаг подготовленного inline multifill.
-     * @param array $display Поля и подготовленные координаты проекции.
-     * @return array Исходные адреса, подписи и авторское начальное значение.
-     */
-    private static function text_form(string $type, bool $checkable, array $display): array {
-        $bodies = [];
-        foreach ($display['data'] as $entry) {
-            if ($entry['datatype'] === 'text' && $entry['datarole'] === 'body') {
-                $bodies[] = $entry['value'] ?? '';
-            }
-        }
-        if ($type === 'question') {
-            $labels = array_filter($bodies, static fn(string $text): bool => $text !== '');
-            return ['items' => [1 => $labels === [] ? null : reset($labels)]];
-        }
-        if (!$checkable) {
-            return ['items' => [1 => null], 'initial' => implode("\n", $bodies)];
-        }
-        if ($display['gaps'] === []) {
-            throw new UnexpectedValueException('Missing prepared gaps');
-        }
-        return ['items' => array_fill_keys(array_column($display['gaps'], 'inputindex'), null)];
-    }
-
-    /**
-     * Читает одну прямую авторскую коллекцию в исходном порядке.
-     *
-     * @param list<array> $data Допущенные данные отображения.
-     * @param string $role Роль коллекции.
-     * @param string $member Роль исходного экземпляра.
-     * @param int $minimum Минимальный размер действительной коллекции.
-     * @param bool $optional Разрешить отсутствие необязательной коллекции.
-     * @return array<int,string>|null Точные исходные подписи с индексом от 1.
-     */
-    private static function collection(
-        array $data,
-        string $role,
-        string $member,
-        int $minimum,
-        bool $optional = false,
-    ): ?array {
-        $entries = array_values(array_filter($data, static fn(array $entry): bool => $entry['datarole'] === $role));
-        if ($entries === [] && $optional) {
-            return null;
-        }
-        if (count($entries) !== 1 || $entries[0]['datatype'] !== 'collection' || !is_array($entries[0]['value'])
-                || count($entries[0]['value']) < $minimum) {
-            throw new UnexpectedValueException('Invalid widget collection');
-        }
-        $labels = [];
-        foreach ($entries[0]['value'] as $entry) {
-            if ($entry['datatype'] !== 'text' || $entry['datarole'] !== $member || !is_string($entry['value'])) {
-                throw new UnexpectedValueException('Invalid widget collection item');
-            }
-            $labels[count($labels) + 1] = $entry['value'];
-        }
-        return $labels;
-    }
-
-    /**
-     * Проверяет адреса одного виджета и добавляет точные исходные подписи.
-     *
-     * @param string $type Авторский тип виджета.
-     * @param array $form Исходные поля и доступные экземпляры.
-     * @param list<array> $input Ввод в исходном порядке.
-     * @return array Подтверждённые значения либо адресная ошибка.
-     */
-    public static function widget_values(string $type, array $form, array $input): array {
-        $rows = [];
-        $seen = [];
-        $placements = [];
-        $text = $type === 'question' || $type === 'multifill';
-        foreach ($input as $value) {
-            $index = $value['inputindex'];
-            $choice = $value['choiceindex'] ?? null;
-            $place = $value['placeindex'] ?? null;
-            $address = $type === 'multipleChoice' ? "$index:$choice" : $index;
-            if (!array_key_exists($index, $form['items']) || ($text !== array_key_exists('textvalue', $value))
-                    || (!$text && !array_key_exists($choice, $form['options'])) || ($form['named'] !== ($place !== null))) {
-                return self::value_error('invalidinput', $index, $choice);
-            }
-            if (isset($seen[$address])) {
-                return self::value_error('duplicateinput', $index, $choice);
-            }
-            $seen[$address] = true;
-            if ($type === 'ordering') {
-                $position = $place ?? 1;
-                if (isset($placements[$choice][$position])) {
-                    return self::value_error('duplicateinput', $index, $choice);
-                }
-                $placements[$choice][$position] = true;
-            }
-            $rows[] = [
-                'sortindex' => count($rows) + 1,
-                'inputindex' => $index,
-                'choiceindex' => $choice,
-                'placeindex' => $place,
-                'textvalue' => $value['textvalue'] ?? null,
-                'itemlabel' => $form['items'][$index],
-                'choicelabel' => $form['options'][$choice] ?? null,
-                'iscorrect' => null,
-            ];
-        }
-        foreach ($placements as $choice => $positions) {
-            if (max(array_keys($positions)) !== count($positions)) {
-                return self::value_error('invalidinput', null, $choice);
-            }
-        }
-        return $rows;
-    }
-
-    /**
-     * Формирует диагностику одного значения из допущённой ноды.
-     *
-     * @param string $reason Машинный код причины.
-     * @param int|null $input Исходное поле или перемещаемый экземпляр.
-     * @param int|null $choice Исходный вариант или место назначения.
-     * @return array Диагностика запроса.
-     */
-    private static function value_error(string $reason, ?int $input, ?int $choice): array {
-        return self::error('requesterror', $reason)
-            + ($input === null ? [] : ['inputindex' => $input])
-            + ($choice === null ? [] : ['choiceindex' => $choice]);
-    }
-
-    /**
-     * Сравнивает авторский и присланный многострочный текст в одной форме переносов.
-     *
-     * @param string $text Исходный или присланный текст.
-     * @return string Строка с переносами LF.
-     */
-    public static function normalize_lines(string $text): string {
-        return str_replace(["\r\n", "\r"], "\n", $text);
     }
 
     /**
@@ -1095,19 +928,7 @@ final class submission {
                 }
             }
             $worklock = self::work_lock($owner, $request['ownerid']);
-            $stored = self::stored_attempt($owner, $request);
-            if ($stored !== null) {
-                return $stored;
-            }
-            $fresh = $snapshot->reload();
-            $current = $fresh->submission_owner($request['ownerid'], $request['viewnonce']);
-            self::same_owner($owner, $current);
-            $validated = $fresh->check_scope($request);
-            self::require_version($validated, $request);
-            self::same_scope($scope, $validated);
-            $assignment = $fresh->current_assignment($current);
-            $fresh->require_baseline($current, $scope['state']['baselineattemptid']);
-            return self::insert_attempt($fresh, $current, $request, $hash, $transition, $assignment);
+            return self::commit_attempt($snapshot, $owner, $scope, $request, $hash, $transition);
         } finally {
             try {
                 $worklock?->release();
@@ -1126,7 +947,51 @@ final class submission {
     }
 
     /**
-     * Атомарно добавляет владельца попытки, ответы и значения.
+     * Перечитывает допуск и baseline на основном подключении под блокировками до записи.
+     *
+     * @param snapshot $snapshot Снимок для повторного чтения под блокировками.
+     * @param array $owner Исходный стабильный контекст.
+     * @param array $scope Область оценки и исходный baseline.
+     * @param array $request Исходное намерение.
+     * @param string $hash Хеш исходного намерения.
+     * @param array $transition Подготовленная итоговая сдача.
+     * @return int|stdClass Новый ID или ранее принятая попытка.
+     */
+    private static function commit_attempt(
+        snapshot $snapshot,
+        array $owner,
+        array $scope,
+        array $request,
+        string $hash,
+        array $transition,
+    ): int|stdClass {
+        global $DB;
+
+        $transaction = $DB->start_delegated_transaction();
+        try {
+            $stored = self::stored_attempt($owner, $request);
+            if ($stored !== null) {
+                $transaction->allow_commit();
+                return $stored;
+            }
+            $fresh = $snapshot->reload();
+            $current = $fresh->submission_owner($request['ownerid'], $request['viewnonce']);
+            self::same_owner($owner, $current);
+            $validated = $fresh->check_scope($request);
+            self::require_version($validated, $request);
+            self::same_scope($scope, $validated);
+            $assignment = $fresh->current_assignment($current);
+            $fresh->require_baseline($current, $scope['state']['baselineattemptid']);
+            $id = self::insert_attempt($fresh, $current, $request, $hash, $transition, $assignment);
+            $transaction->allow_commit();
+            return $id;
+        } catch (Throwable $exception) {
+            $transaction->rollback($exception);
+        }
+    }
+
+    /**
+     * Добавляет владельца попытки, ответы и значения в транзакции commit_attempt().
      *
      * @param snapshot $snapshot Снимок, повторно проверенный под блокировкой.
      * @param array $owner Допущённый стабильный контекст.
@@ -1149,53 +1014,47 @@ final class submission {
         $proof = self::json($transition['proof']);
         work::decode_steps($proof);
         $now = time();
-        $transaction = $DB->start_delegated_transaction();
-        try {
-            $basis = ['nodeid' => $request['ownerid'], 'userid' => $owner['userid']];
-            $last = $DB->get_field_sql(
-                'SELECT MAX(attemptno) FROM {smoothlingua_attempt} WHERE nodeid = :nodeid AND userid = :userid',
-                $basis,
-            );
-            $id = (int) $DB->insert_record('smoothlingua_attempt', (object) ($basis + [
-                'attemptno' => (int) $last + 1,
-                'iscomplete' => (int) $transition['state']['completed'],
-                'ispeerreviewed' => 0,
-                'isteacherreviewed' => 0,
-                'timecreated' => $now,
-                'timemodified' => $now,
-                'timesubmitted' => $now,
-                'submissionkey' => $request['requestid'],
-                'submissionhash' => $hash,
-                'contentversion' => $owner['contentversion'],
-                'steps' => $proof,
-                'reviewepoch' => ($assignment['passcount'] ?? 1) === 1 ? course_settings::epoch($owner['courseid']) : 0,
-            ]));
-            $descriptor = review_snapshot::store(
-                $id,
-                $snapshot->review_records($request['ownerid'], $transition['proof'], $id, $owner['userid']),
-            );
-            $DB->set_field('smoothlingua_attempt', 'reviewsnapshot', $descriptor, ['id' => $id]);
-            foreach ($transition['state']['responses'] as $response) {
-                self::insert_response($id, $response, $now);
-            }
-            if ($assignment !== []) {
-                $DB->insert_record('smoothlingua_grpwork', (object) [
-                    'attemptid' => $id,
-                    'assignmentid' => $assignment['assignmentid'],
-                    'passno' => $assignment['passno'],
-                ]);
-                $complete = $snapshot->accepted_pass($assignment);
-                if ($complete !== null) {
-                    cycle::record_completion($assignment, $complete, $now, $id);
-                }
-            }
-            self::queue_completion($owner);
-            process_review_source::queue_attempt($id);
-            $transaction->allow_commit();
-            return $id;
-        } catch (Throwable $exception) {
-            $transaction->rollback($exception);
+        $basis = ['nodeid' => $request['ownerid'], 'userid' => $owner['userid']];
+        $last = $DB->get_field_sql(
+            'SELECT MAX(attemptno) FROM {smoothlingua_attempt} WHERE nodeid = :nodeid AND userid = :userid',
+            $basis,
+        );
+        $id = (int) $DB->insert_record('smoothlingua_attempt', (object) ($basis + [
+            'attemptno' => (int) $last + 1,
+            'iscomplete' => (int) $transition['state']['completed'],
+            'ispeerreviewed' => 0,
+            'isteacherreviewed' => 0,
+            'timecreated' => $now,
+            'timemodified' => $now,
+            'timesubmitted' => $now,
+            'submissionkey' => $request['requestid'],
+            'submissionhash' => $hash,
+            'contentversion' => $owner['contentversion'],
+            'steps' => $proof,
+            'reviewepoch' => ($assignment['passcount'] ?? 1) === 1 ? course_settings::epoch($owner['courseid']) : 0,
+        ]));
+        $descriptor = review_snapshot::store(
+            $id,
+            $snapshot->review_records($request['ownerid'], $transition['proof'], $id, $owner['userid']),
+        );
+        $DB->set_field('smoothlingua_attempt', 'reviewsnapshot', $descriptor, ['id' => $id]);
+        foreach ($transition['state']['responses'] as $response) {
+            self::insert_response($id, $response, $now);
         }
+        if ($assignment !== []) {
+            $DB->insert_record('smoothlingua_grpwork', (object) [
+                'attemptid' => $id,
+                'assignmentid' => $assignment['assignmentid'],
+                'passno' => $assignment['passno'],
+            ]);
+            $complete = $snapshot->accepted_pass($assignment);
+            if ($complete !== null) {
+                cycle::record_completion($assignment, $complete, $now, $id);
+            }
+        }
+        self::queue_completion($owner);
+        process_review_source::queue_attempt($id);
+        return $id;
     }
 
     /**
@@ -1219,12 +1078,46 @@ final class submission {
             'timecreated' => $now,
             'timemodified' => $now,
         ] + $response['result']));
-        foreach ($response['values'] as $value) {
+        self::insert_response_values($id, $response['values']);
+    }
+
+    /**
+     * Записывает значения одного ответа в порядке sortindex внутри транзакции попытки.
+     *
+     * @param int $responseid Ответ, уже созданный в этой транзакции.
+     * @param list<array{sortindex:int,inputindex:int,choiceindex:?int,placeindex:?int,
+     *     textvalue:?string,itemlabel:?string,choicelabel:?string,iscorrect:?bool}> $values Проверенные значения.
+     */
+    private static function insert_response_values(int $responseid, array $values): void {
+        global $DB;
+
+        $batch = [];
+        $bytes = 0;
+        foreach ($values as $value) {
+            $size = 0;
             foreach (['textvalue', 'itemlabel', 'choicelabel'] as $field) {
                 $value[$field] = text_storage::encode($value[$field]);
+                $size += strlen($value[$field] ?? '');
             }
             $value['iscorrect'] = $value['iscorrect'] === null ? null : (int) $value['iscorrect'];
-            $DB->insert_record('smoothlingua_responsevalue', (object) (['responseid' => $id] + $value), false);
+            $record = ['responseid' => $responseid] + $value;
+            if ($batch !== [] && (count($batch) === self::VALUE_BATCH_SIZE || $bytes + $size > self::VALUE_BATCH_BYTES)) {
+                $DB->insert_records('smoothlingua_responsevalue', $batch);
+                $batch = [];
+                $bytes = 0;
+            }
+            // Длинный текст сохраняется отдельно через DML для одной строки.
+            if ($size > self::VALUE_BATCH_BYTES) {
+                $DB->insert_record('smoothlingua_responsevalue', $record, false);
+                continue;
+            }
+            $batch[] = $record;
+            $bytes += $size;
+        }
+        if (count($batch) === 1) {
+            $DB->insert_record('smoothlingua_responsevalue', $batch[0], false);
+        } else if ($batch !== []) {
+            $DB->insert_records('smoothlingua_responsevalue', $batch);
         }
     }
 

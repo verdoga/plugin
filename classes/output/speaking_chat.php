@@ -22,6 +22,7 @@ use core\exception\coding_exception;
 use core\output\renderer_base;
 use core_user\fields;
 use mod_smoothlingua\local\assignment\targets;
+use mod_smoothlingua\local\meeting\access as meeting_access;
 use mod_smoothlingua\local\speaking\access;
 use mod_smoothlingua\local\speaking\conversation;
 use mod_smoothlingua\local\speaking\roles;
@@ -29,6 +30,7 @@ use mod_smoothlingua\local\speaking\submission;
 use moodle_url;
 use mod_smoothlingua\local\review\result as review_projection;
 use stdClass;
+use Throwable;
 
 /**
  * Подготавливает разрешённое содержимое чата для шаблона и обновлений.
@@ -74,6 +76,41 @@ final class speaking_chat {
                 'mod_smoothlingua/review_result', review_result::export($review),
             ),
         ];
+    }
+
+    /**
+     * Разрешает переход к планированию из действующего совместного чата.
+     *
+     * @param array $scope Проверенный контекст чата.
+     * @return string|null Канонический адрес планировщика.
+     */
+    public static function meeting_url(array $scope): ?string {
+        $identity = $scope['identity'];
+        $role = $scope['role'];
+        if ($identity['ownertype'] !== 'joint' || $scope['readtier'] !== 'assignment' || !$scope['canwrite']
+                || $role === null || $role['assignmentid'] !== $identity['ownerid']) {
+            return null;
+        }
+        $courseid = (int) $scope['cm']->course;
+        $cmid = (int) $scope['cm']->id;
+        $nodeid = $identity['nodeid'];
+        try {
+            $plan = meeting_access::plan($courseid, $cmid, $nodeid, $scope['userid']);
+        } catch (Throwable) {
+            // Ошибка чтения планировщика не меняет доступ к чату.
+            return null;
+        }
+        if ($plan['status'] !== 'allowed' || $plan['publication']['contentid'] !== $scope['publication']['contentid']
+                || $plan['targetnodeid'] !== $role['targetnodeid']) {
+            return null;
+        }
+        foreach ($plan['assignments'] as $assignment) {
+            if ($assignment['assignmentid'] === $role['assignmentid'] && $assignment['groupid'] === $role['groupid']) {
+                $params = compact('courseid', 'cmid', 'nodeid') + ['assignmentid' => $role['assignmentid']];
+                return (new moodle_url('/mod/smoothlingua/meeting.php', $params))->out(false);
+            }
+        }
+        return null;
     }
 
     /** Читает состояния ручной проверки только для принятой работы самого зрителя в показанном проходе. */

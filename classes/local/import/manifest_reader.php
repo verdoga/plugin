@@ -73,17 +73,18 @@ final class manifest_reader {
         if (!$this->admit($operation, $deadline)) {
             return false;
         }
+        $manifestpath = workspace_path::normalize($manifestpath, $operation);
+        $indexpath = workspace_path::normalize($indexpath, $operation);
         $workdir = $this->local_directory($manifestpath, $operation);
         if ($workdir !== $this->local_directory($indexpath, $operation)) {
             $this->fail('importworkspacemissing', $operation, 'catalogdirectory');
         }
         $names = $this->catalog_names($indexpath, $deadline);
-        $manifest = json_document::decode_manifest($manifestpath, $this->profile);
-        $this->check_deadline($operation, $deadline);
-        $this->validator->validate_manifest($manifest['document'], $manifest['numbers']);
+        $manifest = json_document::decode_manifest($manifestpath, $this->profile, $deadline);
+        $this->validator->validate_manifest($manifest['document'], $manifest['numbers'], $deadline);
         $this->check_deadline($operation, $deadline);
 
-        $plan = $workdir . '/' . self::PLAN;
+        $plan = rtrim($workdir, '/') . '/' . self::PLAN;
         $records = $this->plan_records($manifest['document']->course, $manifest['numbers'], $names);
         $this->seal_plan($plan, $records, $deadline);
         return true;
@@ -104,7 +105,7 @@ final class manifest_reader {
         if (!$this->admit($operation, $deadline)) {
             return ['offset' => $offset, 'done' => false, 'status' => 'deferred', 'records' => []];
         }
-        $this->local_directory($planpath, $operation);
+        $planpath = workspace_path::normalize($planpath, $operation);
         $input = $this->open_file($planpath, $operation);
         try {
             $size = $this->file_size($input, $operation);
@@ -375,11 +376,15 @@ final class manifest_reader {
         }
         $this->check_deadline($operation, $deadline);
         if (!$sealed) {
+            if (workspace_path::file($part, $operation) === false) {
+                $this->fail('importworkspacemissing', $operation, 'seal');
+            }
+            workspace_path::file($path, $operation);
             if (!@rename($part, $path)) {
                 $this->fail('importio', $operation, 'seal');
             }
-            if (hrtime(true) >= $deadline) {
-                @unlink($path);
+            if (hrtime(true) >= $deadline && !@unlink($path)) {
+                $this->fail('importio', $operation, 'unlink');
             }
         }
         $this->check_deadline($operation, $deadline);
@@ -645,7 +650,7 @@ final class manifest_reader {
      */
     private function work_capacity(string $part, int $deadline): int {
         $limit = $this->limit('maxworkbytes', 'buildplan');
-        return $this->remaining_bytes(dirname($part), $part, $limit, $deadline, 0);
+        return $this->remaining_bytes(workspace_path::parent($part), $part, $limit, $deadline, 0);
     }
 
     /**
@@ -660,6 +665,9 @@ final class manifest_reader {
      */
     private function remaining_bytes(string $directory, string $part, int $remaining, int $deadline, int $depth): int {
         $operation = 'buildplan';
+        if (workspace_path::directory($directory, $operation) === null) {
+            $this->fail('importworkspacemissing', $operation, 'workspacepath');
+        }
         $stream = @opendir($directory);
         if ($stream === false) {
             $this->fail('importio', $operation, 'workspaceopen');
@@ -667,13 +675,12 @@ final class manifest_reader {
         try {
             while (($name = readdir($stream)) !== false) {
                 $this->check_deadline($operation, $deadline);
-                $path = $directory . '/' . $name;
+                $path = rtrim($directory, '/') . '/' . $name;
                 if ($name === '.' || $name === '..' || $path === $part) {
                     continue;
                 }
-                clearstatcache(true, $path);
-                $stat = @lstat($path);
-                if ($stat === false) {
+                $stat = workspace_path::entry($path, $operation);
+                if ($stat === null) {
                     $this->fail('importio', $operation, 'workspacestat');
                 }
                 $type = $stat['mode'] & self::FILE_TYPE;
@@ -700,13 +707,11 @@ final class manifest_reader {
      * @return string Канонический каталог.
      */
     private function local_directory(string $path, string $operation): string {
-        $directory = dirname($path);
-        clearstatcache(true);
-        $canonical = realpath($directory);
-        if ($canonical === false || $canonical !== $directory || !is_dir($canonical)) {
+        $directory = workspace_path::parent($path, $operation);
+        if (workspace_path::directory($directory, $operation) === null) {
             $this->fail('importworkspacemissing', $operation, 'workspacepath');
         }
-        return $canonical;
+        return $directory;
     }
 
     /**
@@ -717,12 +722,7 @@ final class manifest_reader {
      * @return array|false Статус файла или отсутствие.
      */
     private function file_stat(string $path, string $operation): array|false {
-        clearstatcache(true, $path);
-        $stat = @lstat($path);
-        if ($stat !== false && (($stat['mode'] & self::FILE_TYPE) !== self::REGULAR_FILE || $stat['nlink'] !== 1)) {
-            $this->fail('importworkspacemissing', $operation, 'filetype');
-        }
-        return $stat;
+        return workspace_path::file($path, $operation);
     }
 
     /**
@@ -734,21 +734,11 @@ final class manifest_reader {
      * @return resource Открытый файл.
      */
     private function open_file(string $path, string $operation, bool $partial = false) {
-        $expected = $this->file_stat($path, $operation);
-        if (!$partial && $expected === false) {
-            $this->fail('importworkspacemissing', $operation, 'missingfile');
+        $mode = 'rb';
+        if ($partial) {
+            $mode = $this->file_stat($path, $operation) === false ? 'x+b' : 'r+b';
         }
-        $mode = $partial ? ($expected === false ? 'x+b' : 'r+b') : 'rb';
-        $stream = @fopen($path, $mode);
-        if ($stream === false) {
-            $this->fail('importio', $operation, 'open');
-        }
-        $stat = fstat($stream);
-        if ($stat === false || ($stat['mode'] & self::FILE_TYPE) !== self::REGULAR_FILE || $stat['nlink'] !== 1 ||
-                ($expected !== false && ($stat['ino'] !== $expected['ino'] || $stat['dev'] !== $expected['dev']))) {
-            fclose($stream);
-            $this->fail('importworkspacemissing', $operation, 'fileidentity');
-        }
+        $stream = workspace_path::open($path, $mode, $operation);
         if ($partial && !@ftruncate($stream, 0)) {
             fclose($stream);
             $this->fail('importio', $operation, 'truncate');

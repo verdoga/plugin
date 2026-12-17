@@ -41,13 +41,13 @@ final class reviewer {
      * @return bool Субъект удовлетворяет Moodle и групповым требованиям этой работы.
      */
     public static function eligible(cm_info $cm, int $userid, string $kind, array $scope): bool {
-        if (in_array($userid, $scope['authorids'], true)) {
+        if (in_array($userid, $scope['authorids'], true)
+                || !has_capability('mod/smoothlingua:' . $kind . 'review', $cm->context, $userid)) {
             return false;
         }
         $visible = assignment_context::visible_cm((int) $cm->id, (int) $cm->course, $userid);
         if ($visible === null || (int) $visible->instance !== (int) $cm->instance || $visible->context->is_locked()
-                || enrol_get_enrolment_end((int) $visible->course, $userid) === false
-                || !has_capability('mod/smoothlingua:' . $kind . 'review', $visible->context, $userid)) {
+                || enrol_get_enrolment_end((int) $visible->course, $userid) === false) {
             return false;
         }
         return self::group_access($visible, $userid, $kind, $scope);
@@ -127,8 +127,8 @@ final class reviewer {
     public static function has_teacher(cm_info $cm, array $scope): bool {
         global $DB;
 
-        // SQL-отбор по ролям исключил бы зачисленного администратора с действующим правом Moodle.
-        [$enrolled, $params] = get_enrolled_sql($cm->context, '', 0, true);
+        // SQL перечисляет зачисленных. Проверка допуска использует точное время и контекст модуля.
+        [$enrolled, $params] = get_enrolled_sql($cm->context);
         $sql = "SELECT u.id
                   FROM {user} u
                   JOIN ($enrolled) e ON e.id = u.id
