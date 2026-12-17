@@ -26,6 +26,7 @@ use core\exception\moodle_exception;
 use DOMDocument;
 use DOMXPath;
 use mod_smoothlingua\local\content\identity;
+use mod_smoothlingua\local\content\multifill_markup;
 use mod_smoothlingua\local\content\text_storage;
 use mod_smoothlingua\local\review\access;
 use mod_smoothlingua\local\review\confirmation;
@@ -45,6 +46,7 @@ use stdClass;
  * @license    https://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
  */
 #[CoversClass(submission::class)]
+#[CoversClass(widget_input::class)]
 final class submission_test extends advanced_testcase {
     /** Исходный идентификатор тестовой страницы. */
     private const string PAGE = 'submission-page';
@@ -347,6 +349,69 @@ final class submission_test extends advanced_testcase {
     private function assert_initial_completion(array $key): void {
         self::assertNull($this->read()->card($key['sourceid']));
         self::assertSame(COMPLETION_INCOMPLETE, $this->activity_completion());
+    }
+
+    /** Сохраняет точные значения и оценки при смене порции и одиночной записи длинного текста. */
+    public function test_multifill_preserves_order_and_text_across_value_batches(): void {
+        global $DB;
+
+        $owner = $this->node('multifill-batches', 'multifill', flags: ['checkable' => 1]);
+        $this->prepared_gaps($owner, 70);
+        $expected = array_fill(1, 70, 'yes');
+        $expected[4] = '';
+        $expected[33] = "\0Å\r\n";
+        $expected[34] = '~smoothlingua:b64~' . str_repeat('Ж', 17000);
+        $expected[35] = str_repeat('Ж', 17000);
+        $expected[36] = str_repeat('Ω', 34000);
+        unset($expected[9]);
+        $input = [];
+        foreach (array_reverse($expected, true) as $index => $text) {
+            $input[] = ['inputindex' => $index, 'textvalue' => $text];
+        }
+        $request = $this->request($owner, [['nodeid' => $owner['sourceid'], 'values' => $input]]);
+        $invalid = $request;
+        $invalid['input'][0]['values'][0]['inputindex'] = 71;
+        self::assertSame([
+            'state' => 'error', 'kind' => 'requesterror', 'reason' => 'invalidinput', 'retryable' => false,
+            'refreshurl' => null, 'inputindex' => 71, 'nodeid' => $owner['sourceid'],
+        ], $this->execute($invalid));
+        $result = $this->execute($request);
+        $this->assert_checked($result, 64, 70);
+        $response = $this->response($this->attempt($result), $owner);
+        $rows = array_values($DB->get_records('smoothlingua_responsevalue', ['responseid' => $response->id], 'id ASC'));
+        self::assertSame(range(1, 69), array_map('intval', array_column($rows, 'sortindex')));
+        self::assertSame(array_keys($expected), array_map('intval', array_column($rows, 'inputindex')));
+        self::assertSame(array_values($expected), array_map(text_storage::decode(...), array_column($rows, 'textvalue')));
+        foreach ($rows as $row) {
+            self::assertNull($row->choiceindex);
+            self::assertNull($row->placeindex);
+            self::assertNull($row->itemlabel);
+            self::assertNull($row->choicelabel);
+            self::assertSame((int) ($row->textvalue === 'yes'), (int) $row->iscorrect);
+        }
+        $replay = $this->execute($request);
+        self::assertSame('replayed', $replay['state']);
+        self::assertSame($result['attemptid'], $replay['attemptid']);
+        self::assertSame(69, $DB->count_records('smoothlingua_responsevalue', ['responseid' => $response->id]));
+    }
+
+    /**
+     * Создаёт встроенные поля с байтовыми позициями и одинаковым эталоном.
+     *
+     * @param array{sourceid:string,nodeid:int,placementid:int} $node Тестовая нода multifill.
+     * @param int $count Число встроенных полей.
+     */
+    private function prepared_gaps(array $node, int $count): void {
+        global $DB;
+
+        $this->text($node, trim(str_repeat(multifill_markup::PLACEHOLDER . ' ', $count)));
+        for ($index = 0; $index < $count; $index++) {
+            $dataid = $DB->insert_record('smoothlingua_data', [
+                'nodecontentid' => $node['placementid'], 'sortindex' => multifill_markup::GAP_SORT_BASE + 6 * $index,
+                'datatype' => 'text', 'datarole' => 'gap', 'textvalue' => multifill_markup::PLACEHOLDER, 'hint' => '',
+            ]);
+            $DB->insert_record('smoothlingua_answerkey', ['dataid' => $dataid, 'sortindex' => 0, 'answertext' => 'yes']);
+        }
     }
 
     /** Половина на шаге открывает его ключ, а успешный последний шаг сохраняет всю работу. */

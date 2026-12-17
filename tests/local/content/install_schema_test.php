@@ -24,6 +24,7 @@ use mod_smoothlingua\local\assignment\assignment_fixture;
 use mod_smoothlingua\task\dispatch_meeting_notices;
 use mod_smoothlingua\task\purge_import_logs;
 use mod_smoothlingua\task\recover_imports;
+use mod_smoothlingua\task\sweep_assignments;
 use mod_smoothlingua\task\sweep_meetings;
 use mod_smoothlingua\task\sweep_reviews;
 use PHPUnit\Framework\Attributes\CoversNothing;
@@ -48,8 +49,8 @@ final class install_schema_test extends advanced_testcase {
     /** @var int Фактический savepoint миграции схемы встреч из выпуска 0.6. */
     private const int MEETING_VERSION = 2026121400;
 
-    /** @var int Версия метаданных выпуска 0.7. */
-    private const int RELEASE_VERSION = 2026121401;
+    /** @var int Версия метаданных выпуска 0.7.1. */
+    private const int RELEASE_VERSION = 2026121701;
 
     /** @var array Ведущие поля индексов поиска, включая индексы ключей XMLDB. */
     private const array MEETING_SEARCH = [
@@ -614,7 +615,7 @@ final class install_schema_test extends advanced_testcase {
         'smoothlingua_spmsg' => ['chatid,id', 'chatid,userid,passno,id'],
         'smoothlingua_spwork' => ['chatid,attemptid'],
         'smoothlingua_peerrule' => ['groupid' => 'groupid'],
-        'smoothlingua_reviewwork' => ['courseid,state', 'scopekey'],
+        'smoothlingua_reviewwork' => ['courseid,state', 'courseid,id', 'scopekey'],
         'smoothlingua_reviewdecision' => ['kind,state,recipientid,timequeued'],
     ];
 
@@ -771,7 +772,7 @@ final class install_schema_test extends advanced_testcase {
     public function test_installed_release(): void {
         $plugin = \core\plugin_manager::instance()->get_present_plugins('mod')['smoothlingua'];
         self::assertSame('mod_smoothlingua', $plugin->component);
-        self::assertSame('0.7', $plugin->release);
+        self::assertSame('0.7.1', $plugin->release);
         self::assertSame(2026100500, $plugin->requires);
         self::assertSame(self::RELEASE_VERSION, $plugin->version);
         self::assertSame(MATURITY_BETA, $plugin->maturity);
@@ -781,6 +782,7 @@ final class install_schema_test extends advanced_testcase {
     /** Задачи доступны через Task API после установки целевой схемы. */
     public function test_installed_tasks(): void {
         self::assertInstanceOf(recover_imports::class, manager::get_scheduled_task(recover_imports::class));
+        self::assertInstanceOf(sweep_assignments::class, manager::get_scheduled_task(sweep_assignments::class));
         self::assertInstanceOf(sweep_reviews::class, manager::get_scheduled_task(sweep_reviews::class));
         self::assertInstanceOf(purge_import_logs::class, manager::get_scheduled_task(purge_import_logs::class));
         $sweeper = manager::get_scheduled_task(sweep_meetings::class);

@@ -75,16 +75,47 @@ final class reconcile {
             return $reason;
         }
         $roles = $DB->get_records('smoothlingua_grprole', ['assignmentid' => $assignment->id], 'userid', 'userid,branchnodeid');
+        $reason = self::assignment_shape_reason($target, $assignment->mode, $roles);
+        if ($reason !== null) {
+            return $reason;
+        }
+        $eligible = groups::assignment_members($cm, (int) $assignment->groupid);
+        return $eligible !== array_map('intval', array_keys($roles)) ? 'membership_changed' : null;
+    }
+
+    /**
+     * Сверяет сохранённые роли и фактический состав с опубликованными ветвями и режимом.
+     *
+     * @internal Пригодность точной группы предварительно проверяется вызывающим методом.
+     * @param array $target Опубликованная область.
+     * @param string $mode Режим назначения.
+     * @param array<int,stdClass> $roles Роли по ID пользователя.
+     * @param list<int> $eligible Фактические участники по возрастанию.
+     * @return string|null Причина устаревания.
+     */
+    public static function assignment_snapshot_reason(array $target, string $mode, array $roles, array $eligible): ?string {
+        return self::assignment_shape_reason($target, $mode, $roles)
+            ?? ($eligible !== array_map('intval', array_keys($roles)) ? 'membership_changed' : null);
+    }
+
+    /**
+     * Проверяет опубликованные ветви и размер сохранённых ролей для совместного режима.
+     *
+     * @param array $target Опубликованная область.
+     * @param string $mode Режим назначения.
+     * @param array<int,stdClass> $roles Роли по ID пользователя.
+     * @return string|null Причина несовместимости снимка.
+     */
+    private static function assignment_shape_reason(array $target, string $mode, array $roles): ?string {
         if (!$target['compatible'] || self::branch_ids($roles) !== self::branch_ids($target['branches'], 'nodeid')) {
             return 'branches_changed';
         }
-        $eligible = groups::assignment_members($cm, (int) $assignment->groupid);
         $size = count($roles);
-        if (($assignment->mode === 'pair' && $size !== 2) || ($assignment->mode === 'group' && $size < 3)
+        if (($mode === 'pair' && $size !== 2) || ($mode === 'group' && $size < 3)
                 || ($target['branches'] !== [] && $size !== count($target['branches']))) {
             return 'stale_settings';
         }
-        return $eligible !== array_map('intval', array_keys($roles)) ? 'membership_changed' : null;
+        return null;
     }
 
     /**

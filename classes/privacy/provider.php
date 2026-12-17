@@ -920,8 +920,11 @@ final class provider implements metadata_provider, request_provider, core_userli
      * @param array $locks Взятые блокировки.
      */
     private static function lock_lesson_assignments(stdClass $lesson, int $deadline, array &$locks): void {
+        global $DB;
+
         $cursor = 0;
         do {
+            $DB->mark_tables_for_primary('smoothlingua_grpassign');
             $ids = reconcile::active_ids_for_lesson((int) $lesson->courseid, (int) $lesson->id, $cursor, self::BATCH_SIZE);
             foreach ($ids as $id) {
                 if (hrtime(true) >= $deadline || ($lock = cycle::lock_assignment($id, DAYSECS)) === false) {
@@ -956,16 +959,18 @@ final class provider implements metadata_provider, request_provider, core_userli
         }
         $cm = get_fast_modinfo((int) $lesson->courseid, -1)->get_cm((int) $context->instanceid);
         $bindings = $DB->get_records_sql(
-            "SELECT b.* FROM {smoothlingua_groupbind} b
+            "SELECT b.id, b.assignmentid, b.cfgid, b.groupid, cfg.nodeid
+               FROM {smoothlingua_groupbind} b
                JOIN {smoothlingua_grpassign} a ON a.id = b.assignmentid AND a.cfgid = b.cfgid AND a.groupid = b.groupid
-              WHERE b.assignmentid IN ($select) AND EXISTS (
+               JOIN {smoothlingua_groupcfg} cfg ON cfg.id = a.cfgid
+               JOIN {smoothlingua_node} n ON n.id = cfg.nodeid
+              WHERE n.lessonid = :lessonid AND EXISTS (
                   SELECT 1 FROM {smoothlingua_grprole} r WHERE r.assignmentid = a.id $filter
               ) ORDER BY b.assignmentid",
             $params,
         );
         foreach ($bindings as $binding) {
-            $nodeid = (int) $DB->get_field('smoothlingua_groupcfg', 'nodeid', ['id' => $binding->cfgid], MUST_EXIST);
-            foreach (reconcile::close($cm, $binding, $nodeid, 'membership_changed') as $userid) {
+            foreach (reconcile::close($cm, $binding, (int) $binding->nodeid, 'membership_changed') as $userid) {
                 if ($userids !== null && !in_array($userid, $userids, true)) {
                     cycle::queue_refresh((int) $cm->id, $userid);
                 }

@@ -235,7 +235,7 @@ final class command_service {
             if ($receipt !== null) {
                 $result = self::replay($receipt, $digest, $sources[$meetingid] ?? null, $userid, $now);
             } else {
-                $result = self::apply_new($input, $userid, $incoming, $owner, $sources, $now);
+                $result = self::apply_new($input, $userid, $incoming, $sources, $now);
                 if (in_array($result['outcome'], ['applied', 'existing'], true)) {
                     self::record($userid, $input, $digest, $result, $now);
                 }
@@ -302,7 +302,7 @@ final class command_service {
      */
     private static function replay(stdClass $receipt, string $digest, ?array $source, int $userid, int $now): array {
         $state = $source === null ? null : reader::state($source['meetingid'], $now);
-        $access = self::admission($state, $userid);
+        $access = access::browser_meeting($state, $userid);
         $goalcommand = in_array($receipt->action, ['create', 'attach'], true);
         if ($access === null || ($goalcommand && !self::can_replay_goal($source, (int) $receipt->goalid, $userid))
                 || !self::owned_receipt($receipt)) {
@@ -357,15 +357,14 @@ final class command_service {
      * @param array $input Нормализованная команда.
      * @param int $userid Автор операции.
      * @param array $incoming Авторизованная входящая цель или причина отказа.
-     * @param array|null $owner Владелец физического резерва цели.
      * @param array<int,array> $sources Свежие факты встреч.
      * @param int $now Авторитетное время операции.
      * @return array Внутренний исход.
      */
-    private static function apply_new(array $input, int $userid, array $incoming, ?array $owner, array $sources, int $now): array {
+    private static function apply_new(array $input, int $userid, array $incoming, array $sources, int $now): array {
         $meetingid = $input['meetingid'] ?? null;
         $current = isset($sources[$meetingid]) ? reader::state($meetingid, $now) : null;
-        if ($meetingid !== null && self::admission($current, $userid) === null) {
+        if ($meetingid !== null && access::browser_meeting($current, $userid) === null) {
             return self::result('access_denied');
         }
         if ($incoming['outcome'] !== null) {
@@ -379,7 +378,7 @@ final class command_service {
             }
         }
         $current = $meetingid === null ? null : reader::state($meetingid, $now);
-        $access = self::admission($current, $userid);
+        $access = access::browser_meeting($current, $userid);
         if ($meetingid !== null && $access === null) {
             $result = self::result('access_denied');
         } else {
@@ -447,7 +446,7 @@ final class command_service {
         global $DB;
         if ($owner !== null) {
             $state = reader::state($owner['meetingid'], $now);
-            $access = self::admission($state, $userid);
+            $access = access::browser_meeting($state, $userid);
             if ($access !== null && in_array($owner['goalid'], array_column($access['goals'], 'goalid'), true)) {
                 return self::current_result('existing', $state, ['goalid' => $owner['goalid']]);
             }
@@ -496,7 +495,7 @@ final class command_service {
                 return self::current_result('existing', $state, ['goalid' => $owner['goalid']]);
             }
             $conflict = reader::state($owner['meetingid'], $now);
-            $link = self::admission($conflict, $userid) === null ? null : $owner['meetingid'];
+            $link = access::browser_meeting($conflict, $userid) === null ? null : $owner['meetingid'];
             return self::current_result('goal_conflict', $state, ['conflictmeetingid' => $link]);
         }
         $goalid = self::insert_goal($state['meetingid'], $goal, $now);
@@ -534,7 +533,7 @@ final class command_service {
             ['proposalid' => $state['proposalid'], 'userid' => $userid]);
         $version = ['proposalid' => $state['proposalid']];
         reconcile::changed_event($state, 'time_accepted', 'accept_time', $userid, $version);
-        if (count(array_filter($responses, static fn(?int $time): bool => $time === null)) === 1) {
+        if (self::is_last_vote($responses)) {
             self::confirm($state, $userid, $now);
             $project[$state['meetingid']] = true;
         } else {
@@ -652,13 +651,23 @@ final class command_service {
         reconcile::changed_event($state, 'cancellation_accepted', 'accept_cancellation', $userid, [
             'proposalid' => $state['proposalid'], 'cancelid' => $cancelid,
         ]);
-        if (count(array_filter($responses, static fn(?int $time): bool => $time === null)) === 1) {
+        if (self::is_last_vote($responses)) {
             self::cancel($state, $userid, $now);
             $project[$state['meetingid']] = true;
         } else {
             $DB->set_field('smoothlingua_meet', 'timemodified', $now, ['id' => $state['meetingid']]);
         }
         return self::current_result('applied', $state, ['cancelid' => $cancelid]);
+    }
+
+    /**
+     * Определяет, что записываемый голос завершает согласование текущей версии.
+     *
+     * @param array<int,?int> $responses Снимок ответов до записи голоса.
+     * @return bool В снимке ожидался ровно один ответ.
+     */
+    private static function is_last_vote(array $responses): bool {
+        return count(array_filter($responses, static fn(?int $time): bool => $time === null)) === 1;
     }
 
     /**
@@ -775,25 +784,6 @@ final class command_service {
     }
 
     /**
-     * Ограничивает текущий допуск целями, подходящими для ученического режима.
-     *
-     * @param array|null $state Состояние встречи.
-     * @param int $userid Автор браузерного действия.
-     * @return array|null Действие разрешено через одну или несколько целей.
-     */
-    private static function admission(?array $state, int $userid): ?array {
-        $access = $state === null ? null : access::meeting($state, $userid);
-        if ($access === null) {
-            return null;
-        }
-        $access['goals'] = array_values(array_filter(
-            $access['goals'],
-            static fn(array $goal): bool => access::in_learner_mode($goal['cm'], $userid),
-        ));
-        return $access['goals'] ? $access : null;
-    }
-
-    /**
      * Читает квитанцию этого пользователя по поданному ключу операции.
      *
      * @param int $userid Автор операции.
@@ -850,7 +840,7 @@ final class command_service {
         locks::primary();
         $now = di::get(clock::class)->time();
         $state = reader::state($result['meetingid'], $now);
-        $access = self::admission($state, $userid);
+        $access = access::browser_meeting($state, $userid);
         if ($access === null) {
             return self::result('access_denied');
         }
@@ -861,7 +851,8 @@ final class command_service {
             array_filter($state['goals'], static fn(array $goal): bool => isset($admitted[$goal['id']])),
         ));
         $result['state'] = $state + ['canmutate' => $access['canmutate']];
-        if ($result['conflictmeetingid'] !== null && self::admission(reader::state($result['conflictmeetingid'], $now), $userid) === null) {
+        if ($result['conflictmeetingid'] !== null
+                && access::browser_meeting(reader::state($result['conflictmeetingid'], $now), $userid) === null) {
             $result['conflictmeetingid'] = null;
         }
         return $result;

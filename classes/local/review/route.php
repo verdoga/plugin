@@ -37,11 +37,38 @@ final class route {
     public static function decisions(stdClass $row): array {
         global $DB;
 
-        $positions = ['peer' => [], 'teacher' => []];
         $rows = $DB->get_records('smoothlingua_reviewdecision', ['workid' => $row->id], 'id');
+        return self::index_decisions($rows)[(int) $row->id] ?? ['peer' => [], 'teacher' => []];
+    }
+
+    /**
+     * @param list<int> $workids Допущенные действующие версии обзора.
+     * @return array<int,array{peer:array<int,stdClass>,teacher:array<int,stdClass>}> Доказательства подтверждений по версиям.
+     */
+    public static function overview_decisions(array $workids): array {
+        global $DB;
+
+        $rows = $DB->get_records_list(
+            'smoothlingua_reviewdecision',
+            'workid',
+            $workids,
+            'id',
+            'id, workid, kind, recipientid, reviewerid, state, timeconfirmed, queuekey, operationkey',
+        );
+        return self::index_decisions($rows);
+    }
+
+    /**
+     * @param array<int,stdClass> $rows Сохранённые решения в порядке ID.
+     * @return array<int,array{peer:array<int,stdClass>,teacher:array<int,stdClass>}> Позиции по версии, стадии и получателю.
+     */
+    private static function index_decisions(array $rows): array {
+        $positions = [];
         foreach ($rows as $decision) {
-            if (isset($positions[$decision->kind])) {
-                $positions[$decision->kind][(int) $decision->recipientid] = $decision;
+            if (in_array($decision->kind, work::KINDS, true)) {
+                $workid = (int) $decision->workid;
+                $positions[$workid] ??= ['peer' => [], 'teacher' => []];
+                $positions[$workid][$decision->kind][(int) $decision->recipientid] = $decision;
             }
         }
         return $positions;
@@ -168,8 +195,7 @@ final class route {
         if ($peer['state'] === 'pending' || $teacher['state'] === 'pending') {
             return ['state' => 'open', 'reason' => null, 'stages' => $stages];
         }
-        if ($teacher['state'] === 'reviewed' || ($teacher['state'] !== 'unavailable'
-                && ($peer['state'] === 'reviewed' || $peer['state'] !== 'unavailable'))) {
+        if ($teacher['state'] === 'reviewed' || ($teacher['state'] !== 'unavailable' && $peer['state'] !== 'unavailable')) {
             return ['state' => 'reviewed', 'reason' => null, 'stages' => $stages];
         }
         $reason = $teacher['state'] === 'unavailable' ? $teacher['reason'] : $peer['reason'];

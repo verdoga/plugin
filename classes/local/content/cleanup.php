@@ -1024,15 +1024,20 @@ final class cleanup {
         $nodes = 'SELECT id FROM {smoothlingua_node} WHERE lessonid = :lessonid';
         $attempts = "SELECT id FROM {smoothlingua_attempt} WHERE nodeid IN ($nodes)";
         $responsenodes = 'SELECT id FROM {smoothlingua_node} WHERE lessonid = :responselessonid';
-        $responses = "SELECT id FROM {smoothlingua_response} WHERE attemptid IN ($attempts) OR nodeid IN ($responsenodes)";
+        $responses = "SELECT id FROM {smoothlingua_response} WHERE attemptid IN ($attempts)
+                       UNION
+                      SELECT id FROM {smoothlingua_response} WHERE nodeid IN ($responsenodes)";
         $params = ['lessonid' => $lessonid];
         $responseparams = $params + ['responselessonid' => $lessonid];
-        $foreignresponses = "SELECT 1 FROM {smoothlingua_response} r
-                              LEFT JOIN {smoothlingua_attempt} a ON a.id = r.attemptid
-                              LEFT JOIN {smoothlingua_node} an ON an.id = a.nodeid
-                              LEFT JOIN {smoothlingua_node} rn ON rn.id = r.nodeid
-                                  WHERE (an.lessonid = :lessonid OR rn.lessonid = :responselessonid)
-                                    AND (an.id IS NULL OR rn.id IS NULL OR an.lessonid <> rn.lessonid)";
+        // Каждая ветвь ограничивает поиск своим ключом, сохраняя проверку обеих сторон ответа.
+        $responsejoins = 'FROM {smoothlingua_response} r
+                     LEFT JOIN {smoothlingua_attempt} a ON a.id = r.attemptid
+                     LEFT JOIN {smoothlingua_node} an ON an.id = a.nodeid
+                     LEFT JOIN {smoothlingua_node} rn ON rn.id = r.nodeid';
+        $brokenlink = 'an.id IS NULL OR rn.id IS NULL OR an.lessonid <> rn.lessonid';
+        $foreignresponses = "SELECT 1 $responsejoins WHERE an.lessonid = :lessonid AND ($brokenlink)
+                             UNION ALL
+                             SELECT 1 $responsejoins WHERE rn.lessonid = :responselessonid AND ($brokenlink)";
         if ($DB->record_exists_select('smoothlingua_nodecontent', "nodeid IN ($nodes)", $params)
                 || $DB->record_exists_sql($foreignresponses, $responseparams)) {
             throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');

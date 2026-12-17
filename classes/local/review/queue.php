@@ -186,11 +186,16 @@ final class queue {
             return self::listing([], 0, $page);
         }
 
-        access::primary_reads();
         $rows = [];
         $total = 0;
         foreach (self::overview_entries($userid, $courseid, $state) as [$cm, $row, $route]) {
             if ($total >= $offset && $total - $offset < $limit) {
+                // Права Moodle могли измениться во время расчёта порции.
+                access::primary_reads();
+                $cm = self::overview_cm((int) $row->cmid, (int) $row->courseid, $userid);
+                if ($cm === null || !work::matches_module($cm, $row)) {
+                    continue;
+                }
                 $rows[] = self::overview_row($cm, $row, $route);
             }
             $total++;
@@ -215,20 +220,24 @@ final class queue {
         }
         $cursor = PHP_INT_MAX;
         do {
+            access::primary_reads();
             $entries = $DB->get_records_select(
-                'smoothlingua_reviewwork', $condition, $params + ['cursor' => $cursor], 'id DESC', 'id, cmid, courseid', 0, self::CHUNK,
+                'smoothlingua_reviewwork',
+                $condition,
+                $params + ['cursor' => $cursor],
+                'id DESC',
+                'id, cmid, courseid',
+                0,
+                self::CHUNK,
             );
-            foreach ($entries as $id => $entry) {
-                $cursor = (int) $id;
-                $cm = assignment_context::visible_cm((int) $entry->cmid, (int) $entry->courseid, $userid);
-                if ($cm === null || !can_access_course($cm->get_course(), $userid, 'mod/smoothlingua:viewreviewoverview', true)) {
-                    continue;
-                }
-                $row = work::record($cursor);
-                if ($row === null || !work::matches_module($cm, $row)) {
-                    continue;
-                }
-                $route = self::overview_route($cm, $row);
+            if ($entries === []) {
+                return;
+            }
+            $cursor = (int) array_key_last($entries);
+            $confirmed = self::overview_records($entries, $userid);
+            $routes = self::overview_routes($confirmed);
+            foreach ($confirmed as $id => [$cm, $row]) {
+                $route = $routes[$id] ?? route::inspect($cm, $row, [], [], [], []);
                 if ($state === null || $state === $route['state']) {
                     yield [$cm, $row, $route];
                 }
@@ -237,19 +246,111 @@ final class queue {
     }
 
     /**
+     * @param array<int,stdClass> $entries Координаты необработанной порции в порядке выдачи.
+     * @param int $userid Субъект проверки.
+     * @return array<int,array{cm_info,stdClass}> Допущенные работы с совпадающими координатами.
+     */
+    private static function overview_records(array $entries, int $userid): array {
+        $modules = [];
+        $allowed = [];
+        foreach ($entries as $id => $entry) {
+            $courseid = (int) $entry->courseid;
+            $cmid = (int) $entry->cmid;
+            $modules[$courseid] ??= [];
+            if (!array_key_exists($cmid, $modules[$courseid])) {
+                $modules[$courseid][$cmid] = self::overview_cm($cmid, $courseid, $userid);
+            }
+            if ($modules[$courseid][$cmid] !== null) {
+                $allowed[$id] = $modules[$courseid][$cmid];
+            }
+        }
+        $records = work::overview_records(array_keys($allowed));
+        $confirmed = [];
+        foreach ($allowed as $id => $cm) {
+            $row = $records[$id] ?? null;
+            if ($row !== null && work::matches_module($cm, $row)) {
+                $confirmed[$id] = [$cm, $row];
+            }
+        }
+        return $confirmed;
+    }
+
+    /**
+     * @param int $cmid ID элемента Moodle.
+     * @param int $courseid ID курса.
+     * @param int $userid Субъект проверки.
+     * @return cm_info|null Элемент, доступный в обзоре.
+     */
+    private static function overview_cm(int $cmid, int $courseid, int $userid): ?cm_info {
+        $cm = assignment_context::visible_cm($cmid, $courseid, $userid);
+        return $cm !== null && can_access_course($cm->get_course(), $userid, 'mod/smoothlingua:viewreviewoverview', true)
+            ? $cm : null;
+    }
+
+    /**
+     * @param array<int,array{cm_info,stdClass}> $confirmed Допущенные версии порции.
+     * @return array<int,array> Вычисленные маршруты действующих версий.
+     */
+    private static function overview_routes(array $confirmed): array {
+        $active = [];
+        $courses = [];
+        foreach ($confirmed as $id => [$cm, $row]) {
+            if (in_array($row->state, ['open', 'blocked'], true)) {
+                $active[$id] = $row;
+                $courses[(int) $cm->course] = true;
+            }
+        }
+        if ($active === []) {
+            return [];
+        }
+
+        $modes = work::overview_modes(array_keys($courses));
+        $sources = work::overview_sources($active);
+        $decisions = route::overview_decisions(array_keys($active));
+        $routes = [];
+        foreach ($active as $id => $row) {
+            [$cm] = $confirmed[$id];
+            ['links' => $links, 'validscope' => $validscope] = $sources[$id];
+            $routes[$id] = route::inspect(
+                $cm,
+                $row,
+                $links,
+                self::overview_proof($row, $links, $validscope),
+                $modes[(int) $cm->course],
+                $decisions[$id] ?? ['peer' => [], 'teacher' => []],
+            );
+        }
+        $current = work::overview_modes(array_keys($courses));
+        foreach ($active as $id => $row) {
+            [$cm] = $confirmed[$id];
+            if ($modes[(int) $cm->course] !== $current[(int) $cm->course]) {
+                $routes[$id] = self::overview_route($cm, $row);
+            }
+        }
+        return $routes;
+    }
+
+    /**
      * @param cm_info $cm Допущенный модуль.
      * @param stdClass $row Точная работа.
-     * @return array Действующий маршрут.
+     * @return array Маршрут после изменения режимов во время чтения порции.
      */
     private static function overview_route(cm_info $cm, stdClass $row): array {
-        if (!in_array($row->state, ['open', 'blocked'], true)) {
-            return route::inspect($cm, $row, [], [], [], []);
-        }
         $links = work::links($row);
-        $proof = work::stored_scope($row, $links) === null
-            ? ['status' => 'source_unavailable', 'scope' => null, 'attempts' => []]
-            : work::read_proof($row, $links);
+        $proof = self::overview_proof($row, $links, work::stored_scope($row, $links) !== null);
         return route::inspect($cm, $row, $links, $proof, work::modes((int) $cm->course), route::decisions($row));
+    }
+
+    /**
+     * @param stdClass $row Версия с доказанным уроком.
+     * @param array<int,stdClass> $links Принадлежащие версии попытки.
+     * @param bool $validscope Историческая область доказана по полному списку связей.
+     * @return array Доказательство действующего источника.
+     */
+    private static function overview_proof(stdClass $row, array $links, bool $validscope): array {
+        return $validscope
+            ? work::read_proof($row, $links)
+            : ['status' => 'source_unavailable', 'scope' => null, 'attempts' => []];
     }
 
     /**

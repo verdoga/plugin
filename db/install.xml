@@ -716,6 +716,7 @@
       <INDEXES>
         <INDEX NAME="sourcekey" UNIQUE="true" FIELDS="sourcekey"/>
         <INDEX NAME="course-state" UNIQUE="false" FIELDS="courseid,state"/>
+        <INDEX NAME="course-id" UNIQUE="false" FIELDS="courseid,id"/>
         <INDEX NAME="scopekey" UNIQUE="false" FIELDS="scopekey"/>
       </INDEXES>
     </TABLE>

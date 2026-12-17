@@ -272,9 +272,9 @@ function smoothlingua_meeting_selected(stdClass $course, array $key, array $assi
         throw new invalid_parameter_exception();
     }
     locks::primary();
-    $open = reader::open_target($key['courseid'], $key['cmid'], $key['nodeid'], $assignment['groupid'], $now);
-    if ($open !== null && meeting_view::admitted($open, $userid, $now) !== null) {
-        $details = new url(meeting_page::PATH, ['meetingid' => $open]);
+    $open = reader::occupied_target($key['courseid'], $key['cmid'], $key['nodeid'], $assignment['groupid'], $now);
+    if (access::browser_meeting($open, $userid) !== null) {
+        $details = new url(meeting_page::PATH, ['meetingid' => $open['meetingid']]);
         $message = meeting_page::flash($url);
         if ($message !== null) {
             meeting_page::redirect($details, $message['text'], $message['type']);
@@ -317,10 +317,7 @@ function smoothlingua_meeting_candidate(int $id, array $assignment, int $userid,
     if ($candidate === null) {
         return null;
     }
-    $state = $candidate['state'];
-    return !$state['historical'] && $state['courseid'] === $assignment['courseid']
-        && $state['groupid'] === $assignment['groupid'] && $state['members'] === $assignment['members']
-        && in_array($state['time_state'], ['awaiting_confirmation', 'reconfirming', 'confirmed'], true) ? $candidate : null;
+    return reader::matches_assignment($candidate['state'], $assignment) ? $candidate : null;
 }
 
 /**
@@ -336,14 +333,14 @@ function smoothlingua_meeting_candidate(int $id, array $assignment, int $userid,
 function smoothlingua_meeting_candidates(array $assignment, url $url, int $userid, int $afterid, int $now): array {
     $listing = meeting_view::listing(
         $afterid,
-        static fn(int $after): array => reader::compatible(
-            $assignment['courseid'], $assignment['groupid'], $assignment['members'], $after, meeting_view::PERPAGE, $now,
+        static fn(int $after): array => meeting_view::admitted_batch(
+            $assignment['courseid'],
+            $userid,
+            $now,
+            reader::compatible_candidates($assignment['courseid'], $assignment['groupid'], $after, meeting_view::PERPAGE),
+            static fn(array $state): bool => reader::matches_assignment($state, $assignment),
         ),
-        static function (int $id) use ($assignment, $userid, $now, $url): ?array {
-            $candidate = smoothlingua_meeting_candidate($id, $assignment, $userid, $now);
-            if ($candidate === null) {
-                return null;
-            }
+        static function (int $id, array $candidate) use ($url): array {
             $state = $candidate['state'];
             $join = new url($url, ['joinid' => $id, 'proposalid' => $state['proposalid']]);
             return meeting_view::row($state, $candidate['goals'], $join, get_string('meetingaction_attach', meeting_page::COMPONENT));

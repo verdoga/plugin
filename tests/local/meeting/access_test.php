@@ -22,6 +22,8 @@ use context_course;
 use core_courseformat\formatactions;
 use mod_smoothlingua\local\assignment\context as assignment_context;
 use mod_smoothlingua\local\player\snapshot;
+use mod_smoothlingua\local\speaking\access as speaking_access;
+use mod_smoothlingua\output\meeting_view;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\TestWith;
 
@@ -74,6 +76,96 @@ final class access_test extends \advanced_testcase {
         self::assertFalse(access::can_list($course, $this->teacherid));
         self::assertNull(access::goal($this->courseid, $this->cmid, $nodeid, $groupid, $unenrolled));
         self::assertNotNull(access::goal($this->courseid, $this->cmid, $nodeid, $groupid, $second));
+    }
+
+    /** Сопоставляет браузерный допуск порции с отдельным чтением точных групп и версий. */
+    public function test_batch_matches_separate_admissions_and_rejects_stale_state(): void {
+        global $DB;
+        [$author, $peer, $nodeid, $groupid, $assignmentid] = $this->assigned_pair();
+        $othergroup = $this->assignment_group([$author, $peer], [
+            'name' => $DB->get_field('groups', 'name', ['id' => $groupid], MUST_EXIST),
+        ]);
+        $otherassignment = $this->bind_pairs($nodeid, [$groupid, $othergroup])[$othergroup];
+        $one = $this->create_meeting($author, $nodeid, $assignmentid);
+        $two = $this->create_meeting($author, $nodeid, $otherassignment);
+        $keys = ['meetingid' => $two['meetingid'], 'proposalid' => $two['proposalid']];
+        $this->command($peer, 'accept_time', $keys);
+        $request = $this->command($author, 'request_cancellation', $keys);
+        self::assertSame('applied', $request['outcome']);
+        $now = time();
+        $ids = [$one['meetingid'], $two['meetingid']];
+        $raw = reader::list_for_user($this->courseid, $peer, 0, 25, $now);
+        $batch = reader::states($this->courseid, $raw['meetingids'], $now);
+        self::assertSame($ids, array_keys($batch['states']));
+        $states = [];
+        $goals = [];
+        foreach ($ids as $id) {
+            $individual = meeting_view::admitted($id, $peer, $now);
+            self::assertNotNull($individual);
+            $states[$id] = $individual['state'];
+            $goals[$id] = $individual['goals'][0]['groupid'];
+        }
+        self::assertSame($states, $batch['states']);
+        self::assertSame([$groupid, $othergroup], array_values($goals));
+        $listing = meeting_view::admitted_batch($this->courseid, $peer, $now, $raw, static fn(array $state): bool => true);
+        self::assertSame($goals, array_map(static fn(array $row): int => $row['goals'][0]['groupid'], $listing['admitted']));
+
+        $started = $states[$two['meetingid']]['proposal']['timestart'];
+        $history = meeting_view::admitted_batch($this->courseid, $peer, $started, $raw, static fn(array $state): bool =>
+            $state['historical']);
+        self::assertSame([$two['meetingid']], array_keys($history['admitted']));
+        self::assertSame('expired', $history['admitted'][$two['meetingid']]['state']['cancelstatus']);
+
+        // Чужой указатель должен отклоняться даже при наличии его законного владельца в той же порции.
+        $DB->set_field('smoothlingua_meet', 'proposalid', $two['proposalid'], ['id' => $one['meetingid']]);
+        $DB->set_field('smoothlingua_meet', 'cancelid', $request['cancelid'], ['id' => $one['meetingid']]);
+        self::assertSame([$two['meetingid'] => true], reader::unchanged($this->courseid, $peer, $batch['versions']));
+        self::assertSame([$two['meetingid']], array_keys(reader::states($this->courseid, $ids, $now)['states']));
+        $DB->set_field('smoothlingua_meet', 'proposalid', $one['proposalid'], ['id' => $one['meetingid']]);
+        $fresh = reader::states($this->courseid, $ids, $now);
+        self::assertNull($fresh['states'][$one['meetingid']]['cancellation']);
+
+        // Состав Moodle меняется между объективным и пользовательским чтением.
+        groups_remove_member($groupid, $peer);
+        $admitted = access::browser_meetings($this->courseid, $batch['states'], $batch['publications'], $peer);
+        self::assertSame([$two['meetingid']], array_keys($admitted));
+
+        // Старая ревизия не подходит для допуска даже при том же устойчивом ID цели.
+        $this->publish_assignment_revision([['speech', 'task', null, true]], 2);
+        self::assertSame([], access::browser_meetings($this->courseid, $batch['states'], $batch['publications'], $peer));
+    }
+
+    /** Длинная цепочка попеременного обмена ролями сохраняет состав через границу порций. */
+    public function test_batch_preserves_role_handoff_across_assignment_batches(): void {
+        global $DB;
+        [$author, $peer, $nodeid, $groupid, $assignmentid] = $this->assigned_pair();
+        $meeting = $this->create_meeting($author, $nodeid, $assignmentid);
+        $original = (array) $DB->get_record('smoothlingua_grpassign', ['id' => $assignmentid], '*', MUST_EXIST);
+        $roles = $DB->get_records('smoothlingua_grprole', ['assignmentid' => $assignmentid], 'userid');
+        $boundid = $assignmentid;
+        for ($version = 1; $version <= 27; $version++) {
+            $changed = (int) $original['timecreated'] + $version;
+            $DB->update_record('smoothlingua_grpassign', [
+                'id' => $boundid, 'closereason' => 'roles_changed', 'timeclosed' => $changed,
+            ]);
+            $boundid = (int) $DB->insert_record('smoothlingua_grpassign', [
+                'swaproles' => $version % 2, 'timecreated' => $changed,
+            ] + $original);
+            foreach ($roles as $role) {
+                $DB->insert_record('smoothlingua_grprole', ['assignmentid' => $boundid] + (array) $role);
+            }
+        }
+        $DB->set_field('smoothlingua_groupcfg', 'swaproles', 1, ['id' => $original['cfgid']]);
+        $DB->set_field('smoothlingua_groupbind', 'assignmentid', $boundid, ['cfgid' => $original['cfgid'], 'groupid' => $groupid]);
+
+        $now = time();
+        $id = $meeting['meetingid'];
+        $state = reader::state($id, $now);
+        $batch = reader::states($this->courseid, [$id], $now);
+        self::assertSame($boundid, $state['goals'][0]['assignmentid']);
+        self::assertTrue($state['goals'][0]['facts']['current']['rolehandoff']);
+        self::assertSame($state, $batch['states'][$id]);
+        self::assertSame([$id], array_keys(access::browser_meetings($this->courseid, $batch['states'], $batch['publications'], $peer)));
     }
 
     /** Обычная запись зачисления начинает и прекращает действовать независимо от кэша сеанса. */
@@ -195,7 +287,7 @@ final class access_test extends \advanced_testcase {
 
     /** Нода speaking и назначение блока различаются, участник другой ветви сохраняет голос. */
     public function test_variant_pair_can_vote_across_branches_without_granting_the_other_speaking_path(): void {
-        [$first, $second] = $this->assignment_users(2);
+        [$first, $second, $outsider] = $this->assignment_users(3);
         $nodes = $this->publish_assignment_revision([
             ['block', 'variants', null],
             ['left', 'variant', 'block'],
@@ -210,6 +302,7 @@ final class access_test extends \advanced_testcase {
         $firsthaspath = $this->assert_variant_goal($first, $nodes, $groupid, $assignmentid);
         $secondhaspath = $this->assert_variant_goal($second, $nodes, $groupid, $assignmentid);
         self::assertNotSame($firsthaspath, $secondhaspath);
+        self::assertNull(speaking_access::meeting_chat_url($this->assignment_cm($outsider), $speech, $outsider, $assignmentid));
 
         [$author, $peer] = $firsthaspath ? [$first, $second] : [$second, $first];
         $this->setUser($author);
@@ -371,7 +464,15 @@ final class access_test extends \advanced_testcase {
         self::assertSame($nodes['block'], $speech['targetnodeid']);
         self::assertSame($nodes['left-speech'], $speech['nodeid']);
         self::assertSame($assignmentid, $speech['assignmentid']);
-        return snapshot::can_access_speaking($speech['cm'], $speech['publication'], $userid, $speech['nodeid'], $assignmentid);
+        $scope = speaking_access::resolve($speech['cm'], $speech['nodeid'], $userid, $assignmentid, null);
+        self::assertSame('assignment', $scope['readtier']);
+        self::assertTrue($scope['canwrite']);
+        $chaturl = speaking_access::meeting_chat_url($speech['cm'], $speech['nodeid'], $userid, $assignmentid);
+        self::assertNotNull($chaturl);
+        self::assertSame(speaking_access::chat_url($scope)->out(false), $chaturl->out(false));
+        $haspath = snapshot::can_access_speaking($speech['cm'], $speech['publication'], $userid, $speech['nodeid'], $assignmentid);
+        self::assertSame($haspath, $scope['cansubmit']);
+        return $haspath;
     }
 
     /** Присоединяет ещё одну цель к существующему интервалу через обычную команду. */

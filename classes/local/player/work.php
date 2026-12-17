@@ -643,7 +643,7 @@ final class work {
                 static fn(mixed $input): bool => $input !== null,
             );
         }
-        $validated = submission::widget_values($type, $form, $inputs);
+        $validated = widget_input::values($type, $form, $inputs);
         $saved = array_map(static function (array $value): array {
             $value['iscorrect'] = null;
             return $value;
@@ -1318,11 +1318,11 @@ final class work {
         if ($kind !== 'question' && $kind !== 'multifill') {
             return array_any($values, static fn(array $value): bool => $value['choiceindex'] > 0);
         }
-        $seed = $initial === null ? null : submission::normalize_lines($initial);
+        $seed = $initial === null ? null : widget_input::normalize_lines($initial);
         foreach ($values as $value) {
             $text = $value['textvalue'];
-            if ($text !== null && submission::has_nonblank_text($text)
-                    && ($seed === null || submission::normalize_lines($text) !== $seed)) {
+            if ($text !== null && widget_input::has_nonblank_text($text)
+                    && ($seed === null || widget_input::normalize_lines($text) !== $seed)) {
                 return true;
             }
         }

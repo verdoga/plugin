@@ -173,10 +173,18 @@ final class routing_test extends advanced_testcase {
         self::assertSame(0, (int) $DB->get_field('smoothlingua_attempt', 'isteacherreviewed', ['id' => $attempt]));
 
         $this->setAdminUser();
+        $sink = $this->redirectEvents();
+        $writes = $DB->perf_get_writes();
         $overview = queue::overview((int) $USER->id, $this->courseid, 'closed', 0, 20);
         self::assertSame([$badreview], array_column($overview['rows'], 'reviewid'));
+        self::assertSame(1, $overview['total']);
         self::assertSame('source_unavailable', $overview['rows'][0]['reason']);
         self::assertArrayNotHasKey('operationkey', $overview['rows'][0]);
+        $lastpage = queue::overview((int) $USER->id, $this->courseid, null, 64, 25);
+        self::assertSame(['rows' => $overview['rows'], 'total' => 65, 'page' => 2, 'focusid' => null], $lastpage);
+        self::assertSame($writes, $DB->perf_get_writes());
+        self::assertSame([], $sink->get_events());
+        $sink->close();
 
         $this->assert_reconciliation_continues($badreview, $lastreview);
         $DB->set_field('smoothlingua_spwork', 'throughmessageid', $source->throughmessageid, ['id' => $source->id]);
@@ -185,6 +193,30 @@ final class routing_test extends advanced_testcase {
         $restored = $this->review_form($this->teacherid, $badreview, 'teacher');
         self::assertSame($oldform['operationkey'], $restored['operationkey']);
         self::assertSame(1, $DB->count_records('smoothlingua_reviewdecision', ['workid' => $badreview, 'kind' => 'teacher']));
+    }
+
+    /** Посторонняя незамкнутая связь не делает укороченный состав версии допустимым. */
+    public function test_overview_counts_invalid_members_before_projecting_routes(): void {
+        global $DB, $USER;
+
+        $this->resetAfterTest();
+        $this->preventResetByRollback();
+        $this->create_assignment_activity(NOGROUPS);
+        [$author] = $this->assignment_users(1);
+        $node = $this->publish_assignment_revision([['review-speech', 'task', null, true]])['review-speech'];
+        $this->enable_routes();
+        $attempt = $this->accepted_text($author, $node);
+        $reviewid = $this->open_route($attempt);
+        $extra = (int) $DB->get_field_sql('SELECT MAX(id) FROM {smoothlingua_attempt}') + 1;
+        $this->setAdminUser();
+        self::assertSame([$reviewid], array_column(queue::overview((int) $USER->id, null, 'open', 0, 25)['rows'], 'reviewid'));
+
+        $DB->insert_record('smoothlingua_reviewattempt', ['workid' => $reviewid, 'attemptid' => $extra, 'requiresreview' => 0]);
+        $listing = queue::overview((int) $USER->id, null, 'closed', 0, 25);
+        self::assertSame([$reviewid], array_column($listing['rows'], 'reviewid'));
+        self::assertSame('source_unavailable', $listing['rows'][0]['reason']);
+        self::assertSame(0, queue::overview((int) $USER->id, null, 'open', 0, 25)['total']);
+        self::assertSame(['rows' => [], 'total' => 0, 'page' => 0, 'focusid' => null], queue::overview($author, null, null, 0, 25));
     }
 
     /** Утрата части обычного снимка закрывает review, сохраняя разрешённые авторские метаданные. */

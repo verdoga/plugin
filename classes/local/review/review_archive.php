@@ -21,6 +21,7 @@ namespace mod_smoothlingua\local\review;
 
 use mod_smoothlingua\local\content\text_storage;
 use mod_smoothlingua\local\player\review_snapshot;
+use mod_smoothlingua\local\player\review_source;
 use mod_smoothlingua\local\player\work as player_work;
 use moodle_exception;
 
@@ -626,8 +627,7 @@ final class review_archive {
         }
         $pin = $assignment['reviewproofkey'] ?? null;
         if ($pin !== null) {
-            sort($ids, SORT_NUMERIC);
-            if (!identity::is_digest($pin) || ($pin === hash('sha256', json_encode([1, $ids], JSON_THROW_ON_ERROR))
+            if (!identity::is_digest($pin) || ($pin === review_source::cycle_key($ids)
                     && (int) $assignment['reviewepoch'] !== (int) $work['reviewepoch'])) {
                 self::invalid();
             }

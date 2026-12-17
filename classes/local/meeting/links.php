@@ -19,7 +19,6 @@ declare(strict_types=1);
 
 namespace mod_smoothlingua\local\meeting;
 
-use core\exception\moodle_exception;
 use core\url;
 use mod_smoothlingua\local\assignment\targets;
 use mod_smoothlingua\local\player\assignments;
@@ -66,53 +65,90 @@ final class links {
      * @return list<array{label:string,url:url}>
      */
     public static function activities(array $goals, int $userid): array {
+        $bypublication = [];
+        $chats = [];
+        foreach ($goals as $index => $goal) {
+            $publication = $goal['publication'];
+            $key = $goal['cmid'] . ':' . $publication['contentid'];
+            $bypublication[$key][$index] = $goal;
+            $chats[$index] = self::chat($goal, $userid);
+        }
+        $tasks = [];
+        foreach ($bypublication as $batch) {
+            $tasks += self::activities_in_publication($batch, $userid);
+        }
+
         $result = [];
-        foreach ($goals as $goal) {
-            $task = self::activity($goal, $userid);
-            $chat = self::chat($goal, $userid);
+        foreach (array_keys($goals) as $index) {
+            $task = $tasks[$index] ?? null;
             if ($task !== null) {
                 $result[] = $task;
             }
-            if ($chat !== null) {
+            if ($chats[$index] !== null) {
                 $label = $task === null ? get_string('meetingopenchat', 'mod_smoothlingua')
                     : get_string('meetingopenchatnamed', 'mod_smoothlingua', $task['label']);
-                $result[] = ['label' => $label, 'url' => $chat];
+                $result[] = ['label' => $label, 'url' => $chats[$index]];
             }
         }
         return $result;
     }
 
     /**
-     * Проверяет доступ к размещению и строит штатный адрес текущей страницы.
+     * Проверяет пути работ, затем читает заголовки только для допущенных размещений.
      *
-     * @param array $goal Проверенная привязка.
-     * @param int $userid Участник встречи.
-     * @return array{label:string,url:url}|null
+     * @param array<int,array> $goals Привязки одной публикации в элементе курса.
+     * @param int $userid Субъект.
+     * @return array<int,array{label:string,url:url}> Допущенные ссылки с исходными ключами целей.
      */
-    private static function activity(array $goal, int $userid): ?array {
-        $placement = $goal['placement'];
-        $cm = $goal['cm'];
-        $publication = $goal['publication'];
-        if ($placement['speaking'] ?? false) {
-            if (!snapshot::can_access_speaking($cm, $publication, $userid, $goal['nodeid'], $goal['assignmentid'])) {
-                return null;
+    private static function activities_in_publication(array $goals, int $userid): array {
+        $first = reset($goals);
+        $cm = $first['cm'];
+        $publication = $first['publication'];
+        $overlay = assignments::resolve_progress($cm, $publication, $userid);
+        $speaking = array_filter($goals, static fn(array $goal): bool => (bool) ($goal['placement']['speaking'] ?? false));
+        $visible = snapshot::visible_speaking_paths($cm, $publication, $userid, $speaking, $overlay);
+        $pages = array_column($publication['pages'], null, 'pageid');
+        $areas = targets::areas($publication);
+        $admitted = [];
+        foreach ($goals as $index => $goal) {
+            $placement = $goal['placement'];
+            $page = $pages[$placement['pageid']] ?? null;
+            $eligible = isset($speaking[$index]) ? isset($visible[$index]) : isset($overlay['visible'][$placement['placementid']]);
+            if ($page === null || !$eligible) {
+                continue;
             }
-        } else if (!isset(assignments::resolve_progress($cm, $publication, $userid)['visible'][$placement['placementid']])) {
-            return null;
+            $admitted[$index] = self::activity_route($goal, $page['locator'], $areas[$goal['nodeid']]['branchnodeid'] ?? null);
         }
-        $page = array_column($publication['pages'], null, 'pageid')[$placement['pageid']] ?? null;
-        if ($page === null) {
-            return null;
+        $titles = targets::work_titles($publication, array_column($admitted, 'placementid'));
+        $result = [];
+        foreach ($admitted as $index => $route) {
+            $title = $titles[$route['placementid']] ?? '';
+            $result[$index] = [
+                'label' => $title !== '' ? $title : get_string('meetingopenactivity', 'mod_smoothlingua'),
+                'url' => $route['url'],
+            ];
         }
-        $params = ['id' => $goal['cmid'], 'page' => $page['locator']];
+        return $result;
+    }
+
+    /**
+     * Собирает адрес проверенного размещения.
+     *
+     * @param array $goal Допущенная привязка.
+     * @param string $locator Локатор опубликованной страницы.
+     * @param int|null $branch Назначенная авторская ветвь.
+     * @return array{placementid:int,url:url} Редакция размещения и адрес.
+     */
+    private static function activity_route(array $goal, string $locator, ?int $branch): array {
+        $params = ['id' => $goal['cmid'], 'page' => $locator];
         $params['assignment'] = page_view::encode_choices([$goal['targetnodeid'] => $goal['assignmentid']]);
-        $branch = targets::areas($publication)[$goal['nodeid']]['branchnodeid'] ?? null;
         if ($branch !== null) {
             $params['variant'] = page_view::encode_choices([$goal['targetnodeid'] => $branch]);
         }
-        $url = new url('/mod/smoothlingua/view.php', $params, "smoothlingua-node-{$goal['cmid']}-{$goal['nodeid']}");
-        $title = targets::work_titles($publication, [$placement['placementid']])[$placement['placementid']] ?? '';
-        return ['label' => $title !== '' ? $title : get_string('meetingopenactivity', 'mod_smoothlingua'), 'url' => $url];
+        return [
+            'placementid' => $goal['placement']['placementid'],
+            'url' => new url('/mod/smoothlingua/view.php', $params, "smoothlingua-node-{$goal['cmid']}-{$goal['nodeid']}"),
+        ];
     }
 
     /**
@@ -126,14 +162,6 @@ final class links {
         if (!($goal['placement']['speaking'] ?? false)) {
             return null;
         }
-        try {
-            $scope = speaking_access::resolve($goal['cm'], $goal['nodeid'], $userid, $goal['assignmentid'], null);
-        } catch (moodle_exception $exception) {
-            if ($exception->module === 'mod_smoothlingua' && $exception->errorcode === 'assignmentaccessdenied') {
-                return null;
-            }
-            throw $exception;
-        }
-        return $scope['readtier'] === 'assignment' && $scope['canwrite'] ? speaking_access::chat_url($scope) : null;
+        return speaking_access::meeting_chat_url($goal['cm'], $goal['nodeid'], $userid, $goal['assignmentid']);
     }
 }

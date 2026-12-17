@@ -265,6 +265,58 @@ final class snapshot {
             return false;
         }
         $overlay = assignments::resolve_progress($cm, $publication, $userid);
+        return self::speaking_path_visible($cm, $publication, $userid, $nodeid, $assignmentid, $overlay);
+    }
+
+    /**
+     * Проверяет пути говорения по общей неизменяемой проекции одного ученика и ревизии.
+     *
+     * @internal У вызывающей стороны уже есть проверка доступа к элементу и публикации.
+     * @param cm_info $cm Элемент ученика.
+     * @param array $publication Зафиксированная публикация.
+     * @param int $userid Субъект.
+     * @param array<int,array{nodeid:int,assignmentid:int}> $goals Точные пути по ID привязки.
+     * @param array $overlay Проекция resolve_progress ученика и той же ревизии.
+     * @return array<int,true> Доступные привязки.
+     */
+    public static function visible_speaking_paths(
+        cm_info $cm,
+        array $publication,
+        int $userid,
+        array $goals,
+        array $overlay,
+    ): array {
+        if ($goals === [] || $userid <= 0 || !is_enrolled($cm->context, $userid, 'mod/smoothlingua:submit', true)) {
+            return [];
+        }
+        $visible = [];
+        foreach ($goals as $id => $goal) {
+            if (self::speaking_path_visible($cm, $publication, $userid, $goal['nodeid'], $goal['assignmentid'], $overlay)) {
+                $visible[$id] = true;
+            }
+        }
+        return $visible;
+    }
+
+    /**
+     * Проверяет путь в локальном снимке; выбор назначения меняет только этот экземпляр.
+     *
+     * @param cm_info $cm Допущенный элемент.
+     * @param array $publication Зафиксированная публикация.
+     * @param int $userid Субъект.
+     * @param int $nodeid Цель.
+     * @param int|null $assignmentid Точное назначение.
+     * @param array $overlay Проекция ученика и ревизии.
+     * @return bool Пользователь может читать свой путь.
+     */
+    private static function speaking_path_visible(
+        cm_info $cm,
+        array $publication,
+        int $userid,
+        int $nodeid,
+        ?int $assignmentid,
+        array $overlay,
+    ): bool {
         $snapshot = new self($cm, $cm->context, $userid, false, false, $publication, $overlay['visible'], $overlay['scopes']);
         $id = $snapshot->nodeplacements[$nodeid] ?? null;
         if ($id === null || !isset($snapshot->visible[$id]) || isset($snapshot->answerancestors[$id])
@@ -2112,7 +2164,7 @@ final class snapshot {
         $node = $this->placements[$id];
         $type = $node['nodetype'] === 'multifill' ? ($node['checkable'] === true ? 'inline' : 'textarea') : $node['nodetype'];
         try {
-            $form = submission::widget_form(['displaydata' => $display] + $node);
+            $form = widget_input::form(['displaydata' => $display] + $node);
             $segments = $type === 'inline'
                 ? array_column(multifill_markup::display_segments($display['data'], $display['gaps']), 'segments') : [];
         } catch (UnexpectedValueException) {
@@ -2438,7 +2490,7 @@ final class snapshot {
         $item = [
             'record' => 'item', 'kind' => $widget ? 'widget' : 'material', 'sourceid' => $node['sourceid'], 'nodetype' => $type,
         ];
-        $form = $widget ? submission::widget_form(['displaydata' => $display] + $node) : null;
+        $form = $widget ? widget_input::form(['displaydata' => $display] + $node) : null;
         yield $widget ? $item + ['checkable' => $node['checkable'] === true, 'initial' => $form['initial']] : $item;
         yield from $this->review_parts($id, $display['data'], 0, $attemptid, $userid, $files, $byasset);
         foreach ($form['items'] ?? [] as $index => $label) {

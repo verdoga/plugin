@@ -44,6 +44,17 @@ final class reader {
         if ($state === null) {
             return null;
         }
+        return self::effective($state, $now);
+    }
+
+    /**
+     * Вычисляет сроки и непрерывность по уже прочитанным фактам.
+     *
+     * @param array $state Сохранённое состояние.
+     * @param int $now Серверное время операции.
+     * @return array Эффективный снимок.
+     */
+    private static function effective(array $state, int $now): array {
         $assessment = self::assess($state, $now);
         if (!$assessment['historical']) {
             $state['goals'] = $assessment['goals'];
@@ -80,16 +91,32 @@ final class reader {
         $proposal = reset($proposals);
         $cancellations = $cancellation === false ? [] : self::with_responses([$cancellation], 'smoothlingua_meetcaccept', 'cancelid');
         $cancellation = $cancellations ? reset($cancellations) : null;
-        $courseid = (int) $meeting->courseid;
-        $groupid = (int) $meeting->groupid;
+        return self::snapshot(
+            $meeting,
+            $proposal,
+            $cancellation,
+            self::goals($meetingid, (int) $meeting->courseid, (int) $meeting->groupid),
+        );
+    }
+
+    /**
+     * Собирает снимок из привязок и проверенных версий на обоих путях чтения.
+     *
+     * @param stdClass $meeting Строка встречи.
+     * @param array $proposal Текущее предложение с голосами.
+     * @param array|null $cancellation Действующая отмена с голосами.
+     * @param list<array> $goals Привязки с фактами источника.
+     * @return array Сохранённый снимок.
+     */
+    private static function snapshot(stdClass $meeting, array $proposal, ?array $cancellation, array $goals): array {
         return [
-            'meetingid' => $meetingid, 'courseid' => $courseid, 'groupid' => $groupid,
+            'meetingid' => (int) $meeting->id, 'courseid' => (int) $meeting->courseid, 'groupid' => (int) $meeting->groupid,
             'proposalid' => $proposal['id'], 'cancelid' => $cancellation['id'] ?? null,
             'time_state' => $meeting->state, 'proposalstatus' => $proposal['status'],
             'cancelstatus' => $cancellation['status'] ?? null, 'cancellation_pending' => $cancellation !== null,
             'historical' => $meeting->state === 'cancelled' || ($proposal['status'] === 'confirmed' && $proposal['timeclosed'] !== null),
             'members' => array_column($proposal['responses'], 'userid'),
-            'goals' => self::goals($meetingid, $courseid, $groupid),
+            'goals' => $goals,
             'proposal' => $proposal, 'cancellation' => $cancellation,
         ];
     }
@@ -259,15 +286,30 @@ final class reader {
      * @return int|null ID кандидата до проверки пользовательского допуска.
      */
     public static function open_target(int $courseid, int $cmid, int $nodeid, int $groupid, int $now): ?int {
+        return self::occupied_target($courseid, $cmid, $nodeid, $groupid, $now)['meetingid'] ?? null;
+    }
+
+    /**
+     * Возвращает эффективного владельца точного слота до проверки пользователя.
+     *
+     * @param int $courseid Курс.
+     * @param int $cmid Элемент курса.
+     * @param int $nodeid Цель встречи.
+     * @param int $groupid Группа участника.
+     * @param int $now Время чтения.
+     * @return array|null Снимок владельца.
+     */
+    public static function occupied_target(int $courseid, int $cmid, int $nodeid, int $groupid, int $now): ?array {
         $owner = self::reservation($courseid, $cmid, $nodeid, $groupid);
         if ($owner === null) {
             return null;
         }
         $state = self::state($owner['meetingid'], $now);
-        if ($state === null || $state['historical'] || !in_array($owner['goalid'], array_column($state['goals'], 'id'), true)) {
+        if ($state === null || $state['courseid'] !== $courseid || $state['groupid'] !== $groupid || $state['historical']
+                || !in_array($owner['goalid'], array_column($state['goals'], 'id'), true)) {
             return null;
         }
-        return $owner['meetingid'];
+        return $state;
     }
 
     /**
@@ -307,13 +349,12 @@ final class reader {
      *
      * @param int $courseid Курс.
      * @param int $groupid Группа Moodle.
-     * @param list<int> $members Проверенный полный состав.
      * @param int $afterid Исключающая нижняя граница.
      * @param int $limit Размер порции.
-     * @param int $now Текущее серверное время.
      * @return array{meetingids:list<int>,nextafterid:?int}
      */
-    public static function compatible(int $courseid, int $groupid, array $members, int $afterid, int $limit, int $now): array {
+    public static function compatible_candidates(int $courseid, int $groupid, int $afterid, int $limit): array {
+        locks::primary();
         global $DB;
         $limit = self::limit($limit);
         $ids = array_keys($DB->get_records_sql(
@@ -326,15 +367,164 @@ final class reader {
             0,
             $limit + 1,
         ));
-        $result = self::batch($ids, $limit);
-        $members = array_unique($members);
-        sort($members, SORT_NUMERIC);
-        $result['meetingids'] = array_values(array_filter($result['meetingids'], static function (int $id) use ($now, $members): bool {
-            $state = self::state($id, $now);
-            return $state !== null && !$state['historical'] && $state['members'] === $members
-                && in_array($state['time_state'], ['awaiting_confirmation', 'reconfirming', 'confirmed'], true);
-        }));
+        return self::batch($ids, $limit);
+    }
+
+    /**
+     * Сравнивает проверенный снимок с точным входящим назначением.
+     *
+     * @param array $state Снимок встречи.
+     * @param array $assignment Назначение с упорядоченным полным составом.
+     * @return bool Встреча подходит для присоединения.
+     */
+    public static function matches_assignment(array $state, array $assignment): bool {
+        return !$state['historical'] && $state['courseid'] === $assignment['courseid']
+            && $state['groupid'] === $assignment['groupid'] && $state['members'] === $assignment['members']
+            && in_array($state['time_state'], ['awaiting_confirmation', 'reconfirming', 'confirmed'], true);
+    }
+
+    /**
+     * Читает курс, версии и цели одной сырой порции встреч.
+     *
+     * @param int $courseid Допущенный курс.
+     * @param list<int> $ids Кандидаты в исходном порядке.
+     * @param int $now Время страницы.
+     * @return array{states:array<int,array>,versions:array<int,array>,publications:array<int,array>}
+     */
+    public static function states(int $courseid, array $ids, int $now): array {
+        global $DB;
+        locks::primary();
+        $result = ['states' => [], 'versions' => [], 'publications' => []];
+        if ($ids === []) {
+            return $result;
+        }
+        [$in, $params] = $DB->get_in_or_equal($ids, SQL_PARAMS_NAMED, 'meeting');
+        $meetings = $DB->get_records_select(
+            'smoothlingua_meet',
+            "courseid = :courseid AND id $in",
+            $params + ['courseid' => $courseid],
+        );
+        [$proposals, $cancellations] = self::current_versions($meetings);
+        $meetings = array_filter(
+            $meetings,
+            static fn(stdClass $row): bool => ($proposals[$row->proposalid]['meetingid'] ?? null) === (int) $row->id,
+        );
+        if ($meetings === []) {
+            return $result;
+        }
+        $rows = $DB->get_records_list('smoothlingua_meetgoal', 'meetingid', array_keys($meetings), 'meetingid,id');
+        $goals = [];
+        foreach ($rows as $row) {
+            $goals[(int) $row->id] = self::goal_record($row, (int) $meetings[$row->meetingid]->groupid);
+        }
+        $sources = context::meeting_facts_batch($courseid, $goals);
+        $bymeeting = [];
+        foreach ($goals as $id => $goal) {
+            $bymeeting[$rows[$id]->meetingid][] = $goal + ['facts' => $sources['facts'][$id] ?? null];
+        }
+        foreach ($ids as $id) {
+            $meeting = $meetings[$id] ?? null;
+            if ($meeting === null) {
+                continue;
+            }
+            $proposal = $proposals[$meeting->proposalid];
+            $cancellation = $cancellations[$meeting->cancelid] ?? null;
+            if (($cancellation['meetingid'] ?? null) !== $id) {
+                $cancellation = null;
+            }
+            $state = self::snapshot($meeting, $proposal, $cancellation, $bymeeting[$id] ?? []);
+            $result['versions'][$id] = self::version_signature($meeting, $proposal, $cancellation);
+            $result['states'][$id] = self::effective($state, $now);
+        }
+        $result['publications'] = $sources['publications'];
         return $result;
+    }
+
+    /**
+     * Читает только принадлежащие встречам предложения и действующие отмены.
+     *
+     * @param array<int,stdClass> $meetings Сохранённые агрегаты курса.
+     * @return array{array<int,array>,array<int,array>} Версии обоих видов с полными снимками ответов.
+     */
+    private static function current_versions(array $meetings): array {
+        global $DB;
+        $proposalids = array_values(array_unique(array_filter(array_column($meetings, 'proposalid'))));
+        if ($proposalids === []) {
+            return [[], []];
+        }
+        $proposals = $DB->get_records_list('smoothlingua_meetproposal', 'id', $proposalids);
+        $proposals = array_filter($proposals, static fn(stdClass $row): bool =>
+            (int) ($meetings[$row->meetingid]->proposalid ?? 0) === (int) $row->id);
+        $cancelids = array_values(array_unique(array_filter(
+            array_column($meetings, 'cancelid'),
+            static fn(int|string|null $id): bool => $id !== null,
+        )));
+        $cancellations = $cancelids === [] ? [] : $DB->get_records_list('smoothlingua_meetcancel', 'id', $cancelids);
+        $cancellations = array_filter($cancellations, static fn(stdClass $row): bool =>
+            (int) ($meetings[$row->meetingid]->cancelid ?? 0) === (int) $row->id && isset($proposals[$row->proposalid])
+            && (int) $proposals[$row->proposalid]->meetingid === (int) $row->meetingid && $row->status === 'pending');
+        return [
+            self::with_responses($proposals, 'smoothlingua_meetaccept', 'proposalid'),
+            self::with_responses($cancellations, 'smoothlingua_meetcaccept', 'cancelid'),
+        ];
+    }
+
+    /**
+     * Сравнивает действующие ключи после чтения версий и допуска; исключает изменившиеся строки.
+     *
+     * @param int $courseid Допущенный курс.
+     * @param int $userid Участник.
+     * @param array<int,array> $versions Ключи и признаки сохранённых версий по ID встречи.
+     * @return array<int,true> Сохранившиеся версии с текущим голосом участника.
+     */
+    public static function unchanged(int $courseid, int $userid, array $versions): array {
+        global $DB;
+        if ($versions === []) {
+            return [];
+        }
+        locks::primary();
+        [$in, $params] = $DB->get_in_or_equal(array_keys($versions), SQL_PARAMS_NAMED, 'version');
+        $rows = $DB->get_records_sql(
+            "SELECT m.id, m.courseid, m.groupid, m.state, m.timemodified, m.proposalid, m.cancelid,
+                    p.status AS proposalstatus, p.timeclosed AS proposalclosed, p.timestart, p.durationmins,
+                    c.id AS activecancelid, c.status AS cancelstatus, c.timeclosed AS cancelclosed
+               FROM {smoothlingua_meet} m
+               JOIN {smoothlingua_meetproposal} p ON p.id = m.proposalid AND p.meetingid = m.id
+          LEFT JOIN {smoothlingua_meetcancel} c ON c.id = m.cancelid AND c.meetingid = m.id AND c.proposalid = p.id
+              WHERE m.courseid = :courseid AND m.id $in
+                AND EXISTS (SELECT 1 FROM {smoothlingua_meetaccept} a WHERE a.proposalid = p.id AND a.userid = :userid)",
+            $params + ['courseid' => $courseid, 'userid' => $userid],
+        );
+        $current = [];
+        foreach ($rows as $id => $row) {
+            $proposal = [
+                'status' => $row->proposalstatus, 'timeclosed' => $row->proposalclosed,
+                'timestart' => $row->timestart, 'durationmins' => $row->durationmins,
+            ];
+            $cancel = $row->cancelstatus === 'pending' ? ['id' => $row->activecancelid, 'timeclosed' => $row->cancelclosed] : null;
+            if (self::version_signature($row, $proposal, $cancel) === $versions[$id]) {
+                $current[(int) $id] = true;
+            }
+        }
+        return $current;
+    }
+
+    /**
+     * Нормализует признаки сохранённых текущих версий для сравнения результатов DML.
+     *
+     * @param stdClass $meeting Агрегат встречи.
+     * @param array $proposal Сохранённое предложение.
+     * @param array|null $cancellation Допустимая текущая отмена.
+     * @return array Признаки неизменности.
+     */
+    private static function version_signature(stdClass $meeting, array $proposal, ?array $cancellation): array {
+        return [
+            (int) $meeting->courseid, (int) $meeting->groupid, $meeting->state,
+            (int) $meeting->timemodified, (int) $meeting->proposalid,
+            (int) $meeting->cancelid, $proposal['status'], (int) $proposal['timestart'], (int) $proposal['durationmins'],
+            isset($proposal['timeclosed']) ? (int) $proposal['timeclosed'] : null,
+            (int) ($cancellation['id'] ?? 0), isset($cancellation['timeclosed']) ? (int) $cancellation['timeclosed'] : null,
+        ];
     }
 
     /**
@@ -389,17 +579,26 @@ final class reader {
         global $DB;
         $goals = [];
         foreach ($DB->get_records('smoothlingua_meetgoal', ['meetingid' => $meetingid], 'id') as $row) {
-            $id = (int) $row->id;
-            $cmid = (int) $row->cmid;
-            $nodeid = (int) $row->nodeid;
-            $assignmentid = (int) $row->assignmentid;
-            $goals[] = [
-                'id' => $id, 'goalid' => $id, 'cmid' => $cmid, 'nodeid' => $nodeid, 'groupid' => $groupid,
-                'assignmentid' => $assignmentid, 'state' => $row->state,
-                'facts' => context::meeting_facts($courseid, $cmid, $nodeid, $groupid, $assignmentid),
+            $goal = self::goal_record($row, $groupid);
+            $goals[] = $goal + [
+                'facts' => context::meeting_facts($courseid, $goal['cmid'], $goal['nodeid'], $groupid, $goal['assignmentid']),
             ];
         }
         return $goals;
+    }
+
+    /**
+     * Нормализует устойчивые идентификаторы сохранённой привязки.
+     *
+     * @param stdClass $row Сохранённая цель.
+     * @param int $groupid Группа встречи.
+     * @return array{id:int,goalid:int,cmid:int,nodeid:int,groupid:int,assignmentid:int,state:string}
+     */
+    private static function goal_record(stdClass $row, int $groupid): array {
+        return [
+            'id' => (int) $row->id, 'goalid' => (int) $row->id, 'cmid' => (int) $row->cmid, 'nodeid' => (int) $row->nodeid,
+            'groupid' => $groupid, 'assignmentid' => (int) $row->assignmentid, 'state' => $row->state,
+        ];
     }
 
     /**
@@ -426,13 +625,20 @@ final class reader {
             }
             $result[$version['id']] = $version + ['responses' => []];
         }
-        [$insql, $params] = $DB->get_in_or_equal(array_keys($result), SQL_PARAMS_NAMED, 'version');
-        $votes = $DB->get_records_select($table, "$versionfield $insql", $params, "$versionfield,userid",
-            "id,$versionfield,userid,timeaccepted");
-        foreach ($votes as $vote) {
-            $result[$vote->$versionfield]['responses'][] = [
-                'userid' => (int) $vote->userid, 'timeaccepted' => $vote->timeaccepted === null ? null : (int) $vote->timeaccepted,
-            ];
+        foreach (array_chunk(array_keys($result), 500) as $ids) {
+            [$insql, $params] = $DB->get_in_or_equal($ids, SQL_PARAMS_NAMED, 'version');
+            $votes = $DB->get_recordset_select($table, "$versionfield $insql", $params, "$versionfield,userid",
+                "id,$versionfield,userid,timeaccepted");
+            try {
+                foreach ($votes as $vote) {
+                    $result[$vote->$versionfield]['responses'][] = [
+                        'userid' => (int) $vote->userid,
+                        'timeaccepted' => $vote->timeaccepted === null ? null : (int) $vote->timeaccepted,
+                    ];
+                }
+            } finally {
+                $votes->close();
+            }
         }
         return $result;
     }

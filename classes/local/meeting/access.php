@@ -42,13 +42,12 @@ final class access {
      */
     public static function can_list(stdClass $course, int $userid): bool {
         return self::read_primary(static function () use ($course, $userid): bool {
-            $courseid = (int) $course->id;
-            if (self::enrolled_course($courseid, $userid) === null) {
+            $course = self::browser_course((int) $course->id, $userid);
+            if ($course === null) {
                 return false;
             }
-            foreach (get_fast_modinfo($courseid, $userid)->get_instances_of('smoothlingua') as $cm) {
-                $visible = context::visible_cm((int) $cm->id, $courseid, $userid);
-                if ($visible !== null && self::in_learner_mode($visible, $userid)) {
+            foreach (get_fast_modinfo($course, $userid)->get_instances_of('smoothlingua') as $cm) {
+                if (self::visible_learner_cm($cm, $userid)) {
                     return true;
                 }
             }
@@ -113,6 +112,128 @@ final class access {
     }
 
     /**
+     * Допускает состояние к браузеру с проверкой учебного режима каждой цели.
+     *
+     * @param array|null $state Эффективное состояние встречи.
+     * @param int $userid Субъект браузерной операции.
+     * @return array|null Допущенные цели и возможность изменения.
+     */
+    public static function browser_meeting(?array $state, int $userid): ?array {
+        if ($state === null || ($scope = self::meeting($state, $userid)) === null) {
+            return null;
+        }
+        $scope['goals'] = array_values(array_filter(
+            $scope['goals'],
+            static fn(array $goal): bool => self::in_learner_mode($goal['cm'], $userid),
+        ));
+        return $scope['goals'] === [] ? null : $scope;
+    }
+
+    /**
+     * Заново проверяет пользовательский допуск к учебным целям одной порции.
+     *
+     * @param int $courseid Курс.
+     * @param array<int,array> $states Эффективные состояния в порядке ID.
+     * @param array<int,array> $publications Ревизии объективных источников по ID элемента.
+     * @param int $userid Субъект доступа.
+     * @return array<int,array{state:array,goals:list<array>}> Допущенные строки в исходном порядке.
+     */
+    public static function browser_meetings(int $courseid, array $states, array $publications, int $userid): array {
+        if ($states === []) {
+            return [];
+        }
+        return self::read_primary(static function () use ($courseid, $states, $publications, $userid): array {
+            $course = self::browser_course($courseid, $userid);
+            if ($course === null) {
+                return [];
+            }
+            $bycm = [];
+            foreach ($states as $state) {
+                if ($state['courseid'] !== $courseid || !in_array($userid, $state['members'], true)) {
+                    continue;
+                }
+                foreach ($state['goals'] as $goal) {
+                    if ($state['historical'] || $goal['state'] === 'active') {
+                        $bycm[$goal['cmid']][$goal['id']] = ['nodeid' => $goal['nodeid'], 'groupid' => $state['groupid']];
+                    }
+                }
+            }
+            $admissions = [];
+            $modinfo = get_fast_modinfo($course, $userid);
+            foreach ($bycm as $cmid => $goals) {
+                $cm = $modinfo->get_cms()[$cmid] ?? null;
+                if ($cm !== null && isset($publications[$cmid]) && self::visible_learner_cm($cm, $userid)) {
+                    $admissions += context::meeting_assignments_batch($cm, $publications[$cmid], $goals, $userid);
+                }
+            }
+            return self::admitted_batch($states, $admissions);
+        });
+    }
+
+    /**
+     * Применяет ограничения текущей или исторической встречи к проверенным привязкам.
+     *
+     * @param array<int,array> $states Эффективные состояния.
+     * @param array<int,array> $admissions Актуальные назначения пользователя по ID привязки.
+     * @return array<int,array{state:array,goals:list<array>}> Браузерная выдача.
+     */
+    private static function admitted_batch(array $states, array $admissions): array {
+        $result = [];
+        foreach ($states as $id => $state) {
+            $goals = [];
+            foreach ($state['goals'] as $goal) {
+                $admitted = $admissions[$goal['id']] ?? null;
+                if ($admitted !== null && self::matches_goal($state, $goal, $admitted)) {
+                    $goals[] = $admitted + ['goalid' => $goal['id']];
+                }
+            }
+            if ($goals !== []) {
+                $result[$id] = compact('state', 'goals');
+            }
+        }
+        return $result;
+    }
+
+    /**
+     * Проверяет общий доступ к курсу и активность явной учётной записи один раз.
+     *
+     * @param int $courseid Курс.
+     * @param int $userid Пользователь.
+     * @return stdClass|null Доступный курс.
+     */
+    private static function browser_course(int $courseid, int $userid): ?stdClass {
+        global $DB;
+        $course = self::enrolled_course($courseid, $userid);
+        return $course !== null && $DB->record_exists('user', ['id' => $userid, 'deleted' => 0, 'suspended' => 0])
+            ? $course : null;
+    }
+
+    /**
+     * Проверяет Moodle-допуск к элементу из modinfo явного субъекта допущенного курса.
+     *
+     * @param cm_info $cm Элемент из Moodle.
+     * @param int $userid Активный зачисленный субъект.
+     * @return bool Пользователь может видеть элемент в учебном режиме.
+     */
+    private static function visible_learner_cm(cm_info $cm, int $userid): bool {
+        return $cm->modname === 'smoothlingua' && $cm->uservisible && !$cm->deletioninprogress
+            && has_capability('mod/smoothlingua:view', $cm->context, $userid) && self::in_learner_mode($cm, $userid);
+    }
+
+    /**
+     * Требует прежнее действующее назначение и полный состав только для текущей встречи.
+     *
+     * @param array $state Состояние.
+     * @param array $goal Привязка.
+     * @param array $admitted Проверенное сегодняшнее назначение.
+     * @return bool Допуск действует для данного состояния.
+     */
+    private static function matches_goal(array $state, array $goal, array $admitted): bool {
+        return $state['historical'] || ($admitted['assignmentid'] === $goal['assignmentid']
+            && $admitted['members'] === $state['members']);
+    }
+
+    /**
      * Серверная проверка допуска участника к текущей или исторической версии.
      *
      * @param array $state Состояние встречи из reader::state().
@@ -130,8 +251,7 @@ final class access {
                 continue;
             }
             $admitted = self::current_goal($courseid, $goal['cmid'], $goal['nodeid'], $state['groupid'], $userid);
-            if ($admitted === null || (!$state['historical']
-                    && ($admitted['assignmentid'] !== $goal['assignmentid'] || $admitted['members'] !== $state['members']))) {
+            if ($admitted === null || !self::matches_goal($state, $goal, $admitted)) {
                 continue;
             }
             $goals[] = $admitted + ['goalid' => $goal['id']];

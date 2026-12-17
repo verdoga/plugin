@@ -21,8 +21,10 @@ namespace mod_smoothlingua\local\content;
 use core\context\course;
 use core\context\module;
 use core\context_helper;
+use core\event\manager as event_manager;
 use core\exception\moodle_exception;
 use core_courseformat\formatactions;
+use mod_smoothlingua\event\review_queue_cleaned;
 use PHPUnit\Framework\Attributes\CoversClass;
 use stdClass;
 use tool_recyclebin\course_bin;
@@ -427,5 +429,150 @@ final class cleanup_test extends \advanced_testcase {
             'id' => $other->lessonid, 'currentcontentid' => $current->contentid, 'sourcekey' => $other->sourcekey,
         ]));
         self::assertNull($DB->get_field('smoothlingua', 'deletioncmid', ['id' => $other->instanceid], MUST_EXIST));
+    }
+
+    /** Связи ответов с чужой попыткой или нодой вызывают откат удаления. */
+    public function test_callback_rejects_cross_lesson_responses_and_rolls_back(): void {
+        global $DB;
+
+        $courseid = (int) $this->getDataGenerator()->create_course()->id;
+        $target = $this->activity($courseid, 'response-target');
+        $other = $this->activity($courseid, 'response-other');
+        $targetrevision = $this->revision($target, 1);
+        $otherrevision = $this->revision($other, 1);
+        $userid = (int) $this->getDataGenerator()->create_user()->id;
+        $own = $this->history($targetrevision->nodeid, $userid);
+        $foreign = $this->history($otherrevision->nodeid, $userid);
+        $asset = $this->asset($target->contextid, $targetrevision->dataid);
+        $workid = $this->review_work($target, $targetrevision->nodeid, $own['smoothlingua_attempt'], 1);
+        $external = [];
+        event_manager::phpunit_replace_observers([[
+            'eventname' => review_queue_cleaned::class,
+            'internal' => false,
+            'callback' => static function (review_queue_cleaned $event) use (&$external): void {
+                $external[] = (int) $event->objectid;
+            },
+        ]]);
+        $cases = [
+            [$own['smoothlingua_response'], $otherrevision->nodeid, $targetrevision->nodeid],
+            [$foreign['smoothlingua_response'], $targetrevision->nodeid, $otherrevision->nodeid],
+            [$own['smoothlingua_response'], 0, $targetrevision->nodeid],
+        ];
+        // При прямом вызове Core помечает CM до входа в callback.
+        $DB->set_field('course_modules', 'deletioninprogress', 1, ['id' => $target->cmid]);
+        foreach ($cases as [$responseid, $invalidnode, $originalnode]) {
+            $DB->set_field('smoothlingua_response', 'nodeid', $invalidnode, ['id' => $responseid]);
+            try {
+                smoothlingua_delete_instance($target->instanceid);
+                self::fail('Несогласованная связь ответа осталась без проверки.');
+            } catch (moodle_exception $exception) {
+                self::assertSame('invalidcontentlink', $exception->errorcode);
+            }
+            $DB->set_field('smoothlingua_response', 'nodeid', $originalnode, ['id' => $responseid]);
+            foreach ([$own, $foreign] as $history) {
+                foreach ($history as $table => $id) {
+                    self::assertTrue($DB->record_exists($table, ['id' => $id]));
+                }
+            }
+            self::assertEquals($targetrevision->contentid, $DB->get_field(
+                'smoothlingua_lesson', 'currentcontentid', ['id' => $target->lessonid], MUST_EXIST,
+            ));
+            $restored = get_file_storage()->get_file_by_id($asset->get_id());
+            self::assertInstanceOf(\stored_file::class, $restored);
+            // File API может восстановить содержимое из корзины файлового пула после rollback.
+            $copy = $restored->copy_content_to_temp();
+            self::assertIsString($copy);
+            try {
+                self::assertSame($asset->get_contenthash(), sha1_file($copy));
+            } finally {
+                unlink($copy);
+            }
+            self::assertTrue($DB->record_exists('smoothlingua_reviewwork', ['id' => $workid]));
+            self::assertSame([], $external);
+        }
+
+        self::assertTrue(smoothlingua_delete_instance($target->instanceid));
+        self::assertSame([$workid], $external);
+        foreach ($own as $table => $id) {
+            self::assertFalse($DB->record_exists($table, ['id' => $id]));
+        }
+        foreach ($foreign as $table => $id) {
+            self::assertTrue($DB->record_exists($table, ['id' => $id]));
+        }
+    }
+
+    /** Создаёт минимальную работу со связанной попыткой для проверки очистки. */
+    private function review_work(stdClass $activity, int $nodeid, int $attemptid, int $ordinal): int {
+        global $DB;
+
+        $id = (int) $DB->insert_record('smoothlingua_reviewwork', [
+            'courseid' => $activity->courseid, 'cmid' => $activity->cmid, 'nodeid' => $nodeid,
+            'sourcekind' => 'attempt', 'sourcekey' => hash('sha256', 'cleanup-' . $ordinal),
+            'scopekey' => hash('sha256', 'cleanup-scope'), 'reviewepoch' => 1, 'state' => 'pending',
+            'peerstate' => 'pending', 'teacherstate' => 'disabled', 'timecreated' => 1, 'timemodified' => 1,
+        ]);
+        $DB->insert_record('smoothlingua_reviewattempt', [
+            'workid' => $id, 'attemptid' => $attemptid, 'requiresreview' => 1,
+        ]);
+        return $id;
+    }
+
+    /** До первого события проверяются и работы следующей порции, а затем события следуют за каждым удалением. */
+    public function test_review_batch_checks_last_link_before_ordered_live_events(): void {
+        global $DB;
+
+        $courseid = (int) $this->getDataGenerator()->create_course()->id;
+        $target = $this->activity($courseid, 'review-target');
+        $other = $this->activity($courseid, 'review-other');
+        $targetrevision = $this->revision($target, 1);
+        $otherrevision = $this->revision($other, 1);
+        $userid = (int) $this->getDataGenerator()->create_user()->id;
+        $own = $this->history($targetrevision->nodeid, $userid)['smoothlingua_attempt'];
+        $foreign = $this->history($otherrevision->nodeid, $userid)['smoothlingua_attempt'];
+        $ids = [];
+        for ($ordinal = 1; $ordinal <= 201; $ordinal++) {
+            $ids[] = $this->review_work($target, $targetrevision->nodeid, $ordinal === 201 ? $foreign : $own, $ordinal);
+        }
+        $internal = [];
+        $external = [];
+        event_manager::phpunit_replace_observers([
+            [
+                'eventname' => review_queue_cleaned::class,
+                'callback' => static function (review_queue_cleaned $event) use ($DB, &$internal): void {
+                    $internal[] = [$event->get_data(), $DB->count_records('smoothlingua_reviewwork')];
+                },
+            ],
+            [
+                'eventname' => review_queue_cleaned::class,
+                'internal' => false,
+                'callback' => static function (review_queue_cleaned $event) use (&$external): void {
+                    $external[] = $event->objectid;
+                },
+            ],
+        ]);
+
+        $DB->set_field('course_modules', 'deletioninprogress', 1, ['id' => $target->cmid]);
+        try {
+            smoothlingua_delete_instance($target->instanceid);
+            self::fail('Чужая попытка последней работы осталась без проверки.');
+        } catch (moodle_exception $exception) {
+            self::assertSame('invalidcontentlink', $exception->errorcode);
+        }
+        self::assertSame([], $internal);
+        self::assertSame([], $external);
+        self::assertSame(201, $DB->count_records('smoothlingua_reviewwork'));
+        $DB->set_field('smoothlingua_reviewattempt', 'attemptid', $own, ['workid' => $ids[200]]);
+
+        self::assertTrue(smoothlingua_delete_instance($target->instanceid));
+        self::assertSame($ids, array_map('intval', $external));
+        self::assertCount(201, $internal);
+        foreach ($internal as $index => [$event, $remaining]) {
+            self::assertSame($ids[$index], (int) $event['objectid']);
+            self::assertSame($target->contextid, (int) $event['contextid']);
+            self::assertSame(0, $event['userid']);
+            self::assertSame(['kind' => 'work', 'reason' => 'lesson_deleted'], $event['other']);
+            self::assertSame(200 - $index, $remaining);
+        }
+        self::assertTrue($DB->record_exists('smoothlingua_attempt', ['id' => $foreign]));
     }
 }

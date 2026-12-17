@@ -50,7 +50,29 @@ final class work {
     public static function record(int $reviewid): ?stdClass {
         global $DB;
 
-        $sql = "SELECT w.*, s.id AS instanceid, n.lessonid, l.sourcekey AS lessonsourcekey
+        $sql = self::record_select() . ' AND w.id = :reviewid';
+        $row = $DB->get_record_sql($sql, ['reviewid' => $reviewid, 'modname' => 'smoothlingua']);
+        return $row === false ? null : $row;
+    }
+
+    /**
+     * @param list<int> $reviewids Версии из допущенной порции обзора.
+     * @return array<int,stdClass> Работы и координаты подтверждённых уроков по ID версии.
+     */
+    public static function overview_records(array $reviewids): array {
+        global $DB;
+
+        if ($reviewids === []) {
+            return [];
+        }
+        [$condition, $params] = $DB->get_in_or_equal($reviewids, SQL_PARAMS_NAMED, 'reviewid');
+        $sql = self::record_select() . " AND w.id $condition";
+        return $DB->get_records_sql($sql, $params + ['modname' => 'smoothlingua']);
+    }
+
+    /** Возвращает общую проверку координат и владельца постоянного узла. */
+    private static function record_select(): string {
+        return "SELECT w.*, s.id AS instanceid, n.lessonid, l.sourcekey AS lessonsourcekey
                   FROM {smoothlingua_reviewwork} w
                   JOIN {course_modules} cm ON cm.id = w.cmid AND cm.course = w.courseid
                   JOIN {modules} m ON m.id = cm.module AND m.name = :modname
@@ -58,9 +80,7 @@ final class work {
                   JOIN {smoothlingua} s ON s.id = cm.instance AND s.course = w.courseid
                   JOIN {smoothlingua_lesson} l ON l.id = s.lessonid AND l.courseid = w.courseid
                   JOIN {smoothlingua_node} n ON n.id = w.nodeid AND n.lessonid = l.id
-                 WHERE w.id = :reviewid AND cm.deletioninprogress = 0";
-        $row = $DB->get_record_sql($sql, ['reviewid' => $reviewid, 'modname' => 'smoothlingua']);
-        return $row === false ? null : $row;
+                 WHERE cm.deletioninprogress = 0";
     }
 
     /**
@@ -121,11 +141,74 @@ final class work {
     public static function stored_scope(stdClass $row, array $links): ?array {
         global $DB;
 
-        if ($links === [] || !identity::is_digest($row->scopekey)
-                || identity::sourcekey($row->scopekey, array_keys($links)) !== $row->sourcekey
+        if (!self::matches_stored_key($row, $links)
                 || count($links) !== $DB->count_records('smoothlingua_reviewattempt', ['workid' => $row->id])) {
             return null;
         }
+        return self::scope_for_links($row, $links);
+    }
+
+    /**
+     * Читает все связи порции в одном снимке SQL, включая незамкнутые ссылки для проверки полноты.
+     *
+     * @param array<int,stdClass> $rows Допущенные действующие версии с подтверждённым уроком.
+     * @return array<int,array{links:array<int,stdClass>,validscope:bool}> Связи и результат проверки исторической области.
+     */
+    public static function overview_sources(array $rows): array {
+        global $DB;
+
+        if ($rows === []) {
+            return [];
+        }
+        [$condition, $params] = $DB->get_in_or_equal(array_keys($rows), SQL_PARAMS_NAMED, 'workid');
+        $sql = "SELECT ra.id, ra.workid, ra.attemptid, ra.requiresreview, ra.peercovered, ra.teachercovered,
+                       a.nodeid, a.userid, a.ispeerreviewed, a.isteacherreviewed, g.assignmentid, g.passno,
+                       wn.lessonid
+                  FROM {smoothlingua_reviewattempt} ra
+                  JOIN {smoothlingua_reviewwork} w ON w.id = ra.workid
+                  JOIN {smoothlingua_node} wn ON wn.id = w.nodeid
+             LEFT JOIN {smoothlingua_attempt} a ON a.id = ra.attemptid AND a.timesubmitted > 0
+                       AND EXISTS (SELECT 1 FROM {smoothlingua_node} n WHERE n.id = a.nodeid AND n.lessonid = wn.lessonid)
+             LEFT JOIN {smoothlingua_grpwork} g ON g.attemptid = a.id
+                 WHERE ra.workid $condition
+              ORDER BY ra.workid, ra.attemptid";
+        $links = [];
+        $counts = [];
+        foreach ($DB->get_records_sql($sql, $params) as $link) {
+            $workid = (int) $link->workid;
+            $counts[$workid] = ($counts[$workid] ?? 0) + 1;
+            if ($link->nodeid !== null && (int) $link->lessonid === (int) $rows[$workid]->lessonid) {
+                $links[$workid][(int) $link->attemptid] = $link;
+            }
+        }
+        $sources = [];
+        foreach ($rows as $workid => $row) {
+            $members = $links[$workid] ?? [];
+            $sources[$workid] = [
+                'links' => $members,
+                'validscope' => self::matches_stored_key($row, $members) && count($members) === $counts[$workid]
+                    && self::scope_for_links($row, $members) !== null,
+            ];
+        }
+        return $sources;
+    }
+
+    /**
+     * @param stdClass $row Версия с подтверждённым уроком.
+     * @param array<int,stdClass> $links Связи по ID принятой попытки.
+     * @return bool Ключ версии охватывает все отобранные связи.
+     */
+    private static function matches_stored_key(stdClass $row, array $links): bool {
+        return $links !== [] && identity::is_digest($row->scopekey)
+            && identity::sourcekey($row->scopekey, array_keys($links)) === $row->sourcekey;
+    }
+
+    /**
+     * @param stdClass $row Версия с доказанным уроком.
+     * @param array<int,stdClass> $links Связи после проверки ключа и полноты.
+     * @return array{assignmentid:?int,groupid:?int,authorids:list<int>,passno:?int}|null Проверенная область.
+     */
+    private static function scope_for_links(stdClass $row, array $links): ?array {
         if ($row->sourcekind === 'attempt' && $row->assignmentid === null && count($links) === 1) {
             $link = reset($links);
             return (int) $link->nodeid === (int) $row->nodeid ? self::personal_scope($row, $link) : null;
@@ -316,6 +399,32 @@ final class work {
             return ['epoch' => 0, 'peer' => false, 'teacher' => false];
         }
         return compact('epoch', 'peer', 'teacher');
+    }
+
+    /**
+     * @param list<int> $courseids Курсы допущенных действующих версий порции.
+     * @return array<int,array{epoch:int,peer:bool,teacher:bool}> Согласованные режимы каждого курса.
+     */
+    public static function overview_modes(array $courseids): array {
+        global $DB;
+
+        $DB->mark_tables_for_primary('smoothlingua_coursecfg');
+        $records = $DB->get_records_list(
+            'smoothlingua_coursecfg',
+            'courseid',
+            $courseids,
+            '',
+            'courseid, peerreviewenabled, teacherreviewenabled, reviewepoch',
+        );
+        $modes = [];
+        foreach ($courseids as $courseid) {
+            $cfg = $records[$courseid] ?? null;
+            $peer = !empty($cfg->peerreviewenabled);
+            $teacher = !empty($cfg->teacherreviewenabled);
+            $epoch = $peer || $teacher ? (int) $cfg->reviewepoch : 0;
+            $modes[$courseid] = compact('epoch', 'peer', 'teacher');
+        }
+        return $modes;
     }
 
     /**

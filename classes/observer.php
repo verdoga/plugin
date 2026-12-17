@@ -58,7 +58,9 @@ final class observer {
      */
     public static function assignment_sources_changed(base $event): void {
         global $DB;
-        if ($event->is_restored() || $DB->is_transaction_started()) {
+
+        // При деинсталляции Moodle снимает полномочия после удаления конфигурации и таблиц.
+        if ($event->is_restored() || $DB->is_transaction_started() || get_config('mod_smoothlingua', 'version') === false) {
             return;
         }
         $name = $event->get_data()['eventname'];
@@ -186,7 +188,7 @@ final class observer {
     public static function meeting_sources_changed(base $event): void {
         global $DB;
 
-        if ($event->is_restored() || $DB->is_transaction_started()) {
+        if ($event->is_restored() || $DB->is_transaction_started() || get_config('mod_smoothlingua', 'version') === false) {
             return;
         }
         $DB->mark_tables_for_primary('context', 'course', 'course_modules', 'smoothlingua_meet', 'user');

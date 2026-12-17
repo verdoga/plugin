@@ -77,14 +77,15 @@ foreach (['current', 'history'] as $section) {
 $activeurl = new url($listurl, ['tab' => $tab]);
 $listing = meeting_view::listing(
     $afterid,
-    static fn(int $after): array => reader::list_for_user($courseid, $userid, $after, meeting_view::PERPAGE, $now),
-    static function (int $id) use ($userid, $now, $tab): ?array {
-        $admitted = meeting_view::admitted($id, $userid, $now);
-        if ($admitted === null || $admitted['state']['historical'] !== ($tab === 'history')) {
-            return null;
-        }
-        return meeting_view::row($admitted['state'], $admitted['goals'], new url(meeting_page::PATH, ['meetingid' => $id]));
-    },
+    static fn(int $after): array => meeting_view::admitted_batch(
+        $courseid,
+        $userid,
+        $now,
+        reader::list_for_user($courseid, $userid, $after, meeting_view::PERPAGE, $now),
+        static fn(array $state): bool => $state['historical'] === ($tab === 'history'),
+    ),
+    static fn(int $id, array $admitted): array =>
+        meeting_view::row($admitted['state'], $admitted['goals'], new url(meeting_page::PATH, ['meetingid' => $id])),
 );
 $title = get_string('meetings', meeting_page::COMPONENT);
 $pageurl = $afterid === 0 ? $activeurl : new url($activeurl, ['afterid' => $afterid]);

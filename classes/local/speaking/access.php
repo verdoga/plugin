@@ -57,6 +57,27 @@ final class access {
         return $scope;
     }
 
+    /**
+     * Возвращает ссылку на допущенный совместный чат встречи или на его пустой контекст.
+     *
+     * @param cm_info $cm Элемент курса.
+     * @param int $nodeid Постоянный ID речевой ноды.
+     * @param int $userid Субъект Moodle.
+     * @param int $assignmentid Владелец совместного чата.
+     * @return moodle_url|null Адрес текущей совместной переписки.
+     */
+    public static function meeting_chat_url(cm_info $cm, int $nodeid, int $userid, int $assignmentid): ?moodle_url {
+        try {
+            [$scope, $readable] = self::inspect($cm, $nodeid, $userid, $assignmentid, null, withsubmission: false);
+        } catch (moodle_exception $exception) {
+            if ($exception->module === 'mod_smoothlingua' && $exception->errorcode === 'assignmentaccessdenied') {
+                return null;
+            }
+            throw $exception;
+        }
+        return $readable && $scope['readtier'] === 'assignment' && $scope['canwrite'] ? self::chat_url($scope) : null;
+    }
+
     /** Разрешает только неизменяемую границу конкретной речевой сдачи текущему проверяющему. */
     public static function review_scope(cm_info $cm, int $userid, int $attemptid, int $reviewid, string $stage): ?array {
         return self::read_primary(static function () use ($cm, $userid, $attemptid, $reviewid, $stage): ?array {
@@ -162,15 +183,31 @@ final class access {
     }
 
     /** Проверяет ключ, сохранённое владение, текущую роль и предел чтения. */
-    private static function inspect(cm_info $cm, int $nodeid, int $userid, ?int $assignmentid, ?int $chatid): array {
+    private static function inspect(
+        cm_info $cm,
+        int $nodeid,
+        int $userid,
+        ?int $assignmentid,
+        ?int $chatid,
+        bool $withsubmission = true,
+    ): array {
         if ($nodeid < 1 || ($assignmentid !== null && $assignmentid < 1) || ($chatid !== null && $chatid < 1)) {
             self::deny();
         }
-        return self::read_primary(static fn(): array => self::inspect_current($cm, $nodeid, $userid, $assignmentid, $chatid));
+        return self::read_primary(
+            static fn(): array => self::inspect_current($cm, $nodeid, $userid, $assignmentid, $chatid, $withsubmission),
+        );
     }
 
     /** Читает связанные данные допуска с одного актуального подключения. */
-    private static function inspect_current(cm_info $cm, int $nodeid, int $userid, ?int $assignmentid, ?int $chatid): array {
+    private static function inspect_current(
+        cm_info $cm,
+        int $nodeid,
+        int $userid,
+        ?int $assignmentid,
+        ?int $chatid,
+        bool $withsubmission,
+    ): array {
         global $DB;
         $cm = context::visible_cm((int) $cm->id, (int) $cm->course, $userid);
         if ($cm === null || !is_enrolled($cm->context, $userid, 'mod/smoothlingua:submit', true)) {
@@ -197,7 +234,16 @@ final class access {
         $publication = reader::read_display_publication($cm, true);
         $placement = array_column($publication['placements'] ?? [], null, 'nodeid')[$nodeid] ?? null;
         $area = ($placement['speaking'] ?? false) === true ? (targets::areas($publication)[$nodeid] ?? null) : null;
-        [$role, $canwrite, $cansubmit] = self::actions($cm, $publication, $area, $nodeid, $userid, $assignment, $readtier);
+        [$role, $canwrite, $cansubmit] = self::actions(
+            $cm,
+            $publication,
+            $area,
+            $nodeid,
+            $userid,
+            $assignment,
+            $readtier,
+            $withsubmission,
+        );
 
         return [[
             'cm' => $cm, 'lessonid' => $lessonid, 'userid' => $userid,
@@ -278,6 +324,7 @@ final class access {
         int $userid,
         ?array $assignment,
         string $readtier,
+        bool $withsubmission,
     ): array {
         if ($area === null || ($publication['format'] ?? null) === null || $readtier === 'common') {
             return [null, false, false];
@@ -296,7 +343,7 @@ final class access {
         $decision = context::resolve($cm, $publication, $userid, [$target])[$target];
         foreach ($decision['assignments'] as $role) {
             if ($role['assignmentid'] === $assignment['assignmentid']) {
-                $submit = $role['branchnodeid'] === $area['branchnodeid']
+                $submit = $withsubmission && $role['branchnodeid'] === $area['branchnodeid']
                     && snapshot::can_access_speaking($cm, $publication, $userid, $nodeid, $role['assignmentid']);
                 return [$role, true, $submit];
             }

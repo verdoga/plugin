@@ -229,6 +229,267 @@ final class context {
     }
 
     /**
+     * Читает объективные факты по элементам курса до переключения Moodle на конкретного пользователя.
+     *
+     * @param int $courseid Курс встречи.
+     * @param array<int,array{cmid:int,nodeid:int,groupid:int,assignmentid:int}> $goals Привязки по их ID.
+     * @return array{facts:array<int,array>,publications:array<int,array>} Факты привязок и неизменные публикации по элементам.
+     */
+    public static function meeting_facts_batch(int $courseid, array $goals): array {
+        global $DB;
+        $result = ['facts' => [], 'publications' => []];
+        if ($goals === [] || $courseid === SITEID) {
+            return $result;
+        }
+        $course = $DB->get_record('course', ['id' => $courseid]);
+        if ($course === false || (int) $course->deletioninprogress !== 0) {
+            return $result;
+        }
+        $bycm = [];
+        foreach ($goals as $id => $goal) {
+            $bycm[$goal['cmid']][$id] = $goal;
+        }
+        $modinfo = get_fast_modinfo($course, -1);
+        foreach ($bycm as $cmid => $requests) {
+            $cm = $modinfo->get_cms()[$cmid] ?? null;
+            if ($cm === null || $cm->modname !== 'smoothlingua' || $cm->deletioninprogress) {
+                continue;
+            }
+            try {
+                $publication = reader::read_display_publication($cm, true);
+            } catch (moodle_exception $failure) {
+                if ($failure->module === 'mod_smoothlingua' && $failure->errorcode === 'lessonchanged') {
+                    continue;
+                }
+                throw $failure;
+            }
+            if ($publication === null) {
+                continue;
+            }
+            $scope = self::meeting_scope($cm, $publication, $requests);
+            $result['publications'][$cmid] = $publication;
+            $facts = [];
+            foreach ($scope['sources'] as $id => $source) {
+                $goal = $requests[$id];
+                $key = $source['cfg']->id . ':' . $source['binding']->groupid . ':' . $goal['assignmentid'];
+                $old = $scope['assignments'][$goal['assignmentid']] ?? null;
+                $boundid = $source['binding']->assignmentid === null ? null : (int) $source['binding']->assignmentid;
+                $result['facts'][$id] = $facts[$key] ??= self::batch_meeting_facts($source, $scope, $old, $boundid);
+            }
+        }
+        return $result;
+    }
+
+    /**
+     * Допускает точные привязки встречи по роли и действующему составу; читает связи заново для явного пользователя.
+     *
+     * @param cm_info $cm Допущенный для пользователя элемент.
+     * @param array $publication Ревизия ранее прочитанных объективных фактов.
+     * @param array<int,array{nodeid:int,groupid:int}> $goals Точные привязки по ID.
+     * @param int $userid Субъект доступа.
+     * @return array<int,array> Допущенные привязки по их ID.
+     */
+    public static function meeting_assignments_batch(cm_info $cm, array $publication, array $goals, int $userid): array {
+        $scope = self::meeting_scope($cm, $publication, $goals);
+        $names = groups::meeting_group_names($cm, $scope['groups'], $userid);
+        $result = [];
+        foreach ($scope['sources'] as $id => $source) {
+            $nodeid = $goals[$id]['nodeid'];
+            $groupid = (int) $source['binding']->groupid;
+            $assignment = self::batch_current_assignment($source, $scope);
+            if ($assignment === null || !isset($names[$groupid], $scope['roles'][$assignment->id][$userid])) {
+                continue;
+            }
+            $result[$id] = [
+                'cm' => $cm, 'courseid' => (int) $cm->course, 'cmid' => (int) $cm->id, 'nodeid' => $nodeid,
+                'publication' => $publication, 'targetnodeid' => $source['target']['nodeid'],
+                'placement' => $scope['placements'][$nodeid], 'assignmentid' => (int) $assignment->id,
+                'groupid' => $groupid, 'groupname' => $names[$groupid], 'members' => $scope['members'][$groupid],
+            ];
+        }
+        return $result !== [] && self::publication_matches($cm, $publication) ? $result : [];
+    }
+
+    /**
+     * Загружает только запрошенные пары настройки и группы для одной публикации.
+     *
+     * @param cm_info $cm Элемент одной ревизии.
+     * @param array $publication Опубликованное дерево.
+     * @param array<int,array{nodeid:int,groupid:int,assignmentid?:int}> $goals Точные привязки.
+     * @return array{sources:array<int,array>,placements:array<int,array>,groups:array<int,stdClass>,
+     *     assignments:array<int,stdClass>,members:array<int,list<int>>,roles:array<int,array<int,stdClass>>}
+     */
+    private static function meeting_scope(cm_info $cm, array $publication, array $goals): array {
+        global $DB;
+        $scope = ['sources' => [], 'placements' => [], 'groups' => [], 'assignments' => [], 'members' => [], 'roles' => []];
+        if ($publication['format'] === null || !self::publication_matches($cm, $publication)) {
+            return $scope;
+        }
+        $scope['placements'] = array_column($publication['placements'], null, 'nodeid');
+        $nodeids = array_unique(array_column($goals, 'nodeid'));
+        $targets = self::published_meeting_targets($publication, $scope['placements'], $nodeids);
+        $groups = groups::meeting_groups($cm, array_values(array_unique(array_column($goals, 'groupid'))));
+        $settings = [];
+        foreach (array_chunk(array_unique(array_column($targets, 'nodeid')), 500) as $ids) {
+            foreach ($DB->get_records_list('smoothlingua_groupcfg', 'nodeid', $ids) as $cfg) {
+                $settings[$cfg->nodeid][$cfg->targetkind] = $cfg;
+            }
+        }
+        $pairs = [];
+        foreach ($goals as $id => $goal) {
+            $target = $targets[$goal['nodeid']] ?? null;
+            $cfg = $target === null ? null : ($settings[$target['nodeid']][$target['kind']] ?? null);
+            if (!isset($groups[$goal['groupid']]) || !self::is_joint_setting($target, $cfg)) {
+                continue;
+            }
+            $pairs[$cfg->id][$goal['groupid']] = [$cfg->id, $goal['groupid']];
+            $scope['sources'][$id] = compact('target', 'cfg');
+        }
+        $bindings = self::meeting_bindings($pairs);
+        $assignmentids = [];
+        foreach ($scope['sources'] as $id => &$source) {
+            $goal = $goals[$id];
+            $binding = $bindings[$source['cfg']->id][$goal['groupid']] ?? null;
+            if ($binding === null || ($binding->assignmentid === null && $binding->reason !== 'membership_changed')) {
+                unset($scope['sources'][$id]);
+                continue;
+            }
+            $source['binding'] = $binding;
+            $assignmentids[] = $binding->assignmentid;
+            $assignmentids[] = $goal['assignmentid'] ?? null;
+        }
+        unset($source);
+        $scope['groups'] = $groups;
+        foreach (array_chunk(array_values(array_unique(array_filter($assignmentids))), 500) as $chunk) {
+            $scope['assignments'] += $DB->get_records_list('smoothlingua_grpassign', 'id', $chunk);
+            $scope['roles'] += self::meeting_roles($chunk);
+        }
+        $scope['members'] = groups::assignment_members_batch($cm, array_keys($groups));
+        return $scope;
+    }
+
+    /**
+     * Загружает только точные запрошенные связи.
+     *
+     * @param array<int,array<int,array{int|string,int}>> $pairs Пары настройки и группы.
+     * @return array<int,array<int,stdClass>> Строки по ID настройки и группы.
+     */
+    private static function meeting_bindings(array $pairs): array {
+        global $DB;
+        $pairs = $pairs === [] ? [] : array_merge(...array_values(array_map('array_values', $pairs)));
+        $bindings = [];
+        foreach (array_chunk($pairs, 250) as $chunk) {
+            $conditions = [];
+            $params = [];
+            foreach ($chunk as $index => [$cfgid, $groupid]) {
+                $conditions[] = "(cfgid = :cfg$index AND groupid = :grp$index)";
+                $params['cfg' . $index] = $cfgid;
+                $params['grp' . $index] = $groupid;
+            }
+            foreach ($DB->get_records_select('smoothlingua_groupbind', implode(' OR ', $conditions), $params) as $binding) {
+                $bindings[$binding->cfgid][$binding->groupid] = $binding;
+            }
+        }
+        return $bindings;
+    }
+
+    /**
+     * Читает снимки ролей по назначению и пользователю в устойчивом порядке.
+     *
+     * @param list<int> $ids Запрошенные назначения.
+     * @return array<int,array<int,stdClass>> Роли по версиям и участникам.
+     */
+    private static function meeting_roles(array $ids): array {
+        global $DB;
+        $roles = [];
+        foreach ($DB->get_records_list('smoothlingua_grprole', 'assignmentid', $ids, 'assignmentid,userid',
+            'id,assignmentid,userid,branchnodeid') as $row) {
+            $roles[$row->assignmentid][$row->userid] = $row;
+        }
+        return $roles;
+    }
+
+    /**
+     * Проверяет принадлежность и актуальность текущего назначения точной связи.
+     *
+     * @param array $source Настройка, цель и связь группы.
+     * @param array $scope Снимки назначений и фактический состав групп.
+     * @return stdClass|null Текущее назначение.
+     */
+    private static function batch_current_assignment(array $source, array $scope): ?stdClass {
+        $binding = $source['binding'];
+        $assignment = $scope['assignments'][$binding->assignmentid] ?? null;
+        if ($binding->reason !== null || $assignment === null || $assignment->timeclosed !== null
+                || (int) $assignment->cfgid !== (int) $binding->cfgid || (int) $assignment->groupid !== (int) $binding->groupid
+                || self::batch_assignment_reason($source, $scope, $assignment) !== null) {
+            return null;
+        }
+        return $assignment;
+    }
+
+    /**
+     * Формирует факты цепочки назначения по тем же причинам и границам, что и одиночное чтение.
+     *
+     * @param array $source Настройка, цель и точная связь.
+     * @param array $scope Пакетные снимки и фактические составы.
+     * @param stdClass|null $old Исходное назначение цели.
+     * @param int|null $boundid Текущая версия связи.
+     * @return array Сохранённая и действующая версии с признаками непрерывности.
+     */
+    private static function batch_meeting_facts(array $source, array $scope, ?stdClass $old, ?int $boundid): array {
+        $binding = $source['binding'];
+        $groupid = (int) $binding->groupid;
+        $previous = null;
+        if ($old !== null && ((int) $old->cfgid !== (int) $binding->cfgid || (int) $old->groupid !== $groupid)) {
+            $old = null;
+        }
+        if ($old !== null) {
+            $tail = self::role_handoff_tail($old, $boundid);
+            $closed = $tail->timeclosed !== null;
+            if (!isset($scope['assignments'][$tail->id])) {
+                $scope['roles'] += self::meeting_roles([(int) $tail->id]);
+            }
+            $previous = [
+                'assignmentid' => (int) $tail->id,
+                'members' => array_map('intval', array_keys($scope['roles'][$tail->id] ?? [])),
+                'closed' => $closed, 'closereason' => $closed ? ($tail->closereason ?? null) : null,
+                'invalidreason' => $closed ? null : self::batch_assignment_reason($source, $scope, $tail),
+                'timeclosed' => $closed ? (int) $tail->timeclosed : null,
+            ];
+        }
+        $assignment = self::batch_current_assignment($source, $scope);
+        $current = $assignment === null ? null : [
+            'assignmentid' => (int) $assignment->id, 'members' => $scope['members'][$groupid],
+            'timecreated' => (int) $assignment->timecreated,
+            'rolehandoff' => $old !== null && (int) $old->id < $boundid && ($previous['assignmentid'] ?? null) === $boundid,
+        ];
+        return [
+            'targetnodeid' => $source['target']['nodeid'],
+            'groupid' => $groupid,
+            'previous' => $previous,
+            'current' => $current,
+        ];
+    }
+
+    /**
+     * Сравнивает неизменяемый снимок роли и учебной топологии с фактами порции.
+     *
+     * @param array $source Настройка и опубликованная цель.
+     * @param array $scope Роли и актуальный состав группы.
+     * @param stdClass $assignment Назначение.
+     * @return string|null Причина отказа или пригодное совместное назначение.
+     */
+    private static function batch_assignment_reason(array $source, array $scope, stdClass $assignment): ?string {
+        $cfg = $source['cfg'];
+        $target = $source['target'];
+        if ($assignment->mode !== ($cfg->variantmode ?? $target['mode']) || (int) $assignment->swaproles !== (int) $cfg->swaproles) {
+            return 'stale_settings';
+        }
+        return reconcile::assignment_snapshot_reason($target, $assignment->mode, $scope['roles'][$assignment->id] ?? [],
+            $scope['members'][$assignment->groupid] ?? []);
+    }
+
+    /**
      * Возвращает подтверждённые назначения субъекта в области цели встречи, независимо от его текущей ветви.
      *
      * @internal Вызывающая сторона предварительно проверяет активное зачисление и доступ к элементу.
@@ -279,19 +540,37 @@ final class context {
         if ($publication['format'] === null || !self::publication_matches($cm, $publication)) {
             return null;
         }
-        $placement = array_column($publication['placements'], null, 'nodeid')[$nodeid] ?? null;
-        $area = targets::areas($publication)[$nodeid] ?? null;
-        $targetid = $area['targetnodeid'] ?? null;
-        if ($placement === null || $targetid === null) {
-            return null;
+        $placements = array_column($publication['placements'], null, 'nodeid');
+        return self::published_meeting_targets($publication, $placements, [$nodeid])[$nodeid] ?? null;
+    }
+
+    /**
+     * Разрешает только говорение и блоки вариантов в уже проверенной ревизии.
+     *
+     * @param array $publication Опубликованное дерево.
+     * @param array<int,array> $placements Размещения по ID постоянной ноды.
+     * @param array<int> $nodeids Ноды целей.
+     * @return array<int,array> Точные области по ID запрошенной ноды.
+     */
+    private static function published_meeting_targets(array $publication, array $placements, array $nodeids): array {
+        $areas = targets::areas($publication);
+        $targets = targets::from_publication($publication, false);
+        $result = [];
+        foreach ($nodeids as $nodeid) {
+            $placement = $placements[$nodeid] ?? null;
+            $area = $areas[$nodeid] ?? null;
+            $targetid = $area['targetnodeid'] ?? null;
+            if ($placement === null || !isset($targets[$targetid])) {
+                continue;
+            }
+            $block = $placement['nodetype'] === 'variants' && $targetid === $nodeid;
+            $speaking = $placement['nodetype'] === 'task' && $placement['speaking'] === true
+                && ($targetid === $nodeid || $area['branchnodeid'] !== null);
+            if ($block || $speaking) {
+                $result[$nodeid] = $targets[$targetid];
+            }
         }
-        $block = $placement['nodetype'] === 'variants' && $targetid === $nodeid;
-        $speaking = $placement['nodetype'] === 'task' && $placement['speaking'] === true
-            && ($targetid === $nodeid || $area['branchnodeid'] !== null);
-        if (!$block && !$speaking) {
-            return null;
-        }
-        return targets::from_publication($publication, false)[$targetid] ?? null;
+        return $result;
     }
 
     /**
@@ -307,10 +586,22 @@ final class context {
             return null;
         }
         $cfg = $DB->get_record('smoothlingua_groupcfg', ['nodeid' => $target['nodeid'], 'targetkind' => $target['kind']]);
-        if ($cfg === false || $cfg->reason !== null || !in_array($cfg->variantmode ?? $target['mode'], ['pair', 'group'], true)) {
+        if (!self::is_joint_setting($target, $cfg ?: null)) {
             return null;
         }
         return $cfg;
+    }
+
+    /**
+     * Проверяет совместный режим публикации и неизменность настройки.
+     *
+     * @param array|null $target Опубликованная цель.
+     * @param stdClass|null $cfg Настройка.
+     * @return bool Совместная область сохраняется.
+     */
+    private static function is_joint_setting(?array $target, ?stdClass $cfg): bool {
+        return $target !== null && $target['compatible'] && $cfg !== null && $cfg->reason === null
+            && in_array($cfg->variantmode ?? $target['mode'], ['pair', 'group'], true);
     }
 
     /**
@@ -373,18 +664,26 @@ final class context {
         $key = ['cfgid' => $assignment->cfgid, 'groupid' => $assignment->groupid];
         while (($assignment->closereason ?? null) === 'roles_changed' && $assignment->timeclosed !== null
                 && ($boundid === null || (int) $assignment->id < $boundid)) {
-            $rows = $DB->get_records_select(
-                'smoothlingua_grpassign', 'cfgid = :cfgid AND groupid = :groupid AND id > :afterid',
-                $key + ['afterid' => $assignment->id], 'id', '*', 0, 1,
-            );
-            $next = reset($rows);
-            if ($next === false || ($boundid !== null && (int) $next->id > $boundid)
-                    || $next->mode !== $assignment->mode || (bool) $next->swaproles === (bool) $assignment->swaproles
-                    || (int) $next->timecreated < (int) $assignment->timeclosed
-                    || self::assignment_member_ids((int) $next->id) !== $members) {
+            $params = $key + ['afterid' => $assignment->id];
+            $where = 'cfgid = :cfgid AND groupid = :groupid AND id > :afterid';
+            if ($boundid !== null) {
+                $params['boundid'] = $boundid;
+                $where .= ' AND id <= :boundid';
+            }
+            $rows = $DB->get_records_select('smoothlingua_grpassign', $where, $params, 'id', '*', 0, 25);
+            if ($rows === []) {
                 break;
             }
-            $assignment = $next;
+            $roles = self::meeting_roles(array_keys($rows));
+            foreach ($rows as $next) {
+                if (($assignment->closereason ?? null) !== 'roles_changed' || $assignment->timeclosed === null
+                        || $next->mode !== $assignment->mode || (bool) $next->swaproles === (bool) $assignment->swaproles
+                        || (int) $next->timecreated < (int) $assignment->timeclosed
+                        || array_map('intval', array_keys($roles[$next->id] ?? [])) !== $members) {
+                    return $assignment;
+                }
+                $assignment = $next;
+            }
         }
         return $assignment;
     }

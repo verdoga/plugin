@@ -15,7 +15,7 @@
 // along with Moodle.  If not, see <https://www.gnu.org/licenses/>.
 
 /**
- * Очистка рабочей области при деинсталляции SmoothLingua.
+ * Очистка рабочих файлов и пользовательских настроек при деинсталляции SmoothLingua.
  *
  * @package    mod_smoothlingua
  * @copyright  2026 SmoothLingua
@@ -30,12 +30,14 @@ use mod_smoothlingua\local\import\workspace_path;
 defined('MOODLE_INTERNAL') || die();
 
 /**
- * Удаляет рабочие файлы импорта до общей очистки данных в Moodle.
+ * Удаляет рабочие файлы импорта и настройки показа до общей очистки данных в Moodle.
  *
  * @return bool Признак завершённой очистки.
  * @throws moodle_exception Если путь небезопасен или удаление завершилось ошибкой.
  */
 function xmldb_smoothlingua_uninstall(): bool {
+    global $DB;
+
     try {
         $directory = workspace_path::spool();
         $stat = workspace_path::directory($directory, 'cleanspool');
@@ -44,6 +46,13 @@ function xmldb_smoothlingua_uninstall(): bool {
         }
     } catch (moodle_exception $failure) {
         throw new moodle_exception('cannotdeletefile', 'error', '', null, 'mod_smoothlingua/imports', $failure);
+    }
+
+    $preferences = ['smoothlingua_hidecompleted', 'smoothlingua_autoexpand'];
+    $DB->delete_records_list('user_preferences', 'name', $preferences);
+    // Штатный API также очищает значения, уже загруженные в текущем сеансе.
+    foreach ($preferences as $name) {
+        unset_user_preference($name);
     }
     return true;
 }

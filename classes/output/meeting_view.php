@@ -49,40 +49,48 @@ final class meeting_view {
     public static function admitted(int $meetingid, int $userid, int $now): ?array {
         locks::primary();
         $state = reader::state($meetingid, $now);
-        $scope = $state === null ? null : access::meeting($state, $userid);
-        if ($scope === null) {
-            return null;
-        }
-        $goals = array_values(array_filter(
-            $scope['goals'],
-            static fn(array $goal): bool => access::in_learner_mode($goal['cm'], $userid),
-        ));
-        return $goals === [] ? null : ['state' => $state, 'goals' => $goals];
+        $scope = access::browser_meeting($state, $userid);
+        return $scope === null ? null : ['state' => $state, 'goals' => $scope['goals']];
+    }
+
+    /**
+     * Загружает одну порцию, применяет предметный фильтр и проверяет живой допуск.
+     *
+     * @param int $courseid Курс.
+     * @param int $userid Участник.
+     * @param int $now Единое время страницы.
+     * @param array{meetingids:list<int>,nextafterid:?int} $candidates Исходная порция и сырой курсор.
+     * @param callable(array):bool $eligible Предметный фильтр состояния.
+     * @return array{admitted:array<int,array{state:array,goals:list<array>}>,nextafterid:?int}
+     */
+    public static function admitted_batch(int $courseid, int $userid, int $now, array $candidates, callable $eligible): array {
+        $batch = reader::states($courseid, $candidates['meetingids'], $now);
+        $states = array_filter($batch['states'], $eligible);
+        $admitted = access::browser_meetings($courseid, $states, $batch['publications'], $userid);
+        $current = reader::unchanged($courseid, $userid, array_intersect_key($batch['versions'], $admitted));
+        return ['admitted' => array_intersect_key($admitted, $current), 'nextafterid' => $candidates['nextafterid']];
     }
 
     /**
      * Пагинирует уже допущенные строки без раскрытия необработанных кандидатов.
      *
      * @param int $afterid Нижняя граница.
-     * @param callable $batch Чтение следующей порции кандидатов.
-     * @param callable $admit Проверка и проекция кандидата.
+     * @param callable(int):array{admitted:array<int,array{state:array,goals:list<array>}>,nextafterid:?int} $batch Порция.
+     * @param callable(int,array{state:array,goals:list<array>}):array $project Проекция только отображаемых строк.
      * @return array{rows:list<array>,nextafterid:?int}
      */
-    public static function listing(int $afterid, callable $batch, callable $admit): array {
+    public static function listing(int $afterid, callable $batch, callable $project): array {
         $rows = [];
         do {
             $candidates = $batch($afterid);
-            foreach ($candidates['meetingids'] as $id) {
-                $row = $admit($id);
-                if ($row === null) {
-                    continue;
-                }
+            foreach ($candidates['admitted'] as $id => $admitted) {
                 if (count($rows) === self::PERPAGE) {
                     return ['rows' => array_values($rows), 'nextafterid' => array_key_last($rows)];
                 }
-                $rows[$id] = $row;
+                $rows[$id] = $project($id, $admitted);
             }
             $afterid = $candidates['nextafterid'];
+            unset($candidates, $admitted);
         } while ($afterid !== null);
         return ['rows' => array_values($rows), 'nextafterid' => null];
     }
