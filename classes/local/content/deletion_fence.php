@@ -481,7 +481,7 @@ final class deletion_fence {
                 || (int) $target->instanceid !== (int) $cm->instance || (int) $target->sectionid !== (int) $cm->section) {
             self::defer();
         }
-        $lessonlock = self::factory()->get_lock('lesson:' . $target->sourcekey, 0, self::SHORT_LIFETIME);
+        $lessonlock = self::factory()->get_lock(identity::lesson_lock_key((int) $target->courseid, $target->sourcekey), 0, self::SHORT_LIFETIME);
         if ($lessonlock === false) {
             self::defer();
         }

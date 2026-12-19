@@ -130,13 +130,13 @@ Feature: Assigned SmoothLingua speaking chats belong to the appropriate learners
     When I open the player speaking chat for "intro" in "Pair Alder"
     And I send the speaking text "Alder conversation only"
     And I remember the speaking address as "alder"
-    Then the speaking history should have "1" day headings and timed messages by "SmoothLingua|Robin Finch"
+    Then the speaking history should have "1" day headings and timed messages by "Language lesson|Robin Finch"
     When I am on the "Introductions" "smoothlingua activity" page
     And I open the player speaking chat for "intro" in "Pair Birch"
     Then speaking "Done" should be unavailable
     When I send the speaking text "Birch conversation only"
     And I remember the speaking address as "birch"
-    Then the speaking history should have "1" day headings and timed messages by "SmoothLingua|Robin Finch"
+    Then the speaking history should have "1" day headings and timed messages by "Language lesson|Robin Finch"
     And the speaking history should omit "Alder conversation only"
     And speaking addresses "alder" and "birch" should have identical "cmid,nodeid"
     And speaking addresses "alder" and "birch" should have different "assignmentid,chatid"
@@ -178,7 +178,7 @@ Feature: Assigned SmoothLingua speaking chats belong to the appropriate learners
     And I open the speaking list in course "SPEECH"
     Then the speaking list should include "Introduce me" for "Pair Alder"
     When I open the speaking list chat for "Introduce me" in "Pair Alder"
-    Then the speaking history should have "1" day headings and timed messages by "SmoothLingua|Robin Finch"
+    Then the speaking history should have "1" day headings and timed messages by "Language lesson|Robin Finch"
     And speaking "Done" should be unavailable
     When I log out
     And I log in as "robin"
@@ -225,7 +225,7 @@ Feature: Assigned SmoothLingua speaking chats belong to the appropriate learners
     And I switch to speaking session "original" for "Wren Finch"
     Then the speaking history should show these texts once in order "first live message|second live message"
     And the speaking history should contain the exact message "0" from "Robin Finch" once
-    And the speaking history should have "1" day headings and timed messages by "SmoothLingua|Robin Finch|Robin Finch|Robin Finch"
+    And the speaking history should have "1" day headings and timed messages by "Language lesson|Robin Finch|Robin Finch|Robin Finch"
     And the speaking status should announce new messages
     And the speaking draft should still be "draft from Wren"
     And the speaking message field should keep focus

@@ -47,11 +47,13 @@ final class material {
      *
      * @param context_module $context Контекст принятого ответа.
      * @param bool $standalone Документ самостоятельной карточки показывает только текст и загрузки.
+     * @param bool $subtitles Включение первой доступной дорожки по умолчанию.
      * @param int|null $nodeid Стабильный ID карточки для диагностики.
      */
     private function __construct(
         private readonly context_module $context,
         private readonly bool $standalone,
+        private readonly bool $subtitles,
         private readonly ?int $nodeid = null,
     ) {
     }
@@ -64,7 +66,9 @@ final class material {
      * @param string $domid Доверенная основа идентификаторов карточки.
      * @param context_module $context Контекст принятого ответа.
      * @param moodle_url|null $newtaburl Канонический URL карточки; null в самостоятельном документе.
-     * @return array{title:string,authortitle:bool,disclosure:'none'|'open'|'closed',parts:list<array>,menuhtml:string}
+     * @param bool $subtitles Включение первой доступной дорожки по умолчанию.
+     * @return array{title:string,authortitle:bool,authortitletext:string,disclosure:'none'|'open'|'closed',
+     *     parts:list<array>,menuhtml:string} Заголовок, отдельный авторский текст и тело карточки.
      */
     public static function project(
         array $node,
@@ -72,6 +76,7 @@ final class material {
         string $domid,
         context_module $context,
         ?moodle_url $newtaburl,
+        bool $subtitles,
     ): array {
         $type = $node['nodetype'];
         $supported = in_array($type, self::CARD_TYPES, true);
@@ -81,10 +86,13 @@ final class material {
         $asset = $type === 'media' && count($sources) === 1 ? $data[$sources[0]]['value'] : null;
         $asset = is_array($asset) ? $asset : null;
         $kind = self::inline_kind($asset);
+        $standalone = $newtaburl === null;
+        $embeddedav = !$standalone && in_array($kind, ['audio', 'video'], true);
         $result = [
-            'title' => $title,
+            'title' => $embeddedav ? self::string('nodetype_media') : $title,
             'authortitle' => $titleposition !== null,
-            'disclosure' => $supported ? self::disclosure($type, $kind) : 'none',
+            'authortitletext' => $embeddedav && $titleposition !== null ? $title : '',
+            'disclosure' => $supported ? self::disclosure($type) : 'none',
             'parts' => [],
             'menuhtml' => '',
         ];
@@ -92,9 +100,11 @@ final class material {
             return $result;
         }
 
-        $material = new self($context, $newtaburl === null, $node['nodeid'] ?? null);
+        $material = new self($context, $standalone, $subtitles, $node['nodeid'] ?? null);
         $description = $kind === 'image' ? self::image_description($node['altcandidate'] ?? null, $siblings) : [];
-        [$parts, $actions] = $material->project_parts($data, $domid, $type, $title, $titleposition, $description);
+        // Без короткого alt-описания сохраняется прежний резерв из имени файла изображения.
+        $bodytitle = $kind === 'image' && $titleposition === null ? self::filename($asset) : $result['title'];
+        [$parts, $actions] = $material->project_parts($data, $domid, $type, $bodytitle, $titleposition, $description);
         $result['parts'] = array_column($parts, 'part');
         if ($node['widgeterror'] ?? false) {
             $result['parts'][] = self::part(['error' => self::error()]);
@@ -108,7 +118,7 @@ final class material {
                 'rel' => 'noopener',
             ]));
         }
-        $result['menuhtml'] = self::render_menu($actions, $domid, $title, "$domid-title");
+        $result['menuhtml'] = self::render_menu($actions, $domid, $result['title'], "$domid-title");
         return $result;
     }
 
@@ -118,10 +128,11 @@ final class material {
      * @param list<array> $data DisplayData одной ноды в авторском порядке.
      * @param string $domid Доверенная основа идентификаторов области.
      * @param context_module $context Контекст принятого ответа.
+     * @param bool $subtitles Включение первой доступной дорожки по умолчанию.
      * @return list<array{sortindex:int,part:array}> Части общего шаблона.
      */
-    public static function project_data(array $data, string $domid, context_module $context): array {
-        $material = new self($context, false);
+    public static function project_data(array $data, string $domid, context_module $context, bool $subtitles): array {
+        $material = new self($context, false, $subtitles);
         [$parts] = $material->project_parts($data, $domid);
         return $parts;
     }
@@ -149,10 +160,12 @@ final class material {
                 }
             }
         }
-        foreach ($sources as $position) {
-            $filename = $data[$position]['value']['sourcefilename'] ?? null;
-            if (is_string($filename) && $filename !== '') {
-                return [$filename, null];
+        if (!in_array($type, ['media', 'alt'], true)) {
+            foreach ($sources as $position) {
+                $filename = $data[$position]['value']['sourcefilename'] ?? null;
+                if (is_string($filename) && $filename !== '') {
+                    return [$filename, null];
+                }
             }
         }
         if ($type === 'hint') {
@@ -162,17 +175,15 @@ final class material {
     }
 
     /**
-     * Выбирает начальное раскрытие по виду основного материала.
+     * Выбирает раскрытие карточки до применения настроек урока.
      *
      * @param string $type Тип карточки.
-     * @param string|null $kind Вид подтверждённого источника.
      * @return 'none'|'open'|'closed' Начальное раскрытие.
      */
-    private static function disclosure(string $type, ?string $kind): string {
+    private static function disclosure(string $type): string {
         return match ($type) {
             'heading' => 'none',
-            'hint', 'answerKey' => 'closed',
-            'media' => in_array($kind, ['image', 'video'], true) ? 'closed' : 'open',
+            'hint', 'answerKey', 'media' => 'closed',
             default => 'open',
         };
     }
@@ -492,7 +503,7 @@ REGEX;
         if ($kind === 'image') {
             $player = self::image_html($asset['url'], $id, $name, $description);
         } else {
-            $player = self::av_html($kind, $asset, $name, $linked);
+            $player = $this->av_html($kind, $asset, $id, $name, $linked);
             $start = new link_secondary(new moodle_url("#$id"), null, self::literal(self::string('materialstart')), [
                 'data-sl-media-start' => $id,
                 'hidden' => '',
@@ -582,25 +593,28 @@ REGEX;
      *
      * @param 'audio'|'video' $kind Вид встроенного элемента.
      * @param array $asset Закреплённые метаданные источника.
+     * @param string $id Доверенный ID области источника.
      * @param string $name Доступное имя.
      * @param list<array> $linked Связанные Data в авторском порядке.
      * @return string HTML штатного плеера или нативного AV.
      */
-    private static function av_html(string $kind, array $asset, string $name, array $linked): string {
+    private function av_html(string $kind, array $asset, string $id, string $name, array $linked): string {
         global $PAGE;
 
         core_media_manager::instance($PAGE);
         $attributes = ['controls' => '', 'preload' => 'metadata', 'playsinline' => $kind === 'video' ? '' : null];
         $source = html_writer::empty_tag('source', ['src' => $asset['url'], 'type' => $asset['mimetype']]);
-        $tracks = '';
-        foreach ($linked as $entry) {
-            if (self::is_track($entry)) {
-                $tracks .= self::track_html($entry['value']);
-            }
+        $tracks = array_values(array_filter($linked, self::is_track(...)));
+        $multiple = count($tracks) > 1;
+        $trackhtml = '';
+        foreach ($tracks as $position => $entry) {
+            $number = $position + 1;
+            $label = $multiple ? self::string('materialsubtitleversion', $number) : self::string('materialsubtitle');
+            $trackhtml .= self::track_html($entry['value'], "$id-track-$number", $label, $this->subtitles && $position === 0);
         }
         $literal = self::literal($name);
         $opening = "<$kind" . html_writer::attributes($attributes);
-        $body = '>' . $source . $tracks . html_writer::end_tag($kind);
+        $body = '>' . $source . $trackhtml . html_writer::end_tag($kind);
         $labels = " aria-label=\"$literal\" title=\"$literal\"";
         $native = $opening . $labels . $body;
         if (!isset(\core\plugininfo\media::get_enabled_plugins()['videojs']) || !class_exists(\media_videojs_plugin::class)) {
@@ -613,12 +627,46 @@ REGEX;
         if ($supported === []) {
             return $native;
         }
-        $embedded = $player->embed($supported, '', 0, 0, $options);
+        $embedded = self::videojs_setup($player->embed($supported, $name, 0, 0, $options), $kind, $multiple);
+        if ($embedded === null) {
+            return $native;
+        }
         $rendered = preg_replace_callback(
             '/(<' . $kind . '\b[^>]*?) aria-label="" title=""/', static fn(array $match): string => $match[1] . $labels,
             $embedded, 1, $count,
         );
         return $count === 1 && $rendered !== null ? $rendered : $native;
+    }
+
+    /**
+     * Настраивает локаль штатного плеера и порядок регистрации его дорожек.
+     *
+     * @param string $embedded HTML, полученный от media_videojs_plugin.
+     * @param 'audio'|'video' $kind Вид встроенного элемента.
+     * @param bool $multiple Несколько допущенных VTT в данном элементе.
+     * @return string|null HTML с настройками либо null для нативного плеера.
+     */
+    private static function videojs_setup(string $embedded, string $kind, bool $multiple): ?string {
+        $pattern = '/(<' . $kind . '\b[^>]*?) data-setup-lazy="([^"]*)"/';
+        if (preg_match($pattern, $embedded, $match, PREG_OFFSET_CAPTURE) !== 1) {
+            return null;
+        }
+        $setup = json_decode(html_entity_decode($match[2][0], ENT_QUOTES | ENT_HTML5, 'UTF-8'));
+        if (!$setup instanceof \stdClass || ($multiple && isset($setup->html5) && !$setup->html5 instanceof \stdClass)) {
+            return null;
+        }
+        $setup->language = current_language();
+        if ($multiple) {
+            // Нативный HTML5 Tech Video.js регистрирует дорожки в обратном порядке.
+            $setup->html5 ??= new \stdClass();
+            $setup->html5->nativeTextTracks = false;
+        }
+        $encoded = json_encode($setup);
+        if ($encoded === false) {
+            return null;
+        }
+        $attribute = html_writer::attribute('data-setup-lazy', $encoded);
+        return substr_replace($embedded, $match[1][0] . $attribute, $match[0][1], strlen($match[0][0]));
     }
 
     /**
@@ -637,13 +685,17 @@ REGEX;
      * Строит нативную дорожку без угадывания языка из имени файла.
      *
      * @param array $asset Закреплённые метаданные VTT.
+     * @param string $id Доверенный ID дорожки в текущем источнике.
+     * @param string $label Локализованная подпись дорожки в меню плеера.
+     * @param bool $default Включить дорожку при первом открытии.
      * @return string Нативный track с локализованным сообщением о недоступности.
      */
-    private static function track_html(array $asset): string {
-        $attributes = ['kind' => 'subtitles', 'src' => $asset['url'], 'srclang' => 'und'];
-        $label = self::literal(self::filename($asset));
+    private static function track_html(array $asset, string $id, string $label, bool $default): string {
+        $attributes = ['kind' => 'subtitles', 'src' => $asset['url'], 'srclang' => 'und', 'id' => $id];
+        $literal = self::literal($label);
         $error = self::error($asset['sourcefilename'], 'materialtrackerror')['messagehtml'];
-        return '<track' . html_writer::attributes($attributes) . " label=\"$label\" data-sl-track-error=\"$error\">";
+        $attributes['default'] = $default ? '' : null;
+        return '<track' . html_writer::attributes($attributes) . " label=\"$literal\" data-sl-track-error=\"$error\">";
     }
 
     /**
@@ -1031,10 +1083,10 @@ REGEX;
      * Получает строку интерфейса материалов.
      *
      * @param string $key Идентификатор строки.
-     * @param string|null $value Применимый аргумент строки.
+     * @param string|int|null $value Применимый аргумент строки.
      * @return string Локализованный обычный текст.
      */
-    private static function string(string $key, ?string $value = null): string {
+    private static function string(string $key, string|int|null $value = null): string {
         return get_string($key, 'mod_smoothlingua', $value);
     }
 }

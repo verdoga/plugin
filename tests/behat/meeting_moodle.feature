@@ -2,7 +2,9 @@
 Feature: SmoothLingua meetings use Moodle notifications, accessible forms and personal calendars
 
   Background:
-    Given the following "courses" exist:
+    Given the following config values are set as admin:
+      | forcetimezone | 99 |
+    And the following "courses" exist:
       | shortname | fullname            | format |
       | K         | Scheduling course K | topics |
     And the following "users" exist:
@@ -90,7 +92,8 @@ Feature: SmoothLingua meetings use Moodle notifications, accessible forms and pe
     And I log in as "anna"
     Then Moodle should show 1 notifications with subject "Meeting time confirmed"
 
-  Scenario: D02 Moodle preserves a rejected Berlin local time and requires a choice for the repeated hour
+  @sl_meeting_defaults
+  Scenario: M03 A Berlin spring clock change rejects the nonexistent hour
     Given the following "users" exist:
       | username | firstname | lastname | idnumber  | lang | timezone      |
       | anna     | Anna      | Moss     | learner-a | en   | Europe/Berlin |
@@ -110,32 +113,76 @@ Feature: SmoothLingua meetings use Moodle notifications, accessible forms and pe
     And I press "Apply changes"
     And I log out
     And I am on the "Fieldwork" "smoothlingua activity" page logged in as "anna"
+    And I open meeting settings from "Preferences" using "Default meeting settings"
+    And I set the field "Start hour" to "02"
+    And I set the field "Start minute" to "30"
+    And I set the field "Meeting duration (minutes)" to "45"
+    And I press "Save changes"
+    And I am on the "Fieldwork" "smoothlingua activity" page
+    And I time the opening of a meeting form
     And I open the meeting planner from player card "s1"
-    Then I should see "Europe/Berlin"
-    When I enter the Berlin meeting time on the last Sunday of "March" next year
+    Then the new meeting form should use "Europe/Berlin" with start "02:30" and duration 45
+    When I choose the date of the future Berlin "March" transition
     And I press "Propose a time"
     Then I should see "This local time does not exist in your time zone."
-    And the Berlin meeting form should retain the last Sunday of "March" next year
-    When I enter the Berlin meeting time on the last Sunday of "October" next year
+    And the meeting form should retain the future Berlin "March" transition
+    When I open My meetings in course "K"
+    Then I should see "No meetings are available in this section."
+
+  @sl_meeting_defaults
+  Scenario Outline: M03 A Berlin autumn clock change requires a UTC offset and keeps elapsed duration
+    Given the following "users" exist:
+      | username | firstname | lastname | idnumber  | lang | timezone      |
+      | anna     | Anna      | Moss     | learner-a | en   | Europe/Berlin |
+      | boris    | Boris     | Moss     | learner-b | en   | UTC           |
+    And the following "course enrolments" exist:
+      | user  | course | role    |
+      | anna  | K      | student |
+      | boris | K      | student |
+    And the following "group members" exist:
+      | user  | group |
+      | anna  | P     |
+      | boris | P     |
+    And I log in as "teacher"
+    And I open the SmoothLingua "speech" assignments page for "K"
+    And I set the field "Select Field task" to "1"
+    And I preview SmoothLingua "Replace groups" in "Pair" mode for "Cedar pair"
+    And I press "Apply changes"
+    And I log out
+    And I am on the "Fieldwork" "smoothlingua activity" page logged in as "anna"
+    And I open meeting settings from "Preferences" using "Default meeting settings"
+    And I set the field "Start hour" to "02"
+    And I set the field "Start minute" to "30"
+    And I set the field "Meeting duration (minutes)" to "45"
+    And I press "Save changes"
+    And I am on the "Fieldwork" "smoothlingua activity" page
+    And I time the opening of a meeting form
+    And I open the meeting planner from player card "s1"
+    Then the new meeting form should use "Europe/Berlin" with start "02:30" and duration 45
+    When I choose the date of the future Berlin "October" transition
     And I press "Propose a time"
     Then I should see "This local time occurs twice. Choose the UTC offset."
     And the meeting offset choices should be "UTC+02:00" and "UTC+01:00"
-    And the Berlin meeting form should retain the last Sunday of "October" next year
-    When I set the field "UTC offset for this local time" to "UTC+01:00"
+    And the meeting form should retain the future Berlin "October" transition
+    When I set the field "UTC offset for this local time" to "<offset>"
     And I press "Propose a time"
-    And I remember the meeting address as "second Berlin hour"
-    Then the current meeting time should show "2:30 AM" to "3:15 AM" in "Europe/Berlin"
+    And I remember the meeting address as "Berlin meeting"
     When I log out
     And I log in as "boris"
-    And I visit the remembered meeting address "second Berlin hour"
-    Then the current meeting time should show "1:30 AM" to "2:15 AM" in "UTC"
+    And I visit the remembered meeting address "Berlin meeting"
+    Then the current meeting should show the autumn transition at "<start>" UTC for 45 minutes
     When I follow "Accept time"
     And I press "Accept time"
-    Then the current meeting time should show "1:30 AM" to "2:15 AM" in "UTC"
-    When I log out
-    And I log in as "anna"
-    And I visit the remembered meeting address "second Berlin hour"
-    Then the current meeting time should show "2:30 AM" to "3:15 AM" in "Europe/Berlin"
+    Then I should see "Confirmed" in the "[data-meeting-current]" "css_element"
+    And the current meeting should show the autumn transition at "<start>" UTC for 45 minutes
+    When I open the Moodle calendar for the Berlin autumn transition
+    Then the calendar day should show 1 SmoothLingua meeting events
+    And the Moodle calendar should show the autumn transition at "<start>" UTC for 45 minutes
+
+    Examples:
+      | offset    | start |
+      | UTC+02:00 | 00:30 |
+      | UTC+01:00 | 01:30 |
 
   @javascript
   Scenario: D03 A participant can reach the meeting form, correct it and open the lesson by keyboard
@@ -358,3 +405,235 @@ Feature: SmoothLingua meetings use Moodle notifications, accessible forms and pe
     Then the meeting address "localized meeting" should show denial "Встреча или действие по планированию недоступны." without revealing "This meeting or planning action is unavailable.|[[meetingunavailable]]"
     When I open the Moodle calendar day 7 days from today
     Then the calendar day should show 0 SmoothLingua meeting events
+
+  @javascript @sl_meeting_defaults
+  Scenario Outline: M01 The standard profile controls apply independently to a new local interval
+    Given the following "users" exist:
+      | username | firstname | lastname | idnumber  | lang   | timezone |
+      | anna     | Anna      | Moss     | learner-a | <lang> | <zone>   |
+      | boris    | Boris     | Moss     | learner-b | en     | UTC      |
+    And the following "course enrolments" exist:
+      | user  | course | role    |
+      | anna  | K      | student |
+      | boris | K      | student |
+    And the following "group members" exist:
+      | user  | group |
+      | anna  | P     |
+      | boris | P     |
+    And the following SmoothLingua lesson "Riverwork" is published in "K":
+      | id | parent | type     | title      | page  |
+      | s2 |        | speaking | River task | river |
+    And the SmoothLingua lesson "Riverwork" has group mode "Visible groups"
+    And I log in as "teacher"
+    And I open the SmoothLingua "speech" assignments page for "K"
+    And I set the field "Select Field task" to "1"
+    And I set the field "Select River task" to "1"
+    And I preview SmoothLingua "Replace groups" in "Pair" mode for "Cedar pair"
+    And I press "Apply changes"
+    And I log out
+    And I am on the "Fieldwork" "smoothlingua activity" page logged in as "anna"
+    When I time the opening of a meeting form
+    And I open the meeting planner from player card "s1"
+    Then the new meeting form should use "<zone>" with start "standard" and duration 30
+    When I open meeting settings from "<preferences>" using "<settings>"
+    Then the field "<hour>" matches value ""
+    And the field "<minute>" matches value ""
+    And the field "<duration>" matches value ""
+    And the Moodle meeting region "form.mform" should omit untranslated strings and "<other>"
+    When I set the field "<hour>" to "00"
+    And I set the field "<minute>" to "00"
+    And I press "<save>"
+    And I am on the "Fieldwork" "smoothlingua activity" page
+    And I time the opening of a meeting form
+    And I open the meeting planner from player card "s1"
+    Then the new meeting form should use "<zone>" with start "00:00" and duration 30
+    When I open meeting settings from "<preferences>" using "<settings>"
+    Then the field "<hour>" matches value "00"
+    And the field "<minute>" matches value "00"
+    When I set the field "<hour>" to ""
+    And I set the field "<minute>" to ""
+    And I set the field "<duration>" to "61"
+    And I press "<save>"
+    And I am on the "Fieldwork" "smoothlingua activity" page
+    And I time the opening of a meeting form
+    And I open the meeting planner from player card "s1"
+    Then the new meeting form should use "<zone>" with start "standard" and duration 61
+    When I open meeting settings from "<preferences>" using "<settings>"
+    And I set the field "<hour>" to "09"
+    And I set the field "<minute>" to "17"
+    And I press "<save>"
+    And I am on the "Fieldwork" "smoothlingua activity" page
+    And I time the opening of a meeting form
+    And I open the meeting planner from player card "s1"
+    Then the new meeting form should use "<zone>" with start "09:17" and duration 61
+    When I enter a meeting 7 days from today at "12:00" UTC in "<zone>" for 43 minutes
+    And I press "<propose>"
+    And I remember the meeting address as "profile meeting"
+    And I open meeting settings from "<preferences>" using "<settings>"
+    Then the field "<hour>" matches value "09"
+    And the field "<minute>" matches value "17"
+    And the field "<duration>" matches value "61"
+    When I log out
+    And I log in as "boris"
+    And I visit the remembered meeting address "profile meeting"
+    And I confirm the meeting action "Accept time"
+    Then the current meeting interval should be 7 days from today at "12:00" for 43 minutes
+    When I remember the displayed meeting interval
+    And I open the Moodle calendar day 7 days from today
+    Then the calendar day should show 1 SmoothLingua meeting events
+    When I remember the Moodle calendar event "SmoothLingua meeting" as "before profile change"
+    And I log out
+    And I log in as "anna"
+    And I open meeting settings from "<preferences>" using "<settings>"
+    And I set the field "<hour>" to "18"
+    And I set the field "<minute>" to "42"
+    And I set the field "<duration>" to ""
+    And I press "<save>"
+    And I am on the "Riverwork" "smoothlingua activity" page
+    And I time the opening of a meeting form
+    And I open the meeting planner from player card "s2"
+    Then the new meeting form should use "<zone>" with start "18:42" and duration 30
+    When I follow "<preferences>" in the user menu
+    And I follow "<edit>"
+    And I set the field "timezone" to "<newzone>"
+    And I press "<update>"
+    And I am on the "Riverwork" "smoothlingua activity" page
+    And I time the opening of a meeting form
+    And I open the meeting planner from player card "s2"
+    Then the new meeting form should use "<newzone>" with start "18:42" and duration 30
+    When I log out
+    And I log in as "boris"
+    And I open My meetings in course "K"
+    Then the meeting list should retain the displayed meeting interval
+    When I open meeting row "profile meeting"
+    Then the current meeting interval should be 7 days from today at "12:00" for 43 minutes
+    And the meeting history should retain the displayed meeting interval
+    When I open the Moodle calendar day 7 days from today
+    Then the calendar day should show 1 SmoothLingua meeting events
+    And the Moodle calendar event "SmoothLingua meeting" should match "before profile change"
+
+    Examples:
+      | lang | zone | preferences | settings                 | hour       | minute       | duration                   | other                    | save         | propose        | edit         | newzone        | update         |
+      | en   | UTC  | Preferences | Default meeting settings | Start hour | Start minute | Meeting duration (minutes) | Длительность встречи (мин) | Save changes | Propose a time | Edit profile | Asia/Kathmandu | Update profile |
+
+    @sl_meeting_ru
+    Examples:
+      | lang | zone           | preferences | settings                      | hour        | minute        | duration                 | other                      | save      | propose           | edit                     | newzone | update           |
+      | ru   | Asia/Kathmandu | Настройки   | Настройки встреч по умолчанию | Часы начала | Минуты начала | Длительность встречи (мин) | Meeting duration (minutes) | Сохранить | Предложить время | Редактировать информацию | UTC     | Обновить профиль |
+
+  @javascript @sl_meeting_defaults
+  Scenario: M02 Only new interval commands use the active participant's preferences
+    Given the following "users" exist:
+      | username | firstname | lastname | idnumber  | lang   | timezone |
+      | anna     | Anna      | Moss     | learner-a | en     | UTC      |
+      | boris    | Boris     | Moss     | learner-b | en     | UTC      |
+    And the following "course enrolments" exist:
+      | user  | course | role    |
+      | anna  | K      | student |
+      | boris | K      | student |
+    And the following "group members" exist:
+      | user  | group |
+      | anna  | P     |
+      | boris | P     |
+    And the following SmoothLingua lesson "Riverwork" is published in "K":
+      | id | parent | type     | title      | page  |
+      | s2 |        | speaking | River task | river |
+    And the SmoothLingua lesson "Riverwork" has group mode "Visible groups"
+    And I log in as "teacher"
+    And I open the SmoothLingua "speech" assignments page for "K"
+    And I set the field "Select Field task" to "1"
+    And I set the field "Select River task" to "1"
+    And I preview SmoothLingua "Replace groups" in "Pair" mode for "Cedar pair"
+    And I press "Apply changes"
+    And I log out
+    And the following config values are set as admin:
+      | message_provider_mod_smoothlingua_meetingnotification_enabled | popup | message |
+    And I am on the "Fieldwork" "smoothlingua activity" page logged in as "anna"
+    And I open meeting settings from "Preferences" using "Default meeting settings"
+    And I set the field "Start hour" to "09"
+    And I set the field "Start minute" to "17"
+    And I set the field "Meeting duration (minutes)" to "61"
+    And I press "Save changes"
+    And I am on the "Fieldwork" "smoothlingua activity" page
+    And I open the meeting planner from player card "s1"
+    And I fill the meeting interval 7 days from today at "12:00" for 45 minutes
+    And I press "Propose a time"
+    And I remember the meeting address as "independent meeting"
+    And I remember the current meeting proposal as "original interval"
+    And I am on the "Riverwork" "smoothlingua activity" page
+    And I open the meeting planner from player card "s2"
+    When I open the join form for meeting "independent meeting"
+    Then the "attach" meeting confirmation should have no interval controls
+    When I press "Join this meeting"
+    Then the current meeting interval should be 7 days from today at "12:00" for 45 minutes
+    And the current meeting should show 1 links named "River task"
+    When I log out
+    And I log in as "boris"
+    And I open meeting settings from "Preferences" using "Default meeting settings"
+    Then the field "Start hour" matches value ""
+    And the field "Start minute" matches value ""
+    And the field "Meeting duration (minutes)" matches value ""
+    When I set the field "Start hour" to "14"
+    And I set the field "Start minute" to "38"
+    And I set the field "Meeting duration (minutes)" to "76"
+    And I press "Save changes"
+    And I visit the remembered meeting address "independent meeting"
+    And I time the opening of a meeting form
+    And I follow "Propose another time"
+    Then the new meeting form should use "UTC" with start "14:38" and duration 76
+    When I fill the meeting interval -1 days from today at "14:30" for 55 minutes
+    And I press "Propose another time"
+    Then I should see "Choose a start time in the future."
+    And the field "Local hour (24-hour clock)" matches value "14"
+    And the field "Local minute" matches value "30"
+    And the field "Duration in minutes" matches value "55"
+    When I click on "Back" "link" in the "[role='main']" "css_element"
+    Then the meeting address should match "independent meeting"
+    And the current meeting proposal should match "original interval"
+    And the current meeting interval should be 7 days from today at "12:00" for 45 minutes
+    And current time votes should be accepted by "Anna Moss" and pending for "Boris Moss"
+    And the meeting history should contain 1 proposals
+    When I run the scheduled task "\mod_smoothlingua\task\dispatch_meeting_notices"
+    And I run all adhoc tasks
+    And I log out
+    And I log in as "anna"
+    Then Moodle should show 0 notifications with subject "New meeting time proposed"
+    When I log out
+    And I log in as "boris"
+    And I visit the remembered meeting address "independent meeting"
+    And I follow "Propose another time"
+    And I fill the meeting interval 8 days from today at "14:30" for 55 minutes
+    And I press "Propose another time"
+    Then the current meeting proposal should differ from "original interval"
+    And history proposal "original interval" should show "Replaced"
+    When I run the scheduled task "\mod_smoothlingua\task\dispatch_meeting_notices"
+    And I run all adhoc tasks
+    And I log out
+    And I log in as "anna"
+    Then Moodle should show 1 notifications with subject "New meeting time proposed"
+    When I visit the remembered meeting address "independent meeting"
+    And I follow "Accept time"
+    Then the "accept_time" meeting confirmation should have no interval controls
+    And the current meeting interval should be 8 days from today at "14:30" for 55 minutes
+    When I retain the meeting form as "accept replacement"
+    And I press "Accept time"
+    Then I should see "Confirmed" in the "[data-meeting-current]" "css_element"
+    When I submit the retained meeting form "accept replacement"
+    And I run the scheduled task "\mod_smoothlingua\task\dispatch_meeting_notices"
+    And I run all adhoc tasks
+    And I run the scheduled task "\mod_smoothlingua\task\dispatch_meeting_notices"
+    And I run all adhoc tasks
+    Then Moodle should show 1 notifications with subject "Meeting time confirmed"
+    When I open the Moodle calendar day 8 days from today
+    Then the calendar day should show 1 SmoothLingua meeting events
+    When I visit the remembered meeting address "independent meeting"
+    And I time the opening of a meeting form
+    And I follow "Reschedule"
+    Then the new meeting form should use "UTC" with start "09:17" and duration 61
+    And the current meeting interval should be 8 days from today at "14:30" for 55 minutes
+    And the meeting history should contain 2 proposals
+    When I log out
+    And I log in as "boris"
+    And I open the Moodle calendar day 8 days from today
+    Then the calendar day should show 1 SmoothLingua meeting events
+    And Moodle should show 1 notifications with subject "Meeting time confirmed"

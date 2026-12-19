@@ -37,6 +37,20 @@ final class identity {
     }
 
     /**
+     * Различает блокировки одинакового исходного урока в разных курсах.
+     *
+     * @param int $courseid Идентификатор курса подтверждённого владельца.
+     * @param string $sourcekey Проверенный ключ поиска урока.
+     * @return string Ресурс общей фабрики блокировок публикации.
+     */
+    public static function lesson_lock_key(int $courseid, string $sourcekey): string {
+        if ($courseid < 1) {
+            throw new \coding_exception('A lesson lock requires a course ID');
+        }
+        return 'lesson:' . $courseid . ':' . $sourcekey;
+    }
+
+    /**
      * Применяет полное регистровое свёртывание Unicode, сохраняя пробелы и форму нормализации.
      *
      * @param string $sourceid Исходный идентификатор урока в UTF-8.

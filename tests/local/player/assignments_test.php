@@ -499,6 +499,7 @@ final class assignments_test extends \advanced_testcase {
     /** Чужой ключ не переносит личное подтверждение сдачи и не меняет доступный чат. */
     #[DataProvider('foreign_speaking_keys')]
     public function test_foreign_speaking_key_grants_no_proof(string $field): void {
+        global $DB;
         $this->create_activity();
         $this->configure('group-speaking', 'pair', [$this->groupid]);
         $route = $this->standalone_route('group-speaking');
@@ -510,7 +511,14 @@ final class assignments_test extends \advanced_testcase {
             'userid' => $this->partner,
             default => $key[$field] + 1,
         }]);
-        $this->assert_dto([$key + ['submitted' => true]], speaking_submission::read_accepted([$key]));
+        $attemptid = (int) $DB->get_field('smoothlingua_attempt', 'id', [
+            'nodeid' => $key['nodeid'], 'userid' => $key['userid'],
+        ], MUST_EXIST);
+        $DB->set_field('smoothlingua_attempt', 'timesubmitted', 120, ['id' => $attemptid]);
+        $accepted = array_values(speaking_submission::read_accepted([$key]));
+        $this->assert_dto([$key + [
+            'submitted' => true, 'attemptid' => $attemptid, 'firstsubmitted' => 120, 'lastsubmitted' => 120,
+        ]], $accepted);
         // Связь с деревом сверяет плеер, а хранилище проверяет форму доверенного пути.
         $invalidproof = $field === 'ownerpath' ? array_replace($key, ['ownerpath' => ['nodeid' => $this->nodes['choice']]]) : $foreign;
         $this->assertNotContains(true, array_column(speaking_submission::read_accepted([$invalidproof]), 'submitted'));
@@ -519,6 +527,40 @@ final class assignments_test extends \advanced_testcase {
         $this->assertTrue($page['completed']);
         $this->assert_dto([$key], $page['accepted']);
         $this->assert_links(['chat' => $chat], $page['rows'][0]);
+    }
+
+    /** Закрытие и новое назначение той же группе не наследует время сдачи предыдущего поколения. */
+    public function test_new_assignment_generation_does_not_inherit_speaking_dates(): void {
+        global $DB;
+        $this->create_activity();
+        $source = 'group-speaking';
+        $this->configure($source, 'pair', [$this->groupid]);
+        $route = $this->standalone_route($source);
+        $old = $this->key($route, $route['assignments'][0]);
+        $this->submit_text($old);
+        $DB->set_field('smoothlingua_attempt', 'timesubmitted', 10, [
+            'nodeid' => $old['nodeid'], 'userid' => $old['userid'],
+        ]);
+
+        $this->configure($source, 'pair', [$this->groupid], 'remove');
+        $this->configure($source, 'pair', [$this->groupid]);
+        $route = $this->standalone_route($source);
+        $fresh = $this->key($route, $route['assignments'][0]);
+        self::assertNotSame($old['assignmentid'], $fresh['assignmentid']);
+        $empty = array_values(speaking_submission::read_accepted([$fresh]));
+        self::assertCount(1, $empty);
+        self::assertSame([false, null, null, null], [
+            $empty[0]['submitted'], $empty[0]['attemptid'], $empty[0]['firstsubmitted'], $empty[0]['lastsubmitted'],
+        ]);
+
+        $this->submit_text($fresh);
+        $id = (int) $DB->get_field('smoothlingua_grpwork', 'attemptid', ['assignmentid' => $fresh['assignmentid']], MUST_EXIST);
+        $DB->set_field('smoothlingua_attempt', 'timesubmitted', 200, ['id' => $id]);
+        $proof = array_values(speaking_submission::read_accepted([$fresh]));
+        self::assertCount(1, $proof);
+        self::assertSame([true, $id, 200, 200], [
+            $proof[0]['submitted'], $proof[0]['attemptid'], $proof[0]['firstsubmitted'], $proof[0]['lastsubmitted'],
+        ]);
     }
 
     /** Чат, подтверждение сдачи и планирование встречи остаются независимыми. */

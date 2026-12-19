@@ -17,73 +17,17 @@
 {{!
     @template mod_smoothlingua/lesson
 
-    Разрешённая страница урока с навигацией и настройками показа.
-
-    Classes required for JS:
-    * none
-
-    Data attributes required for JS:
-    * data-sl-lesson, data-sl-cmid, data-sl-contextid, data-sl-locator, data-sl-choices,
-      data-sl-nav-key, data-sl-canonical-url, data-sl-course-url, data-sl-view-url
-    * data-sl-hide-completed, data-sl-auto-expand, data-sl-can-persist-preferences
-    * data-sl-protected, data-sl-page-select, data-sl-scope, data-sl-filter-empty
-    * data-sl-preference, data-sl-preference-error, data-sl-preference-retry
-    * data-sl-status, data-sl-exit
-
-    Context variables required for this template:
-    * rootid Доверенный ID корня урока.
-    * cmid, contextid Идентификаторы элемента курса и его контекста.
-    * locator Канонический локатор разрешённой страницы.
-    * selectedchoicesjson JSON выбранных вариантов с десятичными строками ID.
-    * navkey Ключ сопоставимости навигации.
-    * canonicalurl, courseurl, viewurl Штатные ссылки страницы, курса и корня урока.
-    * headingid Доверенный ID заголовка страницы и цели ссылки пропуска.
-    * lessonheadinghtml Готовый заголовок Moodle, если шапка темы его не выводит.
-    * hassubtitle Признак наличия подзаголовка.
-    * subtitlehtml, pagetitlehtml Подзаголовок и заголовок страницы, экранированные
-      экспортом через htmlspecialchars($plain, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8', true).
-    * haspages Признак наличия разрешённых страниц.
-    * navigation Контекст ссылки курса и счётчика для шаблона переключателя.
-    * selecthtml Готовый HTML штатного переключателя Moodle.
-    * hidecompleted, autoexpand Начальные значения настроек показа.
-    * canpersistpreferences Признак возможности сохранить настройки пользователя.
-    * hasitems Признак наличия разрешённого материала до применения фильтра.
-    * showfilterempty Признак отсутствия видимого материала из-за фильтра.
-    * nodes Контексты разрешённых нод в авторском порядке.
+    Допущённая страница урока. Корень хранит версию просмотра, выбранный режим и эффективные настройки.
+    Заголовки, карточки, нижние ссылки и история принадлежат защищённой области плеера.
 
     Example context (json):
     {
         "rootid": "smoothlingua-lesson-42",
         "cmid": 42,
-        "contextid": 73,
-        "locator": null,
-        "selectedchoicesjson": "{}",
-        "navkey": "",
-        "canonicalurl": "/mod/smoothlingua/view.php?id=42",
-        "courseurl": "/course/view.php?id=2",
-        "viewurl": "/mod/smoothlingua/view.php?id=42",
+        "navigationmode": "contents",
+        "preferencesjson": "{\"hidecompleted\":false,\"autoexpand\":false,\"expandmedia\":false,\"subtitles\":false}",
         "headingid": "smoothlingua-page-title-42",
-        "lessonheadinghtml": "<h2 id=\"smoothlingua-lesson-title-42\">At the station</h2>",
-        "hassubtitle": true,
-        "subtitlehtml": "Asking for directions",
-        "pagetitlehtml": "Lesson content",
-        "haspages": false,
-        "navigation": {
-            "pages": [],
-            "courseurl": "/course/view.php?id=2",
-            "hasrequired": false,
-            "done": 0,
-            "total": 0,
-            "progresslabel": "",
-            "cmid": 42
-        },
-        "selecthtml": "",
-        "hidecompleted": false,
-        "autoexpand": false,
-        "canpersistpreferences": true,
-        "hasitems": false,
-        "showfilterempty": false,
-        "nodes": []
+        "pagetitlehtml": "Lesson content"
     }
 }}
 <div id="{{rootid}}"
@@ -94,6 +38,9 @@
     data-sl-choices="{{selectedchoicesjson}}"
     data-sl-assignment-choices="{{assignmentchoices}}"
     data-sl-nav-key="{{navkey}}"
+    data-sl-navigation-mode="{{navigationmode}}"
+    data-sl-player-preferences="{{preferencesjson}}"
+    {{#corelessonheading}}data-sl-core-lesson-title{{/corelessonheading}}
     {{#viewnonce}}
         data-sl-view-nonce="{{.}}" data-sl-content-id="{{contentid}}"
         data-sl-check-url="{{checkurl}}" data-sl-sesskey="{{sesskey}}"
@@ -101,44 +48,18 @@
     data-sl-canonical-url="{{canonicalurl}}"
     data-sl-course-url="{{courseurl}}"
     data-sl-view-url="{{viewurl}}"
-    data-sl-hide-completed="{{#hidecompleted}}true{{/hidecompleted}}{{^hidecompleted}}false{{/hidecompleted}}"
-    data-sl-auto-expand="{{#autoexpand}}true{{/autoexpand}}{{^autoexpand}}false{{/autoexpand}}"
     {{#canpersistpreferences}}data-sl-can-persist-preferences="true"{{/canpersistpreferences}}
     {{^canpersistpreferences}}data-sl-can-persist-preferences="false"{{/canpersistpreferences}}>
     <div data-sl-protected>
-        {{{lessonheadinghtml}}}
+        {{#showlessonheading}}
+            <h1 id="{{lessonheadingid}}" class="text-break">{{{lessontitlehtml}}}</h1>
+        {{/showlessonheading}}
         {{#hassubtitle}}
-            <p class="text-break">{{{subtitlehtml}}}</p>
+            <h2 class="text-break">{{{subtitlehtml}}}</h2>
         {{/hassubtitle}}
-        <div data-sl-page-select>
+        {{#panelmode}}{{#navigation}}
             {{> mod_smoothlingua/lesson_page_select }}
-        </div>
-        {{#haspages}}
-            <div class="visibleifjs">
-                <div class="d-flex flex-wrap gap-3 mb-3">
-                    <div class="form-check">
-                        <input type="checkbox" class="form-check-input" id="{{rootid}}-hidecompleted"
-                            data-sl-preference="hidecompleted"{{#hidecompleted}} checked{{/hidecompleted}}>
-                        <label class="form-check-label" for="{{rootid}}-hidecompleted">
-                            {{#str}}hidecompleted, mod_smoothlingua{{/str}}
-                        </label>
-                    </div>
-                    <div class="form-check">
-                        <input type="checkbox" class="form-check-input" id="{{rootid}}-autoexpand"
-                            data-sl-preference="autoexpand"{{#autoexpand}} checked{{/autoexpand}}>
-                        <label class="form-check-label" for="{{rootid}}-autoexpand">
-                            {{#str}}autoexpandcards, mod_smoothlingua{{/str}}
-                        </label>
-                    </div>
-                </div>
-                <div class="alert alert-warning" data-sl-preference-error hidden>
-                    <p>{{#str}}preferencesavefailed, mod_smoothlingua{{/str}}</p>
-                    <button type="button" class="btn btn-secondary" data-sl-preference-retry>
-                        {{#str}}preferencetryagain, mod_smoothlingua{{/str}}
-                    </button>
-                </div>
-            </div>
-        {{/haspages}}
+        {{/navigation}}{{/panelmode}}
         <h3 id="{{headingid}}" class="text-break" tabindex="-1">{{{pagetitlehtml}}}</h3>
         {{^haspages}}
             <p class="alert alert-info">{{#str}}lessonemptypages, mod_smoothlingua{{/str}}</p>
@@ -167,21 +88,23 @@
                 {{> mod_smoothlingua/lesson_node }}
             {{/nodes}}
         </div>
+        <div data-sl-footer-navigation data-sl-cmid="{{cmid}}">
+            {{#footernavigation}}{{> mod_smoothlingua/lesson_footer_navigation }}{{/footernavigation}}
+        </div>
+        {{#hasacceptedhistory}}
+            <section class="mt-4" aria-labelledby="{{rootid}}-history">
+                <h3 id="{{rootid}}-history">{{#str}}acceptedworkhistory, mod_smoothlingua{{/str}}</h3>
+                <ul>
+                    {{#acceptedhistory}}
+                        <li><a href="{{url}}">{{label}}</a> <span class="text-body-secondary">{{date}}</span></li>
+                    {{/acceptedhistory}}
+                </ul>
+                {{#olderhistoryurl}}<a href="{{.}}">{{#str}}acceptedworkolder, mod_smoothlingua{{/str}}</a>{{/olderhistoryurl}}
+            </section>
+        {{/hasacceptedhistory}}
     </div>
     <div class="alert alert-warning" tabindex="-1" data-sl-exit hidden>
         <a class="alert-link" href="{{viewurl}}">{{#str}}reload, core{{/str}}</a>
-        <a class="alert-link ms-3" href="{{courseurl}}">{{#str}}lessongotocontents, mod_smoothlingua{{/str}}</a>
     </div>
     <div role="status" aria-live="polite" aria-atomic="true" data-sl-status></div>
-{{#hasacceptedhistory}}
-    <section class="mt-4" aria-labelledby="{{rootid}}-history">
-        <h3 id="{{rootid}}-history">{{#str}}acceptedworkhistory, mod_smoothlingua{{/str}}</h3>
-        <ul>
-            {{#acceptedhistory}}
-                <li><a href="{{url}}">{{label}}</a> <span class="text-body-secondary">{{date}}</span></li>
-            {{/acceptedhistory}}
-        </ul>
-        {{#olderhistoryurl}}<a href="{{.}}">{{#str}}acceptedworkolder, mod_smoothlingua{{/str}}</a>{{/olderhistoryurl}}
-    </section>
-{{/hasacceptedhistory}}
 </div>

@@ -42,6 +42,9 @@ final class behat_mod_smoothlingua_submission extends behat_base {
     /** @var array<string,string> Два сеанса Moodle с разными cookie в тестовом браузере. */
     private array $learnercookies = [];
 
+    /** @var list<string> Исходные UTC-даты принятой устной работы. */
+    private array $firstspeakingdates = [];
+
     /** Проверяет наблюдение, независимо от настройки zend.assertions. */
     private function check(bool $valid, string $message): void {
         if (!$valid) {
@@ -123,7 +126,7 @@ final class behat_mod_smoothlingua_submission extends behat_base {
     }
 
     /**
-     * @When /^I activate "(Done|Done step|Done exercise|Next step|Redo|Redo step|Redo exercise)" in SmoothLingua work "([a-z0-9-]+)"$/
+     * @When /^I activate "(Done|Done step|Done exercise|Next step|Redo|Redo step|Redo exercise|Готово|Завершить шаг|Завершить упражнение|Следующий шаг|Выполнить заново|Выполнить шаг заново|Выполнить упражнение заново)" in SmoothLingua work "([a-z0-9-]+)"$/
      */
     public function activate(string $label, string $source): void {
         $this->availability($label, 'available', $source);
@@ -131,7 +134,7 @@ final class behat_mod_smoothlingua_submission extends behat_base {
     }
 
     /**
-     * @Then /^"(Done|Done step|Done exercise|Next step|Redo|Redo step|Redo exercise)" should be (available|unavailable) in SmoothLingua work "([a-z0-9-]+)"$/
+     * @Then /^"(Done|Done step|Done exercise|Next step|Redo|Redo step|Redo exercise|Готово|Завершить шаг|Завершить упражнение|Следующий шаг|Выполнить заново|Выполнить шаг заново|Выполнить упражнение заново)" should be (available|unavailable) in SmoothLingua work "([a-z0-9-]+)"$/
      */
     public function availability(string $label, string $availability, string $source): void {
         $this->spin(fn(): bool => $this->observe($source, <<<'JS'
@@ -166,9 +169,16 @@ final class behat_mod_smoothlingua_submission extends behat_base {
      */
     public function input_value(string $index, string $source, string $mode, string $expected): void {
         $this->spin(fn(): bool => $this->observe($source, <<<'JS'
-            const input = owned(args[0])[0];
-            return visible(input) && input.readOnly === args[1] && input.value === args[2];
-        JS, [$this->input_selector($index), $mode === 'read-only', $expected]),
+            const inputs = owned(args[0]);
+            if (inputs.length === 1) {
+                return visible(inputs[0]) && inputs[0].readOnly === args[1] && inputs[0].value === args[2];
+            }
+            if (!args[1] || args[3] !== '1' || inputs.length !== 0) return false;
+            const answers = owned('[role=region][aria-labelledby] .smoothlingua-saved-response');
+            const literal = node => node.nodeName === 'BR' ? '\n' : node.nodeType === Node.TEXT_NODE
+                ? node.textContent : [...node.childNodes].map(literal).join('');
+            return answers.length === 1 && visible(answers[0]) && literal(answers[0]).replace(/\u00a0/g, ' ') === args[2];
+        JS, [$this->input_selector($index), $mode === 'read-only', $expected, $index]),
             exception: new RuntimeException("Unexpected value or readonly state for $source input $index."),
         );
     }
@@ -178,7 +188,8 @@ final class behat_mod_smoothlingua_submission extends behat_base {
      */
     public function exact_textarea(string $source, string $mode, PyStringNode $text): void {
         $this->input_value('1', $source, $mode, (string) $text);
-        $this->ensure_node_is_visible($this->element($source, 'textarea[data-sl-input-index="1"]'));
+        $selector = $mode === 'editable' ? 'textarea[data-sl-input-index="1"]' : '.smoothlingua-saved-response';
+        $this->ensure_node_is_visible($this->element($source, $selector));
     }
 
     /**
@@ -213,6 +224,137 @@ final class behat_mod_smoothlingua_submission extends behat_base {
         JS, [$expected]),
             exception: new RuntimeException("Unexpected visible score in $source; expected $expected."),
         );
+    }
+
+    /**
+     * @Then /^SmoothLingua work "([a-z0-9-]+)" should show exactly one perfect result "([^"]+)" beside "([^"]+)"$/
+     */
+    public function perfect_result(string $source, string $expected, string $label): void {
+        $this->spin(fn(): bool => $this->observe($source, <<<'JS'
+            const messages = owned('[data-sl-work-perfect]');
+            if (messages.length !== 1) return false;
+            const message = messages[0];
+            const button = message.previousElementSibling;
+            const name = button?.getAttribute('aria-label') ?? '';
+            return visible(message) && message.matches('span') && message.textContent === args[0]
+                && message.tabIndex === -1 && message.closest('button') === null
+                && visible(button) && button.matches('button[data-sl-work-action]')
+                && ['redo', 'redostep'].includes(button.dataset.slWorkAction)
+                && button.textContent.trim() === args[1] && name.startsWith(args[1] + ' — ') && !name.includes(args[0]);
+        JS, [$expected, $label]), exception: new RuntimeException("Incorrect perfect-result structure for $source."));
+    }
+
+    /**
+     * @Then /^SmoothLingua work "([a-z0-9-]+)" should have no perfect result$/
+     */
+    public function no_perfect_result(string $source): void {
+        $this->check($this->observe($source, "return root !== null && owned('[data-sl-work-perfect]').length === 0;"),
+            "Unexpected perfect result in $source.");
+    }
+
+    /**
+     * @Then /^SmoothLingua work "([a-z0-9-]+)" should have perfect result "(none|Well done!|Отлично!)" for "([^"]+)"$/
+     */
+    public function expected_perfect_result(string $source, string $expected, string $label): void {
+        if ($expected === 'none') {
+            $this->no_perfect_result($source);
+        } else {
+            $this->perfect_result($source, $expected, $label);
+        }
+    }
+
+    /**
+     * @When /^I finish SmoothLingua work "([a-z0-9-]+)" if "Done exercise" is offered$/
+     */
+    public function finish_if_needed(string $source): void {
+        $this->spin(fn(): bool => $this->observe($source, <<<'JS'
+            return owned('button[data-sl-work-action]').some(button =>
+                visible(button) && !button.disabled && ['submit', 'redo'].includes(button.dataset.slWorkAction));
+        JS), exception: new RuntimeException("No final work action for $source."));
+        $button = $this->action($source, 'Done exercise');
+        if ($button !== null && $button->isVisible() && !$button->hasAttribute('disabled')) {
+            $button->click();
+        }
+    }
+
+    /**
+     * @When /^I advance SmoothLingua work "([a-z0-9-]+)" to "([a-z0-9-]+)" if a next step is offered$/
+     */
+    public function advance_if_needed(string $first, string $last): void {
+        $this->spin(fn(): bool => $this->observe($first, <<<'JS'
+            const finalStep = document.querySelector('[data-sl-node-source="' + args[0] + '"]');
+            return owned('button[data-sl-work-action="nextstep"]').some(button => visible(button) && !button.disabled)
+                || [...(finalStep?.querySelectorAll('button[data-sl-work-action="check"]') ?? [])]
+                    .some(button => visible(button) && !button.disabled);
+        JS, [$last]), exception: new RuntimeException("No way to advance from $first to $last."));
+        $button = $this->action($first, 'Next step');
+        if ($button !== null && $button->isVisible() && !$button->hasAttribute('disabled')) {
+            $button->click();
+        }
+    }
+
+    /**
+     * @Then /^SmoothLingua ordering heading "([a-z0-9-]+)" should be "([^"]+)" and no separate score$/
+     */
+    public function ordering_heading(string $source, string $title): void {
+        $this->spin(fn(): bool => $this->observe($source, <<<'JS'
+            const headings = owned('[data-sl-ordering-heading]');
+            const heading = headings[0];
+            const results = owned('[data-sl-work-result]');
+            return headings.length === 1 && visible(heading) && heading.matches('h6[id]')
+                && heading.querySelector('[data-sl-ordering-heading-text]')?.textContent.trim() === args[0]
+                && results.length === 0;
+        JS, [$title]), exception: new RuntimeException("Incorrect local ordering heading or result for $source."));
+    }
+
+    /**
+     * Проверяет собственный внешний H4 самостоятельного ordering.
+     *
+     * @param string $source Исходный идентификатор карточки.
+     * @param string $title Точный видимый текст её заголовка.
+     * @Then /^the standalone SmoothLingua ordering "([a-z0-9-]+)" should have the H4 title "([^"]+)"$/
+     */
+    public function standalone_ordering_heading(string $source, string $title): void {
+        $this->check($this->observe($source, <<<'JS'
+            const headings = owned('h4');
+            const caption = headings[0]?.querySelector('[data-sl-card-title-text]');
+            return headings.length === 1 && visible(headings[0]) && visible(caption)
+                && root.matches('[data-sl-widget][data-sl-work-owner]') && owned('[data-sl-ordering]').length === 1
+                && caption.textContent.trim() === args[0];
+        JS, [$title]), "The visible H4 title of $source should be $title.");
+    }
+
+    /**
+     * @Then /^the SmoothLingua question "([a-z0-9-]+)" should have the mark "([^"]+)" beside its H6 label$/
+     */
+    public function question_mark(string $source, string $expected): void {
+        $this->check($this->observe($source, <<<'JS'
+            const headings = owned('h6');
+            if (headings.length !== 1 || !visible(headings[0])) return false;
+            const labels = [...headings[0].querySelectorAll('label[for]')];
+            const marks = [...headings[0].querySelectorAll('[data-sl-work-mark]')];
+            const input = document.getElementById(labels[0]?.htmlFor);
+            return labels.length === 1 && marks.length === 1 && visible(marks[0]) && !labels[0].contains(marks[0])
+                && marks[0].textContent.trim() === args[0] && marks[0].id
+                && input?.matches('input[type=text][readonly]') && !headings[0].contains(input)
+                && input.getAttribute('aria-describedby')?.split(/\s+/).includes(marks[0].id);
+        JS, [$expected]), "Question mark did not match its native input in $source.");
+    }
+
+    /**
+     * @Then /^SmoothLingua choice headings in "([a-z0-9-]+)" should have these marks:$/
+     */
+    public function choice_heading_marks(string $source, TableNode $table): void {
+        $marks = array_column($table->getHash(), 'mark');
+        $this->check($this->observe($source, <<<'JS'
+            const fields = owned('fieldset[data-sl-input-index]');
+            return fields.length === args.length && fields.every((field, index) => {
+                const headings = field.querySelectorAll(':scope > legend > h6');
+                const marks = headings[0]?.querySelectorAll('[data-sl-work-mark]');
+                return headings.length === 1 && marks.length === 1 && visible(marks[0])
+                    && marks[0].textContent.trim() === args[index];
+            });
+        JS, $marks), "Choice marks in $source did not appear in the group heading.");
     }
 
     /**
@@ -361,11 +503,17 @@ final class behat_mod_smoothlingua_submission extends behat_base {
             $this->check($this->observe($source, <<<'JS'
                 const [index, choice, expected] = args;
                 const group = owned(`fieldset[data-sl-input-index="${index}"]`)[0];
-                const field = choice ? group?.querySelector(`input[data-sl-choice-index="${choice}"]`) : group;
-                return (field?.getAttribute('aria-describedby') ?? '').split(/\s+/).some(id => {
-                    const mark = document.getElementById(id);
-                    return visible(mark) && mark.hasAttribute('data-sl-work-mark') && mark.textContent.trim() === expected;
-                });
+                if (!group) return false;
+                if (!choice) {
+                    const marks = group.querySelectorAll(':scope > legend > h6 > [data-sl-work-mark]');
+                    return marks.length === 1 && visible(marks[0]) && marks[0].textContent.trim() === expected;
+                }
+                const field = group.querySelector(`input[data-sl-choice-index="${choice}"]`);
+                const id = field?.id ? field.id + '-mark' : '';
+                const mark = id ? document.getElementById(id) : null;
+                const descriptions = (field?.getAttribute('aria-describedby') ?? '').split(/\s+/);
+                return descriptions.includes(id) && visible(mark) && group.contains(mark)
+                    && mark.hasAttribute('data-sl-work-mark') && mark.textContent.trim() === expected;
             JS, [$row['input'], $row['choice'], $row['mark']]), "Choice feedback did not match $source input {$row['input']}.");
         }
     }
@@ -376,31 +524,38 @@ final class behat_mod_smoothlingua_submission extends behat_base {
     public function readonly_choices(string $source, TableNode $table): void {
         $actual = $this->observe($source, <<<'JS'
             const marks = owned('[data-sl-work-mark]');
-            const readMarks = control => {
-                const ids = (control.getAttribute('aria-describedby') ?? '').split(/\s+/);
-                return marks.filter(mark => visible(mark) && ids.includes(mark.id)).map(mark => mark.textContent.trim());
+            const readDescriptions = control => {
+                const ids = (control.getAttribute('aria-describedby') ?? '').split(/\s+/).filter(Boolean);
+                return marks.filter(mark => visible(mark) && ids.includes(mark.id));
             };
             const groups = owned('fieldset[data-sl-input-index]');
             if (!visible(root) || groups.length === 0 || groups.some(group => !visible(group))) return null;
-            let marksRead = 0;
+            const marksRead = [];
             const rows = [];
             for (const group of groups) {
                 const options = [...group.querySelectorAll('input[data-sl-choice-index]')]
                     .sort((a, b) => Number(a.dataset.slChoiceIndex) - Number(b.dataset.slChoiceIndex));
                 if (options.length === 0 || options.some(option => !visible(option) || !option.disabled)) return null;
-                const groupMarks = readMarks(group);
-                const optionMarks = options.flatMap(option => readMarks(option).map(mark => `${option.dataset.slChoiceIndex} ${mark}`));
+                const heading = group.querySelector(':scope > legend > h6');
+                const headingMarks = [...(heading?.querySelectorAll(':scope > [data-sl-work-mark]') ?? [])];
+                if (!visible(heading) || headingMarks.length > 1 || headingMarks.some(mark => !visible(mark))) return null;
+                const groupMarks = [...headingMarks, ...readDescriptions(group)];
+                const optionMarks = options.flatMap(option => readDescriptions(option).map(mark => ({option, mark})));
+                if (groupMarks.some(mark => !group.contains(mark)) ||
+                        optionMarks.some(({option, mark}) => !group.contains(mark) || mark.id !== option.id + '-mark')) {
+                    return null;
+                }
                 const selected = options.filter(option => option.checked);
-                marksRead += groupMarks.length + optionMarks.length;
+                marksRead.push(...groupMarks, ...optionMarks.map(({mark}) => mark));
                 rows.push([
                     group.dataset.slInputIndex,
                     selected.map(option => option.dataset.slChoiceIndex).join(','),
                     selected.map(option => option.labels[0]?.textContent.trim()).join('/'),
-                    groupMarks.join('/'),
-                    optionMarks.join('/'),
+                    groupMarks.map(mark => mark.textContent.trim()).join('/'),
+                    optionMarks.map(({option, mark}) => `${option.dataset.slChoiceIndex} ${mark.textContent.trim()}`).join('/'),
                 ]);
             }
-            return marksRead === marks.length ? rows : null;
+            return marksRead.length === marks.length && new Set(marksRead).size === marks.length ? rows : null;
         JS);
         $expected = array_slice($table->getRows(), 1);
         $this->check($actual === $expected, "Unexpected read-only choices or feedback in $source: " . json_encode($actual));
@@ -437,6 +592,47 @@ final class behat_mod_smoothlingua_submission extends behat_base {
             [$item, $position] = explode(':', $placement, 2);
             $this->ordering_key($source, "[data-sl-ordering-item='$item'] > button[data-sl-ordering-select]");
             $this->ordering_key($source, "[data-sl-ordering-destination='$position'] > button[data-sl-ordering-target]");
+        }
+    }
+
+    /**
+     * @When /^I arrange these SmoothLingua ordering widgets:$/
+     */
+    public function arrange_ordering_widgets(TableNode $table): void {
+        foreach ($table->getHash() as $row) {
+            if ($row['positions'] !== '') {
+                $this->ordering_place($row['positions'], $row['node']);
+            }
+        }
+    }
+
+    /**
+     * @When /^I enter the "(exact|inexact)" standalone response in SmoothLingua work "(perfect-[a-z]+)"$/
+     */
+    public function standalone_response(string $kind, string $source): void {
+        $exact = $kind === 'exact';
+        match ($source) {
+            'perfect-question', 'perfect-inline' => $this->enter($exact ? 'cedar' : 'willow', '1', $source),
+            'perfect-single' => $this->choose($exact ? '1' : '2', '1', $source),
+            'perfect-multiple' => $this->choices($exact ? '1,2' : '1', $source),
+            'perfect-matching' => $this->matching_response($source, $exact),
+            'perfect-numbered' => $this->ordering_place($exact ? '1:1,2:2' : '1:1', $source),
+            'perfect-named' => $this->ordering_place($exact ? '1:1,2:1' : '1:1', $source),
+            default => throw new RuntimeException('Unknown standalone fixture source.'),
+        };
+    }
+
+    /**
+     * Заполняет пары по исходным адресам, оставляя последнюю пустой для неполной сдачи.
+     *
+     * @param string $source Исходный идентификатор виджета.
+     * @param bool $exact Заполнить также последнюю пару.
+     */
+    private function matching_response(string $source, bool $exact): void {
+        $this->choose('1', '1', $source);
+        $this->choose('1', '2', $source);
+        if ($exact) {
+            $this->choose('2', '3', $source);
         }
     }
 
@@ -590,18 +786,137 @@ final class behat_mod_smoothlingua_submission extends behat_base {
     }
 
     /**
+     * Проверяет завершение единственной страницы в выделенной статистике.
+     *
+     * @Then /^the SmoothLingua statistics should report "(0|1)" of 1 completed pages$/
+     */
+    public function completed_page_statistics(string $completed): void {
+        $this->spin(fn(): bool => $this->evaluate_script(<<<JS
+            (() => {
+                const stats = document.querySelectorAll('dl[data-sl-statistics]');
+                const terms = [...(stats[0]?.querySelectorAll(':scope > dt') ?? [])];
+                const pages = terms.find(term => term.textContent.trim() === 'Completed pages');
+                return stats.length === 1 && pages?.nextElementSibling?.textContent.trim() === '$completed of 1';
+            })()
+        JS), exception: new RuntimeException("The completed page statistics should report $completed of 1."));
+    }
+
+    /**
+     * Сохраняет шаг старых назначенных сценариев при переносе счётчика в статистику.
+     *
      * @Then /^SmoothLingua page "([^"]+)" should be (completed|not completed) in both page navigations$/
      */
     public function navigation_completion(string $title, string $state): void {
-        $expected = json_encode($title . ($state === 'completed' ? ' (Completed)' : ''), JSON_THROW_ON_ERROR);
-        $this->spin(fn(): bool => $this->evaluate_script("(function() {
-            const inline = document.querySelector('[data-sl-page-select] select');
-            const drawer = document.querySelector('[data-sl-nav] [aria-current=page]');
-            return [...(inline?.options ?? [])].some(option => option.textContent.trim() === $expected)
-                && drawer?.textContent.trim().replace(/\s+/g, ' ') === $expected;
-        })()"),
-            exception: new RuntimeException("Both navigation labels should reflect $state for $title."),
-        );
+        $this->execute('behat_mod_smoothlingua::page_heading', [$title]);
+        $this->completed_page_statistics($state === 'completed' ? '1' : '0');
+    }
+
+    /**
+     * @When /^I submit SmoothLingua speaking evidence "(text|voice)" named "([^"]+)"$/
+     */
+    public function submit_speaking_evidence(string $kind, string $text): void {
+        if ($kind === 'text') {
+            $this->execute('behat_mod_smoothlingua_speaking::send_text', [$text]);
+            return;
+        }
+        $before = $this->accepted_voice_sources();
+        $this->click_recording_control('[data-speaking-record]');
+        $this->click_recording_control('[data-speaking-stop]');
+        $this->spin(fn(): bool => $this->evaluate_script(<<<'JS'
+            (() => {
+                const preview = document.querySelector('audio[data-speaking-preview]');
+                return preview && !preview.hidden && preview.src.startsWith('blob:');
+            })()
+        JS), exception: new RuntimeException('The browser did not produce a voice preview.'));
+        $this->click_recording_control('[data-speaking-send]');
+        $voiceurl = $this->spin(function () use ($before): ?string {
+            $new = array_diff($this->accepted_voice_sources(), $before);
+            return count($new) === 1 ? reset($new) : null;
+        }, exception: new RuntimeException('An accepted voice attachment did not appear in the chat.'));
+
+        $driver = $this->getSession()->getDriver()->getWebDriver();
+        $readable = $driver->executeAsyncScript(<<<'JS'
+            const [url, done] = arguments;
+            fetch(url, {method: 'HEAD', cache: 'no-store', redirect: 'error'}).then(response => {
+                const type = response.headers.get('Content-Type');
+                done(response.status === 200 && ['audio/webm', 'audio/mp4'].includes(type)
+                    && Number(response.headers.get('Content-Length')) > 0);
+            }).catch(() => done(false));
+            JS, [$voiceurl]);
+        $this->check($readable === true, 'The accepted voice attachment was not readable in its chat.');
+    }
+
+    /**
+     * Читает адреса видимых записей из принятой истории и сверяет связь с номером реплики.
+     *
+     * @return list<string> Адреса голосовых сообщений в текущем чате.
+     */
+    private function accepted_voice_sources(): array {
+        return $this->evaluate_script(<<<'JS'
+            (() => [...document.querySelectorAll('[data-speaking-history] article[data-speaking-message] > audio[controls][src]')]
+                .filter(audio => {
+                    const url = new URL(audio.src, location.href);
+                    const message = audio.parentElement.dataset.speakingMessage;
+                    return audio.getClientRects().length > 0 && url.origin === location.origin
+                        && url.pathname.endsWith('/mod/smoothlingua/speakingvoice.php')
+                        && /^[1-9][0-9]*$/.test(message) && url.searchParams.get('messageid') === message;
+                })
+                .map(audio => audio.src))()
+            JS);
+    }
+
+    /**
+     * Активирует нативный элемент записи после снятия состояния ожидания.
+     *
+     * @param string $selector Маркер элемента формы чата.
+     */
+    private function click_recording_control(string $selector): void {
+        $button = $this->find('css', $selector);
+        $this->spin(fn(): bool => $button->isVisible() && !$button->hasAttribute('disabled'),
+            exception: new RuntimeException('The speaking control is not ready: ' . $selector));
+        $button->click();
+    }
+
+    /**
+     * @Then /^I remember the first accepted SmoothLingua speaking dates$/
+     */
+    public function remember_speaking_dates(): void {
+        $dates = $this->speaking_date_values();
+        $this->check(count($dates) === 3 && count(array_unique($dates)) === 1,
+            'The initial start, completion and latest speaking dates should coincide.');
+        $this->firstspeakingdates = $dates;
+    }
+
+    /**
+     * @When /^the next SmoothLingua speaking submission can receive a distinct date$/
+     */
+    public function wait_for_later_speaking_second(): void {
+        $first = $this->firstspeakingdates[2] ?? '';
+        $this->check($first !== '', 'No initial speaking date has been recorded.');
+        $this->spin(fn(): bool => strcmp(gmdate('Y-m-d\TH:i:s\Z'), $first) > 0,
+            exception: new RuntimeException('Moodle time has not advanced past the first accepted speaking submission.'));
+    }
+
+    /**
+     * @Then /^the SmoothLingua speaking dates should keep the original start and completion with a new latest submission$/
+     */
+    public function compare_speaking_dates(): void {
+        $dates = $this->speaking_date_values();
+        $first = $this->firstspeakingdates;
+        $this->check(count($first) === 3 && count($dates) === 3 && $dates[0] === $first[0] && $dates[1] === $first[1]
+            && strcmp($dates[2], $first[2]) > 0, 'Expected the next accepted proof to update only the latest submission date.');
+    }
+
+    /** @return list<string> Канонические даты статистики в порядке начала, завершения и последней сдачи. */
+    private function speaking_date_values(): array {
+        $dates = [];
+        foreach ($this->getSession()->getPage()->findAll('css', 'dl[data-sl-statistics] dd > time[datetime]') as $time) {
+            $date = $time->getAttribute('datetime');
+            $this->check(is_string($date) && preg_match('/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/D', $date) === 1,
+                'Invalid UTC date in the speaking statistics.');
+            $dates[] = $date;
+        }
+        return $dates;
     }
 
     /**
@@ -662,6 +977,8 @@ final class behat_mod_smoothlingua_submission extends behat_base {
     }
 
     /**
+     * Проверяет сохранённые счётчики. Метка NULL в таблице означает отсутствие счётчика.
+     *
      * @Then /^SmoothLingua activity "([^"]+)" should have these saved scores for "([^"]+)":$/
      */
     public function saved_scores(string $activity, string $user, TableNode $table): void {
@@ -677,9 +994,13 @@ final class behat_mod_smoothlingua_submission extends behat_base {
            ORDER BY attempt.id',
             $params,
         );
-        $scores = array_map(static fn(stdClass $row): array => ['correct' => (string) $row->correct, 'total' => (string) $row->total],
-            array_values($actual));
-        $this->check($scores === $table->getHash(), "Saved attempt scores for $activity do not match.");
+        $scores = array_map(static fn(stdClass $row): array => [
+            'correct' => $row->correct === null ? 'NULL' : (string) $row->correct,
+            'total' => $row->total === null ? 'NULL' : (string) $row->total,
+        ], array_values($actual));
+        $expected = $table->getHash();
+        $this->check($scores === $expected, "Saved attempt scores for $activity do not match. Expected "
+            . json_encode($expected, JSON_THROW_ON_ERROR) . ', observed ' . json_encode($scores, JSON_THROW_ON_ERROR) . '.');
     }
 
     /**
@@ -874,7 +1195,7 @@ final class behat_mod_smoothlingua_submission extends behat_base {
             }
         }
         $archive = $this->original_archive($this->production['archive'], $this->production['sha256']);
-        $course = $DB->get_record('course', ['shortname' => $shortcourse, 'fullname' => $this->production['course']], '*', MUST_EXIST);
+        $course = $DB->get_record('course', ['shortname' => $shortcourse], '*', MUST_EXIST);
         $original = $USER;
         $admin = get_admin();
         \core\session\manager::set_user($admin);
@@ -882,6 +1203,8 @@ final class behat_mod_smoothlingua_submission extends behat_base {
             $job = $this->submit_archive($archive, (int) $admin->id);
             $context = behat_context_helper::get('behat_mod_smoothlingua');
             $context->finish_import($job, (int) $course->id, (int) $admin->id);
+            $sourcecourse = $DB->get_field('smoothlingua_import', 'coursetitle', ['id' => $job, 'userid' => $admin->id], MUST_EXIST);
+            $this->check($sourcecourse === $this->production['course'], 'The archive course title differs from the original map.');
             $this->identify_imported_lesson($job, (int) $course->id);
         } finally {
             \core\session\manager::set_user($original);
@@ -956,7 +1279,7 @@ final class behat_mod_smoothlingua_submission extends behat_base {
     }
 
     /**
-     * @When /^I activate "(Done|Redo)" in mapped SmoothLingua production work "(owner)"$/
+     * @When /^I activate "(Done|Redo|Готово|Выполнить заново)" in mapped SmoothLingua production work "(owner)"$/
      */
     public function mapped_action(string $label, string $field): void {
         $source = $this->mapped($field);
@@ -965,6 +1288,13 @@ final class behat_mod_smoothlingua_submission extends behat_base {
             $this->availability('Done', 'available', $source);
             $this->input_value('1', $this->mapped('node'), 'editable', $this->mapped('original'));
         }
+    }
+
+    /**
+     * @Then /^mapped SmoothLingua production work "owner" should have perfect result "(none|Well done!|Отлично!)" for "([^"]+)"$/
+     */
+    public function mapped_perfect_result(string $expected, string $label): void {
+        $this->expected_perfect_result($this->mapped('owner'), $expected, $label);
     }
 
     /**
@@ -1065,11 +1395,7 @@ final class behat_mod_smoothlingua_submission extends behat_base {
      * @Then /^the mapped SmoothLingua production textarea should contain "(original|submitted)"$/
      */
     public function mapped_textarea(string $value): void {
-        $this->check($this->observe($this->mapped('node'), <<<'JS'
-            const fields = owned('textarea,input[type=text]');
-            return visible(root) && fields.length === 1 && fields[0].tagName === 'TEXTAREA'
-                && fields[0].value === args[0];
-        JS, [$this->mapped($value)]), "The original package textarea does not match $value.");
+        $this->input_value('1', $this->mapped('node'), $value === 'original' ? 'editable' : 'read-only', $this->mapped($value));
     }
 
     /**
@@ -1085,11 +1411,37 @@ final class behat_mod_smoothlingua_submission extends behat_base {
      * @Then /^the mapped SmoothLingua production node should have saved "(\d+)" of "(\d+)" checked units for "([^"]+)"$/
      */
     public function mapped_units(string $correct, string $total, string $user): void {
+        $saved = $this->mapped_accepted_response($user);
+        $this->check($saved !== null && $saved->correctunits !== null && $saved->totalunits !== null
+            && (int) $saved->correctunits === (int) $correct && (int) $saved->totalunits === (int) $total,
+            "The original package node should have saved $correct of $total checked units.");
+    }
+
+    /**
+     * Проверяет хранимое состояние принятого письменного ответа без автопроверки.
+     *
+     * @param string $user Имя учащегося.
+     * @Then /^the mapped SmoothLingua production node should have an accepted ungraded response for "([^"]+)"$/
+     */
+    public function mapped_ungraded_response(string $user): void {
+        $saved = $this->mapped_accepted_response($user);
+        $this->check($saved !== null && $saved->inputkind === 'multifill' && $saved->timechecked === null
+            && $saved->correctunits === null && $saved->totalunits === null,
+            'The original package node should have an accepted written response without automatic checking or scores.');
+    }
+
+    /**
+     * Читает последний принятый ответ учащегося на исходную ноду опубликованного урока.
+     *
+     * @param string $user Имя учащегося.
+     * @return stdClass|null Сохранённая запись ответа или её отсутствие.
+     */
+    private function mapped_accepted_response(string $user): ?stdClass {
         global $DB;
         $params = $this->attempt_scope($this->mapped('lesson'), $user);
         $params['sourcekey'] = hash('sha256', $this->mapped('node'));
         $rows = $DB->get_records_sql(
-            'SELECT response.id, response.correctunits, response.totalunits
+            'SELECT response.id, response.inputkind, response.correctunits, response.totalunits, response.timechecked
                FROM {smoothlingua_response} response
                JOIN {smoothlingua_node} widget ON widget.id = response.nodeid
                JOIN {smoothlingua_attempt} attempt ON attempt.id = response.attemptid
@@ -1099,9 +1451,7 @@ final class behat_mod_smoothlingua_submission extends behat_base {
             $params, 0, 1,
         );
         $saved = reset($rows);
-        $this->check($saved !== false && $saved->correctunits !== null && $saved->totalunits !== null
-            && (int) $saved->correctunits === (int) $correct && (int) $saved->totalunits === (int) $total,
-            "The original package node should have saved $correct of $total checked units.");
+        return $saved === false ? null : $saved;
     }
 
     /**

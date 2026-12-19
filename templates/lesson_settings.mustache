@@ -1,0 +1,75 @@
+{{!
+    This file is part of Moodle - https://moodle.org/
+
+    Moodle is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+
+    Moodle is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with Moodle.  If not, see <https://www.gnu.org/licenses/>.
+}}
+{{!
+    @template mod_smoothlingua/lesson_settings
+
+    Флажки настроек текущего урока для области блоков Moodle.
+
+    Classes required for JS:
+    * none
+
+    Data attributes required for JS:
+    * data-sl-settings, data-sl-cmid, data-sl-preference
+    * data-sl-preference-status, data-sl-preference-retry
+
+    Context variables required for this template:
+    * cmid ID элемента курса.
+    * hidecompleted, autoexpand, expandmedia, subtitles Эффективные значения флажков.
+
+    Example context (json):
+    {
+        "cmid": 42,
+        "hidecompleted": false,
+        "autoexpand": true,
+        "expandmedia": false,
+        "subtitles": true
+    }
+}}
+<div data-sl-settings data-sl-cmid="{{cmid}}">
+    <div class="form-check">
+        <input type="checkbox" class="form-check-input" id="smoothlingua-settings-{{cmid}}-hidecompleted"
+            data-sl-preference="hidecompleted"{{#hidecompleted}} checked{{/hidecompleted}} disabled>
+        <label class="form-check-label" for="smoothlingua-settings-{{cmid}}-hidecompleted">
+            {{#str}}playerhidecompleted, mod_smoothlingua{{/str}}
+        </label>
+    </div>
+    <div class="form-check">
+        <input type="checkbox" class="form-check-input" id="smoothlingua-settings-{{cmid}}-autoexpand"
+            data-sl-preference="autoexpand"{{#autoexpand}} checked{{/autoexpand}} disabled>
+        <label class="form-check-label" for="smoothlingua-settings-{{cmid}}-autoexpand">
+            {{#str}}playerautoexpand, mod_smoothlingua{{/str}}
+        </label>
+    </div>
+    <div class="form-check">
+        <input type="checkbox" class="form-check-input" id="smoothlingua-settings-{{cmid}}-expandmedia"
+            data-sl-preference="expandmedia"{{#expandmedia}} checked{{/expandmedia}} disabled>
+        <label class="form-check-label" for="smoothlingua-settings-{{cmid}}-expandmedia">
+            {{#str}}playerexpandmedia, mod_smoothlingua{{/str}}
+        </label>
+    </div>
+    <div class="form-check">
+        <input type="checkbox" class="form-check-input" id="smoothlingua-settings-{{cmid}}-subtitles"
+            data-sl-preference="subtitles"{{#subtitles}} checked{{/subtitles}} disabled>
+        <label class="form-check-label" for="smoothlingua-settings-{{cmid}}-subtitles">
+            {{#str}}playersubtitles, mod_smoothlingua{{/str}}
+        </label>
+    </div>
+    <div role="status" aria-atomic="true" data-sl-preference-status></div>
+    <button type="button" class="btn btn-secondary btn-sm mt-2" data-sl-preference-retry hidden>
+        {{#str}}preferencetryagain, mod_smoothlingua{{/str}}
+    </button>
+</div>

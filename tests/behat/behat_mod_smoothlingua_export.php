@@ -143,7 +143,11 @@ final class behat_mod_smoothlingua_export extends behat_base {
             const menu = links[0].closest('[data-sl-material-menu]');
             const header = menu?.closest('.card-header');
             const card = header?.closest('.card');
-            return !!card && header.querySelector('h4,h5,h6')?.textContent.trim() === title &&
+            const heading = header?.querySelector('h4,h5,h6');
+            const caption = heading?.nextElementSibling;
+            const hasTitle = heading?.querySelector('[data-sl-card-title-text]')?.textContent.trim() === title
+                || (caption?.matches('p') && caption.textContent.trim() === title);
+            return !!card && hasTitle &&
                 ![...card.querySelectorAll('a[href]')].some(link => new URL(link.href).pathname.endsWith('/mod/smoothlingua/export.php'));
         JS, [$key, $title]);
         $this->demand($valid === true, 'The named passive card is missing or has an export command.');
@@ -194,7 +198,10 @@ final class behat_mod_smoothlingua_export extends behat_base {
      */
     public function keyboard_menu(string $source): void {
         $this->verify_menu_structure($source);
-        $nodes = $this->menu($source, 'return [heading.textContent.trim(), trigger.id];');
+        $nodes = $this->menu($source, <<<'JS'
+            const description = heading.textContent.replace(/[\t\n\f\r ]+/g, ' ').trim();
+            return [description, trigger.id];
+        JS);
         $ax = $this->accessible_node('[id=' . json_encode($nodes[1], JSON_THROW_ON_ERROR) . ']');
         $this->demand(
             ($ax['name']['value'] ?? '') === 'Actions' && ($ax['description']['value'] ?? '') === $nodes[0],
@@ -264,7 +271,11 @@ final class behat_mod_smoothlingua_export extends behat_base {
             $this->key('enter');
         }
         $this->wait_menu($source, 'true');
-        $label = $scope === 'task' ? 'Export task answers' : 'Export lesson answers';
+        $locale = $this->evaluate_script('document.documentElement.lang');
+        $labels = $locale === 'ru'
+            ? ['task' => 'Экспортировать ответы к заданию', 'lesson' => 'Экспортировать ответы к уроку']
+            : ['task' => 'Export task answers', 'lesson' => 'Export lesson answers'];
+        $label = $labels[$scope];
         $url = $this->menu($source, <<<'JS'
             const matches = links.filter(a => visible(a) && a.textContent.trim() === args[0]);
             return matches.length === 1 ? matches[0].href : null;
@@ -417,6 +428,15 @@ final class behat_mod_smoothlingua_export extends behat_base {
             $params[$key] = match ($value) {
                 'array' => ['1'],
                 'foreign-user' => $DB->get_field('user', 'id', ['username' => 'wren'], MUST_EXIST),
+                'alternate-module' => $DB->get_field_sql(
+                    "SELECT cm.id
+                       FROM {course_modules} cm
+                       JOIN {modules} m ON m.id = cm.module AND m.name = :module
+                       JOIN {smoothlingua} sl ON sl.id = cm.instance
+                      WHERE cm.course = :course AND sl.name = :name",
+                    ['module' => 'smoothlingua', 'course' => $cm->course, 'name' => 'Other-export'],
+                    MUST_EXIST,
+                ),
                 'hidden-owner' => $this->node_id($lesson, 'private-owner'),
                 'foreign-pair' => $this->node_id($lesson, 'other-tabs') . '.' . $this->node_id($lesson, 'other-west'),
                 default => $value,
@@ -492,7 +512,7 @@ final class behat_mod_smoothlingua_export extends behat_base {
      * @Then /^the SmoothLingua export should download exactly these UTF-8 bytes:$/
      */
     public function downloaded(PyStringNode $reference): void {
-        $expected = str_replace('~LF~', "\n", $reference->getRaw()) . "\n";
+        $expected = str_replace(['~LF~', '~TAB~'], ["\n", "\t"], $reference->getRaw()) . "\n";
         $this->verify_download($expected);
     }
 
@@ -883,7 +903,7 @@ final class behat_mod_smoothlingua_export extends behat_base {
     }
 
     /**
-     * @When /^I open copied SmoothLingua export "([^"]+)" with change "([^"]+)" and verify "(invalid|denied)" with "([^"]+)"$/
+     * @When /^I open copied SmoothLingua export "([^"]+)" with change "([^"]+)" and verify "(invalid|denied|stale)" with "([^"]+)"$/
      */
     public function expect_changed_error(string $name, string $change, string $outcome, string $message): void {
         $this->changed_request($name, $change);
@@ -1018,6 +1038,23 @@ final class behat_mod_smoothlingua_export extends behat_base {
             $plugin->update_status($instance, ENROL_INSTANCE_ENABLED);
         }
         assign_capability('mod/smoothlingua:view', CAP_ALLOW, (int) $CFG->guestroleid, $cm->context->id, true);
+    }
+
+    /**
+     * Проверяет принятый ответ по исходному ID после асинхронной замены карточки.
+     *
+     * @param string $value Ответ ученика.
+     * @param string $number Номер работы в текущей ветви.
+     * @param string $owner Исходный ID владельца работы.
+     * @param string $field Исходный ID поля ответа.
+     * @When /^I submit "([^"]*)" for export in SmoothLingua branch work "([1-9]\d*)" owned by "([a-z0-9-]+)" using node "([a-z0-9-]+)"$/
+     */
+    public function submit_branch_for_export(string $value, string $number, string $owner, string $field): void {
+        $this->execute('behat_mod_smoothlingua_assignment_player::branch_work_ready', [$number, $owner]);
+        $this->execute('behat_mod_smoothlingua_submission::open_work', [$owner]);
+        $this->execute('behat_mod_smoothlingua_submission::enter', [$value, '1', $field]);
+        $this->execute('behat_mod_smoothlingua_submission::activate', ['Done', $owner]);
+        $this->execute('behat_mod_smoothlingua_submission::input_value', ['1', $field, 'read-only', $value]);
     }
 
     /**

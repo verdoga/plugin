@@ -39,6 +39,16 @@ final class local_time {
     private const int LAST_ICAL_SECOND = 253402300799;
 
     /**
+     * Проверяет предел длительности без привязки к конкретному началу встречи.
+     *
+     * @param int $durationmins Длительность в целых минутах.
+     * @return bool Длительность помещается в представимый диапазон iCalendar.
+     */
+    public static function valid_duration(int $durationmins): bool {
+        return $durationmins >= 1 && $durationmins <= intdiv(self::LAST_ICAL_SECOND - self::FIRST_ICAL_SECOND, MINSECS);
+    }
+
+    /**
      * Нормализует входные скаляры без календарных и часовых проверок.
      *
      * @param array $fields Компоненты локального интервала.
@@ -105,7 +115,7 @@ final class local_time {
         } else if ($start <= $now) {
             $errors['hour'] = 'start_not_future';
         }
-        if (!isset($errors['year']) && $duration > intdiv(self::LAST_ICAL_SECOND - $start, 60)) {
+        if (!isset($errors['year']) && $duration > intdiv(self::LAST_ICAL_SECOND - $start, MINSECS)) {
             $errors['durationmins'] = 'calendar_limit';
         }
         $interval = $errors ? null : ['timestart' => $start, 'durationmins' => $duration];

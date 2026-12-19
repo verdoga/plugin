@@ -36,7 +36,17 @@ require_once(__DIR__ . '/../db/uninstall.php');
 #[CoversFunction('xmldb_smoothlingua_uninstall')]
 final class uninstall_test extends advanced_testcase {
     /** @var string[] Точные ключи, удаляемые обработчиком. */
-    private const array PREFERENCES = ['smoothlingua_hidecompleted', 'smoothlingua_autoexpand'];
+    private const array PREFERENCES = [
+        'smoothlingua_hidecompleted', 'smoothlingua_autoexpand', 'smoothlingua_expandmedia', 'smoothlingua_subtitles',
+        'smoothlingua_meeting_startminute', 'smoothlingua_meeting_duration', 'smoothlingua_navigationmode',
+    ];
+
+    /** @var list<string> Независимый список переключателей Message API по контракту выпуска. */
+    private const array DISABLE_KEYS = [
+        'mod_smoothlingua_speakingmessage_disable', 'mod_smoothlingua_meetingnotification_disable',
+        'mod_smoothlingua_importnotification_disable', 'mod_smoothlingua_peerreviewcompleted_disable',
+        'mod_smoothlingua_teacherreviewcompleted_disable',
+    ];
 
     /** Открывает сеанс администратора в тестовой установке. */
     protected function setUp(): void {
@@ -45,18 +55,24 @@ final class uninstall_test extends advanced_testcase {
         $this->setAdminUser();
     }
 
-    /** Удаляет оба ключа для двух пользователей, включая кэш текущего, и допускает повтор. */
+    /** Удаляет семь ключей профиля с обновлением текущей сессии и пять переключателей уведомлений. */
     #[DataProvider('spool_states')]
     public function test_cleans_preferences(bool $emptyspool): void {
         global $USER, $DB;
 
         $other = $this->getDataGenerator()->create_user();
         $control = 'smoothlingua_autoexpand_extra';
-        set_user_preferences(array_combine(self::PREFERENCES, ['0', '1']) + [$control => 'current'], $USER);
-        set_user_preferences(array_combine(self::PREFERENCES, ['1', '0']) + [$control => 'other'], $other);
+        set_user_preferences(array_combine(self::PREFERENCES, ['0', '1', '1', '0', '0', '30', 'panel']) + [$control => 'current'], $USER);
+        set_user_preferences(array_combine(self::PREFERENCES, ['1', '0', '0', '1', '480', '45', 'contents']) + [$control => 'other'], $other);
         self::assertSame('0', get_user_preferences(self::PREFERENCES[0]));
         self::assertSame('0', get_user_preferences(self::PREFERENCES[1], null, $other));
 
+        $foreignkey = 'moodle_instantmessage_disable';
+        $similarkey = 'mod_smoothlingua_importnotification_disable_extra';
+        foreach ([...self::DISABLE_KEYS, $foreignkey, $similarkey] as $key) {
+            set_config($key, 1, 'message');
+            self::assertSame('1', get_config('message', $key));
+        }
         $spool = workspace_path::spool();
         if ($emptyspool) {
             self::assertTrue(mkdir($spool, 0700, true));
@@ -70,6 +86,11 @@ final class uninstall_test extends advanced_testcase {
         }
         self::assertSame('current', get_user_preferences($control));
         self::assertSame('other', get_user_preferences($control, null, (int) $other->id));
+        foreach (self::DISABLE_KEYS as $key) {
+            self::assertFalse(get_config('message', $key), $key);
+        }
+        self::assertSame('1', get_config('message', $foreignkey));
+        self::assertSame('1', get_config('message', $similarkey));
         self::assertTrue(xmldb_smoothlingua_uninstall());
     }
 

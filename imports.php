@@ -31,10 +31,8 @@ use core\output\notification;
 use core\output\single_button;
 use core_table\output\html_table;
 use mod_smoothlingua\form\choice_form;
-use mod_smoothlingua\form\upload_form;
 use mod_smoothlingua\local\import\choices;
 use mod_smoothlingua\local\import\status_page;
-use mod_smoothlingua\local\import\submissions;
 use mod_smoothlingua\local\import\workflow;
 
 require_once(__DIR__ . '/../../config.php');
@@ -42,53 +40,83 @@ require_once($CFG->libdir . '/adminlib.php');
 
 $component = 'mod_smoothlingua';
 $listurl = new moodle_url('/mod/smoothlingua/imports.php');
-$importid = validate_param($_POST['id'] ?? $_GET['id'] ?? 0, PARAM_INT);
-$page = max(0, optional_param('page', 0, PARAM_INT));
-$afterchoiceid = max(0, optional_param('afterchoiceid', 0, PARAM_INT));
-$action = validate_param($_POST['action'] ?? $_GET['action'] ?? 'view', PARAM_ALPHA);
 $method = $_SERVER['REQUEST_METHOD'] ?? '';
-$detailurl = new moodle_url($listurl, ['id' => $importid]);
-$pageparams = $importid > 0 ? ['id' => $importid, 'afterchoiceid' => $afterchoiceid] : ['page' => $page];
-if ($action === 'confirmcleanup') {
-    $pageparams['action'] = $action;
-}
-
-admin_externalpage_setup('modsmoothlinguaimports', '', array_filter($pageparams));
-$context = context_system::instance();
-require_capability('moodle/site:config', $context);
-require_capability('mod/smoothlingua:import', $context);
-
+$input = $method === 'POST' ? $_POST : $_GET;
+$action = validate_param($input['action'] ?? $_GET['action'] ?? 'view', PARAM_ALPHA);
+$routeid = $input['id'] ?? $_GET['id'] ?? null;
+$importid = $routeid === null ? null : validate_param($routeid, PARAM_INT);
+$page = validate_param($input['page'] ?? $_GET['page'] ?? 0, PARAM_INT);
+$afterchoiceid = validate_param($input['afterchoiceid'] ?? $_GET['afterchoiceid'] ?? 0, PARAM_INT);
 $validroute = match ($action) {
-    'view' => $method === 'GET' && $importid >= 0,
-    'confirmcleanup' => $method === 'GET' && $importid > 0,
-    'upload' => $method === 'POST' && $importid === 0,
-    'choice', 'pause', 'resume', 'cleanup' => $method === 'POST' && $importid > 0,
+    'view' => $method === 'GET' && ($importid !== null || $afterchoiceid === 0),
+    'confirmcleanup' => $method === 'GET' && $importid !== null,
+    'choice', 'pause', 'resume', 'cleanup' => $method === 'POST' && $importid !== null,
     default => false,
 };
-if (!$validroute) {
+if (!$validroute || ($importid !== null && $importid <= 0) || $page < 0 || $afterchoiceid < 0) {
     throw new invalid_parameter_exception();
 }
+if ($method === 'POST') {
+    foreach (['id' => PARAM_INT, 'action' => PARAM_ALPHA] as $field => $type) {
+        if (isset($_GET[$field], $_POST[$field])
+                && validate_param($_GET[$field], $type) !== validate_param($_POST[$field], $type)) {
+            throw new invalid_parameter_exception();
+        }
+    }
+}
+$detailurl = new moodle_url($listurl, ['id' => $importid]);
+$pageparams = $importid === null ? ['page' => $page] : ['id' => $importid, 'afterchoiceid' => $afterchoiceid];
+if ($action === 'confirmcleanup') {
+    $pageparams = array_filter($pageparams) + ['action' => $action];
+    if (isset($_GET['page'])) {
+        $pageparams['page'] = $page;
+    }
+}
 
+admin_externalpage_setup('modsmoothlinguaimports', '', array_filter($pageparams, static fn($value) => $value !== null));
 $userid = (int) $USER->id;
+if ($method === 'POST') {
+    if (!is_string($_POST['sesskey'] ?? null) || $_POST['sesskey'] === '') {
+        throw new moodle_exception('invalidsesskey');
+    }
+    require_sesskey();
+}
 if (in_array($action, ['pause', 'resume', 'cleanup'], true)) {
     // Фоновая задача может удалить карточку до перехода браузера после запроса очистки.
-    $returnurl = $action === 'cleanup' ? $listurl : $detailurl;
+    if (!isset($_POST['action'], $_POST['id'])) {
+        throw new invalid_parameter_exception();
+    }
+    $returnurl = $action === 'cleanup' ? new moodle_url($listurl, $page === 0 ? [] : ['page' => $page]) : $detailurl;
     smoothlingua_imports_apply_lifecycle_action($action, $importid, $userid, $returnurl);
 }
-if ($importid === 0) {
-    $form = new upload_form(new moodle_url($listurl, ['action' => 'upload']));
-    if ($action === 'upload' && ($data = $form->get_data()) !== null) {
-        $acceptedid = submissions::accept($userid, (int) $data->zipfile);
-        redirect(new moodle_url($listurl, ['id' => $acceptedid]));
-    }
-
+if ($importid === null) {
     $listing = status_page::list($userid, $page, 25);
+    if ($listing['total'] > 0) {
+        $lastpage = intdiv($listing['total'] - 1, $listing['perpage']);
+        if ($page > $lastpage) {
+            redirect(new moodle_url($listurl, $lastpage === 0 ? [] : ['page' => $lastpage]));
+        }
+    }
     echo $OUTPUT->header();
-    echo $OUTPUT->heading(get_string('imports', $component));
-    $form->display();
+    echo $OUTPUT->heading(get_string('importtasks', $component));
     smoothlingua_imports_render_list($OUTPUT, $listurl, $listing);
     echo $OUTPUT->footer();
     return;
+}
+
+$choiceurl = new moodle_url($detailurl, ['action' => 'choice']);
+if ($action === 'choice') {
+    status_page::require_owner($importid, $userid);
+    $form = new choice_form($choiceurl, ['importid' => $importid, 'submission' => true, 'types' => ['root', 'scope']]);
+    $answer = $form->get_choice();
+    if ($answer === null) {
+        throw new invalid_parameter_exception();
+    }
+    $result = choices::submit($importid, $userid, $answer['choiceversion'], $answer['choice']);
+    if ($result === 'stale') {
+        redirect($detailurl, get_string('importchoicestale', $component), null, notification::NOTIFY_WARNING);
+    }
+    redirect($detailurl);
 }
 
 $detail = status_page::get($importid, $userid, $afterchoiceid, 25);
@@ -96,33 +124,20 @@ if ($action === 'confirmcleanup') {
     if (!in_array('cleanup', $detail['actions'], true)) {
         redirect($detailurl, get_string('importactionstale', $component), null, notification::NOTIFY_WARNING);
     }
-    smoothlingua_imports_render_cleanup_confirmation($OUTPUT, $detailurl, $detail['summary']);
+    $frompage = isset($_GET['page']) ? $page : null;
+    $cancelurl = $frompage === null ? $detailurl : new moodle_url($listurl, ['page' => $frompage]);
+    smoothlingua_imports_render_cleanup_confirmation($OUTPUT, $detailurl, $detail['summary'], $cancelurl, $frompage);
     return;
 }
 
 $pending = $detail['pending'];
-$choiceurl = new moodle_url($detailurl, array_filter(['action' => 'choice', 'afterchoiceid' => $afterchoiceid]));
-if ($action === 'choice') {
-    $form = new choice_form($choiceurl, ['importid' => $importid, 'submission' => true] + ($pending ?? []));
-    $data = $form->get_data();
-    if ($data === null || (int) $data->importid !== $importid) {
-        throw new invalid_parameter_exception();
-    }
-    $result = choices::submit($importid, $userid, (int) $data->choiceversion, smoothlingua_imports_choice($data));
-    if ($result === 'stale') {
-        redirect($detailurl, get_string('importchoicestale', $component), null, notification::NOTIFY_WARNING);
-    }
-    redirect($detailurl);
-}
-
-$form = null;
-if ($pending !== null && $pending['options'] !== []) {
-    $form = new choice_form($choiceurl, $pending + ['importid' => $importid]);
-}
+$form = $pending !== null && $pending['type'] !== 'course' && $pending['options'] !== []
+    ? new choice_form($choiceurl, $pending + ['importid' => $importid])
+    : null;
 echo $OUTPUT->header();
 echo html_writer::tag('p', html_writer::link($listurl, s(get_string('importbacktolist', $component))));
 echo $OUTPUT->heading(get_string('importjob', $component, $importid));
-smoothlingua_imports_render_actions($OUTPUT, $detailurl, $detail['actions']);
+smoothlingua_imports_render_actions($OUTPUT, $detailurl, $detail['summary']);
 smoothlingua_imports_render_detail($OUTPUT, $detail);
 if ($pending !== null) {
     smoothlingua_imports_render_pending($OUTPUT, $detailurl, $pending, $form);
@@ -138,7 +153,6 @@ echo $OUTPUT->footer();
  * @param moodle_url $returnurl Адрес для уведомления о результате.
  */
 function smoothlingua_imports_apply_lifecycle_action(string $action, int $importid, int $userid, moodle_url $returnurl): never {
-    require_sesskey();
     if ($action === 'cleanup' && validate_param($_POST['confirm'] ?? 0, PARAM_INT) !== 1) {
         throw new invalid_parameter_exception();
     }
@@ -160,41 +174,33 @@ function smoothlingua_imports_apply_lifecycle_action(string $action, int $import
  *
  * @param core_renderer $output Текущий рендерер Moodle.
  * @param moodle_url $detailurl Адрес карточки задания.
- * @param array{id:int,zipname:string} $summary Идентификация пакета из разрешённой карточки.
+ * @param array{id:int,zipname:string,cleanupstate:?string} $summary Идентификация пакета из разрешённой карточки.
+ * @param moodle_url $cancelurl Локальный адрес отмены.
+ * @param int|null $page Исходная страница списка либо null для карточки.
  */
-function smoothlingua_imports_render_cleanup_confirmation(core_renderer $output, moodle_url $detailurl, array $summary): void {
+function smoothlingua_imports_render_cleanup_confirmation(
+    core_renderer $output,
+    moodle_url $detailurl,
+    array $summary,
+    moodle_url $cancelurl,
+    ?int $page,
+): void {
     $component = 'mod_smoothlingua';
     $identity = $summary['id'] . ' (' . $summary['zipname'] . ')';
-    $cleanupurl = new moodle_url($detailurl, ['action' => 'cleanup', 'confirm' => 1]);
+    $params = ['action' => 'cleanup', 'confirm' => 1];
+    if ($page !== null) {
+        $params['page'] = $page;
+    }
+    $cleanupurl = new moodle_url($detailurl, $params);
     echo $output->header();
-    echo $output->confirm(s(get_string('importcleanupconfirmmessage', $component, $identity)), $cleanupurl, $detailurl, [
+    echo $output->heading(get_string('importjob', $component, $summary['id']));
+    echo $output->confirm(s(get_string('importcleanupconfirmmessage', $component, $identity)), $cleanupurl, $cancelurl, [
         'confirmtitle' => get_string('importcleanupconfirmtitle', $component),
         'continuestr' => get_string('importcleanupconfirm', $component),
-        'headinglevel' => 2,
+        'headinglevel' => 3,
         'type' => single_button::BUTTON_DANGER,
     ]);
     echo $output->footer();
-}
-
-/**
- * Преобразует проверенные поля формы в ответ для службы подтверждения.
- *
- * @param stdClass $data Значения Forms API.
- * @return array Поля выбранного действия с типами службы импорта.
- */
-function smoothlingua_imports_choice(stdClass $data): array {
-    $values = match ($data->type) {
-        'course' => ['courseid' => (int) $data->courseid],
-        'createcourse' => [
-            'categoryid' => (int) $data->categoryid,
-            'shortname' => (string) $data->shortname,
-            'visible' => (bool) $data->visible,
-        ],
-        'root' => ['sectionid' => (int) $data->sectionid],
-        'scope' => ['planscopeid' => (int) $data->planscopeid, 'sectionid' => (int) $data->sectionid],
-        default => throw new invalid_parameter_exception(),
-    };
-    return ['type' => $data->type] + $values;
 }
 
 /**
@@ -212,18 +218,24 @@ function smoothlingua_imports_render_list(core_renderer $output, moodle_url $lis
         $table = new html_table();
         $columns = ['importfilename', 'importcourse', 'importcreated', 'importstatus'];
         $table->head = array_map(static fn(string $column): string => s(get_string($column, $component)), $columns);
-        $table->head[] = s(get_string('report'));
+        $table->head[] = s(get_string('actions'));
         $reportlabel = s(get_string('viewreport', 'core_reportbuilder'));
         foreach ($listing['items'] as $entry) {
             $url = new moodle_url($listurl, ['id' => $entry['id']]);
+            $actions = html_writer::link($url, $reportlabel, [
+                'aria-label' => get_string('importviewreportname', $component, $entry['id']),
+            ]);
+            if (in_array('cleanup', $entry['actions'], true)) {
+                $confirmurl = new moodle_url($url, ['action' => 'confirmcleanup', 'page' => $listing['page']]);
+                $label = get_string($entry['cleanupstate'] === 'blocked' ? 'importcleanupretry' : 'importcleanup', $component);
+                $actions .= ' ' . html_writer::link($confirmurl, s($label), ['aria-label' => $label . ' #' . $entry['id']]);
+            }
             $table->data[] = [
                 s($entry['zipname']),
                 s($entry['coursetitle'] ?? get_string('importcoursenotset', $component)),
                 s(userdate($entry['timecreated'])),
                 s(smoothlingua_imports_status_label($entry)),
-                html_writer::link($url, $reportlabel, [
-                    'aria-label' => get_string('importviewreportname', $component, $entry['id']),
-                ]),
+                $actions,
             ];
         }
         echo html_writer::table($table);
@@ -251,17 +263,18 @@ function smoothlingua_imports_status_label(array $summary): string {
  *
  * @param core_renderer $output Текущий рендерер Moodle.
  * @param moodle_url $detailurl Адрес карточки задания.
- * @param list<'pause'|'resume'|'cleanup'> $actions Действия для текущего состояния задания.
+ * @param array{actions:list<string>,cleanupstate:?string} $summary Состояние задания и разрешённые команды.
  */
-function smoothlingua_imports_render_actions(core_renderer $output, moodle_url $detailurl, array $actions): void {
-    if ($actions === []) {
+function smoothlingua_imports_render_actions(core_renderer $output, moodle_url $detailurl, array $summary): void {
+    if ($summary['actions'] === []) {
         return;
     }
     $buttons = '';
-    foreach ($actions as $action) {
+    foreach ($summary['actions'] as $action) {
         $needsconfirm = $action === 'cleanup';
         $url = new moodle_url($detailurl, ['action' => $needsconfirm ? 'confirmcleanup' : $action]);
-        $buttons .= $output->single_button($url, get_string('import' . $action, 'mod_smoothlingua'), $needsconfirm ? 'get' : 'post');
+        $key = $needsconfirm && $summary['cleanupstate'] === 'blocked' ? 'importcleanupretry' : 'import' . $action;
+        $buttons .= $output->single_button($url, get_string($key, 'mod_smoothlingua'), $needsconfirm ? 'get' : 'post');
     }
     echo $output->heading(get_string('actions'), 3);
     echo html_writer::div($buttons, 'd-flex flex-wrap gap-2');
@@ -366,6 +379,11 @@ function smoothlingua_imports_render_pending(
 ): void {
     $component = 'mod_smoothlingua';
     echo $output->heading(get_string('importpendingaction', $component), 3);
+    if ($pending['type'] === 'course') {
+        $url = new moodle_url('/mod/smoothlingua/import.php', ['id' => $detailurl->get_param('id')]);
+        echo html_writer::tag('p', html_writer::link($url, s(get_string('importchoosetarget', $component))));
+        return;
+    }
     echo html_writer::tag('p', s(get_string('importchoice_' . $pending['type'], $component)));
     if ($form === null) {
         echo $output->notification(get_string('importnocandidates', $component), notification::NOTIFY_INFO);

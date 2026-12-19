@@ -92,13 +92,14 @@ class restore_smoothlingua_activity_task extends restore_activity_task {
             if ($courselock === false) {
                 throw new moodle_exception('importdefer_lock', 'mod_smoothlingua');
             }
+            $DB->mark_tables_for_primary('course', 'smoothlingua_lesson');
             $course = $DB->get_record('course', ['id' => $courseid], 'id, deletioninprogress');
             if ($course === false || !empty($course->deletioninprogress)) {
                 throw new restore_controller_exception('restore_not_executable_course_to_be_deleted');
             }
             $manifest = $this->prepare_archive($filename, $voices);
-            $lessonlock = $this->lock_lesson($manifest['sourcekey']);
-            if ($DB->record_exists('smoothlingua_lesson', ['sourcekey' => $manifest['sourcekey']])) {
+            $lessonlock = $this->lock_lesson($courseid, $manifest['sourcekey']);
+            if ($DB->record_exists('smoothlingua_lesson', ['courseid' => $courseid, 'sourcekey' => $manifest['sourcekey']])) {
                 throw new moodle_exception('restoreidentityconflict', 'mod_smoothlingua');
             }
             $this->restore_prepared_activity($manifest);
@@ -267,14 +268,15 @@ class restore_smoothlingua_activity_task extends restore_activity_task {
     }
 
     /**
-     * Берёт тот же глобальный ресурс урока, который используют импорт и удаление.
+     * Берёт ресурс урока в целевом курсе, который используют импорт и удаление.
      *
+     * @param int $courseid Целевой курс Restore.
      * @param string $sourcekey Подтверждённый ключ исходного ID.
      * @return lock Собственная блокировка Restore.
      */
-    private function lock_lesson(string $sourcekey): lock {
+    private function lock_lesson(int $courseid, string $sourcekey): lock {
         $factory = lock_config::get_lock_factory('mod_smoothlingua_import');
-        $lessonlock = $factory->get_lock('lesson:' . $sourcekey, 30, DAYSECS);
+        $lessonlock = $factory->get_lock(identity::lesson_lock_key($courseid, $sourcekey), 30, DAYSECS);
         if ($lessonlock === false) {
             throw new moodle_exception('importdefer_lock', 'mod_smoothlingua');
         }
@@ -450,7 +452,7 @@ class restore_smoothlingua_activity_task extends restore_activity_task {
     }
 
     /**
-     * Повторно проверяет глобального владельца после сбоя записи и отката.
+     * Повторно проверяет владельца в целевом курсе после сбоя записи и отката.
      *
      * @return bool Есть отдельная подтверждённая запись с тем же ключом урока.
      */
@@ -458,7 +460,11 @@ class restore_smoothlingua_activity_task extends restore_activity_task {
         global $DB;
 
         try {
-            return $DB->record_exists('smoothlingua_lesson', ['sourcekey' => $this->manifest['sourcekey']]);
+            $DB->mark_tables_for_primary('smoothlingua_lesson');
+            return $DB->record_exists('smoothlingua_lesson', [
+                'courseid' => (int) $this->get_courseid(),
+                'sourcekey' => $this->manifest['sourcekey'],
+            ]);
         } catch (dml_exception) {
             // Перепроверка конфликта не заменяет исходный сбой записи.
             return false;

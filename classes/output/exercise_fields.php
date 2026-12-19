@@ -20,6 +20,7 @@ namespace mod_smoothlingua\output;
 
 use context_module;
 use mod_smoothlingua\local\content\multifill_markup;
+use mod_smoothlingua\local\player\written_response;
 use UnexpectedValueException;
 
 /**
@@ -48,6 +49,10 @@ final class exercise_fields {
     private readonly bool $historical;
     /** @var bool Доступна новая форма при наличии отдельно показанной истории. */
     private readonly bool $editable;
+    /** @var string|null Подтверждённый числовой результат или статус без автопроверки. */
+    private readonly ?string $resulttext;
+    /** @var bool Заголовок поля также озаглавливает вложенную карточку. */
+    private bool $usesauthortitle = false;
 
     /**
      * Индексирует подтверждённые строки одного упражнения.
@@ -55,11 +60,13 @@ final class exercise_fields {
      * @param string $type Текущий тип ноды.
      * @param string $domid Доверенная основа идентификаторов виджета.
      * @param array|null $work Подтверждённый DisplayWork.
+     * @param array{nested:bool,authortitle:string,cardtype:array|false} $heading Контекст оболочки.
      */
     private function __construct(
         private readonly string $type,
         private readonly string $domid,
         private readonly ?array $work,
+        private readonly array $heading,
     ) {
         $this->inputkind = $work['inputkind'] ?? null;
         $this->historical = ($work['historical'] ?? false) === true;
@@ -78,6 +85,7 @@ final class exercise_fields {
         $marks = $work['marks'] ?? null;
         $this->multifillmode = $this->saved_multifill_mode(is_string($mode) ? $mode : null);
         $this->marks = $this->index_marks(is_array($marks) ? $marks : []);
+        $this->resulttext = self::result_text($work['result'] ?? null);
     }
 
     /**
@@ -86,54 +94,83 @@ final class exercise_fields {
      * @param array $node DisplayNode с собственными DisplayData, позициями пропусков и DisplayWork.
      * @param string $domid Уникальная основа DOM-идентификаторов этой ноды.
      * @param context_module $context Контекст принятого ответа для пассивных частей.
-     * @return array{error:?string,parts:list<array>,historyrows:list<array>,resulttext:?string} Контекст шаблона.
+     * @param array{nested:bool,authortitle:string,cardtype:array|false} $heading Контекст оболочки с литеральным названием.
+     * @param bool $subtitles Действующий выбор субтитров для пассивного материала.
+     * @return array{error:?string,parts:list<array>,historyrows:list<array>,resulttext:?string,
+     *     headingresult:?string,usesauthortitle:bool} Контекст шаблона.
      */
-    public static function export(array $node, string $domid, context_module $context): array {
-        $fields = new self($node['nodetype'], $domid, $node['work'] ?? null);
+    public static function export(
+        array $node,
+        string $domid,
+        context_module $context,
+        array $heading,
+        bool $subtitles,
+    ): array {
+        $fields = new self($node['nodetype'], $domid, $node['work'] ?? null, $heading);
         $error = null;
         $parts = [];
         try {
             if (($node['widgeterror'] ?? false) === true) {
                 throw new UnexpectedValueException();
             }
-            $parts = $fields->project_parts($node['data'], $node['gaps'] ?? [], ($node['checkable'] ?? null) === true, $context);
+            $parts = $fields->project_parts($node, $context, $subtitles);
         } catch (UnexpectedValueException) {
             $error = self::string('invalidwidgetdata');
         }
-        $result = self::result_text($fields->work['result'] ?? null);
+        $result = $fields->historical ? null : $fields->resulttext;
+        $unchecked = $fields->compatible_work() && ($fields->work['result']['totalunits'] ?? null) === 0;
+        $headingresult = null;
+        if ($fields->type === 'multifill') {
+            $inline = ($node['checkable'] ?? null) === true;
+            if ($error === null && $heading['nested'] && $inline && $fields->multifillmode === 'inline') {
+                $headingresult = $fields->positive_result();
+            }
+            if (($heading['nested'] || !$inline) && !$unchecked) {
+                $result = null;
+            }
+        } else if ($heading['nested'] && in_array($fields->type, ['question', 'ordering'], true)) {
+            $result = $fields->type === 'question' && $unchecked ? $result : null;
+        }
         return [
             'error' => $error,
             'parts' => $parts,
-            'historyrows' => $fields->history_rows($fields->historical ? $result : null),
-            'resulttext' => $fields->historical ? null : $result,
+            'historyrows' => $fields->history_rows($fields->historical ? $fields->resulttext : null),
+            'resulttext' => $result,
+            'headingresult' => $headingresult,
+            'usesauthortitle' => $error === null && $fields->usesauthortitle,
         ];
     }
 
     /**
      * Заменяет только активные части, оставляя исходные позиции всех фрагментов.
      *
-     * @param list<array> $data Допущенные прямые данные.
-     * @param list<array{sortindex:int,inputindex:int,byteoffset:int}> $gaps Позиции текстовых полей.
-     * @param bool $inline Режим предзаполненного упражнения с отдельными полями.
+     * @param array $node Допущенные прямые данные, поля и параметры редактора.
      * @param context_module $context Контекст для собственных материалов.
+     * @param bool $subtitles Включены ли субтитры для пассивного материала.
      * @return list<array> Упорядоченные части шаблона.
      */
-    private function project_parts(array $data, array $gaps, bool $inline, context_module $context): array {
-        if ($gaps !== [] && ($this->type !== 'multifill' || !$inline)) {
+    private function project_parts(array $node, context_module $context, bool $subtitles): array {
+        $data = $node['data'];
+        $gaps = $node['gaps'] ?? [];
+        $checkable = ($node['checkable'] ?? null) === true;
+        if ($gaps !== [] && ($this->type !== 'multifill' || !$checkable)) {
             throw new UnexpectedValueException();
+        }
+        if ($this->heading['authortitle'] !== '') {
+            self::take_text($data, 'title');
         }
         $active = match ($this->type) {
             'question' => $this->question($data),
-            'multifill' => $inline ? $this->inline($data, $gaps) : $this->textarea($data),
+            'multifill' => $checkable ? $this->inline($data, $gaps) : $this->textarea($data, $node, $context),
             'singleChoice', 'multipleChoice', 'matching' => $this->groups($data),
-            'ordering' => $this->ordering($data),
+            'ordering' => $this->ordering($data, $node['headingordinal'] ?? null, $checkable),
             default => throw new UnexpectedValueException(),
         };
         $parts = [];
         foreach ($active as $position => $part) {
             $parts[$position][] = $part;
         }
-        foreach ($data === [] ? [] : material::project_data(array_values($data), $this->domid, $context) as $entry) {
+        foreach ($data === [] ? [] : material::project_data(array_values($data), $this->domid, $context, $subtitles) as $entry) {
             $parts[$entry['sortindex']][] = ['material' => $entry['part']];
         }
         ksort($parts, SORT_NUMERIC);
@@ -148,8 +185,21 @@ final class exercise_fields {
      */
     private function question(array &$data): array {
         $position = self::take_text($data, 'body');
-        $field = $this->text_field(1, false);
-        $field['label'] = self::literal($position['value'] ?? self::string('responselabel'));
+        $field = $this->text_field(1);
+        $label = $position['value'] ?? self::string('responselabel');
+        $title = $this->heading['authortitle'];
+        $nested = $this->heading['nested'];
+        $field['label'] = self::literal($label);
+        $field['heading'] = $nested;
+        $field['headingid'] = "$this->domid-title";
+        $field['hastitle'] = $title !== '' && $title !== $label;
+        $field['titlehtml'] = self::literal($title);
+        $field['cardtype'] = $nested ? $this->heading['cardtype'] : false;
+        if ($field['cardtype'] !== false && $field['cardtype']['typelabel'] !== '') {
+            $field['cardtype'] = card_type::export($this->type, $label);
+        }
+        $field['headingresult'] = $nested && $field['mark'] === null ? $this->positive_result() : null;
+        $this->usesauthortitle = $nested;
         return [($position['sortindex'] ?? PHP_INT_MAX) => ['question' => $field]];
     }
 
@@ -157,9 +207,11 @@ final class exercise_fields {
      * Собирает прямые тела в единственное многострочное поле.
      *
      * @param list<array> $data Прямые данные с удалением использованных тел.
+     * @param array $node Параметры поколения и закреплённого редактора.
+     * @param context_module $context Допущенный контекст модуля.
      * @return array<int, array> Поле на позиции первого тела.
      */
-    private function textarea(array &$data): array {
+    private function textarea(array &$data, array $node, context_module $context): array {
         $position = PHP_INT_MAX;
         $bodies = [];
         foreach ($data as $index => $entry) {
@@ -173,10 +225,82 @@ final class exercise_fields {
                 self::retain_hint($data, $index);
             }
         }
-        $initial = $this->editable && $this->values === [] ? implode("\n", $bodies) : '';
-        $field = $this->text_field(1, true, $initial);
-        $field['label'] = self::literal(self::string('responselabel'));
+        $index = $this->written_value_index();
+        if (!$this->editable) {
+            if ($index === null) {
+                return [];
+            }
+            $row = $this->values[$index];
+            $html = written_response::html($row['textvalue'], $row['textformat'], $context, player: true);
+            $this->bound[$index] = true;
+            return [$position => ['textarea' => [
+                'readonly' => true,
+                'label' => self::literal(self::string('responselabel')),
+                'answerhtml' => $html,
+                'answerlabelid' => "$this->domid-title",
+            ]]];
+        }
+        $saved = $index === null ? null : [
+            'textvalue' => $this->values[$index]['textvalue'],
+            'textformat' => $this->values[$index]['textformat'],
+        ];
+        $field = $this->answer_editor(implode("\n", $bodies), $saved, $node, $context);
+        if ($index !== null) {
+            $this->bound[$index] = true;
+        }
         return [$position => ['textarea' => $field]];
+    }
+
+    /**
+     * Находит сохранённую пару в совместимой форме свободного ответа, включая пустой текст.
+     *
+     * @return int|null Индекс единственной действительной строки для первого поля.
+     */
+    private function written_value_index(): ?int {
+        if ($this->historical || $this->inputkind !== 'multifill' || $this->multifillmode !== 'textarea'
+                || count($this->values) !== 1 || $this->values[0]['inputindex'] !== 1) {
+            return null;
+        }
+        $row = $this->values[0];
+        $format = $row['textformat'] ?? null;
+        return self::is_text_value($row, true) && is_int($format) && written_response::supports($format) ? 0 : null;
+    }
+
+    /**
+     * Проецирует активное поле редактора и при необходимости регистрирует требования Moodle.
+     *
+     * @param string $initial Литерал из прямых авторских тел.
+     * @param array{textvalue:string,textformat:int}|null $saved Допущенная пара из сохранённой формы.
+     * @param array $node Параметры поколения и закреплённого редактора.
+     * @param context_module $context Допущенный контекст модуля.
+     * @return array Контекст редактируемого поля.
+     */
+    private function answer_editor(string $initial, ?array $saved, array $node, context_module $context): array {
+        $label = self::string('responselabel');
+        $logicalid = "$this->domid-input-1";
+        $mount = $node['editormount'] ?? '';
+        $id = $mount === '' ? $logicalid : "$logicalid-$mount";
+        $editor = written_response::editor(
+            $initial,
+            $saved,
+            $context,
+            ($node['registereditor'] ?? false) === true ? $id : null,
+            $node['editorcontext'] ?? null,
+        );
+        $formatlabel = $editor['editor'] === 'textarea' && $editor['textformat'] === (int) FORMAT_HTML
+            ? get_string('editorxformat', 'editor', $label) . ': ' . format_text_menu()[$editor['textformat']]
+            : '';
+        return [
+            'label' => self::literal($label),
+            'readonly' => false,
+            'id' => $id,
+            'logicalfieldid' => $logicalid,
+            'inputindex' => 1,
+            'editor' => $editor['editor'],
+            'textformat' => $editor['textformat'],
+            'valuehtml' => self::literal($editor['value']),
+            'formatlabel' => $formatlabel,
+        ];
     }
 
     /**
@@ -193,7 +317,7 @@ final class exercise_fields {
             foreach ($body['segments'] as $segment) {
                 $segments[] = isset($segment['text'])
                     ? ['text' => self::literal($segment['text'])]
-                    : ['gap' => $this->text_field($segment['inputindex'], false)];
+                    : ['gap' => $this->text_field($segment['inputindex'])];
             }
             $parts[$body['sortindex']] = ['inline' => ['segments' => $segments]];
             self::retain_hint($data, $body['sourceindex']);
@@ -205,17 +329,14 @@ final class exercise_fields {
      * Сопоставляет однозначный сохранённый текст и готовую отметку.
      *
      * @param int $input Исходный номер поля.
-     * @param bool $multiline Сохраняет ли поле переводы строк.
-     * @param string $initial Авторское начальное значение редактируемого textarea.
      * @return array Контекст нативного текстового поля.
      */
-    private function text_field(int $input, bool $multiline, string $initial = ''): array {
-        $value = $initial;
+    private function text_field(int $input): array {
+        $value = '';
         $mark = null;
-        $mode = $multiline ? 'textarea' : 'inline';
-        if ($this->compatible_work() && ($this->type !== 'multifill' || $this->multifillmode === $mode)) {
+        if ($this->compatible_work() && ($this->type !== 'multifill' || $this->multifillmode === 'inline')) {
             $index = $this->candidate($input);
-            if ($index !== null && self::is_text_value($this->values[$index], $multiline)) {
+            if ($index !== null && self::is_text_value($this->values[$index], false)) {
                 $row = $this->values[$index];
                 $value = $row['textvalue'];
                 $mark = $this->bind_value('field', $index);
@@ -241,11 +362,13 @@ final class exercise_fields {
     private function groups(array &$data): array {
         $options = self::take_collection($data, 'options', 'option', 2);
         $matching = $this->type === 'matching';
+        $fallbacklegend = false;
         if ($matching) {
             $items = self::take_collection($data, 'items', 'item', 1);
         } else {
             $instruction = self::take_text($data, 'instruction');
             $fallback = $this->type === 'multipleChoice' ? 'responsemultiplechoice' : 'responsesinglechoice';
+            $fallbacklegend = $instruction === null;
             $items = [
                 'sortindex' => $options['sortindex'],
                 'value' => [['value' => $instruction['value'] ?? self::string($fallback), 'hint' => null]],
@@ -253,9 +376,21 @@ final class exercise_fields {
         }
         $itemnames = self::instance_names($items['value'], 'item');
         $optionnames = self::instance_names($options['value'], 'option');
+        $title = $this->heading['authortitle'];
+        $match = $this->heading['nested'] && $title !== '' ? array_search($title, $itemnames, true) : false;
+        $this->usesauthortitle = $match !== false;
+        $iconindex = $match !== false ? $match : ($title === '' ? 0 : null);
+        $cardtype = $this->heading['nested'] ? $this->heading['cardtype'] : false;
+        if ($cardtype !== false && $iconindex !== null && ($fallbacklegend || $title === '')) {
+            $cardtype = card_type::export($this->type, $itemnames[$iconindex], $fallbacklegend);
+        }
         $groups = [];
         foreach ($items['value'] as $index => $item) {
-            $groups[] = $this->choice_group($index + 1, $item, $itemnames[$index], $options['value'], $optionnames);
+            $group = $this->choice_group($index + 1, $item, $itemnames[$index], $options['value'], $optionnames);
+            $group['usesauthortitle'] = $match === $index;
+            $group['headingid'] = $group['usesauthortitle'] ? "$this->domid-title" : '';
+            $group['cardtype'] = $index === $iconindex ? $cardtype : false;
+            $groups[] = $group;
         }
         return [$items['sortindex'] => ['groups' => $groups]];
     }
@@ -295,11 +430,10 @@ final class exercise_fields {
         }
         $hint = $item['hint'] ?? '';
         $compatible = $this->compatible_group($input, $item['value']);
-        $mark = $compatible ? $this->take_mark('group', $input) : null;
+        $groupmark = $compatible ? $this->take_mark('group', $input) : null;
         $incomplete = $checkbox && $compatible && ($this->work['incomplete'] ?? false) === true;
         $description = array_filter([
             $hint !== '' ? "$name-hint" : null,
-            $mark !== null ? "$name-mark" : null,
             $incomplete ? "$name-incomplete" : null,
         ]);
         return [
@@ -308,7 +442,7 @@ final class exercise_fields {
             'inputindex' => $input,
             'hint' => self::literal($hint),
             'hashint' => $hint !== '',
-            'mark' => $mark,
+            'groupmark' => $groupmark,
             'incomplete' => $incomplete,
             'description' => implode(' ', $description),
             'choices' => $choices,
@@ -354,9 +488,11 @@ final class exercise_fields {
      * Готовит один банк и один список мест назначения для исходных экземпляров.
      *
      * @param list<array> $data Прямые данные с удалением использованных коллекций.
+     * @param int|null $ordinal Порядок внутри ближайшего задания из допущенного снимка.
+     * @param bool $checkable Виджет предусматривает автопроверку.
      * @return array<int, array> Виджет на позиции исходных элементов.
      */
-    private function ordering(array &$data): array {
+    private function ordering(array &$data, ?int $ordinal, bool $checkable): array {
         $items = self::take_collection($data, 'items', 'item', 2);
         $positions = self::take_collection($data, 'positions', 'position', 2, true);
         $groupsmode = $positions !== null;
@@ -381,6 +517,10 @@ final class exercise_fields {
             $bank = array_map(static fn(int $index): array => $bank[$index], $order);
         }
         return [$items['sortindex'] => ['ordering' => [
+            'heading' => $this->ordering_heading($ordinal, $checkable),
+            'uncheckedstatus' => $this->heading['nested'] && !$checkable && $this->compatible_work()
+                && $this->inputkind === 'ordering'
+                && ($this->work['result']['totalunits'] ?? null) === 0 ? $this->resulttext : null,
             'domid' => $domid,
             'editable' => $editable,
             'groupsmode' => $groupsmode,
@@ -391,6 +531,32 @@ final class exercise_fields {
             'bank' => $bank,
             'destinations' => array_values($destinations),
         ]]];
+    }
+
+    /**
+     * Готовит текст заголовка ordering после сопоставления принятых размещений.
+     *
+     * @param int|null $ordinal Порядок блока по снимку.
+     * @param bool $checkable Виджет предусматривает автопроверку.
+     * @return array{id:string,html:string,cardtype:array|false}|false Заголовок вложенного блока.
+     */
+    private function ordering_heading(?int $ordinal, bool $checkable): array|false {
+        if (!$this->heading['nested'] || $ordinal === null || $ordinal < 1) {
+            return false;
+        }
+        $title = self::string('playerwidgettask', $ordinal);
+        if ($this->heading['authortitle'] !== '') {
+            $title = self::string('playerwidgettaskwithtitle', (object) [
+                'task' => $title,
+                'title' => $this->heading['authortitle'],
+            ]);
+        }
+        $result = $checkable ? $this->positive_result() : null;
+        if ($result !== null) {
+            $title = self::string('playerwidgetheadingresult', (object) ['result' => $result, 'title' => $title]);
+        }
+        $this->usesauthortitle = true;
+        return ['id' => "$this->domid-title", 'html' => self::literal($title), 'cardtype' => $this->heading['cardtype']];
     }
 
     /**
@@ -655,6 +821,18 @@ final class exercise_fields {
      */
     private function compatible_work(): bool {
         return !$this->editable && !$this->historical && ($this->inputkind === null || $this->inputkind === $this->type);
+    }
+
+    /**
+     * Возвращает только числовой результат текущей совместимой формы.
+     *
+     * @return string|null Локализованный итог подтверждённой автопроверки.
+     */
+    private function positive_result(): ?string {
+        $total = $this->work['result']['totalunits'] ?? null;
+        return is_int($total) && $total > 0 && $this->compatible_work() && $this->inputkind === $this->type
+                && count($this->bound) === count($this->values)
+            ? $this->resulttext : null;
     }
 
     /**

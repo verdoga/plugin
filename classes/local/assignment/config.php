@@ -18,6 +18,7 @@ declare(strict_types=1);
 
 namespace mod_smoothlingua\local\assignment;
 
+use mod_smoothlingua\local\content\identity;
 use cm_info;
 use context_course;
 use core\lock\lock_config;
@@ -610,7 +611,7 @@ final class config {
                 return self::outcome($nodeid, 'denied', 'group_unavailable');
             }
             $lessonlock = lock_config::get_lock_factory('mod_smoothlingua_import')
-                ->get_lock('lesson:' . $scope['sourcekey'], 0, 30);
+                ->get_lock(identity::lesson_lock_key($courseid, $scope['sourcekey']), 0, 30);
             if ($lessonlock === false) {
                 return self::outcome($nodeid, 'failed', 'technical_failure');
             }

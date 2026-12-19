@@ -261,23 +261,13 @@ final class prepare {
     }
 
     /**
-     * Разрешает курс или оставляет задание у подтверждаемой формы выбора.
+     * Сохраняет ожидание явного выбора курса.
      *
-     * @return Result Ожидание формы или начало классификации пакета.
+     * @return Result Остановка для подтверждения цели.
      */
     private function choose_course(): array {
-        global $DB;
-
-        $importid = (int) $this->job->id;
-        choices::resolve_course($importid);
-        $job = $DB->get_record('smoothlingua_import', ['id' => $importid], 'id,courseid,pendingaction', MUST_EXIST);
-        if (in_array($job->pendingaction, ['course', 'createcourse'], true)) {
-            return $this->result('done', null);
-        }
-        if ($job->pendingaction !== null || (int) $job->courseid <= 0) {
-            throw new coding_exception('Course resolution returned no choice or target');
-        }
-        return $this->result('done', 'classify');
+        choices::resolve_course((int) $this->job->id);
+        return $this->result('done', null);
     }
 
     /**

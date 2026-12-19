@@ -38,10 +38,11 @@ final class provider implements speaking_provider {
      * @param array $context Проверенный контекст урока и зрителя.
      * @param list<array> $tasks Допущенные задачи и их точные роли.
      * @param string $purpose Чтение рабочего листа либо проверка ключа Answers.
+     * @param list<array>|null $facts Уже прочитанные факты той же области.
      * @return list<array> Личные статусы.
      */
     #[\Override]
-    public function status(array $context, array $tasks, string $purpose): array {
+    public function status(array $context, array $tasks, string $purpose, ?array $facts = null): array {
         if (!in_array($purpose, ['page', 'answers'], true)) {
             return [];
         }
@@ -55,20 +56,36 @@ final class provider implements speaking_provider {
                 ];
             }
         }
-        if ($purpose === 'answers') {
-            return array_map(static fn(array $status): array => $status + ['url' => null], submission::read_accepted($keys));
+        $statuses = $facts === null ? submission::read_accepted($keys) : self::select_facts($keys, $facts);
+        $cm = $purpose === 'page' ? assignment_context::visible_cm($context['cmid'], $context['courseid'], $context['userid']) : null;
+        foreach ($statuses as &$status) {
+            unset($status['firstattemptid']);
+            $status['url'] = $cm === null ? null : self::chat_target($cm, $status);
         }
-
-        $cm = assignment_context::visible_cm($context['cmid'], $context['courseid'], $context['userid']);
-        $statuses = [];
-        foreach ($keys as $key) {
-            $url = $cm === null ? null : self::chat_target($cm, $key);
-            $accepted = submission::accepted_record($key);
-            $statuses[] = $key + [
-                'submitted' => $accepted !== null, 'attemptid' => $accepted === null ? null : (int) $accepted->id, 'url' => $url,
-            ];
-        }
+        unset($status);
         return $statuses;
+    }
+
+    /** Использует только полные ключи задач, допущенных к текущей выдаче. */
+    private static function select_facts(array $keys, array $facts): array {
+        $indexed = [];
+        foreach ($facts as $fact) {
+            $identity = array_intersect_key($fact, array_flip([
+                'courseid', 'cmid', 'lessonid', 'userid', 'nodeid', 'targetnodeid',
+                'branchnodeid', 'ownerpath', 'assignmentid', 'passno',
+            ]));
+            ksort($identity);
+            $indexed[serialize($identity)] = $fact;
+        }
+        $result = [];
+        foreach ($keys as $key) {
+            ksort($key);
+            $fact = $indexed[serialize($key)] ?? null;
+            if ($fact !== null) {
+                $result[] = $fact;
+            }
+        }
+        return $result;
     }
 
     /**

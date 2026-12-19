@@ -19,6 +19,7 @@ declare(strict_types=1);
 namespace mod_smoothlingua\local\meeting;
 
 use core_courseformat\formatactions;
+use mod_smoothlingua\local\preference\profile;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
 use xmldb_index;
@@ -37,6 +38,90 @@ require_once(__DIR__ . '/domain_fixture.php');
 #[CoversClass(reader::class)]
 final class command_service_test extends \advanced_testcase {
     use domain_fixture;
+
+    /** Редактирование интервала и профиля сохраняет независимые данные и историю встречи. */
+    public function test_edited_interval_is_saved_independently_of_changing_profiles(): void {
+        global $DB;
+
+        [$nodeid, , $assignmentid, [$author, $peer]] = $this->joint_goal();
+        $this->setUser($author);
+        profile::set_meeting($author, 0, 80);
+        self::assertFalse($DB->record_exists('smoothlingua_meet', ['courseid' => $this->courseid]));
+        $create = $this->create_command($nodeid, $assignmentid);
+        $create['interval']['durationmins'] = 35;
+        profile::set_meeting($author, 960, 20);
+        $versions = $this->versions($this->applied($author, $create));
+        self::assertSame(['startminute' => 960, 'durationmins' => 20], profile::get_meeting($author));
+
+        $this->setUser($peer);
+        profile::set_meeting($peer, 121, 87);
+        $this->applied($peer, $this->command('accept_time', $versions));
+        $state = $this->state($versions);
+        self::assertSame('confirmed', $state['time_state']);
+        self::assertSame($this->start, (int) $state['proposal']['timestart']);
+        self::assertSame(35, (int) $state['proposal']['durationmins']);
+
+        $scope = ['meetingid' => $versions['meetingid']];
+        $mappings = $DB->get_records('smoothlingua_meetcal', $scope, 'id');
+        self::assertCount(2, $mappings);
+        $eventids = array_column($mappings, 'eventid');
+        $events = $DB->get_records_list('event', 'id', $eventids, 'id', 'id, timestart, timeduration');
+        self::assertCount(2, $events);
+        foreach ($events as $event) {
+            self::assertSame($this->start, (int) $event->timestart);
+            self::assertSame(35 * MINSECS, (int) $event->timeduration);
+        }
+        $notices = $DB->get_records('smoothlingua_meetnotice', ['proposalid' => $versions['proposalid']], 'id');
+        self::assertNotEmpty($notices);
+
+        profile::set_meeting($peer, 760, 95);
+        self::assertSame($state['proposal'], $this->state($versions)['proposal']);
+        self::assertEquals($mappings, $DB->get_records('smoothlingua_meetcal', $scope, 'id'));
+        self::assertEquals($events, $DB->get_records_list('event', 'id', $eventids, 'id', 'id, timestart, timeduration'));
+        self::assertEquals($notices, $DB->get_records('smoothlingua_meetnotice', ['proposalid' => $versions['proposalid']], 'id'));
+
+        $newstart = $this->start + HOURSECS;
+        $replacement = $this->applied($peer, $this->command(
+            'reschedule',
+            $versions + ['interval' => ['durationmins' => 55] + $this->local_interval($newstart)],
+        ));
+        $history = reader::history($versions['meetingid'], $replacement['proposalid'], 0, 10)['proposals'];
+        self::assertSame([$versions['proposalid'], $replacement['proposalid']], array_map('intval', array_column($history, 'id')));
+        self::assertSame([$this->start, $newstart], array_map('intval', array_column($history, 'timestart')));
+        self::assertSame([35, 55], array_map('intval', array_column($history, 'durationmins')));
+        self::assertSame(['startminute' => 760, 'durationmins' => 95], profile::get_meeting($peer));
+    }
+
+    /** Смена эффективного пояса после открытия требует исправления и сохраняет профиль. */
+    public function test_timezone_change_rejects_stale_interval_before_retry(): void {
+        global $DB;
+
+        [$nodeid, , $assignmentid, [$author]] = $this->joint_goal();
+        $this->setUser($author);
+        profile::set_meeting($author, 150, 63);
+        $create = $this->create_command($nodeid, $assignmentid);
+        $current = $create['interval'];
+        set_config('forcetimezone', 'Europe/Berlin');
+        $zone = \core_date::get_user_timezone_object();
+        $time = (new \DateTimeImmutable('@' . $this->start))->setTimezone($zone);
+        $create['interval'] = [
+            'year' => $time->format('Y'), 'month' => $time->format('n'), 'day' => $time->format('j'),
+            'hour' => $time->format('G'), 'minute' => $time->format('i'),
+            'timezoneid' => $zone->getName(), 'offsetseconds' => (string) $time->getOffset(),
+        ] + $current;
+
+        set_config('forcetimezone', 'UTC');
+        $invalid = $this->execute($author, $create);
+        self::assertSame('invalid_fields', $invalid['outcome']);
+        self::assertSame(['timezoneid' => 'timezone_changed'], $invalid['errors']);
+        self::assertFalse($DB->record_exists('smoothlingua_meetop', ['operationkey' => $create['operationkey']]));
+        self::assertFalse($DB->record_exists('smoothlingua_meet', ['courseid' => $this->courseid]));
+
+        $create['interval'] = $current;
+        $versions = $this->versions($this->applied($author, $create));
+        self::assertSame($this->start, (int) $this->state($versions)['proposal']['timestart']);
+        self::assertSame(['startminute' => 150, 'durationmins' => 63], profile::get_meeting($author));
+    }
 
     /** Формы одной версии принимают разные голоса и подтверждают интервал ровно один раз. */
     public function test_independent_votes_for_one_version_confirm_only_once(): void {

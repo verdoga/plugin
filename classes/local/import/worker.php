@@ -18,8 +18,8 @@ declare(strict_types=1);
 
 namespace mod_smoothlingua\local\import;
 
+use mod_smoothlingua\local\content\identity;
 use coding_exception;
-use context_course;
 use context_system;
 use core\cron;
 use core\lock\lock_config;
@@ -92,9 +92,10 @@ final class worker {
     private const array REJECTIONS = [
         'activecontentcleanup', 'assetmismatch', 'assetnameinvalid', 'badzip', 'base64invalid', 'coursematchunavailable', 'coursetargetchanged',
         'coursevisibilitychanged', 'duplicateid', 'identitycollision', 'importactorunavailable', 'importpermissiondenied',
-        'importprofilelimit', 'importworkspacemissing', 'invalidcontentlink',
+        'importcourseformatunsupported', 'importprofilelimit', 'importsummaryfilesinvalid', 'importsummaryunsafe',
+        'importtargetunavailable', 'importworkspacemissing', 'invalidcontentlink',
         'invalidmoodlename', 'jsoninvalid',
-        'jsonschemainvalid', 'lessondifferentcourse', 'lessontargetchanged', 'manifestorder', 'manifestsectionduplicate',
+        'jsonschemainvalid', 'lessontargetchanged', 'manifestorder', 'manifestsectionduplicate',
         'metadatamismatch', 'mixedimportmode', 'moodlenameoverflow', 'multifillmarkup', 'placementchanged', 'reservationconflict',
         'revisionconflict', 'revisionmismatch', 'zipentrycorrupt', 'zipentryduplicate', 'zipentrymissing', 'zipentryname',
         'zipentrysize', 'zipentryunexpected',
@@ -208,7 +209,10 @@ final class worker {
             }
             $sourcekey = self::lesson_key($job, $piece, $cleanup);
             if ($sourcekey !== null) {
-                $lessonlock = self::take_lock($factory, 'lesson:' . $sourcekey);
+                if ($courseid <= 0) {
+                    throw new moodle_exception('importtargetunavailable', 'mod_smoothlingua');
+                }
+                $lessonlock = self::take_lock($factory, identity::lesson_lock_key($courseid, $sourcekey));
             }
 
             if ($phase === 'switchlesson') {
@@ -337,14 +341,20 @@ final class worker {
             return null;
         }
         $DB->mark_tables_for_primary('smoothlingua_imp_lesson');
-        $key = $DB->get_field('smoothlingua_imp_lesson', 'sourcekey', [
+        $plan = $DB->get_record('smoothlingua_imp_lesson', [
             'id' => $piece->importlessonid,
             'importid' => $job->id,
-        ]);
-        if (!is_string($key) || preg_match('/\A[a-f0-9]{64}\z/', $key) !== 1) {
+        ], 'id,sourcekey,lessonid,cmid,previouscontentid');
+        if ($plan === false || !is_string($plan->sourcekey) || preg_match('/\A[a-f0-9]{64}\z/', $plan->sourcekey) !== 1) {
             throw new moodle_exception('importworkspacemissing', 'mod_smoothlingua');
         }
-        return $key;
+        if ($cleanup && (int) $job->courseid <= 0) {
+            if ($plan->lessonid !== null || $plan->cmid !== null || $plan->previouscontentid !== null) {
+                throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');
+            }
+            return null;
+        }
+        return $plan->sourcekey;
     }
 
     /**
@@ -394,19 +404,10 @@ final class worker {
             return null;
         }
         $courseid = (int) $job->courseid;
-        $DB->mark_tables_for_primary('course', 'context');
+        $DB->mark_tables_for_primary('course', 'course_categories', 'context');
         $course = $courseid > 0 && $courseid !== SITEID ? $DB->get_record('course', ['id' => $courseid]) : false;
-        if ($course === false || $course->format !== 'topics' || !empty($course->deletioninprogress)) {
-            throw new moodle_exception('coursetargetchanged', 'mod_smoothlingua');
-        }
-        $context = context_course::instance($courseid, IGNORE_MISSING);
-        if ($context === false) {
-            throw new moodle_exception('coursetargetchanged', 'mod_smoothlingua');
-        }
-        if (!has_capability('moodle/course:manageactivities', $context, $userid)
-                || (empty($job->createdcourse) && empty($course->visible)
-                    && !has_capability('moodle/course:viewhiddencourses', $context, $userid))) {
-            throw new moodle_exception('importpermissiondenied', 'mod_smoothlingua');
+        if ($course === false || !choices::can_use_course($course, $userid, !empty($job->createdcourse))) {
+            throw new moodle_exception('importtargetunavailable', 'mod_smoothlingua');
         }
         return $course;
     }
@@ -613,7 +614,7 @@ final class worker {
             workflow::defer($pieceid, $deferral[0], time() + $deferral[1]);
             return true;
         }
-        if ($code === 'importcoursechoicerequired' && $piece->phase === 'createcourse') {
+        if ($code === 'importcoursechoicerequired' && $piece->phase === 'createcourse' && $job->courseid === null) {
             self::request_course_choice($job, $piece, (array) $exception->a);
             return true;
         }
@@ -634,17 +635,13 @@ final class worker {
     private static function request_course_choice(stdClass $job, stdClass $piece, array $details): void {
         global $DB;
 
-        $action = $details['pendingaction'] ?? 'createcourse';
-        if (!in_array($action, ['course', 'createcourse'], true)) {
-            throw new coding_exception('Invalid replacement course choice');
-        }
         $diagnostic = self::diagnostic($job, $piece, $details);
         $code = 'importcoursechoicerequired';
         $transaction = $DB->start_delegated_transaction();
         try {
             $DB->update_record('smoothlingua_import', [
                 'id' => $job->id,
-                'pendingaction' => $action,
+                'pendingaction' => 'course',
                 'choicescopeid' => null,
                 'errorcode' => $code,
                 'errorparams' => self::encode_diagnostic($diagnostic),

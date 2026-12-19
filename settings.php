@@ -22,6 +22,7 @@
  * @license    http://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
  */
 
+use core_admin\local\externalpage\accesscallback;
 use core_admin\setting\setting\configexecutable;
 use core_admin\setting\setting\configselect;
 use mod_smoothlingua\local\speaking\voice;
@@ -29,11 +30,21 @@ use mod_smoothlingua\local\speaking\voice;
 defined('MOODLE_INTERNAL') || die();
 
 $ADMIN->add('modsettings', new admin_category('modsmoothlingua', get_string('pluginname', 'mod_smoothlingua')));
-$ADMIN->add('modsmoothlingua', new admin_externalpage(
+$canimport = static fn(): bool => has_all_capabilities(
+    ['moodle/site:config', 'mod/smoothlingua:import'],
+    context_system::instance(),
+);
+$ADMIN->add('modsmoothlingua', new accesscallback(
     'modsmoothlinguaimports',
-    get_string('imports', 'mod_smoothlingua'),
-    new moodle_url('/mod/smoothlingua/imports.php'),
-    'mod/smoothlingua:import',
+    get_string('importtasks', 'mod_smoothlingua'),
+    (new moodle_url('/mod/smoothlingua/imports.php'))->out(false),
+    $canimport,
+));
+$ADMIN->add('modsmoothlingua', new accesscallback(
+    'modsmoothlinguaimportnew',
+    get_string('importnewcourse', 'mod_smoothlingua'),
+    (new moodle_url('/mod/smoothlingua/import.php'))->out(false),
+    $canimport,
 ));
 $ADMIN->add('modsmoothlingua', new admin_externalpage(
     'modsmoothlinguareviewoverview',

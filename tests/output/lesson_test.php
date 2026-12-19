@@ -19,12 +19,16 @@ declare(strict_types=1);
 namespace mod_smoothlingua\output;
 
 use core\output\core_renderer;
+use core\plugininfo\media;
 use DOMDocument;
 use DOMElement;
 use DOMXPath;
+use mod_smoothlingua\fixture_data;
 use moodle_url;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
+
+require_once(__DIR__ . '/../fixture_data.php');
 
 /**
  * Проверяет представление уже принятых данных урока для зачисленного учащегося.
@@ -97,6 +101,11 @@ final class lesson_test extends \advanced_testcase {
                 'title' => 'Lesson Pine', 'subtitle' => 'Subtitle &#65; <&>', 'instancename' => 'Activity Maple',
             ],
             'pages' => $pages, 'page' => $page, 'managed' => null, 'failures' => [],
+            'statistics' => [
+                'known' => true, 'requiredwork' => 0, 'completedwork' => 0, 'requiredpages' => 0, 'completedpages' => 0,
+                'firstsubmitted' => null, 'lastsubmitted' => null, 'finishedsubmitted' => null,
+            ],
+            'footernavigation' => ['previous' => null, 'next' => null, 'haslinks' => false],
         ];
     }
 
@@ -114,11 +123,17 @@ final class lesson_test extends \advanced_testcase {
         ];
     }
 
+    /** @return array Полный набор флажков и два отдельных параметра контекста рендера. */
+    private function preferences(bool $hide = false, bool $expand = false, string $mode = 'contents'): array {
+        return [
+            'hidecompleted' => $hide, 'autoexpand' => $expand, 'expandmedia' => true, 'subtitles' => false,
+            'editable' => true, 'navigation' => $mode,
+        ];
+    }
+
     /** @return array Экспорт через единственный публичный вход представления. */
-    private function export(array $prepared, bool $hide = false, bool $expand = false): array {
-        return lesson::export($this->output, $this->cmid, $this->courseurl, $prepared, [
-            'hidecompleted' => $hide, 'autoexpand' => $expand, 'editable' => true,
-        ]);
+    private function export(array $prepared, bool $hide = false, bool $expand = false, string $mode = 'contents'): array {
+        return lesson::export($this->output, $this->cmid, $this->courseurl, $prepared, $this->preferences($hide, $expand, $mode));
     }
 
     /** Читает настоящий результат рендеринга Moodle как HTML, сохраняя Unicode и литеральные сущности. */
@@ -154,86 +169,52 @@ final class lesson_test extends \advanced_testcase {
         return ['zero' => ['0'], 'entities' => ['Unit &#65; &#x41; & <tag> — Ё']];
     }
 
-    /** Проверяет контракт проекции отдельно от шаблонов плагина и рекурсии материалов. */
+    /** Сохраняет авторский текст в настоящих H1–H3 и держит личные блоки вне урока. */
     #[DataProvider('titles')]
-    public function test_export_navigation_literals(string $title): void {
-        $pages = [
-            $this->page('current', $title, 1, false, false), $this->page('other', $title, 2, true, true),
-            $this->page('empty-title', '', 6, true, false),
-        ];
-        $context = $this->export($this->prepared($pages));
-        $navigation = $context['navigation'];
-        self::assertSame(htmlspecialchars($title, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'), $context['pagetitlehtml']);
-        self::assertSame('smoothlingua-lesson-' . $this->cmid, $context['rootid']);
-        self::assertSame(1, $navigation['done']);
-        self::assertSame(2, $navigation['total']);
-        self::assertTrue($navigation['hasrequired']);
-        self::assertSame([true, false, false], array_column($navigation['pages'], 'current'));
-        self::assertSame([false, true, true], array_column($navigation['pages'], 'required'));
-        self::assertSame([false, true, false], array_column($navigation['pages'], 'completed'));
-        self::assertSame('1 of 2 practice pages completed', $navigation['progresslabel']);
-        self::assertSame(get_string('lessonpage', 'mod_smoothlingua', 7), $navigation['pages'][2]['labelhtml']);
-        foreach ($pages as $i => $page) {
-            $url = new moodle_url('/mod/smoothlingua/view.php', ['id' => $this->cmid, 'page' => $page['locator']]);
-            self::assertSame($url->out(false), $navigation['pages'][$i]['url']);
-        }
-    }
-
-    /** Проверяет совпадение адресов, подписей и прогресса у основного селектора и оглавления. */
-    #[DataProvider('titles')]
-    public function test_native_page_and_sidebar(string $title): void {
-        $pages = [$this->page('current', $title, 0, true, true), $this->page('other', $title, 2, false, false)];
-        $owner = $this->node(1, 'task', 'Completed activity');
-        $owner['completed'] = true;
-        $context = $this->export($this->prepared($pages, [$owner]));
-        // Запасной h2 поступает в готовом слоте от контроллера, как при отключённой шапке активности.
-        $lessonheadingid = 'smoothlingua-lesson-title-' . $this->cmid;
-        $context['lessonheadinghtml'] = $this->output->heading(
-            htmlspecialchars($title, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'), 2, null, $lessonheadingid,
-        );
-        $page = $this->dom('lesson', $context);
-        self::assertSame($title, $this->element($page, '//h2')->textContent);
-        self::assertSame($lessonheadingid, $this->element($page, '//h2')->getAttribute('id'));
-        $root = $this->element($page, '//*[@data-sl-lesson]');
-        self::assertSame($context['rootid'], $root->getAttribute('id'));
-        self::assertSame((string) $this->cmid, $root->getAttribute('data-sl-cmid'));
-        self::assertSame((string) \context_module::instance($this->cmid)->id, $root->getAttribute('data-sl-contextid'));
-        self::assertSame($pages[0]['locator'], $root->getAttribute('data-sl-locator'));
-        self::assertSame($context['navkey'], $root->getAttribute('data-sl-nav-key'));
-        self::assertSame(0.0, $page->evaluate('count(//ul[contains(concat(" ", @class, " "), " nav-pills ")])'));
-        $this->element($page, '//input[@type="checkbox" and @data-sl-preference="hidecompleted"]');
-        $this->element($page, '//input[@type="checkbox" and @data-sl-preference="autoexpand"]');
-        $this->element($page, '//*[@data-sl-status]');
-        $h3 = $this->element($page, '//h3');
+    public function test_native_page_headings_and_shell(string $title): void {
+        $prepared = $this->prepared([$this->page('current', $title, 0, true, true)]);
+        $prepared['metadata']['title'] = $title;
+        $context = $this->export($prepared);
+        $context['showlessonheading'] = true;
+        $dom = $this->dom('lesson', $context);
+        $h1 = $this->element($dom, '//h1');
+        self::assertSame($title, trim($h1->textContent));
+        self::assertSame('smoothlingua-lesson-title-' . $this->cmid, $h1->getAttribute('id'));
+        self::assertSame('Subtitle &#65; <&>', trim($this->element($dom, '//h2')->textContent));
+        $h3 = $this->element($dom, '//h3');
         self::assertSame($title, trim($h3->textContent));
         self::assertSame('smoothlingua-page-title-' . $this->cmid, $h3->getAttribute('id'));
         self::assertSame('-1', $h3->getAttribute('tabindex'));
-        self::assertStringContainsString('Subtitle &#65; <&>', $root->textContent);
-        $form = $this->element($page, '//form[select[@name="jump"]]');
-        self::assertStringEndsWith('/course/jumpto.php', $form->getAttribute('action'));
-        self::assertSame('post', strtolower($form->getAttribute('method')));
-        $select = $this->element($page, '//select');
-        $this->element($page, "//label[@for='{$select->getAttribute('id')}']");
-        $this->element($page, '//form/input[@type="submit" and @value="Go" and not(ancestor::noscript)]');
-        $this->element($page, '//form/input[@type="hidden" and @name="sesskey"]');
-        self::assertSame($title . ' (Completed)', $this->element($page, '//option[@selected]')->textContent);
-        self::assertSame($title, $this->element($page, '//option[not(@selected)]')->textContent);
-        $sidebar = $this->dom('lesson_navigation', $context['navigation']);
-        self::assertSame(0.0, $sidebar->evaluate('count(//select)'));
-        foreach ($pages as $index => $item) {
-            $href = new moodle_url('/mod/smoothlingua/view.php', ['id' => $this->cmid, 'page' => $item['locator']]);
-            $link = $this->element($sidebar, "//a[@href='{$href->out(false)}']");
-            self::assertStringContainsString($title, $link->textContent);
-            self::assertSame($index === 0, $link->getAttribute('aria-current') === 'page');
-            $opt = $this->element($page, '//option[' . ($index + 1) . ']');
-            self::assertSame($href->out_as_local_url(false), $opt->getAttribute('value'));
+        $root = $this->element($dom, '//*[@data-sl-lesson]');
+        self::assertSame('smoothlingua-lesson-' . $this->cmid, $root->getAttribute('id'));
+        self::assertSame((string) $this->cmid, $root->getAttribute('data-sl-cmid'));
+        self::assertSame((string) \context_module::instance($this->cmid)->id, $root->getAttribute('data-sl-contextid'));
+        self::assertSame($prepared['page']['locator'], $root->getAttribute('data-sl-locator'));
+        self::assertSame($prepared['page']['navkey'], $root->getAttribute('data-sl-nav-key'));
+        self::assertCount(0, $dom->query('//select | //*[@data-sl-settings or @data-sl-statistics or @data-sl-nav]'));
+    }
+
+    /** @return array<string,array{?string,?string}> Авторский подзаголовок после удаления непечатаемых знаков. */
+    public static function subtitles(): array {
+        return [
+            'отсутствует' => [null, null],
+            'пустой' => ['', null],
+            'пробельный' => [" \u{00a0}\u{200b}\0", null],
+            'ноль' => ['0', '0'],
+            'литерал' => ['Подзаголовок &#65; & <em>', 'Подзаголовок &#65; & <em>'],
+        ];
+    }
+
+    /** Каждое непустое название или подзаголовок использует собственный семантический уровень. */
+    #[DataProvider('subtitles')]
+    public function test_native_subtitle_uses_only_meaningful_author_text(?string $subtitle, ?string $expected): void {
+        $prepared = $this->prepared([$this->page('practice', 'Practice', 0, true, false)]);
+        $prepared['metadata']['subtitle'] = $subtitle;
+        $dom = $this->dom('lesson', $this->export($prepared));
+        self::assertCount((int) ($expected !== null), $dom->query('//h2'));
+        if ($expected !== null) {
+            self::assertSame($expected, trim($this->element($dom, '//h2')->textContent));
         }
-        $courselink = "//a[@href='{$this->courseurl->out(false)}' and normalize-space(.)='Go to contents']";
-        foreach (['data-sl-page-select' => $page, 'data-sl-nav' => $sidebar] as $region => $dom) {
-            self::assertStringContainsString('1 of 1 practice pages completed', $dom->evaluate('string(//body)'));
-            $this->element($dom, "//*[@$region]" . $courselink . '[not(ancestor-or-self::*[@hidden])]');
-        }
-        $this->element($page, '//*[@data-sl-exit and @hidden]' . $courselink);
     }
 
     /** Проверяет источники подписи структурного заголовка и его уровень внутри шага. */
@@ -254,24 +235,27 @@ final class lesson_test extends \advanced_testcase {
         ]);
         $dom = $this->dom('lesson', $this->export($prepared, expand: true));
         foreach ([10 => 'Heading', 11 => $title, 12 => '0'] as $id => $expected) {
-            self::assertSame($expected, trim($this->element($dom, $this->at($id) . '//h4')->textContent));
+            $heading = $this->element($dom, $this->at($id) . '//h4//*[@data-sl-card-title-text]');
+            self::assertSame($expected, trim($heading->textContent));
         }
-        self::assertSame('Heading', trim($this->element($dom, $this->at(13) . '//h6')->textContent));
+        $heading = $this->element($dom, $this->at(13) . '//h6//*[@data-sl-card-title-text]');
+        self::assertSame('Heading', trim($heading->textContent));
     }
 
-    /** Чистая теория, пустой лист и урок без страниц имеют разные наблюдаемые состояния. */
-    public function test_empty_and_optional_progress(): void {
-        $theory = $this->page('theory', 'Theory only', 2, false, false);
+    /** У пустого урока нет формы перехода; единственная страница остаётся допустимой целью. */
+    #[DataProvider('profile_navigation_modes')]
+    public function test_empty_and_single_page(string $mode): void {
+        $theory = $this->page('theory', '', 2, false, false);
         $prepared = $this->prepared([$theory]);
-        $context = $this->export($prepared, true);
-        self::assertFalse($context['navigation']['hasrequired']);
-        self::assertSame(0, $context['navigation']['total']);
-        $dom = $this->dom('lesson', $context);
+        $dom = $this->dom('lesson', $this->export($prepared, mode: $mode));
         self::assertStringContainsString(get_string('lessonemptypage', 'mod_smoothlingua'), $dom->evaluate('string(//body)'));
-        self::assertStringNotContainsString('practice pages completed', $dom->evaluate('string(//body)'));
-        $dom = $this->dom('lesson', $this->export($this->prepared([])));
+        $pageheading = $this->element($dom, "//*[@id='smoothlingua-page-title-{$this->cmid}']");
+        self::assertSame(get_string('lessonpage', 'mod_smoothlingua', 3), trim($pageheading->textContent));
+        self::assertCount($mode === 'panel' ? 1 : 0, $dom->query('//select[@name="jump"]/option[@selected]'));
+        self::assertCount(0, $dom->query('//*[@data-sl-footer-navigation]//nav'));
+        $dom = $this->dom('lesson', $this->export($this->prepared([]), mode: $mode));
         self::assertStringContainsString(get_string('lessonemptypages', 'mod_smoothlingua'), $dom->evaluate('string(//body)'));
-        self::assertSame(0.0, $dom->evaluate('count(//select)'));
+        self::assertCount(0, $dom->query('//select[@name="jump"] | //*[@data-sl-footer-navigation]//nav'));
     }
 
     /** Проверяет уровень и штатную связь кнопки раскрытия с её единственной панелью. */
@@ -347,7 +331,54 @@ final class lesson_test extends \advanced_testcase {
         $expanded = $this->dom('lesson', $this->export($prepared, expand: true));
         $this->assert_disclosure($expanded, 20, 4, true);
         $this->assert_disclosure($expanded, 35, 5, true);
-        $this->assert_disclosure($expanded, 32, 5, false);
+        $this->assert_disclosure($expanded, 32, 5, true);
+    }
+
+    /** @return array Крайние и совместные состояния флажков раскрытия. */
+    public static function disclosure_preferences(): array {
+        return ['none' => [false, false], 'cards' => [true, false], 'media' => [false, true], 'both' => [true, true]];
+    }
+
+    /** Сверяет раскрытие и клиентские признаки политики для каждой допущенной карточки. */
+    #[DataProvider('disclosure_preferences')]
+    public function test_expand_flags_cover_all_authorized_card_types(bool $cards, bool $media): void {
+        media::set_enabled_plugins([]);
+        $nodes = [
+            $this->node(11, 'script', 'Transcript'), $this->node(12, 'answerKey', 'Explanation'),
+            $this->node(13, 'note', 'Note'), $this->audio_node(),
+        ];
+        $prepared = $this->prepared([$this->page('disclosure', 'Practice', 0, true, true)], $nodes);
+        $flags = array_replace($this->preferences(expand: $cards), ['expandmedia' => $media]);
+        $dom = $this->dom('lesson', lesson::export($this->output, $this->cmid, $this->courseurl, $prepared, $flags));
+        foreach ([11 => $cards, 12 => $cards, 13 => true, 14 => $cards || $media] as $id => $expanded) {
+            $this->assert_disclosure($dom, $id, 5, $expanded);
+            $button = $this->element($dom, $this->at($id) . '//h5//button[@data-sl-disclosure]');
+            self::assertSame($id === 14 ? 'media' : 'card', $button->getAttribute('data-sl-preference-disclosure'));
+            self::assertSame($id === 13, $button->hasAttribute('data-sl-open-by-default'));
+        }
+        $this->element($dom, $this->at(14) . '//audio');
+        self::assertCount(0, $dom->query('//audio[@autoplay]'));
+    }
+
+    /** @return array Допущённая медиакарточка с настоящим аудиофайлом Moodle. */
+    private function audio_node(): array {
+        $contextid = \context_module::instance($this->cmid)->id;
+        $bytes = fixture_data::bytes('assets/output-id3.mp3');
+        $record = [
+            'contextid' => $contextid, 'component' => 'mod_smoothlingua', 'filearea' => 'lessonasset', 'itemid' => 14,
+            'filepath' => '/', 'filename' => 'sample.mp3', 'mimetype' => 'audio/mpeg',
+        ];
+        $file = get_file_storage()->create_file_from_string($record, $bytes);
+        $path = [$contextid, 'mod_smoothlingua', 'lessonasset', 14, '/', 'sample.mp3'];
+        $node = $this->node(14, 'media', 'Audio card');
+        $node['data'][1] = [
+            'sortindex' => 1, 'datatype' => 'media', 'datarole' => 'body', 'hint' => null, 'value' => [
+                'assetid' => 14, 'sourcefilename' => 'sample.mp3', 'mimetype' => 'audio/mpeg', 'filesize' => strlen($bytes),
+                'file' => $file, 'url' => moodle_url::make_pluginfile_url(...$path),
+                'downloadurl' => moodle_url::make_pluginfile_url(...$path, forcedownload: true),
+            ],
+        ];
+        return $node;
     }
 
     /** Меню остаётся в заголовке и получает точные координаты при полной выдаче и замене карточки. */
@@ -376,7 +407,16 @@ final class lesson_test extends \advanced_testcase {
         $page['nodes'][0]['exportfree'] = [100 => 121];
         $common['viewnonce'] = $page['viewnonce'];
         $task['free'] = '100.121';
-        $action = lesson::export_action($this->output, $this->cmid, $page, $prepared['pages'], 20, null);
+        $action = lesson::export_action(
+            $this->output,
+            $this->cmid,
+            $page,
+            $prepared['pages'],
+            20,
+            null,
+            $this->preferences(),
+            $prepared['footernavigation'],
+        );
         self::assertNotNull($action);
         $replacement = $this->html_dom($action['cardhtml']);
         $this->assert_disclosure($replacement, 20, 4, true);
@@ -509,6 +549,96 @@ final class lesson_test extends \advanced_testcase {
         }
         self::assertLessThan(strpos($group->textContent, 'Second hint'), strpos($group->textContent, 'First hint'));
         self::assertSame(1.0, $dom->evaluate('count(//*[@data-sl-entry="exercise"])'));
+    }
+
+    /** @return array Состояния итогового действия и ожидаемое сообщение. */
+    public static function perfect_owner_results(): array {
+        return [
+            'exact' => ['checked', 25000, 25000, 'Well done!'],
+            'rounded' => ['checked', 24999, 25000, null],
+            'zero correct' => ['checked', 0, 4, null],
+            'zero units' => ['nocheck', 0, 0, null],
+            'no outcome' => [null, null, null, null],
+            'missing total' => ['checked', 1, null, null],
+            'untyped counts' => ['checked', '1', '1', null],
+            'out of range' => ['checked', 2, 1, null],
+        ];
+    }
+
+    /** Итог владельца подтверждает похвалу только точными целыми счётчиками. */
+    #[DataProvider('perfect_owner_results')]
+    public function test_perfect_result_uses_confirmed_owner_counts(
+        ?string $state,
+        int|string|null $correct,
+        int|string|null $total,
+        ?string $message,
+    ): void {
+        $owner = $this->node(60, 'task', 'Practice');
+        $owner['completed'] = true;
+        $owner['workstate'] = [
+            'workversion' => 1, 'finalized' => true, 'actions' => ['redo'], 'attemptid' => 43,
+            'outcome' => $state === null ? null : ['state' => $state, 'correctunits' => $correct, 'totalunits' => $total],
+        ];
+        $owner['work'] = ['result' => $total === 25000
+            ? ['correctunits' => $correct, 'totalunits' => $total]
+            : ['correctunits' => 1, 'totalunits' => 1]];
+        $prepared = $this->prepared([$this->page('p', 'P', 0, true, true)], [$owner]);
+        $dom = $this->dom('lesson', $this->export($prepared));
+        $this->assert_perfect_action($dom, $this->at(60), 'redo', 'Redo', $message);
+        if ($total === 25000) {
+            $score = $this->element($dom, $this->at(60) . '//*[@data-sl-work-result]');
+            self::assertSame("$correct of 25000 correct (100.00%)", trim($score->textContent));
+        }
+    }
+
+    /** @return array Состояния текущего шага при идеально завершённом соседнем шаге. */
+    public static function perfect_step_results(): array {
+        return [
+            'own exact repeat' => ['redostep', 'Redo step', 2, 'Well done!'],
+            'own partial repeat' => ['redostep', 'Redo step', 1, null],
+            'neighbor exact only' => ['redostep', 'Redo step', null, null],
+            'own exact with next' => ['nextstep', 'Next step', 2, null],
+        ];
+    }
+
+    /** При выданной кнопке шага источником служит результат именно этого шага. */
+    #[DataProvider('perfect_step_results')]
+    public function test_perfect_result_belongs_to_current_step_action(
+        string $action,
+        string $label,
+        ?int $correct,
+        ?string $message,
+    ): void {
+        $owner = $this->node(60, 'task', 'Practice', [
+            $this->node(61, 'step', 'Earlier'), $this->node(62, 'step', 'Current'),
+        ]);
+        $owner['workstepped'] = true;
+        $owner['workstate'] = [
+            'workversion' => 2, 'stepid' => 62, 'finalized' => false, 'actions' => [$action],
+            'steps' => [
+                61 => ['outcome' => ['state' => 'checked', 'correctunits' => 2, 'totalunits' => 2]],
+                62 => ['outcome' => $correct === null ? null : ['state' => 'checked', 'correctunits' => $correct, 'totalunits' => 2]],
+            ],
+        ];
+        $prepared = $this->prepared([$this->page('p', 'P', 0, true, false)], [$owner]);
+        $dom = $this->dom('lesson', $this->export($prepared));
+        $this->assert_perfect_action($dom, $this->at(62), $action, $label, $message);
+    }
+
+    /** Проверяет штатное имя кнопки и отдельный текст в том же слоте действия. */
+    private function assert_perfect_action(DOMXPath $dom, string $card, string $action, string $label, ?string $message): void {
+        $buttonpath = "$card//*[@data-sl-work-slot]//button[@data-sl-work-action='$action']";
+        $button = $this->element($dom, $buttonpath);
+        self::assertSame($label, trim($button->textContent));
+        self::assertStringStartsWith($label, $button->getAttribute('aria-label'));
+        self::assertSame($message === null ? 0.0 : 1.0, $dom->evaluate('count(//*[@data-sl-work-perfect])'));
+        if ($message !== null) {
+            $praise = $this->element($dom, "$buttonpath/following-sibling::*[1][self::span and @data-sl-work-perfect]");
+            self::assertSame($message, trim($praise->textContent));
+            self::assertFalse($praise->hasAttribute('aria-live'));
+            self::assertFalse($praise->hasAttribute('tabindex'));
+            self::assertSame(0.0, $dom->evaluate('count(ancestor::button | ancestor::h4 | ancestor::h5 | ancestor::h6)', $praise));
+        }
     }
 
     /** Сохраняет разные авторские адреса полей и точное имя кнопки работы в DOM. */
@@ -706,17 +836,37 @@ final class lesson_test extends \advanced_testcase {
         self::assertFalse($this->element($dom, $this->at(31))->hasAttribute('hidden'));
     }
 
-    /** @return array<string,array{bool}> Независимая совместимость навигации и области выбора. */
-    public static function navigation_changes(): array {
-        return ['unchanged' => [false], 'changed' => [true]];
+    /** После выбора ветви фильтр действует на принятый узел, а соседнее дерево не заменяется. */
+    public function test_fragment_hides_completed_owner_with_effective_preference(): void {
+        $prepared = $this->managed_page(true);
+        $fragment = $this->fragment($prepared, 'selected');
+        foreach ([false, true] as $hide) {
+            $dom = $this->dom('lesson_managed_fragment', $this->export($fragment, hide: $hide));
+            $owner = $this->element($dom, '//*[@data-sl-fragment-target]' . $this->at(21));
+            self::assertSame($hide, $owner->hasAttribute('hidden'));
+            self::assertCount(0, $dom->query($this->at(40)));
+        }
+    }
+
+    /** @return \Generator<string,array{string,bool}> Независимые параметры режима и изменения навигации. */
+    public static function navigation_changes(): \Generator {
+        foreach (['contents', 'panel'] as $mode) {
+            yield "$mode без изменения" => [$mode, false];
+            yield "$mode с изменением" => [$mode, true];
+        }
     }
 
     /** Сверяет один и тот же подграф SSR и Fragment, включая фактический HTML ссылок, вкладок и слотов. */
     #[DataProvider('navigation_changes')]
-    public function test_selected_fragment_uses_same_target(bool $navchanged): void {
+    public function test_selected_fragment_uses_same_target(string $mode, bool $navchanged): void {
         $prepared = $this->managed_page(true);
-        $ssr = $this->export($prepared);
-        $context = $this->export($this->fragment($prepared, 'selected', $navchanged));
+        $next = new moodle_url('/mod/smoothlingua/view.php', ['id' => $this->cmid, 'page' => hash('sha256', 'other')]);
+        $prepared['footernavigation'] = [
+            'previous' => null, 'next' => ['kind' => 'page', 'url' => $next->out(false), 'label' => 'Next sheet'],
+            'haslinks' => true,
+        ];
+        $ssr = $this->export($prepared, mode: $mode);
+        $context = $this->export($this->fragment($prepared, 'selected', $navchanged), mode: $mode);
         self::assertSame($ssr['nodes'][1]['variant'], $context['target']);
         self::assertSame($prepared['page']['branchkeys'][10], $context['branchkey']);
         self::assertSame($prepared['page']['navkey'], $context['navkey']);
@@ -741,14 +891,192 @@ final class lesson_test extends \advanced_testcase {
         self::assertSame((string) $this->cmid, (string) $url->get_param('id'));
         self::assertSame($prepared['page']['locator'], $url->get_param('page'));
         self::assertSame('10.30', $url->get_param('variant'));
-        foreach (['select', 'nav'] as $slot) {
-            self::assertSame((float) $navchanged, $dom->evaluate("count(//*[@data-sl-fragment-$slot])"));
-        }
+        $this->assert_fragment_slots($dom, $mode, $navchanged, $next);
+        $stat = $this->element($dom, '//*[@data-sl-fragment-statistics]/descendant-or-self::*[@data-sl-statistics]');
+        self::assertSame((string) $this->cmid, $stat->getAttribute('data-sl-cmid'));
+        $flags = json_decode($envelope->getAttribute('data-sl-player-preferences'), true, flags: JSON_THROW_ON_ERROR);
+        $expected = array_diff_key($this->preferences(), ['editable' => true, 'navigation' => true]);
+        ksort($flags);
+        ksort($expected);
+        self::assertSame($expected, $flags);
+    }
+
+    /** Сверяет единственный слот навигации и ту же нижнюю цель в атомарном ответе. */
+    private function assert_fragment_slots(DOMXPath $dom, string $mode, bool $navchanged, moodle_url $url): void {
+        self::assertCount((int) ($navchanged && $mode === 'panel'), $dom->query('//*[@data-sl-fragment-select]'));
+        self::assertCount((int) ($navchanged && $mode === 'contents'), $dom->query('//*[@data-sl-fragment-nav]'));
+        self::assertCount((int) $navchanged, $dom->query('//*[@data-sl-fragment-footer]'));
         if ($navchanged) {
-            self::assertSame($ssr['navigation'], $context['navigation']);
-            $this->element($dom, '//*[@data-sl-fragment-select]//form[select[@name="jump"]]');
-            $this->element($dom, '//*[@data-sl-fragment-nav]//a[@aria-current="page"]');
+            $footer = $this->element($dom, '//*[@data-sl-fragment-footer]//a');
+            self::assertSame($url->out(false), $footer->getAttribute('href'));
+            self::assertStringContainsString('Next sheet', $footer->textContent);
         }
+    }
+
+    /** @return array<string,array{string}> Два значения профиля для одного и того же листа. */
+    public static function profile_navigation_modes(): array {
+        return ['содержание' => ['contents'], 'панель' => ['panel']];
+    }
+
+    /** Слот фрагмента сохраняет авторские подписи, текущую ветвь и состав, оставаясь единственным. */
+    #[DataProvider('profile_navigation_modes')]
+    public function test_profile_navigation_projects_same_page_targets_in_each_mode(string $mode): void {
+        $prepared = $this->assignment_page();
+        $title = 'Урок &#65; & <tag>';
+        $prepared['page']['title'] = $title;
+        $prepared['pages'][0]['title'] = $title;
+        array_unshift($prepared['pages'], $this->page('intro', 'Введение', 0, true, true));
+        $preferences = [
+            'hidecompleted' => false, 'autoexpand' => false, 'expandmedia' => true, 'subtitles' => true,
+            'editable' => true, 'navigation' => $mode,
+        ];
+        $context = lesson::export($this->output, $this->cmid, $this->courseurl, $prepared, $preferences);
+        $shell = $this->dom('lesson', $context);
+        $root = $this->element($shell, '//*[@data-sl-lesson]');
+        self::assertSame($mode, $root->getAttribute('data-sl-navigation-mode'));
+        self::assertSame($prepared['page']['locator'], $root->getAttribute('data-sl-locator'));
+        self::assertCount($mode === 'panel' ? 1 : 0, $shell->query('//select[@name="jump"]'));
+        self::assertCount(0, $shell->query('//*[@name="navigationmode"]'));
+
+        $fragment = $this->fragment($prepared, 'selected', true);
+        $context = lesson::export($this->output, $this->cmid, $this->courseurl, $fragment, $preferences);
+        $dom = $this->dom('lesson_managed_fragment', $context);
+        self::assertCount($mode === 'panel' ? 1 : 0, $dom->query('//*[@data-sl-fragment-select]'));
+        self::assertCount($mode === 'contents' ? 1 : 0, $dom->query('//*[@data-sl-fragment-nav]'));
+        $this->assert_profile_navigation_targets($dom, $prepared, $mode, $title);
+    }
+
+    /** Сверяет точные ссылки допущенных страниц и нативную семантику активного способа. */
+    private function assert_profile_navigation_targets(DOMXPath $dom, array $prepared, string $mode, string $title): void {
+        $panel = $mode === 'panel';
+        $slot = $panel ? '//*[@data-sl-fragment-select]' : '//*[@data-sl-fragment-nav]';
+        if ($panel) {
+            $form = $this->element($dom, "$slot//form[select[@name='jump']]");
+            self::assertStringEndsWith('/course/jumpto.php', $form->getAttribute('action'));
+            self::assertSame('post', $form->getAttribute('method'));
+            $select = $this->element($dom, "$slot//select[@name='jump']");
+            $this->element($dom, "$slot//label[@for='{$select->getAttribute('id')}']");
+            $submit = $this->element($dom, "$slot//input[@type='submit' and not(ancestor::noscript)]");
+            self::assertSame(get_string('lessonpageshow', 'mod_smoothlingua'), $submit->getAttribute('value'));
+            $this->element($dom, "$slot//input[@type='hidden' and @name='sesskey']");
+        }
+        $entries = $dom->query($slot . ($panel ? '//option' : '//a'));
+        self::assertCount(2, $entries);
+        foreach ($entries as $index => $entry) {
+            self::assertInstanceOf(DOMElement::class, $entry);
+            $current = $index === 1;
+            $query = ['id' => $this->cmid, 'page' => $prepared['pages'][$index]['locator']];
+            if ($current) {
+                $query['variant'] = \mod_smoothlingua\local\player\page_view::encode_choices($prepared['page']['selectedchoices']);
+                $query['assignment'] = \mod_smoothlingua\local\player\page_view::encode_choices($prepared['page']['assignmentchoices']);
+            }
+            $expected = new moodle_url('/mod/smoothlingua/view.php', $query);
+            $actual = new moodle_url($entry->getAttribute($panel ? 'value' : 'href'));
+            self::assertTrue($expected->compare($actual, URL_MATCH_EXACT), $actual->out(false));
+            self::assertNull($actual->get_param('sesskey'));
+            self::assertSame($current ? $title : 'Введение', trim($entry->textContent));
+            self::assertSame($current, $panel ? $entry->hasAttribute('selected') : $entry->getAttribute('aria-current') === 'page');
+        }
+    }
+
+    /** Карточка отдельного чтения не получает ни форму, ни оглавление при любом режиме. */
+    #[DataProvider('profile_navigation_modes')]
+    public function test_profile_navigation_is_absent_from_card_only_response(string $mode): void {
+        $owner = $this->node(20, 'task', 'Самостоятельное задание');
+        $prepared = $this->prepared([$this->page('practice', 'Упражнение', 0, true, false)], [$owner]);
+        $page = $prepared['page'] + ['viewnonce' => str_repeat('a', 32)];
+        $preferences = [
+            'hidecompleted' => false, 'autoexpand' => true, 'expandmedia' => false, 'subtitles' => true,
+            'editable' => true, 'navigation' => $mode,
+        ];
+        $response = lesson::export_action($this->output, $this->cmid, $page, [], 20, null, $preferences, null);
+        self::assertNotNull($response);
+        self::assertNull($response['navigation']);
+        $dom = $this->html_dom($response['cardhtml']);
+        $this->element($dom, $this->at(20));
+        self::assertCount(0, $dom->query('//*[@data-sl-nav or @data-sl-page-select or @data-sl-fragment-nav or @data-sl-fragment-select]'));
+    }
+
+    /** Нижние ссылки идут после материалов и открывают точные цели в обоих режимах. */
+    #[DataProvider('profile_navigation_modes')]
+    public function test_footer_follows_materials_in_author_order(string $mode): void {
+        $prepared = $this->assignment_page();
+        $previous = new moodle_url('/mod/smoothlingua/view.php', ['id' => $this->cmid, 'page' => hash('sha256', 'previous')]);
+        $next = new moodle_url('/mod/smoothlingua/view.php', ['id' => $this->cmid + 1, 'page' => hash('sha256', 'first')]);
+        $labels = [
+            'prev' => get_string('lessonpreviouspage', 'mod_smoothlingua', '0'),
+            'next' => get_string('lessonnextlesson', 'mod_smoothlingua', 'A & B <em>C</em>'),
+        ];
+        $prepared['footernavigation'] = [
+            'previous' => ['kind' => 'page', 'url' => $previous->out(false), 'label' => $labels['prev']],
+            'next' => ['kind' => 'lesson', 'url' => $next->out(false), 'label' => $labels['next']],
+            'haslinks' => true,
+        ];
+        $dom = $this->dom('lesson', $this->export($prepared, mode: $mode));
+        $nav = '//*[@data-sl-lesson]//*[@data-sl-scope]/following-sibling::*[@data-sl-footer-navigation]/nav';
+        $element = $this->element($dom, $nav);
+        self::assertSame(get_string('lessonfooternavigation', 'mod_smoothlingua'), $element->getAttribute('aria-label'));
+        $links = $dom->query("$nav/a");
+        self::assertCount(2, $links);
+        foreach (['prev' => $previous, 'next' => $next] as $position => $url) {
+            $index = $position === 'prev' ? 0 : 1;
+            $link = $links->item($index);
+            self::assertInstanceOf(DOMElement::class, $link);
+            self::assertSame($position, $link->getAttribute('rel'));
+            self::assertSame($labels[$position], trim($link->textContent));
+            $actual = new moodle_url($link->getAttribute('href'));
+            self::assertSame($url->get_path(), $actual->get_path());
+            self::assertTrue($url->compare($actual, URL_MATCH_EXACT), $actual->out(false));
+            self::assertNull($actual->get_param('sesskey'));
+        }
+        self::assertCount(0, $dom->query("$nav//select | $nav//em"));
+    }
+
+    /** Смена навигационного ключа передаёт footer и только один вид перехода вместе с карточкой. */
+    #[DataProvider('profile_navigation_modes')]
+    public function test_action_navigation_pairs_active_slot_with_footer(string $mode): void {
+        $pages = [$this->page('first', 'First', 0, true, false), $this->page('last', 'Last', 1, false, false)];
+        $prepared = $this->prepared($pages, [$this->node(20, 'task', 'Work')]);
+        $prepared['page']['viewnonce'] = str_repeat('a', 32);
+        $basekey = hash('sha256', 'old-navigation');
+        $next = new moodle_url('/mod/smoothlingua/view.php', ['id' => $this->cmid, 'page' => $pages[1]['locator']]);
+        $footer = [
+            'previous' => null,
+            'next' => ['kind' => 'page', 'url' => $next->out(false), 'label' => 'Last'],
+            'haslinks' => true,
+        ];
+        $response = lesson::export_action(
+            $this->output,
+            $this->cmid,
+            $prepared['page'],
+            $pages,
+            20,
+            $basekey,
+            $this->preferences(mode: $mode),
+            $footer,
+        );
+        self::assertNotNull($response);
+        $navigation = $response['navigation'];
+        self::assertSame($basekey, $navigation['basekey']);
+        self::assertSame($prepared['page']['navkey'], $navigation['key']);
+        self::assertSame($mode, $navigation['mode']);
+        $dom = $this->html_dom($navigation['html']);
+        self::assertCount($mode === 'contents' ? 1 : 0, $dom->query('//*[@data-sl-nav]//a[@aria-current="page"]'));
+        self::assertCount($mode === 'panel' ? 1 : 0, $dom->query('//*[@data-sl-page-select]//select[@name="jump"]'));
+        $footerlink = $this->element($this->html_dom($navigation['footer']), '//a');
+        self::assertSame($next->out(false), $footerlink->getAttribute('href'));
+        $response = lesson::export_action(
+            $this->output,
+            $this->cmid,
+            $prepared['page'],
+            $pages,
+            20,
+            $prepared['page']['navkey'],
+            $this->preferences(mode: $mode),
+            $footer,
+        );
+        self::assertNotNull($response);
+        self::assertNull($response['navigation']);
     }
 
     /** За пределами цели уже принятое действие не должно даже материализовать свой Moodle URL. */
@@ -788,8 +1116,8 @@ final class lesson_test extends \advanced_testcase {
         self::assertFalse($context['selected']);
         self::assertFalse($context['denied']);
         self::assertFalse($context['target']);
-        self::assertFalse($context['navigation']);
-        self::assertSame('', $context['selecthtml']);
+        $dom = $this->dom('lesson_managed_fragment', $context);
+        self::assertCount(0, $dom->query('//*[@data-sl-fragment-nav or @data-sl-fragment-select or @data-sl-fragment-footer]'));
         self::assertSame($returnurl->out(false), $context['canonicalurl']);
     }
 
@@ -807,7 +1135,8 @@ final class lesson_test extends \advanced_testcase {
         $fresh = $this->export($this->fragment($this->managed_page(false), 'refresh'));
         $dom = $this->dom('lesson_managed_fragment', $fresh);
         $envelope = $this->element($dom, '//*[@data-sl-fragment and @data-sl-outcome="refresh"]');
-        self::assertSame(0.0, $dom->evaluate('count(//*[@data-sl-fragment-target or @data-sl-fragment-nav or @data-sl-fragment-select])'));
+        self::assertCount(0, $dom->query('//*[@data-sl-fragment-target or @data-sl-fragment-nav or @data-sl-fragment-select'
+            . ' or @data-sl-fragment-footer or @data-sl-fragment-statistics or @data-sl-player-preferences]'));
         self::assertStringNotContainsString('Outside', $envelope->textContent);
         self::assertStringNotContainsString('Target common', $envelope->textContent);
         self::assertSame(0.0, $dom->evaluate('count(//*[@data-sl-entry or @data-sl-lesson])'));

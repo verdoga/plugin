@@ -23,10 +23,12 @@ use core\context\user;
 use Dom\Element;
 use Dom\HTMLDocument;
 use mod_smoothlingua\local\autocheck\checker;
+use mod_smoothlingua\local\import\choices;
 use mod_smoothlingua\local\import\deadline;
 use mod_smoothlingua\local\import\submissions;
 use mod_smoothlingua\local\import\worker;
 use mod_smoothlingua\output\exercise_fields;
+use mod_smoothlingua\output\lesson;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\Group;
 use ZipArchive;
@@ -58,7 +60,8 @@ final class multifill_current_format_test extends advanced_testcase {
     /** Проверяет предзаполнение textarea, байтовую нумерацию и серверные альтернативы каждого пропуска. */
     public function test_current_shapes_follow_all_direct_bodies(): void {
         $course = $this->getDataGenerator()->create_course(['fullname' => self::COURSE, 'format' => 'topics']);
-        $this->import($this->shape_archive());
+        $this->import($this->shape_archive(), (int) $course->id);
+        set_user_preference('htmleditor', 'textarea');
         $pin = $this->publication((int) $course->id, 'shapes');
         $placements = array_column($pin['placements'], null, 'sourceid');
 
@@ -100,7 +103,7 @@ final class multifill_current_format_test extends advanced_testcase {
         $archive = $this->production_archive();
         [$coursetitle, $lessonid, $expected] = $this->production_reference($archive);
         $course = $this->getDataGenerator()->create_course(['fullname' => $coursetitle, 'format' => 'topics']);
-        $this->import($archive);
+        $this->import($archive, (int) $course->id);
         $pin = $this->publication((int) $course->id, $lessonid);
         $placement = array_column($pin['placements'], null, 'sourceid')[self::PRODUCTION_NODE];
         $this->assert_inline($pin, $placement, 7);
@@ -174,20 +177,33 @@ final class multifill_current_format_test extends advanced_testcase {
         ];
     }
 
-    /** Загружает ZIP в черновую область и завершает все порции штатного задания. */
-    private function import(string $path): void {
+    /** Загружает ZIP, подтверждает целевой курс и исполняет все порции штатного задания. */
+    private function import(string $path, int $courseid): void {
         global $DB, $USER;
+        $userid = (int) $USER->id;
         $draftid = file_get_unused_draft_itemid();
         get_file_storage()->create_file_from_pathname([
             'contextid' => user::instance($USER->id)->id, 'component' => 'user', 'filearea' => 'draft',
             'itemid' => $draftid, 'filepath' => '/', 'filename' => basename($path), 'userid' => $USER->id,
         ], $path);
-        $jobid = submissions::accept((int) $USER->id, $draftid);
+        $jobid = submissions::accept($userid, $draftid);
         $budget = deadline::profile()['maxfreshworkns'];
         for ($count = 0; $count < 5000; $count++) {
             $job = $DB->get_record('smoothlingua_import', ['id' => $jobid], '*', MUST_EXIST);
+            if ($job->status === 'awaitingchoice' && $job->pendingaction === 'course') {
+                self::assertSame($userid, (int) $job->userid);
+                self::assertNull($job->courseid);
+                self::assertNull($job->activepieceid);
+                $this->setUser($userid);
+                self::assertSame('accepted', choices::submit($jobid, $userid, (int) $job->choiceversion, [
+                    'type' => 'course', 'courseid' => $courseid, 'visible' => null,
+                ]));
+                continue;
+            }
             if ($job->activepieceid === null) {
                 self::assertSame('done', $job->status, "$job->phase $job->errorcode $job->errorparams");
+                self::assertSame($courseid, (int) $job->courseid);
+                $this->setUser($userid);
                 return;
             }
             $piece = $DB->get_record('smoothlingua_imp_piece', [
@@ -224,6 +240,8 @@ final class multifill_current_format_test extends advanced_testcase {
         self::assertCount(0, $dom->querySelectorAll('input[type="text"]'));
         $field = $dom->querySelector('textarea');
         self::assertSame('field-input-1', $field->id);
+        self::assertSame('textarea', $field->getAttribute('data-sl-answer-editor'));
+        self::assertSame((string) FORMAT_PLAIN, $field->getAttribute('data-sl-text-format'));
         self::assertSame($initial, $field->textContent);
         self::assertFalse($field->hasAttribute('readonly'));
         self::assertStringNotContainsString('{A}', $dom->textContent);
@@ -266,7 +284,15 @@ final class multifill_current_format_test extends advanced_testcase {
         $context = \context_module::instance($pin['cmid']);
         $display = reader::read_display_data($pin, [$placement['placementid']], (int) $context->id)[$placement['placementid']];
         self::assertFalse($display['widgeterror']);
-        $fields = exercise_fields::export($placement + $display, 'field', $context);
+        $node = $display + ['nodetype' => $placement['nodetype'], 'checkable' => $placement['checkable'], 'work' => null];
+        $types = array_column($pin['placements'], 'nodetype', 'placementid');
+        $parentid = $placement['parentplacementid'];
+        $heading = [
+            'nested' => $parentid !== null && $types[$parentid] === 'task',
+            'authortitle' => lesson::node_title($node),
+            'cardtype' => false,
+        ];
+        $fields = exercise_fields::export($node, 'field', $context, $heading, false);
         self::assertNull($fields['error']);
         $html = $PAGE->get_renderer('core')->render_from_template('mod_smoothlingua/exercise_fields', $fields);
         $doc = HTMLDocument::createFromString('<!doctype html><meta charset="utf-8"><main>' . $html . '</main>');

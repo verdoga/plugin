@@ -68,6 +68,7 @@ final class restore_activity_task_test extends \advanced_testcase {
             'архив v1' => ['v1'],
             'архив v2' => ['v2'],
             'архив v3' => ['v3'],
+            'архив v4' => ['v4'],
             'неизвестная версия архива' => ['unknownversion'],
             'неизвестный формат ревизии' => ['unknownrenderformat'],
         ];
@@ -93,14 +94,15 @@ final class restore_activity_task_test extends \advanced_testcase {
         }
     }
 
-    /** Занятый в другом курсе ID сохраняет владельца, файлы и целевой раздел. */
-    public function test_live_owner_rejects_restore_before_module_info(): void {
+    /** Живой источник допускает восстановление в другой курс. Повтор в той же цели отклоняется. */
+    public function test_only_destination_owner_rejects_restore_before_module_info(): void {
         global $DB;
 
         $source = $this->lesson();
         $archive = $this->backup($source);
         $target = $this->getDataGenerator()->create_course(['format' => 'topics']);
         $revision = $DB->get_record('smoothlingua_content', ['id' => $source->contentid], '*', MUST_EXIST);
+        $this->assert_retry_restores_media($archive, (int) $target->id, $source->key);
         $before = $this->state((int) $target->id);
         $pending = $this->controller($archive, (int) $target->id, droptemptables: true);
         $pendingid = $pending->get_restoreid();
@@ -209,7 +211,6 @@ final class restore_activity_task_test extends \advanced_testcase {
             'contextid' => user::instance($USER->id)->id, 'component' => 'user', 'filearea' => 'private',
             'itemid' => 0, 'filepath' => '/', 'filename' => 'separate-reading.txt',
         ], self::MEDIA);
-        formatactions::cm($source->courseid)->delete($source->cmid);
         $target = $this->getDataGenerator()->create_course(['format' => 'topics']);
         $targetid = (int) $target->id;
         $before = $this->state($targetid);
@@ -232,7 +233,6 @@ final class restore_activity_task_test extends \advanced_testcase {
 
         $source = $this->lesson();
         $archive = $this->backup($source);
-        formatactions::cm($source->courseid)->delete($source->cmid);
         $target = $this->getDataGenerator()->create_course(['format' => 'topics']);
         $targetid = (int) $target->id;
         $before = $this->state($targetid);
@@ -390,7 +390,7 @@ final class restore_activity_task_test extends \advanced_testcase {
         $tempdir = restore_controller::get_tempdir_name($courseid, $USER->id);
         $path = make_backup_temp_directory($tempdir);
         get_file_packer('application/vnd.moodle.backup')->extract_to_pathname($archive, $path);
-        if (in_array($damage, ['missingversion', 'v1', 'v2', 'v3', 'unknownversion', 'unknownrenderformat'], true)) {
+        if (in_array($damage, ['missingversion', 'v1', 'v2', 'v3', 'v4', 'unknownversion', 'unknownrenderformat'], true)) {
             $this->damage_archive_header($path, $damage);
         } else if ($damage !== null) {
             $this->damage_media($path, $damage);
@@ -406,11 +406,12 @@ final class restore_activity_task_test extends \advanced_testcase {
     /** Меняет или удаляет ровно одно обязательное поле заголовка. */
     private function damage_archive_header(string $path, string $damage): void {
         [$tag, $expected, $value] = match ($damage) {
-            'missingversion' => ['archiveversion', '4', null],
-            'v1' => ['archiveversion', '4', '1'],
-            'v2' => ['archiveversion', '4', '2'],
-            'v3' => ['archiveversion', '4', '3'],
-            'unknownversion' => ['archiveversion', '4', '99'],
+            'missingversion' => ['archiveversion', '5', null],
+            'v1' => ['archiveversion', '5', '1'],
+            'v2' => ['archiveversion', '5', '2'],
+            'v3' => ['archiveversion', '5', '3'],
+            'v4' => ['archiveversion', '5', '4'],
+            'unknownversion' => ['archiveversion', '5', '99'],
             'unknownrenderformat' => ['lesson/content/renderformat', 'multifill', 'unknown'],
         };
         $files = glob($path . '/activities/smoothlingua_*/smoothlingua.xml');
@@ -532,7 +533,7 @@ final class restore_activity_task_test extends \advanced_testcase {
         } finally {
             $controller->destroy();
         }
-        $lesson = $DB->get_record('smoothlingua_lesson', ['sourcekey' => $key], '*', MUST_EXIST);
+        $lesson = $DB->get_record('smoothlingua_lesson', ['courseid' => $targetid, 'sourcekey' => $key], '*', MUST_EXIST);
         self::assertSame($targetid, (int) $lesson->courseid);
         $content = $DB->get_record('smoothlingua_content', [
             'id' => $lesson->currentcontentid, 'lessonid' => $lesson->id,

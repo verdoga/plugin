@@ -29,6 +29,7 @@ namespace mod_smoothlingua\local\player;
 use cm_info;
 use context_module;
 use mod_smoothlingua\local\assignment\context as assignment_context;
+use mod_smoothlingua\local\assignment\cycle;
 use mod_smoothlingua\local\assignment\targets;
 use mod_smoothlingua\local\content\work_tree;
 use mod_smoothlingua\local\meeting\access as meeting_access;
@@ -187,6 +188,60 @@ final class assignments {
     }
 
     /**
+     * Возвращает доказанные выданные проходы актуальных поколений по сохранённым позициям.
+     *
+     * @param list<array> $assignments Допущенные строки назначений одного ученика.
+     * @param int $userid Ученик.
+     * @return array<int,array<int,array>> Допущенные проходы по назначению и номеру.
+     */
+    public static function progress_passes(array $assignments, int $userid): array {
+        global $DB;
+
+        $result = [];
+        if ($assignments === []) {
+            return $result;
+        }
+        $DB->mark_tables_for_primary('smoothlingua_grpassign', 'smoothlingua_grprole', 'smoothlingua_grppass');
+        foreach (array_chunk(array_column($assignments, null, 'assignmentid'), 100, true) as $batch) {
+            $ids = array_keys($batch);
+            $positions = [];
+            foreach ($DB->get_records_list('smoothlingua_grprole', 'assignmentid', $ids) as $row) {
+                $positions[$row->assignmentid][$row->roleindex] = $row;
+            }
+            [$in, $params] = $DB->get_in_or_equal($ids, SQL_PARAMS_NAMED);
+            $sql = "SELECT p.id, p.assignmentid, p.passno, p.timecomplete
+                      FROM {smoothlingua_grppass} p
+                      JOIN {smoothlingua_grpassign} a ON a.id = p.assignmentid
+                     WHERE p.assignmentid $in AND p.userid = :author AND a.timeclosed IS NULL
+                       AND p.passno >= 1 AND p.passno <= a.currentpass AND p.passno <= a.passcount";
+            foreach ($DB->get_records_sql($sql, $params + ['author' => $userid]) as $pass) {
+                $id = (int) $pass->assignmentid;
+                $passno = (int) $pass->passno;
+                $current = $batch[$id];
+                $roles = $positions[$id] ?? [];
+                $initial = (int) (array_column($roles, 'roleindex', 'userid')[$userid] ?? 0);
+                if ($initial < 1 || $initial > count($roles) || $passno > $current['passno']) {
+                    continue;
+                }
+                $index = cycle::role_index($initial, $passno, count($roles));
+                if (!isset($roles[$index])) {
+                    continue;
+                }
+                $branch = $roles[$index]->branchnodeid;
+                $branch = $branch === null ? null : (int) $branch;
+                if ($passno === $current['passno'] && $branch !== $current['branchnodeid']) {
+                    continue;
+                }
+                $result[$id][$passno] = array_replace($current, [
+                    'passno' => $passno, 'roleindex' => $index, 'branchnodeid' => $branch,
+                    'materialviewed' => $pass->timecomplete !== null,
+                ]);
+            }
+        }
+        return $result;
+    }
+
+    /**
      * Читает подтверждения и при необходимости готовые действия только для допущенных маршрутов.
      *
      * @param cm_info $cm Действующий элемент курса для текущего пользователя.
@@ -194,10 +249,18 @@ final class assignments {
      * @param int $userid Текущий пользователь Moodle.
      * @param list<array> $routes Допущенные задачи и назначения снимка в действующем порядке.
      * @param string $purpose Режим page со строками или answers только с доказательствами.
-     * @return array<int,array{state:string,rows:list<array>,accepted:list<array>,completed:bool,meetingurl?:?moodle_url}>
+     * @param list<array>|null $facts Уже прочитанные факты той же публикации и автора.
+     * @return array<int,array{state:string,rows:list<array>,accepted:list<array>,evidence:array,completed:bool,meetingurl?:?moodle_url}>
      *     Результаты по ID задач.
      */
-    public static function speaking(cm_info $cm, array $publication, int $userid, array $routes, string $purpose): array {
+    public static function speaking(
+        cm_info $cm,
+        array $publication,
+        int $userid,
+        array $routes,
+        string $purpose,
+        ?array $facts = null,
+    ): array {
         if (!in_array($purpose, ['page', 'answers'], true) || $routes === [] || isguestuser($userid)) {
             return [];
         }
@@ -208,7 +271,7 @@ final class assignments {
         $routes = array_column($routes, null, 'nodeid');
 
         $keys = self::speaking_keys($binding, $routes);
-        [$state, $statuses] = self::read_statuses($binding, array_values($routes), $keys, $purpose);
+        [$state, $statuses] = self::read_statuses($binding, array_values($routes), $keys, $purpose, $facts);
         $results = [];
         foreach ($routes as $nodeid => $route) {
             $results[$nodeid] = self::speaking_result(
@@ -434,11 +497,12 @@ final class assignments {
      * @param list<array> $routes Только нужные допущенные задачи.
      * @param array<int,array<string,array>> $keys Ожидаемые личные ключи.
      * @param string $purpose Режим page либо answers.
+     * @param list<array>|null $facts Ранее прочитанные доказательства.
      * @return array{0:string,1:array} Состояние чтения и сопоставленные сведения.
      */
-    private static function read_statuses(array $context, array $routes, array $keys, string $purpose): array {
+    private static function read_statuses(array $context, array $routes, array $keys, string $purpose, ?array $facts): array {
         try {
-            $reply = (new speaking_provider())->status($context, $routes, $purpose);
+            $reply = (new speaking_provider())->status($context, $routes, $purpose, $facts);
             return ['ready', self::match_replies($reply, $keys, $purpose === 'page')];
         } catch (Throwable) {
             return ['error', []];
@@ -469,8 +533,10 @@ final class assignments {
             $matched[$nodeid] ??= [];
             $matched[$nodeid][$index] = array_key_exists($index, $matched[$nodeid]) ? null : [
                 'submitted' => is_bool($reply['submitted'] ?? null) ? $reply['submitted'] : null,
-                'attemptid' => $withurl && ($reply['submitted'] ?? null) === true && self::positive_int($reply['attemptid'] ?? null)
+                'attemptid' => ($reply['submitted'] ?? null) === true && self::positive_int($reply['attemptid'] ?? null)
                     ? $reply['attemptid'] : null,
+                'firstsubmitted' => self::positive_int($reply['firstsubmitted'] ?? null) ? $reply['firstsubmitted'] : null,
+                'lastsubmitted' => self::positive_int($reply['lastsubmitted'] ?? null) ? $reply['lastsubmitted'] : null,
                 'url' => $withurl ? ($reply['url'] ?? null) : null,
             ];
         }
@@ -486,7 +552,7 @@ final class assignments {
      * @param string $state Состояние чтения факта сдачи.
      * @param array<string,array|null> $statuses Однозначные факты статуса и чата.
      * @param string $purpose Режим page либо answers.
-     * @return array{state:string,rows:list<array>,accepted:list<array>,completed:bool} Личный результат задачи.
+     * @return array{state:string,rows:list<array>,accepted:list<array>,evidence:array,completed:bool} Личный результат задачи.
      */
     private static function speaking_result(
         int $userid,
@@ -497,6 +563,7 @@ final class assignments {
         string $purpose,
     ): array {
         $accepted = [];
+        $evidence = [];
         $rows = [];
         foreach ($route['assignments'] as $assignment) {
             $index = self::assignment_index($assignment['assignmentid'] ?? null);
@@ -504,6 +571,7 @@ final class assignments {
             $submitted = $status['submitted'] ?? null;
             if ($submitted === true) {
                 $accepted[] = $keys[$index];
+                $evidence[$index] = array_intersect_key($status, array_flip(['attemptid', 'firstsubmitted', 'lastsubmitted']));
             }
             if ($purpose === 'page') {
                 $rows[] = self::speaking_row(
@@ -515,7 +583,7 @@ final class assignments {
             }
         }
         return [
-            'state' => $state, 'rows' => $rows, 'accepted' => $accepted,
+            'state' => $state, 'rows' => $rows, 'accepted' => $accepted, 'evidence' => $evidence,
             'completed' => $keys !== [] && count($keys) === count($accepted),
         ];
     }

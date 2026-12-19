@@ -1,0 +1,577 @@
+{
+  "id": "SLS2",
+  "subtitle": null,
+  "pages": [
+    {
+      "id": "main",
+      "title": "Step awards",
+      "nodes": [
+        {
+          "id": "threshold-steps",
+          "type": "task",
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Ordering steps",
+              "answers": [],
+              "hint": ""
+            }
+          ],
+          "flags": {
+            "stepped": true
+          },
+          "nodes": [
+            {
+              "id": "threshold-step-first",
+              "type": "step",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "title",
+                  "value": "Threshold step first",
+                  "answers": [],
+                  "hint": ""
+                }
+              ],
+              "flags": {},
+              "nodes": [
+                {
+                  "id": "threshold-order-one",
+                  "type": "ordering",
+                  "data": [
+                    {
+                      "type": "collection",
+                      "role": "items",
+                      "value": [
+                        {
+                          "type": "text",
+                          "role": "item",
+                          "value": "Seed",
+                          "hint": "",
+                          "answers": [
+                            "2"
+                          ]
+                        },
+                        {
+                          "type": "text",
+                          "role": "item",
+                          "value": "Seed",
+                          "hint": "",
+                          "answers": [
+                            "1"
+                          ]
+                        }
+                      ],
+                      "hint": "",
+                      "answers": []
+                    }
+                  ],
+                  "nodes": [],
+                  "flags": {
+                    "checkable": true
+                  }
+                }
+              ]
+            },
+            {
+              "id": "threshold-step-last",
+              "type": "step",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "title",
+                  "value": "Threshold step last",
+                  "answers": [],
+                  "hint": ""
+                }
+              ],
+              "flags": {},
+              "nodes": [
+                {
+                  "id": "threshold-order-two",
+                  "type": "ordering",
+                  "data": [
+                    {
+                      "type": "collection",
+                      "role": "items",
+                      "value": [
+                        {
+                          "type": "text",
+                          "role": "item",
+                          "value": "Seed 1",
+                          "answers": [
+                            "1"
+                          ],
+                          "hint": ""
+                        },
+                        {
+                          "type": "text",
+                          "role": "item",
+                          "value": "Seed 2",
+                          "answers": [
+                            "2"
+                          ],
+                          "hint": ""
+                        },
+                        {
+                          "type": "text",
+                          "role": "item",
+                          "value": "Seed 3",
+                          "answers": [
+                            "3"
+                          ],
+                          "hint": ""
+                        }
+                      ],
+                      "answers": [],
+                      "hint": ""
+                    }
+                  ],
+                  "flags": {
+                    "checkable": true
+                  },
+                  "nodes": []
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "aggregate-checked",
+          "type": "task",
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Checked aggregate",
+              "answers": [],
+              "hint": ""
+            }
+          ],
+          "flags": {
+            "stepped": true
+          },
+          "nodes": [
+            {
+              "id": "aggregate-checked-first",
+              "type": "step",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "title",
+                  "value": "Aggregate checked first",
+                  "answers": [],
+                  "hint": ""
+                }
+              ],
+              "flags": {},
+              "nodes": [
+                {
+                  "id": "aggregate-left-1",
+                  "type": "question",
+                  "data": [
+                    {
+                      "type": "text",
+                      "role": "body",
+                      "value": "Which tree?",
+                      "answers": [
+                        "cedar"
+                      ],
+                      "hint": ""
+                    }
+                  ],
+                  "flags": {
+                    "checkable": true
+                  },
+                  "nodes": []
+                },
+                {
+                  "id": "aggregate-left-2",
+                  "type": "question",
+                  "data": [
+                    {
+                      "type": "text",
+                      "role": "body",
+                      "value": "Which tree?",
+                      "answers": [
+                        "cedar"
+                      ],
+                      "hint": ""
+                    }
+                  ],
+                  "flags": {
+                    "checkable": true
+                  },
+                  "nodes": []
+                },
+                {
+                  "id": "aggregate-left-3",
+                  "type": "question",
+                  "data": [
+                    {
+                      "type": "text",
+                      "role": "body",
+                      "value": "Which tree?",
+                      "answers": [
+                        "cedar"
+                      ],
+                      "hint": ""
+                    }
+                  ],
+                  "flags": {
+                    "checkable": true
+                  },
+                  "nodes": []
+                },
+                {
+                  "id": "aggregate-left-4",
+                  "type": "question",
+                  "data": [
+                    {
+                      "type": "text",
+                      "role": "body",
+                      "value": "Which tree?",
+                      "answers": [
+                        "cedar"
+                      ],
+                      "hint": ""
+                    }
+                  ],
+                  "flags": {
+                    "checkable": true
+                  },
+                  "nodes": []
+                }
+              ]
+            },
+            {
+              "id": "aggregate-checked-last",
+              "type": "step",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "title",
+                  "value": "Aggregate checked last",
+                  "answers": [],
+                  "hint": ""
+                }
+              ],
+              "flags": {},
+              "nodes": [
+                {
+                  "id": "aggregate-right-1",
+                  "type": "question",
+                  "data": [
+                    {
+                      "type": "text",
+                      "role": "body",
+                      "value": "Which tree?",
+                      "answers": [
+                        "cedar"
+                      ],
+                      "hint": ""
+                    }
+                  ],
+                  "flags": {
+                    "checkable": true
+                  },
+                  "nodes": []
+                },
+                {
+                  "id": "aggregate-right-2",
+                  "type": "question",
+                  "data": [
+                    {
+                      "type": "text",
+                      "role": "body",
+                      "value": "Which tree?",
+                      "answers": [
+                        "cedar"
+                      ],
+                      "hint": ""
+                    }
+                  ],
+                  "flags": {
+                    "checkable": true
+                  },
+                  "nodes": []
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "aggregate-mixed",
+          "type": "task",
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Mixed aggregate",
+              "answers": [],
+              "hint": ""
+            }
+          ],
+          "flags": {
+            "stepped": true
+          },
+          "nodes": [
+            {
+              "id": "aggregate-mixed-first",
+              "type": "step",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "title",
+                  "value": "Aggregate mixed first",
+                  "answers": [],
+                  "hint": ""
+                }
+              ],
+              "flags": {},
+              "nodes": [
+                {
+                  "id": "aggregate-check",
+                  "type": "question",
+                  "data": [
+                    {
+                      "type": "text",
+                      "role": "body",
+                      "value": "Which tree?",
+                      "answers": [
+                        "cedar"
+                      ],
+                      "hint": ""
+                    }
+                  ],
+                  "flags": {
+                    "checkable": true
+                  },
+                  "nodes": []
+                }
+              ]
+            },
+            {
+              "id": "aggregate-mixed-last",
+              "type": "step",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "title",
+                  "value": "Aggregate mixed last",
+                  "answers": [],
+                  "hint": ""
+                }
+              ],
+              "flags": {},
+              "nodes": [
+                {
+                  "id": "aggregate-manual",
+                  "type": "question",
+                  "data": [
+                    {
+                      "type": "text",
+                      "role": "body",
+                      "value": "Explain.",
+                      "answers": [],
+                      "hint": ""
+                    }
+                  ],
+                  "flags": {},
+                  "nodes": []
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "aggregate-manual-owner",
+          "type": "task",
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Manual aggregate",
+              "answers": [],
+              "hint": ""
+            }
+          ],
+          "flags": {
+            "stepped": true
+          },
+          "nodes": [
+            {
+              "id": "aggregate-manual-first",
+              "type": "step",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "title",
+                  "value": "Aggregate manual first",
+                  "answers": [],
+                  "hint": ""
+                }
+              ],
+              "flags": {},
+              "nodes": [
+                {
+                  "id": "aggregate-note",
+                  "type": "question",
+                  "data": [
+                    {
+                      "type": "text",
+                      "role": "body",
+                      "value": "Explain.",
+                      "answers": [],
+                      "hint": ""
+                    }
+                  ],
+                  "flags": {},
+                  "nodes": []
+                }
+              ]
+            },
+            {
+              "id": "aggregate-manual-last",
+              "type": "step",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "title",
+                  "value": "Aggregate manual last",
+                  "answers": [],
+                  "hint": ""
+                }
+              ],
+              "flags": {},
+              "nodes": [
+                {
+                  "id": "aggregate-detail",
+                  "type": "question",
+                  "data": [
+                    {
+                      "type": "text",
+                      "role": "body",
+                      "value": "Why?",
+                      "answers": [],
+                      "hint": ""
+                    }
+                  ],
+                  "flags": {},
+                  "nodes": []
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "semantic-steps",
+          "type": "task",
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Semantic steps",
+              "answers": [],
+              "hint": ""
+            }
+          ],
+          "flags": {
+            "stepped": true
+          },
+          "nodes": [
+            {
+              "id": "semantic-first",
+              "type": "step",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "title",
+                  "value": "Semantic first",
+                  "answers": [],
+                  "hint": ""
+                }
+              ],
+              "flags": {},
+              "nodes": [
+                {
+                  "id": "semantic-question",
+                  "type": "question",
+                  "data": [
+                    {
+                      "type": "text",
+                      "role": "body",
+                      "value": "Which tree?",
+                      "answers": [
+                        "cedar"
+                      ],
+                      "hint": ""
+                    }
+                  ],
+                  "flags": {
+                    "checkable": true
+                  },
+                  "nodes": []
+                },
+                {
+                  "id": "semantic-inline",
+                  "type": "multifill",
+                  "data": [
+                    {
+                      "type": "text",
+                      "role": "title",
+                      "value": "Leaf & &#65;",
+                      "answers": [],
+                      "hint": ""
+                    },
+                    {
+                      "type": "text",
+                      "role": "body",
+                      "value": "A _____{cedar} under a _____{willow}.",
+                      "answers": [],
+                      "hint": ""
+                    }
+                  ],
+                  "flags": {},
+                  "nodes": []
+                }
+              ]
+            },
+            {
+              "id": "semantic-last",
+              "type": "step",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "title",
+                  "value": "Semantic last",
+                  "answers": [],
+                  "hint": ""
+                }
+              ],
+              "flags": {},
+              "nodes": [
+                {
+                  "id": "semantic-editor",
+                  "type": "multifill",
+                  "data": [
+                    {
+                      "type": "text",
+                      "role": "body",
+                      "value": "A line\nAnother line",
+                      "answers": [],
+                      "hint": ""
+                    }
+                  ],
+                  "flags": {},
+                  "nodes": []
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

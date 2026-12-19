@@ -116,11 +116,14 @@ final class snapshot {
     /** @var array<int,true> Цели с устаревшим выбором, для которых показывается только общий материал. */
     private array $withheldassignments = [];
 
-    /** @var array<int,?bool> Факты чтения для completion или текущего прохода. */
-    private array $completionfacts = [];
+    /** @var array<int,int> Порядковые номера вложенных ordering и multifill. */
+    private array $headingordinals = [];
 
-    /** @var array<int,?bool> Факты текущих обязательств по ID назначения. */
-    private array $passfacts = [];
+    /** @var array<int,array>|null Сводки страниц для общего графа урока. */
+    private ?array $pageprogress = null;
+
+    /** @var list<array>|null Прочитанные точные речевые доказательства этого графа. */
+    private ?array $speechprogress = null;
 
     /** @var array<int,array> Текущие нормализованные факты speaking по постоянному ID задачи. */
     private array $speaking = [];
@@ -363,8 +366,11 @@ final class snapshot {
                     throw new moodle_exception('temporarilyunavailable', 'mod_smoothlingua');
                 }
             }
-            $snapshot->read_completion_facts();
-            $result = $snapshot->children_progress(array_merge(...array_values($snapshot->roots)))['ready'];
+            $progress = $snapshot->lesson_progress();
+            $result = lesson_progress::summarize(
+                ['kind' => 'all', 'children' => $progress['graphs']],
+                $progress['facts'],
+            )['ready'];
             return reader::is_display_publication_current($cm, $publication['contentid']) ? $result : false;
         } catch (moodle_exception $exception) {
             if ($exception->module === 'mod_smoothlingua' && in_array(
@@ -397,71 +403,13 @@ final class snapshot {
         array $role,
         ?array &$speakingnodes = null,
     ): ?bool {
-        $speakingnodes = [];
-        $nodes = array_column($publication['placements'], null, 'nodeid');
-        $target = $nodes[$assignment['targetnodeid']] ?? null;
-        $branchid = $role['branchnodeid'];
-        $branch = $branchid === null ? $target : ($nodes[$branchid] ?? null);
-        if ($target === null || $branch === null || ($branchid !== null && (
-                $target['nodetype'] !== 'variants' || $branch['nodetype'] !== 'variant'
-                || $branch['parentplacementid'] !== $target['placementid']))) {
-            return false;
-        }
-        $visible = [$branch['placementid'] => true];
-        $scopes = [];
-        foreach ($publication['placements'] as $node) {
-            $id = $node['placementid'];
-            $parent = $node['parentplacementid'];
-            if (!isset($visible[$parent]) || $node['nodetype'] === 'answerKey') {
-                continue;
-            }
-            $visible[$id] = true;
-            if ($node['nodetype'] === 'variants') {
-                $scopes[$node['nodeid']] = ['state' => 'free', 'branches' => [], 'assignments' => []];
-            }
-        }
-        $snapshot = new self($cm, $cm->context, $userid, false, false, $publication, $visible, $scopes);
-        if (!isset($snapshot->authoredwork[$branch['placementid']])) {
-            return $branchid !== null && $role['materialviewed'];
-        }
-        $speakingnodes = $snapshot->read_completion_facts($assignment + ['branchnodeid' => $branchid]);
-        return $snapshot->node_progress($branch['placementid'])['ready'];
-    }
-
-    /**
-     * Читает только локальные факты, пригодные для вычисления выполнения.
-     *
-     * @param array|null $role Доверенный контекст готовности открытого прохода.
-     * @return list<int> Обязательные speaking-ноды по тому же пути.
-     */
-    private function read_completion_facts(?array $role = null): array {
-        $ordinary = [];
-        $contexts = [];
-        $speech = [];
-        foreach ($this->visible as $id => $unused) {
-            if (!$this->is_work_owner($id)) {
-                continue;
-            }
-            $node = $this->placements[$id];
-            if ($role === null && $this->in_joint_branch($id)) {
-                continue;
-            }
-            if ($node['speaking'] === true) {
-                if ($role === null && !self::is_free_scope($this->speaking_scope($id)['state'])) {
-                    continue;
-                }
-                [$route] = $this->speaking_route($id);
-                $speech[$node['nodeid']] = $this->speech_key($route, $role);
-            } else {
-                $ordinary[] = $node['nodeid'];
-                if ($role !== null) {
-                    $contexts[$node['nodeid']] = $role;
-                }
-            }
-        }
-        $this->completionfacts = work::completion($this->cm, $this->publication['lessonid'], $this->userid, $ordinary, $contexts);
-        $this->completionfacts += self::read_accepted_speech($speech);
-        return array_keys($speech);
+        $snapshot = new self($cm, $cm->context, $userid, false, false, $publication, [], []);
+        $keys = [];
+        $role = array_replace($assignment, $role);
+        $graph = $snapshot->pass_graph($role, $keys, false);
+        $speech = array_column(array_filter($keys, static fn(array $key): bool => isset($key['speech'])), 'speech');
+        $speakingnodes = array_column($speech, 'nodeid');
+        return lesson_progress::summarize($graph, $snapshot->progress_facts($keys))['ready'];
     }
 
     /**
@@ -481,33 +429,6 @@ final class snapshot {
             'assignmentid' => $role['assignmentid'] ?? null,
             'passno' => $role['passno'] ?? null,
         ];
-    }
-
-    /**
-     * Сопоставляет полные ключи с однозначными подтверждениями локального владельца.
-     *
-     * @param array<int,array> $keys Ключи по постоянной ноде.
-     * @return array<int,?bool> Сохранённые факты, отсутствие или неизвестность.
-     */
-    private static function read_accepted_speech(array $keys): array {
-        $facts = array_fill_keys(array_keys($keys), null);
-        if ($keys === []) {
-            return $facts;
-        }
-        $seen = [];
-        foreach (speaking_submission::read_accepted(array_values($keys)) as $reply) {
-            $nodeid = is_array($reply) ? ($reply['nodeid'] ?? null) : null;
-            if (!is_int($nodeid) || !isset($keys[$nodeid]) || !self::matches_speech_key($reply, $keys[$nodeid])) {
-                continue;
-            }
-            if (!isset($seen[$nodeid]) && is_bool($reply['submitted'] ?? null)) {
-                $facts[$nodeid] = $reply['submitted'];
-            } else {
-                $facts[$nodeid] = null;
-            }
-            $seen[$nodeid] = true;
-        }
-        return $facts;
     }
 
     /**
@@ -619,6 +540,7 @@ final class snapshot {
         }
         revision_format::require_supported($this->publication['renderformat']);
 
+        $this->page_progress();
         $this->read_page_work();
         $slots = $this->view_work_slots($pageentry['pageid'], $mode, $prior);
         $now = time();
@@ -630,6 +552,7 @@ final class snapshot {
             'assignmentchoices' => $this->assignmentchoices,
             'assignmentkey' => $this->page_assignment_key($page),
             'materialsecret' => $prior['materialsecret'] ?? random_bytes(32),
+            'editorcontext' => $prior['editorcontext'] ?? written_response::editor_context(),
         ] + $slots;
         $SESSION->smoothlinguaviews = $views;
         $this->viewnonce = $nonce;
@@ -665,6 +588,7 @@ final class snapshot {
                 $states[$owner] = $slot['states'];
             } else {
                 $baselines[$owner] = $mode === 'learner' ? ($this->work['accepted'][$owner] ?? null) : null;
+                unset($baselines[$owner]['result']);
             }
         }
         return ['baselines' => $baselines, 'states' => $states, 'workkeys' => $keys, 'assignmentstates' => $saved];
@@ -720,6 +644,11 @@ final class snapshot {
      */
     public function view_nonce(): ?string {
         return $this->viewnonce;
+    }
+
+    /** Возвращает редакторную область уже проверенного сервером просмотра. */
+    private function answer_editor_context(): ?array {
+        return $this->viewnonce === null ? null : (self::session_views()[$this->viewnonce]['editorcontext'] ?? null);
     }
 
     /**
@@ -1147,6 +1076,7 @@ final class snapshot {
         $widgets = $this->action_widgets($scope['widgets'], $request, $replay);
         $this->assert_current();
         return array_replace($scope, ['widgets' => $widgets]) + [
+            'editorcontext' => $this->answer_editor_context(),
             'publication' => $this->publication, 'state' => $state, 'statekey' => $statekey,
             'page' => $page['locator'], 'pageid' => $page['pageid'], 'stepid' => $request['stepid'] ?? null,
             'viewnonce' => $this->viewnonce, 'workversion' => $request['workversion'],
@@ -1604,13 +1534,79 @@ final class snapshot {
      * @return list<array{sourceid:string,locator:string,title:?string,sortindex:int,required:bool,completed:bool}>
      */
     public function pages(): array {
-        $this->read_page_work();
         $result = [];
+        $summaries = $this->page_progress();
         foreach ($this->publication['pages'] as $page) {
-            $entry = $this->page_summary($page);
-            if ($entry !== null) {
-                $result[] = $entry;
+            $entry = $summaries[$page['pageid']] ?? null;
+            if ($entry['visible'] ?? false) {
+                unset($page['pageid']);
+                $result[] = $page + ['required' => $entry['required'], 'completed' => $entry['required'] && $entry['ready'] === true];
             }
+        }
+        return $result;
+    }
+
+    /**
+     * Возвращает те же доступные страницы без чтения работ, в том числе для соседнего урока.
+     *
+     * @return list<array{sourceid:string,locator:string,title:?string,sortindex:int}>
+     */
+    public function visible_pages(): array {
+        return array_map(
+            static fn(array $page): array => array_diff_key($page, ['pageid' => true]),
+            $this->visible_page_records(),
+        );
+    }
+
+    /** Выбирает записи страниц с внутренними размещениями по тому же допуску. */
+    private function visible_page_records(): array {
+        return array_values(array_filter(
+            $this->publication['pages'],
+            fn(array $page): bool => $this->page_is_visible($page['pageid']),
+        ));
+    }
+
+    /**
+     * Возвращает взвешенную сводку урока для его текущего субъекта.
+     *
+     * @return array{known:bool,requiredwork:int,completedwork:int,requiredpages:int,completedpages:int,
+     *     firstsubmitted:?int,lastsubmitted:?int,finishedsubmitted:?int}
+     */
+    public function statistics(): array {
+        $result = [
+            'known' => !$this->preview && !isguestuser($this->userid),
+            'requiredwork' => 0, 'completedwork' => 0, 'requiredpages' => 0, 'completedpages' => 0,
+            'firstsubmitted' => null, 'lastsubmitted' => null, 'finishedsubmitted' => null,
+        ];
+        if (!$result['known']) {
+            return $result;
+        }
+        $finished = 0;
+        foreach ($this->page_progress() as $page) {
+            $result['known'] = $result['known'] && $page['known'];
+            if (!$page['visible']) {
+                continue;
+            }
+            $required = count($page['work']);
+            $completed = count(array_filter($page['work']));
+            if ($required > 0) {
+                $result['requiredwork'] += $required;
+                $result['completedwork'] += $completed;
+                $result['requiredpages']++;
+                $result['completedpages'] += (int) ($page['known'] && $completed === $required);
+                $current = end($page['intervals']);
+                if ($current !== false && $current['until'] === null) {
+                    $finished = max($finished, $current['from'][0]);
+                }
+            }
+            if ($page['first'] !== null) {
+                $result['firstsubmitted'] = min($result['firstsubmitted'] ?? $page['first'], $page['first']);
+                $result['lastsubmitted'] = max($result['lastsubmitted'] ?? 0, $page['latest'][0]);
+            }
+        }
+        if ($result['known'] && $result['requiredwork'] > 0 && $result['requiredwork'] === $result['completedwork']
+                && $finished > 0 && $result['firstsubmitted'] !== null && $finished >= $result['firstsubmitted']) {
+            $result['finishedsubmitted'] = $finished;
         }
         return $result;
     }
@@ -1641,9 +1637,9 @@ final class snapshot {
         }
         $roots = $this->roots[$page['pageid']] ?? [];
         $initial = $this->page_selection($roots, $choices, false);
+        $summary = $this->page_summary($page);
         $this->read_speaking($initial['placements'], 'page');
         $this->read_page_work();
-        $summary = $this->page_summary($page);
         if ($summary === null) {
             throw new moodle_exception('lessonpagenotfound', 'mod_smoothlingua');
         }
@@ -2627,6 +2623,7 @@ final class snapshot {
      */
     private function index_placements(): void {
         $this->classification = work_tree::classify($this->publication);
+        $ordinals = [];
         foreach ($this->publication['placements'] as $node) {
             $id = $node['placementid'];
             $parent = $node['parentplacementid'];
@@ -2638,7 +2635,14 @@ final class snapshot {
             } else {
                 $this->children[$parent][] = $id;
             }
-            $this->index_ancestry($id, $parent, $node['nodetype']);
+            $type = $node['nodetype'];
+            $this->index_ancestry($id, $parent, $type);
+            if (isset($this->visible[$id], $this->tasks[$id]) && !isset($this->answerancestors[$id])
+                    && in_array($type, ['ordering', 'multifill'], true)) {
+                $owner = $this->tasks[$id];
+                $ordinals[$owner][$type] = ($ordinals[$owner][$type] ?? 0) + 1;
+                $this->headingordinals[$id] = $ordinals[$owner][$type];
+            }
         }
         foreach (array_reverse(array_keys($this->placements)) as $id) {
             $parent = $this->placements[$id]['parentplacementid'];
@@ -2740,142 +2744,216 @@ final class snapshot {
             || array_any($this->children[$id] ?? [], $this->has_page_material(...));
     }
 
-    /**
-     * Возвращает метаданные видимого листа и итог сохранённых работ.
-     *
-     * @param array $page Метаданные листа в pinned публикации.
-     * @return array|null Страница оглавления либо отсутствие допущенного материала.
-     */
+    /** Добавляет навигационные признаки тому же допущенному листу. */
     private function page_summary(array $page): ?array {
-        $roots = $this->roots[$page['pageid']] ?? [];
-        if (!$this->page_is_visible($page['pageid'])) {
+        $progress = $this->page_progress()[$page['pageid']] ?? null;
+        if (!($progress['visible'] ?? false)) {
             return null;
         }
-        $progress = $this->children_progress($roots);
         unset($page['pageid']);
         return $page + ['required' => $progress['required'], 'completed' => $progress['required'] && $progress['ready'] === true];
     }
 
-    /**
-     * Объединяет одновременно применимые обязательства.
-     *
-     * @param list<int> $ids Исходные дочерние размещения.
-     * @return array{required:bool,ready:?bool} Применимость и выполнение.
-     */
-    private function children_progress(array $ids): array {
-        $required = false;
-        $ready = true;
+    /** Возвращает вычисленные сводки всех допущенных страниц одного снимка. */
+    private function page_progress(): array {
+        if ($this->pageprogress === null) {
+            $progress = $this->lesson_progress();
+            $this->pageprogress = [];
+            foreach ($progress['graphs'] as $pageid => $graph) {
+                $this->pageprogress[$pageid] = lesson_progress::summarize($graph, $progress['facts']) + [
+                    'visible' => $this->page_is_visible($pageid),
+                ];
+            }
+        }
+        return $this->pageprogress;
+    }
+
+    /** Собирает один граф для навигации, статистики и Moodle Completion. */
+    private function lesson_progress(): array {
+        $assignments = array_merge(...array_column($this->scopes, 'assignments'));
+        $passes = assignments::progress_passes($assignments, $this->userid);
+        $keys = [];
+        $graphs = [];
+        // Закрытая для навигации страница всё ещё может содержать ожидающее личное назначение.
+        foreach ($this->publication['pages'] as $page) {
+            $pageid = $page['pageid'];
+            $graphs[$pageid] = [
+                'kind' => 'all', 'children' => $this->progress_children($this->roots[$pageid] ?? [], $keys, $passes),
+            ];
+        }
+        return ['graphs' => $graphs, 'facts' => $this->progress_facts($keys)];
+    }
+
+    /** Собирает совместно применимые дети, пропуская ноды без обязанностей. */
+    private function progress_children(
+        array $ids,
+        array &$keys,
+        array $passes,
+        ?array $role = null,
+        bool $history = false,
+    ): array {
+        $children = [];
         foreach ($ids as $id) {
-            $child = $this->node_progress($id);
-            $required = $required || $child['required'];
-            $ready = self::require_both($ready, $child['ready']);
+            $child = $this->node_graph($id, $keys, $passes, $role, $history);
+            if ($child !== null) {
+                $children[] = $child;
+            }
         }
-        return ['required' => $required, 'ready' => $ready];
+        return $children;
     }
 
-    /**
-     * Для совместной необходимости установленное невыполнение важнее неизвестности.
-     *
-     * @param bool|null $left Первый факт.
-     * @param bool|null $right Второй факт.
-     * @return bool|null Общий результат.
-     */
-    private static function require_both(?bool $left, ?bool $right): ?bool {
-        if ($left === false || $right === false) {
-            return false;
-        }
-        return $left === null || $right === null ? null : true;
-    }
-
-    /**
-     * Читает обязательность и завершение ноды.
-     *
-     * @param int $id Размещение ноды.
-     * @return array{required:bool,ready:?bool} Применимость и выполнение.
-     */
-    private function node_progress(int $id): array {
-        if (!isset($this->authoredwork[$id], $this->visible[$id]) || isset($this->answerancestors[$id])) {
-            return ['required' => false, 'ready' => true];
+    /** Проецирует обязанность владельца и его применимое авторское поддерево. */
+    private function node_graph(int $id, array &$keys, array $passes, ?array $role, bool $history): ?array {
+        if (!isset($this->authoredwork[$id]) || isset($this->answerancestors[$id])
+                || ($role === null && !isset($this->visible[$id]))) {
+            return null;
         }
         $node = $this->placements[$id];
         if ($node['nodetype'] === 'variants') {
-            return $this->variants_progress($id);
+            return $this->variants_graph($id, $keys, $passes, $role, $history);
         }
-        $progress = $this->children_progress($this->children[$id] ?? []);
-        if (!$this->is_work_owner($id)) {
-            return $progress;
-        }
-        $status = $this->work !== null ? $this->is_completed($id) : false;
-        if (array_key_exists($node['nodeid'], $this->completionfacts)) {
-            $status = $this->completionfacts[$node['nodeid']];
-        }
-        if ($node['speaking'] === true && isset($this->scopes[$node['nodeid']])) {
-            $scope = $this->scope($id);
-            if (!self::is_free_scope($scope['state'])) {
-                $status = $this->assigned_progress($scope);
+        $children = $this->progress_children($this->children[$id] ?? [], $keys, $passes, $role, $history);
+        if ($this->is_work_owner($id)) {
+            if ($role === null && $node['speaking'] === true && !self::is_free_scope($this->scope($id)['state'])
+                    && isset($this->scopes[$node['nodeid']])) {
+                $children[] = $this->assigned_graph($this->scope($id), $keys, $passes, $history);
+            } else {
+                $children[] = $this->owner_graph($id, $keys, $role, $history);
             }
         }
-        return ['required' => true, 'ready' => self::require_both($progress['ready'], $status)];
+        return ['kind' => 'all', 'children' => $children];
     }
 
-    /**
-     * Читает личное выполнение по каждому действующему составу, независимо от показанной строки.
-     *
-     * @param array $scope Решение назначения для цели.
-     * @return bool|null Итог выполнения всех составов.
-     */
-    private function assigned_progress(array $scope): ?bool {
-        if ($scope['state'] !== 'assigned' || $scope['assignments'] === []) {
-            return false;
+    /** Регистрирует ровно один ключ на итоговую работу, даже при нескольких местах её выдачи. */
+    private function owner_graph(int $id, array &$keys, ?array $role, bool $history): array {
+        $node = $this->placements[$id];
+        $key = $node['nodeid'] . ':' . ($role['assignmentid'] ?? '') . ':' . ($role['passno'] ?? '');
+        $keys[$key] ??= [
+            'ownerid' => $node['nodeid'], 'assignmentid' => $role['assignmentid'] ?? null, 'passno' => $role['passno'] ?? null,
+        ];
+        $keys[$key]['history'] = ($keys[$key]['history'] ?? false) || $history;
+        if ($node['speaking'] === true) {
+            [$route] = $this->speaking_route($id);
+            $keys[$key]['speech'] = $this->speech_key($route, $role);
         }
-        $result = true;
-        foreach ($scope['assignments'] as $assignment) {
-            $id = $assignment['assignmentid'];
-            if (!array_key_exists($id, $this->passfacts)) {
-                // Совершившийся сдвиг доказывает прошлые проходы, текущий факт читаем заново.
-                $this->passfacts[$id] = $assignment['passno'] < $assignment['passcount'] ? false : self::pass_progress(
-                    $this->cm,
-                    $this->publication,
-                    $this->userid,
-                    $assignment,
-                    ['branchnodeid' => $assignment['branchnodeid'], 'materialviewed' => $assignment['complete']],
-                );
-            }
-            $result = self::require_both($result, $this->passfacts[$id]);
-        }
-        return $result;
+        return ['kind' => 'work', 'key' => $key];
     }
 
-    /**
-     * В свободном блоке достаточно одной завершённой обязательной альтернативы.
-     *
-     * @param int $id Размещение блока вариантов.
-     * @return array{required:bool,ready:?bool} Применимость и выполнение.
-     */
-    private function variants_progress(int $id): array {
+    /** Общие дети нужны всегда. Свободный выбор вычисляется как OR допущенных ветвей. */
+    private function variants_graph(int $id, array &$keys, array $passes, ?array $role, bool $history): array {
         $scope = $this->scope($id);
-        $free = self::is_free_scope($scope['state']);
+        $free = $role !== null || self::is_free_scope($scope['state']);
         $common = [];
         $alternatives = [];
         foreach ($this->children[$id] ?? [] as $child) {
             if ($this->placements[$child]['nodetype'] !== 'variant') {
                 $common[] = $child;
             } else if ($free) {
-                $progress = $this->node_progress($child);
-                if ($progress['required']) {
-                    $alternatives[] = $progress['ready'];
+                if (isset($this->authoredwork[$child]) && ($role !== null || isset($this->visible[$child]))) {
+                    $alternatives[] = $child;
                 }
             }
         }
-        $progress = $this->children_progress($common);
-        if (!$free) {
-            return ['required' => true, 'ready' => self::require_both($progress['ready'], $this->assigned_progress($scope))];
+        $children = $this->progress_children($common, $keys, $passes, $role, $history);
+        if ($free) {
+            $alternativehistory = $history || count($alternatives) > 1;
+            $children[] = ['kind' => 'any', 'children' => $this->progress_children(
+                $alternatives, $keys, $passes, $role, $alternativehistory,
+            )];
+        } else {
+            $children[] = $this->assigned_graph($scope, $keys, $passes, $history);
         }
-        $alternative = $alternatives === [] || in_array(true, $alternatives, true)
-            ? true : (in_array(null, $alternatives, true) ? null : false);
+        return ['kind' => 'all', 'children' => $children];
+    }
+
+    /** Все активные составы нужны независимо от выбранной строки плеера. */
+    private function assigned_graph(array $scope, array &$keys, array $passes, bool $history): array {
+        $assigned = $scope['state'] === 'assigned' && $scope['assignments'] !== [];
+        $children = [];
+        foreach ($scope['assignments'] as $row) {
+            $ownpasses = $passes[$row['assignmentid']] ?? [];
+            $known = count($ownpasses) === $row['passno'];
+            $graphs = [];
+            foreach ($ownpasses as $pass) {
+                $graphs[] = $this->pass_graph($pass, $keys, $history, $pass['passno'] < $row['passno']);
+            }
+            $children[] = self::progress_gate($graphs, $known && $row['passno'] === $row['passcount'], $known);
+        }
+        return self::progress_gate($children, $assigned, $assigned);
+    }
+
+    /** Строит доказанный путь конкретного прохода, включая материал без владельцев сдачи. */
+    private function pass_graph(array $role, array &$keys, bool $history, bool $passed = false): array {
+        $target = $this->nodeplacements[$role['targetnodeid']] ?? null;
+        $branchid = $role['branchnodeid'];
+        $branch = $branchid === null ? $target : ($this->nodeplacements[$branchid] ?? null);
+        if ($target === null || $branch === null || ($branchid !== null && (
+                $this->placements[$target]['nodetype'] !== 'variants' || $this->placements[$branch]['nodetype'] !== 'variant'
+                || $this->placements[$branch]['parentplacementid'] !== $target))) {
+            return self::progress_gate([], false, false);
+        }
+        $graph = $this->node_graph($branch, $keys, [], $role, $history);
+        if ($graph === null) {
+            return self::progress_gate([], $branchid !== null && $role['materialviewed'], true, $passed);
+        }
+        return $passed ? self::progress_gate([$graph], true, true, true) : $graph;
+    }
+
+    /** Представляет требование назначения, которое само по себе не является сдачей. */
+    private static function progress_gate(array $children, bool $ready, bool $known, bool $passed = false): array {
+        return ['kind' => 'gate', 'children' => $children, 'ready' => $ready, 'known' => $known, 'passed' => $passed];
+    }
+
+    /** Читает обычные и речевые доказательства пакетами ровно по ключам общего графа. */
+    private function progress_facts(array $keys): array {
+        if ($this->preview || isguestuser($this->userid)) {
+            return [];
+        }
+        $ordinary = [];
+        $speech = [];
+        $history = [];
+        foreach ($keys as $index => $key) {
+            if (isset($key['speech'])) {
+                $speech[$index] = $key['speech'];
+            } else {
+                if ($key['history']) {
+                    $history[] = count($ordinary);
+                }
+                $ordinary[$index] = array_intersect_key($key, array_flip(['ownerid', 'assignmentid', 'passno']));
+            }
+        }
+        $facts = work::progress_facts(
+            $this->cm, $this->publication['lessonid'], $this->userid, array_values($ordinary), $history,
+        );
+        $facts = array_combine(array_keys($ordinary), $facts);
+        $this->speechprogress = $this->read_speech_progress($speech);
+        foreach ($this->speechprogress as $reply) {
+            $index = $reply['nodeid'] . ':' . $reply['assignmentid'] . ':' . $reply['passno'];
+            if (isset($speech[$index]) && self::matches_speech_key($reply, $speech[$index])) {
+                $facts[$index] = self::speech_progress_fact($reply);
+            }
+        }
+        return $facts;
+    }
+
+    /** Сохраняет неопределённость речевого провайдера при технической ошибке. */
+    private function read_speech_progress(array $keys): array {
+        try {
+            return speaking_submission::read_accepted(array_values($keys), withopeningid: true);
+        } catch (\Throwable) {
+            foreach ($keys as $key) {
+                $this->provider_failure('speaking', 'error', $key['nodeid']);
+            }
+            return [];
+        }
+    }
+
+    /** Действительный повтор речи продолжает интервал, начатый первой действительной сдачей. */
+    private static function speech_progress_fact(array $reply): array {
         return [
-            'required' => $progress['required'] || $alternatives !== [],
-            'ready' => self::require_both($progress['ready'], $alternative),
+            'ready' => $reply['submitted'], 'firstsubmitted' => $reply['firstsubmitted'],
+            'lastsubmitted' => $reply['lastsubmitted'], 'lastid' => $reply['attemptid'],
+            'intervals' => $reply['submitted'] ? [['from' => [$reply['firstsubmitted'], $reply['firstattemptid']], 'until' => null]] : [],
         ];
     }
 
@@ -3353,7 +3431,9 @@ final class snapshot {
         if ($routes === []) {
             return;
         }
-        $results = assignments::speaking($this->cm, $this->publication, $this->userid, array_values($routes), $purpose);
+        $results = assignments::speaking(
+            $this->cm, $this->publication, $this->userid, array_values($routes), $purpose, $this->speechprogress,
+        );
         foreach ($routes as $nodeid => $route) {
             $result = $results[$nodeid] ?? ['state' => 'unavailable', 'rows' => [], 'accepted' => [], 'completed' => false];
             $result['completed'] = $result['completed'] && $this->all_speaking_accepted($route, $result['accepted']);
@@ -4028,6 +4108,13 @@ final class snapshot {
             'completed' => $this->is_completed($id),
             'altcandidate' => $altplacement !== null && isset($projection['placements'][$altplacement]) ? $alt : null,
         ];
+        if ($node['nodetype'] === 'multifill' && $node['checkable'] === false && !isset($this->answerancestors[$id])
+                && $this->viewnonce !== null && $this->is_action_owner($this->tasks[$id] ?? $id)) {
+            $display['editorcontext'] = $this->answer_editor_context();
+        }
+        if (isset($this->headingordinals[$id])) {
+            $display['headingordinal'] = $this->headingordinals[$id];
+        }
         if ($this->uses_view_proof($id)) {
             $display['viewnonce'] = $this->viewnonce;
         }
@@ -4035,6 +4122,15 @@ final class snapshot {
             $display['exportanswers'] = isset($projection['exportmenus'][$id]);
             $display['exportfree'] = $projection['exportmenus'][$id] ?? [];
             $display['workstate'] = $this->display_work_state($id, $this->branchpaths[$id] + $this->displaychoices);
+            $saved = $this->work['accepted'][$node['nodeid']] ?? null;
+            if ($id !== $this->incompleteworkowner && $saved !== null
+                    && $saved['attemptid'] === ($display['workstate']['attemptid'] ?? null)) {
+                $display['workresultattemptid'] = $saved['attemptid'];
+                $display['workresult'] = $saved['result'] ?? null;
+                if ($display['work'] !== null) {
+                    $display['work']['attemptid'] = $saved['attemptid'];
+                }
+            }
             unset(
                 $display['workstate']['requests'], $display['workstate']['guards'], $display['workstate']['routing'],
                 $display['workstate']['baselineattemptid'],

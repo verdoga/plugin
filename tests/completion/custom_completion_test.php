@@ -24,6 +24,7 @@ use completion_info;
 use core_completion\activity_custom_completion;
 use core\task\manager;
 use mod_smoothlingua\local\content\identity;
+use mod_smoothlingua\local\player\snapshot;
 use mod_smoothlingua\local\speaking\conversation;
 use mod_smoothlingua\task\refresh_assignment_completion;
 use PHPUnit\Framework\Attributes\CoversClass;
@@ -128,12 +129,16 @@ final class custom_completion_test extends advanced_testcase {
         $this->attempt($owner, 2, null, false);
         $completion->update_state($cm, COMPLETION_UNKNOWN, (int) $this->student->id);
         self::assertSame(COMPLETION_COMPLETE, $this->recorded_state($completion, $cm));
+        $stats = snapshot::read($cm, $cm->context, (int) $this->student->id)->statistics();
+        self::assertSame([1, 100, 100], [$stats['completedwork'], $stats['lastsubmitted'], $stats['finishedsubmitted']]);
 
         $failed = $this->attempt($owner, 3, 101, false);
         $this->checked_response($failed, $field, 10000, 20001);
         $DB->update_record('smoothlingua_attempt', ['id' => $failed, 'ispeerreviewed' => 1, 'isteacherreviewed' => 1]);
         $completion->update_state($cm, COMPLETION_UNKNOWN, (int) $this->student->id);
         self::assertSame(COMPLETION_INCOMPLETE, $this->recorded_state($completion, $cm));
+        $stats = snapshot::read($cm, $cm->context, (int) $this->student->id)->statistics();
+        self::assertSame([0, 101, null], [$stats['completedwork'], $stats['lastsubmitted'], $stats['finishedsubmitted']]);
     }
 
     /** Moodle может читать состояние учащегося при просмотре отчёта другим пользователем. */

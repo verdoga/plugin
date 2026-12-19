@@ -26,7 +26,10 @@ use core\context\user;
 use core_courseformat\formatactions;
 use mod_smoothlingua\local\content\reader;
 use mod_smoothlingua\local\content\text_storage;
+use mod_smoothlingua\local\import\choices;
 use mod_smoothlingua\local\import\submissions;
+use mod_smoothlingua\local\player\review_snapshot;
+use mod_smoothlingua\local\player\snapshot;
 use mod_smoothlingua\task\process_import_piece;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -71,12 +74,12 @@ final class restore_structure_test extends \advanced_testcase {
             $this->setAdminUser();
         }
         \core\plugininfo\mod::enable_plugin('subsection', 1);
-        // Записи корзины проверяет отдельный сценарий. Здесь источник удаляется после получения .mbz.
+        // Записи корзины проверяет отдельный сценарий.
         set_config('coursebinenable', 0, 'tool_recyclebin');
     }
 
     /** Строит пару документов действующего формата. Вторая редакция удаляет историческое упражнение. */
-    private function documents(string $course, int $version): array {
+    private function documents(string $course, int $version, bool $written, bool $history): array {
         $manifest = fixture_data::json('phpunit/backup/manifest.json', false);
         $lesson = fixture_data::json('phpunit/backup/lesson.json', false);
         $manifest->course->title = $course;
@@ -84,6 +87,13 @@ final class restore_structure_test extends \advanced_testcase {
         $lesson->document->version = $version;
         $task = $lesson->document->pages[0]->nodes[0];
         $task->nodes[1]->data[0]->value->content = base64_encode(fixture_data::bytes('assets/restore.png'));
+        if ($written || $history) {
+            $task->flags->speaking = false;
+        }
+        if ($written) {
+            $task->nodes[2]->flags->checkable = false;
+            $task->nodes[2]->data[0]->value = "Первая строка.\nВторая строка.";
+        }
         if ($version !== 1) {
             array_pop($task->nodes);
         }
@@ -94,12 +104,12 @@ final class restore_structure_test extends \advanced_testcase {
     }
 
     /** Публикует обычный ZIP через тот же приёмник и очередные порции, что и пользовательский импорт. */
-    private function publish(stdClass $course, int $version = 1): stdClass {
+    private function publish(stdClass $course, int $version = 1, bool $written = false, bool $history = false): stdClass {
         global $DB, $USER;
         $actor = (int) $USER->id;
         $draftid = file_get_unused_draft_itemid();
         $archive = get_file_packer('application/zip')->archive_to_storage(
-            $this->documents($course->fullname, $version), user::instance($actor)->id, 'user', 'draft',
+            $this->documents($course->fullname, $version, $written, $history), user::instance($actor)->id, 'user', 'draft',
             $draftid, '/', "lesson-$version.zip", $actor, false,
         );
         self::assertInstanceOf(stored_file::class, $archive);
@@ -111,7 +121,13 @@ final class restore_structure_test extends \advanced_testcase {
                 if ($job->status === 'done') {
                     return $this->cm((int) $course->id);
                 }
-                self::assertNotNull($job->activepieceid, $job->errorcode ?? $job->status);
+                if ($job->status === 'awaitingchoice' && $job->pendingaction === 'course') {
+                    self::assertSame('accepted', choices::submit($jobid, $actor, (int) $job->choiceversion, [
+                        'type' => 'course', 'courseid' => (int) $course->id, 'visible' => null,
+                    ]));
+                } else {
+                    self::assertNotNull($job->activepieceid, $job->errorcode ?? $job->status);
+                }
                 // В Moodle каждая такая задача получает собственный бюджет CLI-запроса.
                 $_SERVER['REQUEST_TIME_FLOAT'] = microtime(true);
                 $this->runAdhocTasks(process_import_piece::class);
@@ -212,45 +228,46 @@ final class restore_structure_test extends \advanced_testcase {
 
     /** Проверяет структуру страницы и публичное представление полей multifill после переноса. */
     private function assert_graph(int $cmid, int $version): int {
-        $lesson = reader::read_lesson($cmid);
-        self::assertSame(self::SOURCE, $lesson['sourceid']);
-        self::assertSame(self::TEXT, $lesson['subtitle']);
-        self::assertSame($version, $lesson['version']);
-        self::assertSame(['Page'], array_column($lesson['pages'], 'sourceid'));
-        $page = reader::read_page($cmid, 'Page');
-        self::assertSame('$@NULL@$', $page['title']);
-        self::assertCount(1, $page['nodes']);
-        $task = $page['nodes'][0];
-        self::assertSame('task', $task['sourceid']);
-        self::assertSame(self::TEXT, $task['data'][0]['value']);
-        self::assertSame('$@NULL@$', $task['data'][0]['hint']);
-        self::assertSame('collection', $task['data'][1]['datatype']);
-        self::assertSame(['Nested'], array_column($task['data'][1]['value'], 'value'));
-        $nodes = $task['nodes'];
-        $expected = $version === 1 ? ['Fill', 'fill', 'removed'] : ['Fill', 'fill'];
-        self::assertSame($expected, array_column($nodes, 'sourceid'));
-        self::assertNotSame($nodes[0]['nodeid'], $nodes[1]['nodeid']);
-        self::assertSame([1], array_column($nodes[0]['gaps'], 'inputindex'));
-        $keys = reader::read_answer_keys($cmid, $nodes[0]['nodeid']);
-        self::assertSame(['blue', 'azure'], array_merge(...array_column($keys, 'answers')));
-        $media = $nodes[1]['data'][0]['value'];
-        self::assertSame('pixel.png', $media['sourcefilename']);
-        return $media['assetid'];
+        global $PAGE;
+        $previouspage = $PAGE;
+        try {
+            $PAGE = new \moodle_page();
+            $lesson = reader::read_lesson($cmid);
+            self::assertSame(self::SOURCE, $lesson['sourceid']);
+            self::assertSame(self::TEXT, $lesson['subtitle']);
+            self::assertSame($version, $lesson['version']);
+            self::assertSame(['Page'], array_column($lesson['pages'], 'sourceid'));
+            $page = reader::read_page($cmid, 'Page');
+            self::assertSame('$@NULL@$', $page['title']);
+            self::assertCount(1, $page['nodes']);
+            $task = $page['nodes'][0];
+            self::assertSame('task', $task['sourceid']);
+            self::assertSame(self::TEXT, $task['data'][0]['value']);
+            self::assertSame('$@NULL@$', $task['data'][0]['hint']);
+            self::assertSame('collection', $task['data'][1]['datatype']);
+            self::assertSame(['Nested'], array_column($task['data'][1]['value'], 'value'));
+            $nodes = $task['nodes'];
+            $expected = $version === 1 ? ['Fill', 'fill', 'removed'] : ['Fill', 'fill'];
+            self::assertSame($expected, array_column($nodes, 'sourceid'));
+            self::assertNotSame($nodes[0]['nodeid'], $nodes[1]['nodeid']);
+            self::assertSame([1], array_column($nodes[0]['gaps'], 'inputindex'));
+            $keys = reader::read_answer_keys($cmid, $nodes[0]['nodeid']);
+            self::assertSame(['blue', 'azure'], array_merge(...array_column($keys, 'answers')));
+            $media = $nodes[1]['data'][0]['value'];
+            self::assertSame('pixel.png', $media['sourcefilename']);
+            return $media['assetid'];
+        } finally {
+            $PAGE = $previouspage;
+        }
     }
 
     /** Перенос курса пересчитывает физическую цепочку раздела и восстанавливает вложения с общими байтами. */
     public function test_new_course_restores_graph_files_and_delegated_section(): void {
-        global $DB, $PAGE;
+        global $DB;
         $course = $this->getDataGenerator()->create_course(['format' => 'topics']);
         $old = $this->publish($course);
         $this->edit_intro($old, $course);
-        $previouspage = $PAGE;
-        try {
-            $PAGE = new \moodle_page();
-            $oldasset = $this->assert_graph((int) $old->id, 1);
-        } finally {
-            $PAGE = $previouspage;
-        }
+        $oldasset = $this->assert_graph((int) $old->id, 1);
         $oldcontext = (int) module::instance($old->id)->id;
         $bytes = fixture_data::bytes('assets/restore.png');
         self::assertSame($bytes, $this->file($oldcontext, 'lessonasset', $oldasset, '/', 'asset.png')->get_content());
@@ -261,18 +278,12 @@ final class restore_structure_test extends \advanced_testcase {
         $archive = $this->backup_module($old, wholecourse: true);
         $name = $this->extract($archive);
         $targetid = (int) \restore_dbops::create_new_course('Restore target', 'rst-target', $course->category);
-        formatactions::cm($course->id)->delete((int) $old->id);
+        $origin = $DB->get_record('smoothlingua_lesson', ['courseid' => $course->id], '*', MUST_EXIST);
         $jobs = $DB->count_records('smoothlingua_import');
         $this->restore($name, $targetid, backup::TARGET_NEW_COURSE);
 
         $cm = $this->cm($targetid);
-        $previouspage = $PAGE;
-        try {
-            $PAGE = new \moodle_page();
-            $assetid = $this->assert_graph((int) $cm->id, 1);
-        } finally {
-            $PAGE = $previouspage;
-        }
+        $assetid = $this->assert_graph((int) $cm->id, 1);
         $context = (int) module::instance($cm->id)->id;
         self::assertNotEquals($oldcontext, $context);
         self::assertNotEquals($oldasset, $assetid);
@@ -290,6 +301,10 @@ final class restore_structure_test extends \advanced_testcase {
         ], '*', MUST_EXIST);
         self::assertNull($content->importlessonid);
         self::assertSame(hash('sha256', 'strasse-übung'), $lesson->sourcekey);
+        self::assertSame($origin->sourcekey, $lesson->sourcekey);
+        self::assertNotEquals($origin->id, $lesson->id);
+        self::assertEquals($origin, $DB->get_record('smoothlingua_lesson', ['id' => $origin->id], '*', MUST_EXIST));
+        self::assertSame($bytes, $this->file($oldcontext, 'lessonasset', $oldasset, '/', 'asset.png')->get_content());
         self::assertSame('multifill', $content->renderformat);
         self::assertSame('published', $content->status);
         self::assertSame(text_storage::encode(self::TEXT), $content->subtitle);
@@ -319,23 +334,67 @@ final class restore_structure_test extends \advanced_testcase {
         self::assertEquals($owner->section, $parent->sectionid);
     }
 
-    /** Создаёт пройденную попытку к родительской задаче с ответом на исчезающее упражнение. */
-    private function record_history(int $cmid, int $userid): void {
+    /** Сохраняет принятый ответ и точную форму текущей ревизии в одной транзакции. */
+    private function record_response(stdClass $cm, int $userid, string $text, ?int $format): void {
+        global $PAGE, $USER;
+        $previouspage = $PAGE;
+        $previoususer = $USER;
+        try {
+            $PAGE = new \moodle_page();
+            $this->setUser($userid);
+            $activity = get_fast_modinfo((int) $cm->course)->get_cm((int) $cm->id);
+            $view = snapshot::read($activity, $activity->context, $userid, true);
+            $task = reader::resolve_node_id((int) $cm->id, 'task');
+            $removed = reader::resolve_node_id((int) $cm->id, 'removed');
+            self::assertNotNull($task);
+            self::assertNotNull($removed);
+            $this->record_response_with_snapshot($view, $task, $removed, $userid, $text, $format);
+        } finally {
+            $this->setUser($previoususer);
+            $PAGE = $previouspage;
+        }
+    }
+
+    /** Фиксирует точный исторический ответ, включая счётчики проверяемого поля. */
+    private function record_response_with_snapshot(
+        snapshot $view,
+        int $task,
+        int $nodeid,
+        int $userid,
+        string $text,
+        ?int $format,
+    ): void {
+        global $DB;
+        $checked = $format === null;
+        $proof = ['route' => [], 'steps' => []];
+        $transaction = $DB->start_delegated_transaction();
+        try {
+            $attemptid = (int) $DB->insert_record('smoothlingua_attempt', [
+                'nodeid' => $task, 'userid' => $userid, 'attemptno' => $checked ? 2 : 1, 'iscomplete' => 1,
+                'timecreated' => 1700000000, 'timemodified' => 1700000010, 'timesubmitted' => 1700000005,
+                'contentversion' => 1, 'steps' => json_encode($proof, JSON_THROW_ON_ERROR),
+            ]);
+            $descriptor = review_snapshot::store($attemptid, $view->review_records($task, $proof, $attemptid, $userid));
+            $DB->set_field('smoothlingua_attempt', 'reviewsnapshot', $descriptor, ['id' => $attemptid]);
+            $responseid = $DB->insert_record('smoothlingua_response', [
+                'attemptid' => $attemptid, 'nodeid' => $nodeid, 'inputkind' => 'multifill',
+                'correctunits' => $checked ? 0 : null, 'totalunits' => $checked ? 1 : null,
+                'timechecked' => $checked ? 1700000010 : null, 'timecreated' => 1700000000, 'timemodified' => 1700000010,
+            ]);
+            $DB->insert_record('smoothlingua_responsevalue', [
+                'responseid' => $responseid, 'sortindex' => 1, 'inputindex' => 1,
+                'textvalue' => text_storage::encode($text), 'textformat' => $format, 'iscorrect' => $checked ? 0 : null,
+            ]);
+            $transaction->allow_commit();
+        } catch (\Throwable $exception) {
+            $transaction->rollback($exception);
+        }
+    }
+
+    /** Сохраняет назначенный режим после выхода обычной формы из публикации. */
+    private function set_manual_speaking(int $cmid, int $userid): void {
         global $DB;
         $task = reader::resolve_node_id($cmid, 'task');
-        $removed = reader::resolve_node_id($cmid, 'removed');
-        $attempt = $DB->insert_record('smoothlingua_attempt', [
-            'nodeid' => $task, 'userid' => $userid, 'attemptno' => 2, 'iscomplete' => 1,
-            'timecreated' => 1700000000, 'timemodified' => 1700000010, 'timesubmitted' => 1700000005,
-        ]);
-        $response = $DB->insert_record('smoothlingua_response', [
-            'attemptid' => $attempt, 'nodeid' => $removed, 'inputkind' => 'multifill', 'correctunits' => 0, 'totalunits' => 1,
-            'timechecked' => 1700000010, 'timecreated' => 1700000000, 'timemodified' => 1700000010,
-        ]);
-        $DB->insert_record('smoothlingua_responsevalue', [
-            'responseid' => $response, 'sortindex' => 0, 'inputindex' => 1,
-            'textvalue' => text_storage::encode(self::TEXT), 'itemlabel' => '', 'choicelabel' => null, 'iscorrect' => 0,
-        ]);
         $speaking = $DB->get_record('smoothlingua_speaking', ['nodeid' => $task], 'id', MUST_EXIST);
         $DB->update_record('smoothlingua_speaking', [
             'id' => $speaking->id, 'mode' => 'pair', 'assignedby' => $userid, 'timeassigned' => 1700000020,
@@ -354,15 +413,16 @@ final class restore_structure_test extends \advanced_testcase {
     /** Отдельная активность сохраняет параметры цели и переносит исторические ссылки только при разрешённом userinfo. */
     #[DataProvider('history_settings')]
     public function test_single_activity_respects_userinfo_and_target_settings(bool $backupusers, bool $restoreusers): void {
-        global $DB;
+        global $COURSE, $DB, $OUTPUT, $PAGE;
         $generator = $this->getDataGenerator();
         $source = $generator->create_course(['format' => 'topics']);
         $target = $generator->create_course(['format' => 'topics', 'numsections' => 1]);
         $user = $generator->create_user();
         $generator->enrol_user($user->id, $source->id, 'student');
-        $old = $this->publish($source);
-        $this->record_history((int) $old->id, (int) $user->id);
+        $old = $this->publish($source, history: true);
+        $this->record_response($old, (int) $user->id, self::TEXT, null);
         $this->publish($source, 2);
+        $this->set_manual_speaking((int) $old->id, (int) $user->id);
         $sourceposition = $generator->create_course_section(['course' => $source->id, 'section' => 1]);
         $targetposition = $generator->create_course_section(['course' => $target->id, 'section' => 1]);
         self::assertTrue(formatactions::cm($source)->move_end_section((int) $old->id, (int) $sourceposition->id));
@@ -381,15 +441,26 @@ final class restore_structure_test extends \advanced_testcase {
         $lesson = $DB->get_record('smoothlingua_lesson', ['courseid' => $target->id], 'id,scopeid', MUST_EXIST);
         self::assertNull($lesson->scopeid);
         self::assertEquals($targetposition->id, $new->section);
-        $task = reader::resolve_node_id((int) $new->id, 'task');
+        [$previouscourse, $previousoutput, $previouspage] = [$COURSE, $OUTPUT, $PAGE];
+        try {
+            $PAGE = new \moodle_page();
+            $task = reader::resolve_node_id((int) $new->id, 'task');
+        } finally {
+            [$COURSE, $OUTPUT, $PAGE] = [$previouscourse, $previousoutput, $previouspage];
+        }
+        self::assertNotNull($task);
         $speaking = $DB->get_record('smoothlingua_speaking', ['nodeid' => $task], '*', MUST_EXIST);
         self::assertSame('pair', $speaking->mode);
-        $historical = $DB->get_record('smoothlingua_node', ['sourcekey' => hash('sha256', 'removed')]);
+        $historical = $DB->get_record('smoothlingua_node', [
+            'lessonid' => $lesson->id, 'sourcekey' => hash('sha256', 'removed'),
+        ]);
         if (!$backupusers || !$restoreusers) {
             self::assertFalse($historical);
             self::assertNull($speaking->assignedby);
             self::assertNull($speaking->timeassigned);
-            foreach (['smoothlingua_attempt', 'smoothlingua_response', 'smoothlingua_responsevalue'] as $table) {
+            foreach ([
+                'smoothlingua_attempt', 'smoothlingua_attemptpart', 'smoothlingua_response', 'smoothlingua_responsevalue',
+            ] as $table) {
                 self::assertSame(0, $DB->count_records($table));
             }
             return;
@@ -401,6 +472,7 @@ final class restore_structure_test extends \advanced_testcase {
         $attempt = $DB->get_record('smoothlingua_attempt', ['nodeid' => $task, 'userid' => $user->id], '*', MUST_EXIST);
         self::assertEquals(2, $attempt->attemptno);
         self::assertEquals(1700000005, $attempt->timesubmitted);
+        $this->assert_attempt_snapshot((int) $attempt->id);
         $response = $DB->get_record('smoothlingua_response', [
             'attemptid' => $attempt->id, 'nodeid' => $historical->id,
         ], '*', MUST_EXIST);
@@ -408,8 +480,9 @@ final class restore_structure_test extends \advanced_testcase {
         self::assertEquals(1700000010, $response->timechecked);
         $value = $DB->get_record('smoothlingua_responsevalue', ['responseid' => $response->id], '*', MUST_EXIST);
         self::assertSame(text_storage::encode(self::TEXT), $value->textvalue);
-        self::assertSame('', $value->itemlabel);
+        self::assertNull($value->itemlabel);
         self::assertNull($value->choicelabel);
+        self::assertNull($value->textformat);
     }
 
     /** Меняет или удаляет ровно одно найденное поле в рабочей копии архива. */
@@ -443,7 +516,7 @@ final class restore_structure_test extends \advanced_testcase {
         self::assertFalse($DB->record_exists('course_modules', ['course' => $targetid, 'module' => $moduleid]));
     }
 
-    /** @return array<string,array{string,?string}> Нарушения обязательной маркировки личной попытки v4. */
+    /** @return array<string,array{string,?string}> Нарушения обязательной маркировки личной попытки. */
     public static function archive_attempt_errors(): array {
         return [
             'нет типа работы' => ['workkind', null],
@@ -464,30 +537,98 @@ final class restore_structure_test extends \advanced_testcase {
         $target = $generator->create_course();
         $student = $generator->create_user();
         $generator->enrol_user($student->id, $source->id, 'student');
-        $old = $this->publish($source);
-        $this->record_history((int) $old->id, (int) $student->id);
+        $old = $this->publish($source, history: true);
+        $this->record_response($old, (int) $student->id, self::TEXT, null);
         $directory = $this->extract($this->backup_module($old));
         $xml = make_backup_temp_directory($directory) . "/activities/smoothlingua_{$old->id}/smoothlingua.xml";
         $this->change_xml($xml, '/activity/smoothlingua/lesson/attempts/attempt/' . $field, $value);
         formatactions::cm($source->id)->delete((int) $old->id);
 
         $this->assert_rejected($directory, (int) $target->id, 'restoreinvalidarchive');
-        foreach (['smoothlingua_attempt', 'smoothlingua_response', 'smoothlingua_grpwork'] as $table) {
+        foreach (['smoothlingua_attempt', 'smoothlingua_attemptpart', 'smoothlingua_response', 'smoothlingua_grpwork'] as $table) {
             self::assertFalse($DB->record_exists($table, []), $table);
         }
     }
 
-    /** Валидный вариант написания глобального ID конфликтует с живым источником после полной Unicode-свёртки. */
-    public function test_casefold_conflict_with_live_lesson(): void {
+    /** Свёрнутая идентичность архива конфликтует только в занятом курсе назначения. */
+    public function test_casefold_conflict_with_live_lesson_in_destination(): void {
+        global $DB;
         $generator = $this->getDataGenerator();
         $source = $generator->create_course(['format' => 'topics']);
-        $target = $generator->create_course();
+        $target = $generator->create_course(['format' => 'topics']);
         $old = $this->publish($source);
+        $existing = $this->publish($target);
         $directory = $this->extract($this->backup_module($old));
         $xml = make_backup_temp_directory($directory) . "/activities/smoothlingua_{$old->id}/smoothlingua.xml";
         $this->change_xml($xml, '/activity/smoothlingua/lesson/sourceid', 'b64:' . base64_encode('STRASSE-ÜBUNG'));
-        $this->assert_rejected($directory, (int) $target->id, 'restoreidentityconflict');
+        try {
+            $this->restore($directory, (int) $target->id, backup::TARGET_CURRENT_ADDING);
+            self::fail('Восстановлена вторая копия урока в том же курсе.');
+        } catch (\moodle_exception $exception) {
+            self::assertSame('restoreidentityconflict', $exception->errorcode, $exception->getMessage());
+        }
+        self::assertSame(1, $DB->count_records('smoothlingua_lesson', ['courseid' => $target->id]));
+        self::assertEquals($existing->id, $this->cm((int) $target->id)->id);
+        $this->assert_graph((int) $existing->id, 1);
         $this->assert_graph((int) $old->id, 1);
+    }
+
+    /** @return array<string,array{int,string}> Допустимые форматы с различимым принятым текстом. */
+    public static function written_formats(): array {
+        return [
+            'HTML' => [(int) FORMAT_HTML, '<p>Абзац</p><ul><li>Пункт</li></ul>'],
+            'plain' => [(int) FORMAT_PLAIN, "\nПервая <строка>\n\nПоследняя\n"],
+            'Moodle empty' => [(int) FORMAT_MOODLE, ''],
+        ];
+    }
+
+    /** Архив с принятым ответом переносит формат и текст независимо от живого курса-источника. */
+    #[DataProvider('written_formats')]
+    public function test_restore_preserves_written_response_format(int $format, string $text): void {
+        $generator = $this->getDataGenerator();
+        $source = $generator->create_course(['format' => 'topics']);
+        $target = $generator->create_course(['format' => 'topics']);
+        $student = $generator->create_user();
+        $generator->enrol_user($student->id, $source->id, 'student');
+        $old = $this->publish($source, written: true);
+        $this->record_response($old, (int) $student->id, $text, $format);
+        $directory = $this->extract($this->backup_module($old));
+        $this->restore($directory, (int) $target->id, backup::TARGET_CURRENT_ADDING);
+        $new = $this->cm((int) $target->id);
+        $original = $this->written_value($old, (int) $student->id);
+        $restored = $this->written_value($new, (int) $student->id);
+        self::assertNotEquals($original->id, $restored->id);
+        self::assertNotEquals($original->responseid, $restored->responseid);
+        foreach ([$original, $restored] as $value) {
+            self::assertNotNull($value->textformat);
+            self::assertSame($format, (int) $value->textformat);
+            self::assertSame(text_storage::encode($text), $value->textvalue);
+            self::assertNull($value->iscorrect);
+        }
+    }
+
+    /** Проверяет, что доказательство формы осталось вместе с собственным принятым ответом. */
+    private function assert_attempt_snapshot(int $attemptid): void {
+        global $DB;
+        $descriptor = $DB->get_field('smoothlingua_attempt', 'reviewsnapshot', ['id' => $attemptid], MUST_EXIST);
+        self::assertNotEmpty($descriptor);
+        self::assertTrue($DB->record_exists('smoothlingua_attemptpart', ['attemptid' => $attemptid]));
+    }
+
+    /** Возвращает непроверяемый ответ ровно в указанной активности и у указанного автора. */
+    private function written_value(stdClass $cm, int $userid): stdClass {
+        global $DB;
+        $lessonid = $DB->get_field('smoothlingua', 'lessonid', ['id' => $cm->instance, 'course' => $cm->course], MUST_EXIST);
+        $nodeid = $DB->get_field('smoothlingua_node', 'id', [
+            'lessonid' => $lessonid, 'sourcekey' => hash('sha256', 'removed'),
+        ], MUST_EXIST);
+        $response = $DB->get_record('smoothlingua_response', ['nodeid' => $nodeid], '*', MUST_EXIST);
+        self::assertNull($response->timechecked);
+        self::assertNull($response->correctunits);
+        self::assertNull($response->totalunits);
+        $attempt = $DB->get_record('smoothlingua_attempt', ['id' => $response->attemptid, 'userid' => $userid], 'id', MUST_EXIST);
+        $this->assert_attempt_snapshot((int) $attempt->id);
+        return $DB->get_record('smoothlingua_responsevalue', ['responseid' => $response->id], '*', MUST_EXIST);
     }
 
     /** @return array<string,array{string,string}> Каждый дефект внесён отдельно в подлинную копию. */

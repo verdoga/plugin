@@ -33,14 +33,23 @@ use moodle_url;
  * @license    http://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
  */
 final class lesson {
+    /** @var list<string> Имена эффективных флажков плеера. */
+    private const array PLAYER_FLAGS = ['hidecompleted', 'autoexpand', 'expandmedia', 'subtitles'];
+
     /** @var list<string> Ноды с собственными полями W. */
     private const array WIDGETS = ['question', 'multifill', 'singleChoice', 'multipleChoice', 'matching', 'ordering'];
 
     /** @var array<int,array{node:array,title:string}> Проекции владельцев для их видимых шагов. */
     private array $stepowners = [];
 
+    /** @var bool Регистрация редакторов допущённых полей полного GET. */
+    private bool $registereditors = false;
+
     /** @var context_module Контекст элемента курса. */
     private readonly context_module $context;
+
+    /** @var array{hidecompleted:bool,autoexpand:bool,expandmedia:bool,subtitles:bool,editable:bool,navigation:string} */
+    private readonly array $preferences;
 
     /**
      * Связывает параметры представления с одним принятым листом.
@@ -48,14 +57,22 @@ final class lesson {
      * @param core_renderer $output Штатный рендерер Moodle.
      * @param int $cmid Идентификатор элемента курса.
      * @param ?array $page Принятая проекция текущего листа.
-     * @param array{hidecompleted:bool,autoexpand:bool,editable:bool} $preferences Настройки показа.
+     * @param array $preferences Переданные настройки показа. Отсутствующие флажки выключены.
      */
     private function __construct(
         private readonly core_renderer $output,
         private readonly int $cmid,
         private readonly ?array $page,
-        private readonly array $preferences,
+        array $preferences,
     ) {
+        $flags = [];
+        foreach (self::PLAYER_FLAGS as $flag) {
+            $flags[$flag] = ($preferences[$flag] ?? false) === true;
+        }
+        $this->preferences = $flags + [
+            'editable' => ($preferences['editable'] ?? false) === true,
+            'navigation' => ($preferences['navigation'] ?? null) === 'panel' ? 'panel' : 'contents',
+        ];
         $this->context = $output->get_page()->context;
         $this->index_step_owners($page['nodes'] ?? []);
     }
@@ -67,7 +84,7 @@ final class lesson {
      * @param int $cmid Идентификатор элемента курса.
      * @param moodle_url $courseurl Штатная ссылка курса.
      * @param array $prepared Принятый Prepared из page_view.
-     * @param array{hidecompleted:bool,autoexpand:bool,editable:bool} $preferences Настройки показа.
+     * @param array $preferences Переданные настройки показа. Отсутствующие флажки выключены.
      * @return array Контекст соответствующего шаблона.
      */
     public static function export(
@@ -79,9 +96,10 @@ final class lesson {
     ): array {
         $export = new self($output, $cmid, $prepared['page'], $preferences);
         if ($prepared['managed'] !== null) {
-            return $export->fragment($courseurl, $prepared['pages'], $prepared['managed']);
+            return $export->fragment($prepared);
         }
-        return $export->document($courseurl, $prepared['metadata'], $prepared['pages']);
+        $export->registereditors = !empty($prepared['page']['viewnonce']);
+        return $export->document($courseurl, $prepared);
     }
 
     /**
@@ -93,6 +111,8 @@ final class lesson {
      * @param list<array> $pages Допущенное оглавление.
      * @param int $ownerid Идентификатор владельца упражнения.
      * @param string|null $basekey Подтверждённая предыдущая версия навигации.
+     * @param array $preferences Эффективные настройки и режим текущего документа.
+     * @param array|null $footernavigation Допущенные нижние ссылки.
      * @return array|null Готовые слоты принятого результата.
      */
     public static function export_action(
@@ -102,12 +122,9 @@ final class lesson {
         array $pages,
         int $ownerid,
         ?string $basekey,
+        array $preferences,
+        ?array $footernavigation,
     ): ?array {
-        $preferences = [
-            'hidecompleted' => (bool) get_user_preferences('smoothlingua_hidecompleted', false),
-            'autoexpand' => (bool) get_user_preferences('smoothlingua_autoexpand', false),
-            'editable' => true,
-        ];
         $export = new self($output, $cmid, $page, $preferences);
         $parentlevel = 3;
         $intask = false;
@@ -126,17 +143,20 @@ final class lesson {
         $card['expanded'] = true;
         $card['expandedvalue'] = 'true';
         $card['filtered'] = false;
+        $card['openbydefault'] = true;
         return [
             'cardhtml' => $output->render_from_template('mod_smoothlingua/lesson_managed_fragment', [
                 'workresponse' => true,
+                'cmid' => $cmid,
+                'preferencesjson' => $export->preferences_json(),
                 'card' => $card,
                 'page' => $page['locator'],
-                'viewnonce' => $page['viewnonce'],
+                'viewnonce' => $page['viewnonce'] ?? '',
                 'keepkeysjson' => self::map_json($page['keepkeys']),
                 'branchkeysjson' => self::map_json($page['branchkeys']),
                 'viewkeysjson' => self::map_json($page['viewkeys']),
             ]),
-            'navigation' => $export->work_navigation($pages, $basekey),
+            'navigation' => $export->work_navigation($pages, $basekey, $footernavigation),
         ];
     }
 
@@ -168,51 +188,54 @@ final class lesson {
     }
 
     /**
-     * Готовит одно совместимое обновление обеих областей навигации.
+     * Готовит замену выбранной навигации и нижних ссылок.
      *
      * @param list<array> $pages Допущенное оглавление.
      * @param string|null $basekey Предыдущая подтверждённая версия навигации.
-     * @return array|null Ключи и идентифицированные HTML-слоты.
+     * @param array|null $footer Допущенные нижние ссылки.
+     * @return array|null Ключи, режим и HTML обоих слотов.
      */
-    private function work_navigation(array $pages, ?string $basekey): ?array {
+    private function work_navigation(array $pages, ?string $basekey, ?array $footer): ?array {
         $key = $this->page['navkey'];
-        if ($basekey === null || $basekey === $key) {
+        if ($basekey === null || $basekey === $key || $footer === null) {
             return null;
         }
-        $courseid = $this->output->get_page()->course->id;
-        $courseurl = new moodle_url('/course/view.php', ['id' => $courseid]);
-        $navigation = $this->navigation($courseurl, $pages, $this->page['locator'], $this->page['selectedchoices']);
-        $html = $this->output->render_from_template('mod_smoothlingua/lesson_managed_fragment', [
-            'workresponse' => true,
-            'worknavigation' => true,
-            'navigation' => $navigation,
-            'selecthtml' => $this->output->render($this->page_select($navigation, $pages)),
-        ]);
-        return ['basekey' => $basekey, 'key' => $key, 'html' => $html];
+        $mode = $this->preferences['navigation'];
+        $navigation = $this->navigation($pages);
+        $html = $mode === 'contents'
+            ? $this->output->render_from_template('mod_smoothlingua/lesson_navigation', $navigation)
+            : $this->output->render_from_template('mod_smoothlingua/lesson_page_select', $navigation);
+        return [
+            'basekey' => $basekey,
+            'key' => $key,
+            'mode' => $mode,
+            'html' => $html,
+            'footer' => $this->output->render_from_template('mod_smoothlingua/lesson_footer_navigation', $footer),
+        ];
     }
 
     /**
      * Собирает основной контекст урока.
      *
      * @param moodle_url $courseurl Ссылка курса.
-     * @param array $metadata Метаданные принятого урока.
-     * @param list<array> $pages Допущенные страницы в авторском порядке.
-     * @return array Контекст основного шаблона.
+     * @param array $prepared Принятая проекция.
+     * @return array Контекст основного шаблона и правой панели.
      */
-    private function document(moodle_url $courseurl, array $metadata, array $pages): array {
+    private function document(moodle_url $courseurl, array $prepared): array {
+        $metadata = $prepared['metadata'];
+        $pages = $prepared['pages'];
         $locator = $this->page['locator'] ?? null;
         $choices = $this->page['selectedchoices'] ?? [];
-        $navigation = $this->navigation($courseurl, $pages, $locator, $choices);
         $nodes = $this->nodes($this->page['nodes'] ?? []);
         $scope = $this->filter_scope($nodes);
-        $subtitle = $metadata['subtitle'] ?? '';
+        require_once(__DIR__ . '/../../lib.php');
+        $subtitle = smoothlingua_subtitle_text($metadata['subtitle'] ?? null);
         $url = $this->view_url($locator, $choices, $this->selected_anchor($this->page['nodes'] ?? []));
         return [
             'rootid' => "smoothlingua-lesson-{$this->cmid}",
             'cmid' => $this->cmid,
             'contextid' => $this->context->id,
             'locator' => $locator,
-            'selectedchoices' => $choices,
             'selectedchoicesjson' => self::map_json($choices),
             'assignmentchoices' => page_view::encode_choices($this->page['assignmentchoices'] ?? []),
             'staleassignment' => $this->page['staleassignment'] ?? false,
@@ -222,20 +245,26 @@ final class lesson {
             'checkurl' => (new moodle_url('/mod/smoothlingua/check.php'))->out(false),
             'sesskey' => isset($this->page['viewnonce']) ? sesskey() : '',
             'headingid' => "smoothlingua-page-title-{$this->cmid}",
-            'lessonheadinghtml' => '',
+            'lessonheadingid' => "smoothlingua-lesson-title-{$this->cmid}",
+            'lessontitlehtml' => self::literal(self::lesson_title($metadata)),
+            'showlessonheading' => false,
+            'corelessonheading' => false,
             'subtitlehtml' => self::literal($subtitle),
             'hassubtitle' => $subtitle !== '',
             'haspages' => $pages !== [],
             'pagetitlehtml' => self::literal($this->page === null
                 ? get_string('lessoncontent', 'mod_smoothlingua')
                 : self::page_title($this->page)),
-            'navigation' => $navigation,
-            'selecthtml' => $pages === [] ? '' : $this->output->render($this->page_select($navigation, $pages)),
+            'navigation' => $this->navigation($pages),
+            'navigationmode' => $this->preferences['navigation'],
+            'panelmode' => $this->preferences['navigation'] === 'panel',
+            'footernavigation' => $prepared['footernavigation'] + ['cmid' => $this->cmid],
+            'statistics' => lesson_statistics::export($prepared['statistics'], $this->cmid),
+            'settings' => $this->preferences + ['cmid' => $this->cmid],
             'canonicalurl' => $url->out(false),
             'viewurl' => $this->view_url()->out(false),
             'courseurl' => $courseurl->out(false),
-            'hidecompleted' => $this->preferences['hidecompleted'],
-            'autoexpand' => $this->preferences['autoexpand'],
+            'preferencesjson' => $this->preferences_json(),
             'canpersistpreferences' => $this->preferences['editable'],
             'hasitems' => $nodes !== [],
             'showfilterempty' => $scope['hasmaterial'] && !$scope['visible'],
@@ -246,16 +275,11 @@ final class lesson {
     /**
      * Собирает только разрешённую замену и изменившиеся области навигации.
      *
-     * @param moodle_url $courseurl Ссылка курса.
-     * @param list<array> $pages Принятый список страниц.
-     * @param array $managed Подтверждённый итог P.
+     * @param array $prepared Принятая проекция.
      * @return array Контекст конверта Fragment.
      */
-    private function fragment(
-        moodle_url $courseurl,
-        array $pages,
-        array $managed,
-    ): array {
+    private function fragment(array $prepared): array {
+        $managed = $prepared['managed'];
         $outcome = $managed['outcome'];
         $selected = $outcome === 'selected';
         $refresh = $outcome === 'refresh';
@@ -266,10 +290,11 @@ final class lesson {
             $url->set_anchor($target['selectedassignmentlink'] ?? $this->tab_id($managed['block'], $branch));
         }
         $navchanged = !$refresh && $managed['navchanged'];
-        $navigation = $navchanged
-            ? $this->navigation($courseurl, $pages, $managed['page'], $managed['selectedchoices'])
-            : false;
         return [
+            'cmid' => $this->cmid,
+            'navigationmode' => $this->preferences['navigation'],
+            'panelmode' => $this->preferences['navigation'] === 'panel',
+            'preferencesjson' => $refresh ? '' : $this->preferences_json(),
             'outcome' => $outcome,
             'selected' => $selected,
             'denied' => $outcome === 'denied',
@@ -291,76 +316,66 @@ final class lesson {
             'reason' => $managed['reason'] === null ? '' : get_string($managed['reason'], 'mod_smoothlingua'),
             'target' => $target,
             'navchanged' => $navchanged,
-            'navigation' => $navigation,
-            'selecthtml' => $navigation && $pages !== [] ? $this->output->render($this->page_select($navigation, $pages)) : '',
+            'navigation' => $navchanged ? $this->navigation($prepared['pages']) : false,
+            'footernavigation' => $navchanged ? $prepared['footernavigation'] : false,
+            'statistics' => $selected ? lesson_statistics::export($prepared['statistics'], $this->cmid) : false,
         ];
     }
 
     /**
-     * Строит список и счётчик обоих представлений навигации.
+     * Строит выбранное представление из одного списка ссылок.
      *
-     * @param moodle_url $courseurl Ссылка курса.
      * @param list<array> $pages Допущенный список в авторском порядке.
-     * @param ?string $selected Канонический локатор текущего листа.
-     * @param array<int,int> $choices Принятый выбор текущего листа.
-     * @return array Контекст основного потока и боковой области.
+     * @return array Контекст ссылки или формы.
      */
-    private function navigation(moodle_url $courseurl, array $pages, ?string $selected, array $choices): array {
+    private function navigation(array $pages): array {
         $links = [];
-        $total = 0;
-        $done = 0;
         foreach ($pages as $page) {
-            $current = $selected === $page['locator'];
-            $required = $page['required'];
-            $completed = $required && $page['completed'];
-            $total += (int) $required;
-            $done += (int) $completed;
+            $current = ($this->page['locator'] ?? null) === $page['locator'];
             $links[] = [
                 'labelhtml' => self::literal(self::page_title($page)),
-                'url' => $this->view_url($page['locator'], $current ? $choices : [])->out(false),
+                'url' => $this->view_url($page['locator'], $current ? $this->page['selectedchoices'] : [])->out(false),
                 'current' => $current,
-                'required' => $required,
-                'completed' => $completed,
             ];
         }
-        return [
-            'pages' => $links,
-            'courseurl' => $courseurl->out(false),
-            'hasrequired' => $total > 0,
-            'done' => $done,
-            'total' => $total,
-            'progresslabel' => $total > 0
-                ? get_string('lessonpagesprogress', 'mod_smoothlingua', (object) ['done' => $done, 'total' => $total])
-                : '',
-            'cmid' => $this->cmid,
-        ];
+        $selecthtml = '';
+        if ($links !== [] && $this->preferences['navigation'] === 'panel') {
+            $selecthtml = $this->output->render($this->page_select($links));
+        }
+        return ['cmid' => $this->cmid, 'pages' => $links, 'selecthtml' => $selecthtml];
     }
 
     /**
-     * Использует те же ссылки для штатного перехода по кнопке Go.
+     * Использует те же ссылки для перехода штатной кнопкой Moodle.
      *
-     * @param array $navigation Контекст списка ссылок.
-     * @param list<array> $pages Исходные подписи того же списка.
+     * @param list<array> $links Подписи и URL разрешённых листов.
      * @return url_select Штатная форма Moodle.
      */
-    private function page_select(array $navigation, array $pages): url_select {
+    private function page_select(array $links): url_select {
         $options = [];
         $current = '';
-        foreach ($navigation['pages'] as $index => $link) {
-            $title = self::page_title($pages[$index]);
-            if ($link['completed']) {
-                $title = get_string('lessonpagecompleted', 'mod_smoothlingua', $title);
-            }
-            $options[$link['url']] = self::literal($title);
+        foreach ($links as $link) {
+            $options[$link['url']] = $link['labelhtml'];
             if ($link['current']) {
                 $current = $link['url'];
             }
         }
-        $select = new url_select($options, $current, [], "smoothlingua-page-go-{$this->cmid}", get_string('go', 'core'));
+        $select = new url_select(
+            $options, $current, [], "smoothlingua-page-go-{$this->cmid}", get_string('lessonpageshow', 'mod_smoothlingua'),
+        );
         $select->attributes['id'] = "smoothlingua-page-select-{$this->cmid}";
         $select->class = 'urlselect w-auto mw-100';
         $select->set_label(get_string('lessonpages', 'mod_smoothlingua'), ['class' => 'me-2']);
         return $select;
+    }
+
+    /**
+     * Передаёт четыре эффективных флажка в допущенном конверте.
+     *
+     * @return string Каноническая карта для HTML-атрибута.
+     */
+    private function preferences_json(): string {
+        return json_encode(array_intersect_key($this->preferences, array_flip(self::PLAYER_FLAGS)), JSON_THROW_ON_ERROR);
     }
 
     /**
@@ -396,18 +411,13 @@ final class lesson {
      * @return moodle_url Штатная ссылка.
      */
     private function view_url(?string $locator = null, array $choices = [], ?string $anchor = null): moodle_url {
-        $params = ['id' => $this->cmid];
-        if ($locator !== null) {
-            $params['page'] = $locator;
+        $assignments = $locator !== null && $locator === ($this->page['locator'] ?? null)
+            ? ($this->page['assignmentchoices'] ?? []) : [];
+        $url = page_view::view_url($this->cmid, $locator, $choices, $assignments);
+        if ($anchor !== null) {
+            $url->set_anchor($anchor);
         }
-        if ($choices !== []) {
-            $params['variant'] = page_view::encode_choices($choices);
-        }
-        $assignments = $this->page['assignmentchoices'] ?? [];
-        if ($locator !== null && $locator === ($this->page['locator'] ?? null) && $assignments !== []) {
-            $params['assignment'] = page_view::encode_choices($assignments);
-        }
-        return new moodle_url('/mod/smoothlingua/view.php', $params, $anchor);
+        return $url;
     }
 
     /**
@@ -538,6 +548,29 @@ final class lesson {
         $state = $node['workstate'] ?? ($this->stepowners[$node['nodeid']]['node']['workstate'] ?? null);
         $stepstate = $type === 'step' ? ($state['steps'][$node['nodeid']] ?? null) : null;
         $actions = $this->work_actions($node, $state, $owner, $appearance['title']);
+        $authortitle = self::node_title($node);
+        $title = $appearance['title'];
+        $cardtype = self::card_type($type, $title, $authortitle === '');
+        $fields = false;
+        $widgeterrortitle = '';
+        $widgeterroricon = false;
+        $ownerresult = $owner ? self::result_text(self::final_result($node, $state)) : '';
+        if ($widget) {
+            $node['editormount'] = $type === 'multifill' ? bin2hex(random_bytes(16)) : '';
+            $node['registereditor'] = $this->registereditors;
+            $fields = exercise_fields::export($node, $domid, $this->context, [
+                'nested' => !$owner,
+                'authortitle' => $authortitle,
+                'cardtype' => $owner || $type === 'multifill' ? false : $cardtype,
+            ], $this->preferences['subtitles']);
+            if ($owner) {
+                $ownerresult = $ownerresult !== '' ? $ownerresult : ($fields['resulttext'] ?? '');
+                $fields['resulttext'] = null;
+            } else {
+                [$title, $cardtype, $widgeterrortitle, $widgeterroricon] =
+                    self::widget_heading($node, $title, $cardtype, $fields);
+            }
+        }
         return [
             'isheading' => $type === 'heading' || $type === 'variant',
             'istheory' => self::is_material($type),
@@ -545,8 +578,13 @@ final class lesson {
             'isstep' => $type === 'step',
             'isvariants' => $type === 'variants',
             'iswidget' => $widget && !$owner,
-            'titlehtml' => self::literal($appearance['title']),
-            'hastitle' => $appearance['title'] !== '',
+            'titlehtml' => self::literal($title),
+            'authortitlehtml' => self::literal($appearance['authortitletext'] ?? ''),
+            'hasauthortitletext' => ($appearance['authortitletext'] ?? '') !== '',
+            'hastitle' => $title !== '',
+            'cardtype' => $type === 'variants' ? false : $cardtype,
+            'widgeterrortitle' => $widgeterrortitle,
+            'widgeterroricon' => $widgeterroricon,
             'headingid' => "$domid-title",
             'h4' => $level === 4,
             'h5' => $level === 5,
@@ -554,6 +592,8 @@ final class lesson {
             'domid' => $domid,
             'panelid' => "$domid-panel",
             'hasdisclosure' => $appearance['disclosure'] !== 'none',
+            'preferencedisclosure' => $appearance['preferencedisclosure'],
+            'openbydefault' => $appearance['openbydefault'],
             'expanded' => $appearance['disclosure'] !== 'closed',
             'expandedvalue' => $appearance['disclosure'] === 'closed' ? 'false' : 'true',
             'filtered' => false,
@@ -566,17 +606,24 @@ final class lesson {
             'hasbody' => $appearance['body'] !== false,
             'menuhtml' => $owner ? $this->work_menu($node, $domid, $appearance['title'] !== '') : $appearance['menuhtml'],
             'untitledmeetingmenu' => $owner && $appearance['title'] === '' && isset($node['meetingurl']),
-            'fields' => $widget ? exercise_fields::export($node, $domid, $this->context) : false,
+            'fields' => $fields,
+            'editornode' => $type === 'multifill' ? $node['nodeid'] : null,
+            'editormount' => $type === 'multifill' ? $node['editormount'] : '',
+            'editorregistered' => $type === 'multifill' && $this->registereditors,
             'completed' => $completed,
             'completedvalue' => $completed ? 'true' : 'false',
             'status' => $owner ? self::review_status($node['work']['status'] ?? null) : [],
             'reviewresult' => $owner && isset($node['work']['status']['reviewdetail'])
                 ? review_result::export($node['work']['status']['reviewdetail']) : null,
-            'resulttext' => match ($type) {
-                'task' => self::result_text($node['work']['result'] ?? (!empty($state['finalized']) ? $state['outcome'] : null)),
-                'step' => self::result_text($stepstate['outcome'] ?? ($stepstate === null ? null : self::saved_step_result($node))),
-                default => '',
-            },
+            'resulttext' => $owner && $widget
+                ? $ownerresult
+                : match ($type) {
+                    'task' => self::result_text($node['work']['result'] ?? self::final_result($node, $state)),
+                    'step' => self::result_text(
+                        $stepstate['outcome'] ?? ($stepstate === null ? null : self::saved_step_result($node)),
+                    ),
+                    default => '',
+                },
             'speakingmessage' => $owner ? self::speaking_message($node['speakingstate'] ?? null) : '',
             'speakingrows' => $speakingrows,
             'assignmentrows' => $owner ? $this->assignment_rows($node, $this->page['selectedchoices'] ?? []) : [],
@@ -594,6 +641,93 @@ final class lesson {
             'actions' => $actions,
             'hasactions' => $actions !== [],
         ];
+    }
+
+    /**
+     * Отмечает, когда сама видимая подпись уже называет тип карточки.
+     *
+     * @param string $type Тип допущённой ноды.
+     * @param string $title Отображаемое название.
+     * @param bool $generated Отсутствует авторское название.
+     * @return array Контекст общей иконки.
+     */
+    private static function card_type(string $type, string $title, bool $generated): array {
+        $includes = $generated && in_array($type, ['task', 'step'], true);
+        return card_type::export($type, $title, $includes);
+    }
+
+    /**
+     * Выбирает единственное место заголовка и значка вложенного виджета.
+     *
+     * @param array $node Допущённая нода виджета.
+     * @param string $title Литеральное имя оболочки.
+     * @param array $cardtype Иконка и подпись типа оболочки.
+     * @param array $fields Принятый результат проекции виджета.
+     * @return array Заголовок, тип и отдельная подпись ошибки без заголовка.
+     */
+    private static function widget_heading(array $node, string $title, array $cardtype, array $fields): array {
+        $type = $node['nodetype'];
+        if ($fields['usesauthortitle']) {
+            return ['', false, '', false];
+        }
+        if ($fields['error'] !== null) {
+            if ($title !== '') {
+                return [$title, $cardtype, '', false];
+            }
+            return ['', false, $cardtype['typelabel'], ['pixkey' => $cardtype['pixkey'], 'typelabel' => '']];
+        }
+        if ($title === '' && in_array($type, ['singleChoice', 'multipleChoice', 'matching'], true)) {
+            return ['', false, '', false];
+        }
+        if ($type === 'multifill') {
+            $ordinal = $node['headingordinal'] ?? 0;
+            if ($title === '' && $ordinal > 0) {
+                $title = get_string('playerwidgettask', 'mod_smoothlingua', $ordinal);
+            }
+            if ($title !== '' && $fields['headingresult'] !== null) {
+                $title = get_string('playerwidgetheadingresult', 'mod_smoothlingua', (object) [
+                    'result' => $fields['headingresult'],
+                    'title' => $title,
+                ]);
+            }
+        }
+        return [$title, $cardtype, '', false];
+    }
+
+    /**
+     * Выбирает суммарный результат текущей работы с проверкой её идентичности.
+     *
+     * @param array $node Владелец текущей работы.
+     * @param array|null $state Состояние текущего маршрута.
+     * @return array|null Результат финальной сдачи.
+     */
+    private static function final_result(array $node, ?array $state): ?array {
+        if (empty($state['finalized'])) {
+            return $state === null ? ($node['work']['result'] ?? null) : null;
+        }
+        return self::redo_result($node, $state);
+    }
+
+    /**
+     * Выбирает подтверждённый итог владельца для его действия повтора.
+     *
+     * @param array $node Допущённый владелец работы.
+     * @param array $state Состояние на маршруте выданного действия.
+     * @return array|null Счётчики итоговой сдачи этого маршрута.
+     */
+    private static function redo_result(array $node, array $state): ?array {
+        if (($state['finalized'] ?? false) !== true) {
+            return null;
+        }
+        if (isset($state['outcome'])) {
+            return is_array($state['outcome']) ? $state['outcome'] : null;
+        }
+        $attemptid = $state['attemptid'] ?? null;
+        if (!is_int($attemptid) || $attemptid <= 0 || ($node['workresultattemptid'] ?? null) !== $attemptid) {
+            return null;
+        }
+        $result = $node['workresult'] ?? null;
+        return is_array($result) ? $result : null;
     }
 
     /**
@@ -734,7 +868,15 @@ final class lesson {
                 continue;
             }
             $label = get_string($labels[$action], 'mod_smoothlingua');
+            $result = match ($action) {
+                'redo' => self::redo_result($node, $state),
+                'redostep' => $state['steps'][$node['nodeid']]['outcome'] ?? null,
+                default => null,
+            };
+            $total = $result['totalunits'] ?? null;
             $actions[] = [
+                'perfectresult' => ($result['state'] ?? 'checked') === 'checked'
+                    && is_int($total) && $total > 0 && ($result['correctunits'] ?? null) === $total,
                 'action' => $action,
                 'label' => $label,
                 'namehtml' => self::literal(get_string(
@@ -763,16 +905,17 @@ final class lesson {
             if (isset($node['viewnonce'])) {
                 $url->param('viewnonce', $node['viewnonce']);
             }
-            $card = material::project($node, $siblings, $domid, $this->context, $url);
-            $disclosure = $card['disclosure'];
-            if ($type === 'answerKey' || $type === 'script') {
-                $disclosure = 'closed';
-            } else if ($type === 'note' || ($disclosure === 'closed' && $this->preferences['autoexpand'])) {
-                $disclosure = 'open';
-            }
+            $card = material::project($node, $siblings, $domid, $this->context, $url, $this->preferences['subtitles']);
+            $defaultdisclosure = $type === 'script' ? 'closed' : $card['disclosure'];
+            $media = $type === 'media';
+            $expand = $this->preferences['autoexpand'] || ($media && $this->preferences['expandmedia']);
+            $disclosure = $defaultdisclosure === 'closed' && $expand ? 'open' : $defaultdisclosure;
             return [
                 'title' => $card['title'],
+                'authortitletext' => $card['authortitletext'],
                 'disclosure' => $disclosure,
+                'preferencedisclosure' => $defaultdisclosure !== 'none' ? ($media ? 'media' : 'card') : '',
+                'openbydefault' => $defaultdisclosure === 'open',
                 'body' => ['parts' => $card['parts']],
                 'menuhtml' => $card['menuhtml'],
             ];
@@ -780,18 +923,27 @@ final class lesson {
 
         $title = $owner ? self::task_title($node) : self::node_title($node);
         $disclosure = 'none';
+        $defaultopen = false;
         if ($owner || $type === 'step') {
             if ($type === 'step' && $title === '') {
                 $title = get_string('playerstep', 'mod_smoothlingua', $stepnumber);
             }
             $active = $this->stepowners[$node['nodeid']]['node']['workstate']['stepid'] ?? null;
-            $open = $this->preferences['autoexpand'] || ($type === 'step' && ($stepnumber === 1 || $active === $node['nodeid']));
+            $defaultopen = $type === 'step' && ($stepnumber === 1 || $active === $node['nodeid']);
+            $open = $this->preferences['autoexpand'] || $defaultopen;
             $disclosure = $open ? 'open' : 'closed';
         } else if ($type === 'heading' && $title === '') {
             $title = get_string('nodetype_heading', 'mod_smoothlingua');
         }
         $body = in_array($type, ['task', 'step', 'variant'], true) ? $this->structural_body($node, $domid) : false;
-        return ['title' => $title, 'disclosure' => $disclosure, 'body' => $body, 'menuhtml' => ''];
+        return [
+            'title' => $title,
+            'disclosure' => $disclosure,
+            'preferencedisclosure' => $disclosure !== 'none' ? 'card' : '',
+            'openbydefault' => $defaultopen,
+            'body' => $body,
+            'menuhtml' => '',
+        ];
     }
 
     /**
@@ -854,7 +1006,7 @@ final class lesson {
      * @param array $node Одна допущенная нода.
      * @return string Точный текст названия.
      */
-    private static function node_title(array $node): string {
+    public static function node_title(array $node): string {
         $body = '';
         foreach ($node['data'] as $part) {
             if ($part['datatype'] !== 'text' || !is_string($part['value'])) {
@@ -882,7 +1034,8 @@ final class lesson {
         if ($data === []) {
             return false;
         }
-        return ['parts' => array_column(material::project_data($data, "$domid-body", $this->context), 'part')];
+        $parts = material::project_data($data, "$domid-body", $this->context, $this->preferences['subtitles']);
+        return ['parts' => array_column($parts, 'part')];
     }
 
     /**
@@ -949,7 +1102,9 @@ final class lesson {
         $items = $this->variant_items($node['nodes'], $children, $panels);
         $activescope = $this->active_scope($items, $commonscope);
         $title = self::node_title($node);
+        $label = $title !== '' ? $title : get_string('playervariants', 'mod_smoothlingua');
         $body = $this->structural_body($node, $domid);
+        $assignmentmessage = self::assignment_message($node['assignmentstate']);
         $menu = isset($node['meetingurl']) ? card_menu::render(
             $this->output, [self::meeting_action($node['meetingurl'])], $domid, get_string('actions'), "$domid-title",
         ) : '';
@@ -957,10 +1112,12 @@ final class lesson {
             'blockid' => $block,
             'domid' => $domid,
             'headingid' => "$domid-title",
-            'titlehtml' => self::literal($title === '' ? get_string('playervariants', 'mod_smoothlingua') : $title),
+            'titlehtml' => self::literal($label),
+            'cardtype' => card_type::export('variants', $label),
             'hasheading' => $title !== '',
             'hasheader' => $title !== '' || $menu !== '',
-            'hiddenheading' => $title === '' && ($tabs !== [] || $menu !== ''),
+            'hiddenheading' => $title === '' && ($tabs !== [] || $assignmentrows !== [] || $menu !== ''
+                || $body !== false || $activescope['visible'] || $assignmentmessage !== ''),
             'menuhtml' => $menu,
             'h4' => $level === 4,
             'h5' => $level === 5,
@@ -976,7 +1133,7 @@ final class lesson {
             'selectedassignmentlink' => $selectedrow['linkid'] ?? null,
             'hasselected' => $selected !== null,
             'haschoices' => $tabs !== [],
-            'assignmentmessage' => self::assignment_message($node['assignmentstate']),
+            'assignmentmessage' => $assignmentmessage,
             'assignmentrows' => $assignmentrows,
             'assignmentselectionneeded' => $assignmentrows !== [] && $selectedrow === null,
             'body' => $body,
@@ -1024,6 +1181,7 @@ final class lesson {
             'tabid' => $tabid,
             'panelid' => $this->node_id($block) . "-panel-$branch",
             'labelhtml' => self::literal($title),
+            'cardtype' => card_type::export('variant', $title, ($choice['title'] ?? '') === ''),
             'href' => $managed ? $this->view_url($this->page['locator'], $routes, $tabid)->out(false) : '',
             'selected' => $active,
             'selectedvalue' => $active ? 'true' : 'false',
@@ -1052,7 +1210,13 @@ final class lesson {
     ): array {
         $panelid = $this->node_id($block) . "-panel-$branch";
         $body = $node === null ? false : $this->structural_body($node, $panelid);
-        $children = $this->nodes($node['nodes'] ?? [], $parentlevel, $intask);
+        $register = $this->registereditors;
+        $this->registereditors = $register && $active;
+        try {
+            $children = $this->nodes($node['nodes'] ?? [], $parentlevel, $intask);
+        } finally {
+            $this->registereditors = $register;
+        }
         $scope = $this->filter_scope($children);
         return [
             'branchid' => $branch,
@@ -1282,7 +1446,15 @@ final class lesson {
         $choices = $this->page['assignmentchoices'] ?? [];
         $selected = $node['nodetype'] === 'variants' && ($node['selectedbranch'] ?? null) === null
             ? null : ($choices[$target] ?? (count($rows) === 1 ? $rows[0]['assignmentid'] : null));
-        $branches = array_column($node['choices'] ?? [], 'title', 'nodeid');
+        $branches = [];
+        foreach ($node['choices'] ?? [] as $index => $choice) {
+            $title = $choice['title'] ?? '';
+            $generated = $title === '';
+            $branches[$choice['nodeid']] = [
+                'title' => $generated ? get_string('playervariant', 'mod_smoothlingua', $index + 1) : $title,
+                'generated' => $generated,
+            ];
+        }
         $result = [];
         foreach ($rows as $assignment) {
             $id = $assignment['assignmentid'];
@@ -1291,7 +1463,7 @@ final class lesson {
                 $matches = array_filter($rows, static fn(array $row): bool => $row['branchnodeid'] === $branch);
                 $selected = count($matches) === 1 ? $id : null;
             }
-            $result[] = $this->assignment_row($node, $assignment, $routes, $branches[$branch ?? 0] ?? '', $selected === $id);
+            $result[] = $this->assignment_row($node, $assignment, $routes, $branches[$branch ?? 0] ?? null, $selected === $id);
         }
         return $result;
     }
@@ -1302,11 +1474,17 @@ final class lesson {
      * @param array $node Выданная цель.
      * @param array $assignment Действующие роль и проход учащегося.
      * @param array<int,int> $routes Варианты за пределами цели.
-     * @param string $branchname Название текущей ветви.
+     * @param array{title:string,generated:bool}|null $branchtitle Название допущённой ветви.
      * @param bool $selected Этот состав отображается.
      * @return array Строка списка назначений.
      */
-    private function assignment_row(array $node, array $assignment, array $routes, string $branchname, bool $selected): array {
+    private function assignment_row(
+        array $node,
+        array $assignment,
+        array $routes,
+        ?array $branchtitle,
+        bool $selected,
+    ): array {
         $target = $node['nodeid'];
         $id = $assignment['assignmentid'];
         $branch = $assignment['branchnodeid'];
@@ -1332,7 +1510,9 @@ final class lesson {
             'url' => $url->out(false),
             'selected' => $selected,
             'groupname' => $assignment['groupname'],
-            'branchname' => $branchname,
+            'branchnamehtml' => self::literal($branchtitle['title'] ?? ''),
+            'branchcardtype' => $branchtitle === null ? false
+                : card_type::export('variant', $branchtitle['title'], $branchtitle['generated']),
             'members' => implode(', ', array_column($assignment['members'], 'nickname')),
             'role' => get_string('assignmentrole', 'mod_smoothlingua', $assignment['roleindex']),
             'pass' => get_string('assignmentpass', 'mod_smoothlingua', (object) [
@@ -1507,7 +1687,7 @@ final class lesson {
      * @param string $text Исходный текст.
      * @return string Экранированный текст для triple Mustache.
      */
-    private static function literal(string $text): string {
+    public static function literal(string $text): string {
         return htmlspecialchars($text, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8', true);
     }
 }

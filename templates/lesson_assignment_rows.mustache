@@ -25,7 +25,9 @@
             <a id="{{linkid}}" href="{{url}}" {{#branchid}}data-sl-assignment-link data-sl-branch="{{.}}"
                 data-sl-assignment-id="{{assignmentid}}" data-sl-pass-no="{{passno}}" aria-controls="{{panelid}}"{{/branchid}}
                 {{#selected}}aria-current="true"{{/selected}}><strong>{{groupname}}</strong></a>
-            {{#branchname}}<span>{{.}}</span>{{/branchname}}
+            {{#branchcardtype}}
+                <span>{{> mod_smoothlingua/card_type_icon }}<span data-sl-card-title-text>{{{branchnamehtml}}}</span></span>
+            {{/branchcardtype}}
             <span>{{role}}</span>
             <span>{{pass}}</span>
         </div>

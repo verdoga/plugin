@@ -19,10 +19,12 @@ declare(strict_types=1);
 namespace mod_smoothlingua\output;
 
 use cm_info;
+use context_module;
 use core\output\renderer_base;
 use html_writer;
 use mod_smoothlingua\local\content\asset_file;
 use mod_smoothlingua\local\player\review_snapshot;
+use mod_smoothlingua\local\player\written_response;
 
 /**
  * Показывает неизменяемую обычную работу после допуска автора или проверяющего.
@@ -85,16 +87,23 @@ final class work_history {
         $tree = self::data_tree($parts, $position, 0);
         $types = ['heading', 'text', 'instruction', 'note', 'alt', 'script', 'hint', 'example', 'wordList', 'table', 'media'];
         if (in_array($item['nodetype'], $types, true)) {
-            $projection = material::project(['nodetype' => $item['nodetype'], 'data' => $tree], [], "sl-saved-$index", $cm->context, null);
+            $projection = material::project(
+                ['nodetype' => $item['nodetype'], 'data' => $tree],
+                [],
+                "sl-saved-$index",
+                $cm->context,
+                null,
+                subtitles: false,
+            );
             $heading = $projection['authortitle'] || $item['nodetype'] === 'heading' ? $output->heading(s($projection['title']), 4) : '';
             $html = $heading . $projection['menuhtml']
                 . $output->render_from_template('mod_smoothlingua/material', ['parts' => $projection['parts']]);
         } else {
-            $data = material::project_data($tree, "sl-saved-$index", $cm->context);
+            $data = material::project_data($tree, "sl-saved-$index", $cm->context, subtitles: false);
             $html = $output->render_from_template('mod_smoothlingua/material', ['parts' => array_column($data, 'part')]);
         }
         $answer = $answers[':' . $item['sourceid']] ?? null;
-        return $item['kind'] === 'widget' && $answer !== null ? $html . self::answer($answer) : $html;
+        return $item['kind'] === 'widget' && $answer !== null ? $html . self::answer($answer, $cm->context) : $html;
     }
 
     /** Переводит проверенную глубину в родную структуру формата урока. */
@@ -112,10 +121,10 @@ final class work_history {
     }
 
     /** Показывает пропуски, сохранённые значения и их исходные оценки. */
-    private static function answer(array $answer): string {
+    private static function answer(array $answer, context_module $context): string {
         $values = [];
         foreach ($answer['values'] as $value) {
-            if ($value['choiceindex'] !== null || trim($value['textvalue'] ?? '') !== '') {
+            if ($value['choiceindex'] !== null || $value['textformat'] !== null || trim($value['textvalue'] ?? '') !== '') {
                 $values[$value['inputindex']][] = $value;
             }
         }
@@ -126,6 +135,11 @@ final class work_history {
                 continue;
             }
             foreach ($values[$index] as $value) {
+                if ($value['textformat'] !== null) {
+                    $html = written_response::html($value['textvalue'], $value['textformat'], $context);
+                    $items[] = s($label ?? (string) $index) . html_writer::div($html, 'sl-written-answer');
+                    continue;
+                }
                 $details = array_filter(exercise_fields::saved_value_details($answer['inputkind'], $value),
                     static fn(?string $detail): bool => $detail !== null);
                 if ($value['iscorrect'] !== null) {

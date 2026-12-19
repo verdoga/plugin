@@ -105,7 +105,7 @@ final class lifecycle_test extends \advanced_testcase {
     public function test_pause_and_resume_invalidate_previous_choice_form(): void {
         $author = (int) get_admin()->id;
         $course = $this->getDataGenerator()->create_course();
-        $choice = ['type' => 'course', 'courseid' => (int) $course->id];
+        $choice = ['type' => 'course', 'courseid' => (int) $course->id, 'visible' => null];
         $jobid = $this->create_job($author, [
             'phase' => 'planning', 'status' => 'awaitingchoice', 'pendingaction' => 'course',
             'choiceversion' => 7, 'lastchoice' => json_encode($choice, JSON_THROW_ON_ERROR), 'nextcheck' => null,

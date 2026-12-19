@@ -15,7 +15,7 @@
 // along with Moodle.  If not, see <https://www.gnu.org/licenses/>.
 
 /**
- * Очистка рабочих файлов и пользовательских настроек при деинсталляции SmoothLingua.
+ * Адресная очистка при деинсталляции SmoothLingua.
  *
  * @package    mod_smoothlingua
  * @copyright  2026 SmoothLingua
@@ -26,17 +26,18 @@ declare(strict_types=1);
 
 use core\exception\moodle_exception;
 use mod_smoothlingua\local\import\workspace_path;
+use mod_smoothlingua\local\preference\profile;
 
 defined('MOODLE_INTERNAL') || die();
 
 /**
- * Удаляет рабочие файлы импорта и настройки показа до общей очистки данных в Moodle.
+ * Удаляет рабочие файлы, личные настройки, переключатели провайдеров и связи критериев.
  *
  * @return bool Признак завершённой очистки.
  * @throws moodle_exception Если путь небезопасен или удаление завершилось ошибкой.
  */
 function xmldb_smoothlingua_uninstall(): bool {
-    global $DB;
+    global $CFG;
 
     try {
         $directory = workspace_path::spool();
@@ -48,12 +49,12 @@ function xmldb_smoothlingua_uninstall(): bool {
         throw new moodle_exception('cannotdeletefile', 'error', '', null, 'mod_smoothlingua/imports', $failure);
     }
 
-    $preferences = ['smoothlingua_hidecompleted', 'smoothlingua_autoexpand'];
-    $DB->delete_records_list('user_preferences', 'name', $preferences);
-    // Штатный API также очищает значения, уже загруженные в текущем сеансе.
-    foreach ($preferences as $name) {
-        unset_user_preference($name);
+    mod_smoothlingua_unset_profile_preferences();
+    require_once($CFG->libdir . '/messagelib.php');
+    foreach (array_keys(message_get_providers_from_file('mod_smoothlingua')) as $provider) {
+        unset_config('mod_smoothlingua_' . $provider . '_disable', 'message');
     }
+    mod_smoothlingua_delete_activity_criteria();
     return true;
 }
 
@@ -88,4 +89,67 @@ function mod_smoothlingua_remove_import_spool(string $path, array $stat): void {
         }
     }
     workspace_path::remove($path, $stat, $operation);
+}
+
+/**
+ * Удаляет сохранённые настройки профиля со штатным перечитыванием сеансов.
+ */
+function mod_smoothlingua_unset_profile_preferences(): void {
+    global $DB, $USER;
+
+    $DB->mark_tables_for_primary('user_preferences');
+    $preferences = array_keys(profile::privacy_metadata());
+    [$names, $params] = $DB->get_in_or_equal($preferences, SQL_PARAMS_NAMED, 'slpreference');
+    $params['afterid'] = 0;
+    $limit = 200;
+    do {
+        $records = $DB->get_records_select(
+            'user_preferences', "id > :afterid AND name $names", $params, 'id', 'id, userid, name', 0, $limit,
+        );
+        foreach ($records as $record) {
+            $params['afterid'] = (int) $record->id;
+            if (in_array($record->name, $preferences, true)) {
+                unset_user_preference($record->name, (int) $record->userid);
+            }
+        }
+    } while (count($records) === $limit);
+
+    // Учитываем сохранённый в текущем сеансе снимок даже после удаления строки другим сеансом.
+    foreach ($preferences as $name) {
+        unset($USER->preference[$name]);
+    }
+}
+
+/**
+ * Удаляет действующие критерии курса до штатного удаления принадлежащих модулю CM.
+ */
+function mod_smoothlingua_delete_activity_criteria(): void {
+    global $CFG, $DB;
+
+    require_once($CFG->libdir . '/completionlib.php');
+    require_once($CFG->dirroot . '/completion/criteria/completion_criteria_activity.php');
+    $DB->mark_tables_for_primary('course_completion_criteria', 'course_modules', 'modules');
+    $sql = 'SELECT cc.id, cc.course, cc.moduleinstance
+              FROM {course_completion_criteria} cc
+              JOIN {course_modules} cm ON cm.id = cc.moduleinstance AND cm.course = cc.course
+              JOIN {modules} m ON m.id = cm.module AND m.name = cc.module
+             WHERE cc.criteriatype = :activity AND cc.module = :modname AND cc.id > :afterid
+          ORDER BY cc.id';
+    $params = ['activity' => COMPLETION_CRITERIA_TYPE_ACTIVITY, 'modname' => 'smoothlingua', 'afterid' => 0];
+    $limit = 200;
+    do {
+        $records = $DB->get_records_sql($sql, $params, 0, $limit);
+        foreach ($records as $record) {
+            $params['afterid'] = (int) $record->id;
+            $criterion = completion_criteria_activity::fetch([
+                'id' => $record->id,
+                'course' => $record->course,
+                'module' => $params['modname'],
+                'moduleinstance' => $record->moduleinstance,
+            ]);
+            if ($criterion !== false && !$criterion->delete()) {
+                throw new moodle_exception('cannotdeleteactivitycriterion', 'mod_smoothlingua');
+            }
+        }
+    } while (count($records) === $limit);
 }

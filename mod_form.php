@@ -45,8 +45,8 @@ final class mod_smoothlingua_mod_form extends moodleform_mod {
         if ($this->get_coursemodule() === null) {
             $mform->addElement('static', 'importrequired', '', s(get_string('manualcreationdisabled', 'mod_smoothlingua')));
             if (has_all_capabilities(['moodle/site:config', 'mod/smoothlingua:import'], context_system::instance())) {
-                $url = new moodle_url('/mod/smoothlingua/imports.php');
-                $link = html_writer::link($url, s(get_string('imports', 'mod_smoothlingua')));
+                $url = new moodle_url('/mod/smoothlingua/import.php');
+                $link = html_writer::link($url, s(get_string('importnewcourse', 'mod_smoothlingua')));
                 $mform->addElement('static', 'importlink', '', $link);
             }
             $this->standard_hidden_coursemodule_elements();

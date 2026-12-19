@@ -21,6 +21,8 @@ namespace mod_smoothlingua\task;
 use core\context\system;
 use core\lock\lock_config;
 use core\task\manager;
+use mod_smoothlingua\local\content\deletion_fence;
+use mod_smoothlingua\local\import\workflow;
 use PHPUnit\Framework\Attributes\CoversClass;
 use stored_file;
 
@@ -145,6 +147,56 @@ final class recover_imports_test extends \advanced_testcase {
         $tasks = manager::get_adhoc_tasks(process_import_piece::class);
         $this->assertCount(1, $tasks);
         $this->assertSame((int) $task->get_id(), (int) reset($tasks)->get_id());
+    }
+
+    /** Занятый курс откладывает свою очистку, не задерживая подтверждённую задачу другого курса. */
+    public function test_scheduled_recovery_defers_only_the_locked_course(): void {
+        global $DB;
+        $this->setAdminUser();
+        $busycourse = (int) $this->getDataGenerator()->create_course()->id;
+        $othercourse = (int) $this->getDataGenerator()->create_course()->id;
+        $busyjob = $this->request_history_removal($busycourse);
+        $otherjob = $this->request_history_removal($othercourse);
+        $lock = deletion_fence::lock_course($busycourse, 0, 30);
+        $this->assertNotFalse($lock);
+        try {
+            $this->execute_task();
+            $job = $DB->get_record('smoothlingua_import', ['id' => $busyjob], '*', MUST_EXIST);
+            $this->assertSame('purging', $job->status);
+            $this->assertSame('purged', $job->terminaltarget);
+            $this->assertGreaterThan(time(), (int) $job->nextcheck);
+            $this->assertTrue($DB->record_exists('smoothlingua_imp_piece', ['importid' => $busyjob]));
+            $this->assertFalse($DB->record_exists('smoothlingua_import', ['id' => $otherjob]));
+        } finally {
+            $lock->release();
+        }
+        $DB->set_field('smoothlingua_import', 'nextcheck', time(), ['id' => $busyjob]);
+        $this->execute_task();
+        $this->execute_task();
+        $this->assertFalse($DB->record_exists('smoothlingua_import', ['id' => $busyjob]));
+        $this->assertFalse($DB->record_exists('smoothlingua_imp_piece', ['importid' => $busyjob]));
+        $this->assertFalse($DB->record_exists('smoothlingua_imp_piece', ['importid' => $otherjob]));
+        $this->assertTrue($DB->record_exists('course', ['id' => $busycourse]));
+        $this->assertTrue($DB->record_exists('course', ['id' => $othercourse]));
+    }
+
+    /** Создаёт недавний завершённый журнал с квитанцией и подтверждает удаление штатной командой. */
+    private function request_history_removal(int $courseid): int {
+        global $DB;
+        $author = (int) get_admin()->id;
+        $finished = time() - 30;
+        $id = (int) $DB->insert_record('smoothlingua_import', [
+            'userid' => $author, 'courseid' => $courseid, 'draftitemid' => file_get_unused_draft_itemid(),
+            'zipname' => 'lesson.zip', 'zipbytes' => 128, 'phase' => 'cleaning', 'status' => 'done',
+            'terminaltarget' => 'done', 'timecreated' => $finished - 1, 'timemodified' => $finished,
+            'timefinished' => $finished, 'timecleaned' => $finished,
+        ]);
+        $DB->insert_record('smoothlingua_imp_piece', [
+            'importid' => $id, 'sortindex' => 1, 'phase' => 'cleanzip', 'status' => 'done', 'timemodified' => $finished,
+        ]);
+        $this->assertSame('accepted', workflow::request_cleanup($id, $author));
+        $DB->set_field('smoothlingua_import', 'nextcheck', time(), ['id' => $id]);
+        return $id;
     }
 
     /**

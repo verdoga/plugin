@@ -1,0 +1,291 @@
+{
+  "id": "SLPW1",
+  "subtitle": null,
+  "pages": [
+    {
+      "id": "main",
+      "title": "Perfect work",
+      "nodes": [
+        {
+          "id": "perfect-question",
+          "type": "question",
+          "data": [
+            {
+              "type": "text",
+              "role": "body",
+              "value": "Which tree?",
+              "answers": [
+                "cedar"
+              ],
+              "hint": ""
+            }
+          ],
+          "flags": {
+            "checkable": true
+          },
+          "nodes": []
+        },
+        {
+          "id": "perfect-inline",
+          "type": "multifill",
+          "data": [
+            {
+              "type": "text",
+              "role": "body",
+              "value": "A _____{cedar} leaf",
+              "answers": [],
+              "hint": ""
+            }
+          ],
+          "flags": {},
+          "nodes": []
+        },
+        {
+          "id": "perfect-single",
+          "type": "singleChoice",
+          "data": [
+            {
+              "type": "collection",
+              "role": "options",
+              "value": [
+                {
+                  "type": "text",
+                  "role": "option",
+                  "value": "Leaf",
+                  "hint": "",
+                  "answers": [
+                    "Leaf"
+                  ]
+                },
+                {
+                  "type": "text",
+                  "role": "option",
+                  "value": "Leaf",
+                  "hint": "",
+                  "answers": []
+                },
+                {
+                  "type": "text",
+                  "role": "option",
+                  "value": "Stem",
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "hint": "",
+              "answers": []
+            }
+          ],
+          "nodes": [],
+          "flags": {
+            "checkable": true
+          }
+        },
+        {
+          "id": "perfect-multiple",
+          "type": "multipleChoice",
+          "data": [
+            {
+              "type": "collection",
+              "role": "options",
+              "value": [
+                {
+                  "type": "text",
+                  "role": "option",
+                  "value": "Leaf",
+                  "hint": "",
+                  "answers": [
+                    "Leaf"
+                  ]
+                },
+                {
+                  "type": "text",
+                  "role": "option",
+                  "value": "Stem",
+                  "hint": "",
+                  "answers": [
+                    "Stem"
+                  ]
+                },
+                {
+                  "type": "text",
+                  "role": "option",
+                  "value": "Leaf",
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "hint": "",
+              "answers": []
+            }
+          ],
+          "nodes": [],
+          "flags": {
+            "checkable": true
+          }
+        },
+        {
+          "id": "perfect-matching",
+          "type": "matching",
+          "data": [
+            {
+              "type": "collection",
+              "role": "items",
+              "value": [
+                {
+                  "type": "text",
+                  "role": "item",
+                  "value": "North",
+                  "hint": "",
+                  "answers": [
+                    "Shared"
+                  ]
+                },
+                {
+                  "type": "text",
+                  "role": "item",
+                  "value": "South",
+                  "hint": "",
+                  "answers": [
+                    "Shared"
+                  ]
+                },
+                {
+                  "type": "text",
+                  "role": "item",
+                  "value": "East",
+                  "hint": "",
+                  "answers": [
+                    "Alternate"
+                  ]
+                }
+              ],
+              "hint": "",
+              "answers": []
+            },
+            {
+              "type": "collection",
+              "role": "options",
+              "value": [
+                {
+                  "type": "text",
+                  "role": "option",
+                  "value": "Shared",
+                  "hint": "",
+                  "answers": []
+                },
+                {
+                  "type": "text",
+                  "role": "option",
+                  "value": "Alternate",
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "hint": "",
+              "answers": []
+            }
+          ],
+          "nodes": [],
+          "flags": {
+            "checkable": true
+          }
+        },
+        {
+          "id": "perfect-numbered",
+          "type": "ordering",
+          "data": [
+            {
+              "type": "collection",
+              "role": "items",
+              "value": [
+                {
+                  "type": "text",
+                  "role": "item",
+                  "value": "Seed",
+                  "hint": "",
+                  "answers": [
+                    "2"
+                  ]
+                },
+                {
+                  "type": "text",
+                  "role": "item",
+                  "value": "Seed",
+                  "hint": "",
+                  "answers": [
+                    "1"
+                  ]
+                }
+              ],
+              "hint": "",
+              "answers": []
+            }
+          ],
+          "nodes": [],
+          "flags": {
+            "checkable": true
+          }
+        },
+        {
+          "id": "perfect-named",
+          "type": "ordering",
+          "data": [
+            {
+              "type": "collection",
+              "role": "items",
+              "value": [
+                {
+                  "type": "text",
+                  "role": "item",
+                  "value": "Seed",
+                  "hint": "",
+                  "answers": [
+                    "Grove"
+                  ]
+                },
+                {
+                  "type": "text",
+                  "role": "item",
+                  "value": "Seed",
+                  "hint": "",
+                  "answers": [
+                    "Grove"
+                  ]
+                }
+              ],
+              "hint": "",
+              "answers": []
+            },
+            {
+              "type": "collection",
+              "role": "positions",
+              "value": [
+                {
+                  "type": "text",
+                  "role": "position",
+                  "value": "Grove",
+                  "hint": "",
+                  "answers": []
+                },
+                {
+                  "type": "text",
+                  "role": "position",
+                  "value": "Brook",
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "hint": "",
+              "answers": []
+            }
+          ],
+          "nodes": [],
+          "flags": {
+            "checkable": true
+          }
+        }
+      ]
+    }
+  ]
+}

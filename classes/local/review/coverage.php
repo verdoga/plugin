@@ -55,21 +55,25 @@ final class coverage {
      * @param string $kind Завершённая стадия.
      * @param array<int,stdClass> $links Принятые попытки версии.
      * @param list<int> $decisions Подтверждения, которыми завершена стадия.
+     * @return array<int,int> Попытки с новой отметкой и их владельцы.
      */
-    public static function stamp(string $kind, array $links, array $decisions): void {
+    public static function stamp(string $kind, array $links, array $decisions): array {
         global $DB;
 
         foreach ($decisions as $decisionid) {
             $DB->set_field('smoothlingua_reviewdecision', 'counted', 1, ['id' => $decisionid]);
         }
         $flag = work::FLAGS[$kind];
+        $authors = [];
         foreach ($links as $link) {
-            if (!(bool) $link->requiresreview || (bool) $link->$flag) {
+            if ((int) $link->requiresreview !== 1 || (int) $link->$flag !== 0) {
                 continue;
             }
             $DB->set_field('smoothlingua_reviewattempt', $kind . 'covered', 1, ['id' => $link->id]);
             $DB->set_field('smoothlingua_attempt', $flag, 1, ['id' => $link->attemptid]);
+            $authors[(int) $link->attemptid] = (int) $link->userid;
         }
+        return $authors;
     }
 
     /**
@@ -102,11 +106,35 @@ final class coverage {
     public static function has_mark(stdClass $row, int $attemptid, string $kind): bool {
         global $DB;
 
-        if ($row->{$kind . 'state'} !== 'reviewed' || !$DB->record_exists('smoothlingua_reviewattempt', [
+        return $row->{$kind . 'state'} === 'reviewed' && $DB->record_exists('smoothlingua_reviewattempt', [
             'workid' => $row->id, 'attemptid' => $attemptid, 'requiresreview' => 1, $kind . 'covered' => 1,
-        ])) {
-            return false;
+        ]) && self::has_stage_proof($row, $kind);
+    }
+
+    /**
+     * @param stdClass $row Подтверждённая версия.
+     * @param string $kind Стадия, фактически отметившая попытки.
+     * @param array<int,stdClass> $links Связи этого снимка версии по ID попытки.
+     * @return array<int,stdClass> Связи с сохранённой отметкой, покрытием и доказательством.
+     */
+    public static function marked_links(stdClass $row, string $kind, array $links): array {
+        if ($row->{$kind . 'state'} !== 'reviewed' || !self::has_stage_proof($row, $kind)) {
+            return [];
         }
+        $covered = $kind . 'covered';
+        $flag = work::FLAGS[$kind];
+        return array_filter($links, static fn(stdClass $link): bool =>
+            (int) $link->requiresreview === 1 && (int) $link->$covered === 1 && (int) $link->$flag === 1);
+    }
+
+    /**
+     * @param stdClass $row Подтверждённая версия.
+     * @param string $kind Стадия с засчитанными подтверждениями.
+     * @return bool Действующий набор засчитанных подтверждений.
+     */
+    private static function has_stage_proof(stdClass $row, string $kind): bool {
+        global $DB;
+
         $decisions = $DB->get_records('smoothlingua_reviewdecision', ['workid' => $row->id, 'kind' => $kind, 'counted' => 1]);
         return self::has_counted_proof($decisions);
     }

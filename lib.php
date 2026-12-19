@@ -25,11 +25,15 @@
 declare(strict_types=1);
 
 use core\clock;
+use core\context\course as course_context;
+use core\context\user as user_context;
 use core\di;
 use core\lock\lock_config;
 use core\navigation\navigation_node;
+use core\output\html_writer;
 use core\url;
 use core_course\cached_cm_info;
+use core_course\cm_info;
 use mod_smoothlingua\event\lesson_read_failed;
 use mod_smoothlingua\local\content\asset_file;
 use mod_smoothlingua\local\content\cleanup;
@@ -39,7 +43,11 @@ use mod_smoothlingua\local\content\text_storage;
 use mod_smoothlingua\local\meeting\access as meeting_access;
 use mod_smoothlingua\local\meeting\calendar as meeting_calendar;
 use mod_smoothlingua\local\player\page_view;
+use mod_smoothlingua\local\player\preferences;
+use mod_smoothlingua\local\player\snapshot;
+use mod_smoothlingua\local\preference\profile;
 use mod_smoothlingua\output\lesson;
+use mod_smoothlingua\output\lesson_statistics;
 
 defined('MOODLE_INTERNAL') || die();
 
@@ -210,7 +218,7 @@ function smoothlingua_review_private_page(): void {
 }
 
 /**
- * Публикует настройку своего условия завершения в кэше элемента курса.
+ * Готовит содержимое нативной карточки и настройку условия завершения для кэша курса.
  *
  * @param stdClass $coursemodule Запись элемента курса от Moodle.
  * @return cached_cm_info|null Данные экземпляра для кэша курса.
@@ -220,23 +228,84 @@ function smoothlingua_get_coursemodule_info(stdClass $coursemodule): ?cached_cm_
 
     require_once($CFG->libdir . '/completionlib.php');
 
-    $instance = $DB->get_record('smoothlingua', [
-        'id' => $coursemodule->instance,
-        'course' => $coursemodule->course,
-    ], 'name,intro,introformat,completionalltasks');
+    // Новый cacherev должен получить уже подтверждённый указатель публикации.
+    $DB->mark_tables_for_primary('smoothlingua', 'smoothlingua_lesson', 'smoothlingua_content');
+    $sql = "SELECT s.name, s.intro, s.introformat, s.completionalltasks, c.subtitle
+              FROM {smoothlingua} s
+         LEFT JOIN {smoothlingua_lesson} l ON l.id = s.lessonid AND l.courseid = s.course AND s.deletioncmid IS NULL
+         LEFT JOIN {smoothlingua_content} c ON c.id = l.currentcontentid AND c.lessonid = l.id AND c.status = :status
+             WHERE s.id = :instanceid AND s.course = :courseid";
+    $instance = $DB->get_record_sql($sql, [
+        'instanceid' => $coursemodule->instance,
+        'courseid' => $coursemodule->course,
+        'status' => 'published',
+    ]);
     if ($instance === false) {
         return null;
     }
 
     $info = new cached_cm_info();
     $info->name = $instance->name;
+    $subtitle = empty($coursemodule->deletioninprogress) ? smoothlingua_course_subtitle_html($instance->subtitle) : '';
+    if ($subtitle !== '') {
+        $info->content = $subtitle;
+        $info->customdata['subtitlehtmlbytes'] = strlen($subtitle);
+    }
     if (!empty($coursemodule->showdescription)) {
-        $info->content = format_module_intro('smoothlingua', $instance, $coursemodule->id, false);
+        $info->content .= format_module_intro('smoothlingua', $instance, $coursemodule->id, false);
     }
     if ((int) $coursemodule->completion === COMPLETION_TRACKING_AUTOMATIC) {
         $info->customdata['customcompletionrules']['completionalltasks'] = (int) $instance->completionalltasks;
     }
     return $info;
+}
+
+/**
+ * Исключает подзаголовок из карточки ограничения после проверки доступа самим Moodle.
+ *
+ * @param cm_info $cm Элемент курса с данными текущего пользователя.
+ */
+function mod_smoothlingua_cm_info_view(cm_info $cm): void {
+    if ($cm->uservisible) {
+        return;
+    }
+    $bytes = $cm->customdata['subtitlehtmlbytes'] ?? 0;
+    if ($bytes > 0) {
+        $cm->set_content(substr($cm->content, $bytes));
+    }
+}
+
+/**
+ * Формирует один абзац литерального текста из поля опубликованной ревизии.
+ *
+ * @internal
+ * @param string|null $stored Значение из хранилища.
+ * @return string Безопасная разметка или пустая строка для отсутствующего текста.
+ */
+function smoothlingua_course_subtitle_html(?string $stored): string {
+    try {
+        $subtitle = text_storage::decode($stored);
+    } catch (UnexpectedValueException) {
+        return '';
+    }
+    $subtitle = smoothlingua_subtitle_text($subtitle);
+    if ($subtitle === '') {
+        return '';
+    }
+    $text = htmlspecialchars($subtitle, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8', true);
+    return html_writer::tag('p', html_writer::span($text, 'nolink'), ['class' => 'smoothlingua-course-subtitle']);
+}
+
+/**
+ * Оставляет содержательный авторский подзаголовок без управляющих символов.
+ *
+ * @internal
+ * @param string|null $subtitle Декодированная строка публикации.
+ * @return string Текст для экранирования или пустая строка.
+ */
+function smoothlingua_subtitle_text(?string $subtitle): string {
+    $text = preg_replace('/(?![\t\r\n])\p{Cc}/u', '', $subtitle ?? '');
+    return $text !== null && preg_match('/[^\s\p{Z}\p{Cf}]/u', $text) === 1 ? $text : '';
 }
 
 /**
@@ -361,7 +430,7 @@ function smoothlingua_update_instance($data, $mform) {
             return false;
         }
         $factory = lock_config::get_lock_factory('mod_smoothlingua_import');
-        $lessonlock = $factory->get_lock('lesson:' . $owner->sourcekey, 0, 300);
+        $lessonlock = $factory->get_lock(identity::lesson_lock_key((int) $owner->courseid, $owner->sourcekey), 0, 300);
         if ($lessonlock === false) {
             return false;
         }
@@ -391,7 +460,8 @@ function smoothlingua_update_instance($data, $mform) {
 function smoothlingua_read_edit_owner(int $courseid, int $instanceid, int $cmid): stdClass|false {
     global $DB;
 
-    $sql = "SELECT s.id, s.deletioncmid, cm.id AS cmid,
+    $DB->mark_tables_for_primary('course_modules', 'course', 'smoothlingua', 'smoothlingua_lesson', 'context');
+    $sql = "SELECT s.id, s.deletioncmid, cm.id AS cmid, cm.course AS courseid,
                    cm.deletioninprogress AS cmdeleting, c.deletioninprogress AS coursedeleting,
                    l.id AS lessonid, l.sourceid, l.sourcekey, l.currentcontentid, ctx.id AS contextid
               FROM {course_modules} cm
@@ -515,21 +585,51 @@ function smoothlingua_pluginfile($course, $cm, $context, $filearea, $args, $forc
 }
 
 /**
- * Объявляет настройки показа, которые пользователь может изменить для себя.
+ * Объявляет персональные предпочтения SmoothLingua для Moodle.
  *
- * @return array[] Определения Preference API.
+ * @return array<string,array> Определения Preference API.
  */
 function mod_smoothlingua_user_preferences(): array {
-    $definition = [
-        'type' => PARAM_BOOL,
-        'null' => NULL_NOT_ALLOWED,
-        'default' => false,
-        'permissioncallback' => [core_user::class, 'is_current_user'],
-    ];
-    return [
-        'smoothlingua_hidecompleted' => $definition,
-        'smoothlingua_autoexpand' => $definition,
-    ];
+    return profile::definitions();
+}
+
+/**
+ * Добавляет формы владельца в группу учётной записи на странице предпочтений.
+ *
+ * @param navigation_node $usersetting Корневой узел предпочтений пользователя.
+ * @param stdClass $user Владелец страницы предпочтений.
+ * @param user_context $usercontext Контекст владельца.
+ * @param stdClass $course Текущий курс Moodle.
+ * @param course_context $coursecontext Контекст курса.
+ */
+function mod_smoothlingua_extend_navigation_user_settings(
+    navigation_node $usersetting,
+    stdClass $user,
+    user_context $usercontext,
+    stdClass $course,
+    course_context $coursecontext,
+): void {
+    global $PAGE;
+
+    if (!$PAGE->url->compare(new url('/user/preferences.php'), URL_MATCH_BASE) || !profile::can_edit($user)) {
+        return;
+    }
+    $account = $usersetting->get('useraccount', navigation_node::TYPE_CONTAINER);
+    if (!$account) {
+        return;
+    }
+    foreach (['meeting' => 'meetingpreferences', 'player' => 'playerpreferences'] as $section => $title) {
+        $key = 'smoothlingua_' . $section . '_preferences';
+        if (!$account->get($key, navigation_node::TYPE_SETTING)) {
+            $account->add(
+                get_string($title, 'mod_smoothlingua'),
+                new url('/mod/smoothlingua/preferences.php', ['section' => $section]),
+                navigation_node::TYPE_SETTING,
+                null,
+                $key,
+            );
+        }
+    }
 }
 
 /**
@@ -542,10 +642,14 @@ function mod_smoothlingua_output_fragment_managed_variant(array $args): string {
     global $CFG, $PAGE, $USER;
 
     [$course, $cm, $context] = smoothlingua_require_fragment_module($args['context'] ?? null);
-
+    $navigationmode = $args['navigationmode'] ?? null;
+    if (!in_array($navigationmode, ['contents', 'panel'], true)) {
+        throw new moodle_exception('lessonpageinvalid', 'mod_smoothlingua');
+    }
     [$route, $pick] = smoothlingua_parse_managed_fragment($args);
+    $userid = (int) $USER->id;
     try {
-        $prepared = page_view::prepare($cm, $context, (int) $USER->id, $route, $pick);
+        $prepared = page_view::prepare($cm, $context, $userid, $route, $pick);
     } catch (moodle_exception $exception) {
         smoothlingua_log_managed_fragment_failure($context, $exception);
         throw $exception;
@@ -557,19 +661,13 @@ function mod_smoothlingua_output_fragment_managed_variant(array $args): string {
 
     require_once($CFG->dirroot . '/course/lib.php');
     $courseurl = course_get_url($course) ?? new moodle_url('/course/view.php', ['id' => $course->id]);
-    $editable = !isguestuser();
-    $preferences = [
-        'hidecompleted' => $editable && (bool) get_user_preferences('smoothlingua_hidecompleted', false),
-        'autoexpand' => $editable && (bool) get_user_preferences('smoothlingua_autoexpand', false),
-        'editable' => $editable,
+    $preferences = preferences::effective($prepared['metadata']['lessonid'], $userid) + [
+        'editable' => !isguestuser($userid),
+        'navigation' => $navigationmode,
     ];
     $output = $PAGE->get_renderer('core');
     $data = lesson::export($output, (int) $cm->id, $courseurl, $prepared, $preferences);
-    $html = $output->render_from_template('mod_smoothlingua/lesson_managed_fragment', $data);
-    if (!CLI_SCRIPT) {
-        header('Cache-Control: private, no-store, max-age=0, no-transform');
-    }
-    return $html;
+    return $output->render_from_template('mod_smoothlingua/lesson_managed_fragment', $data);
 }
 
 /**
@@ -602,6 +700,52 @@ function mod_smoothlingua_output_fragment_work_variant(array $args): string {
 }
 
 /**
+ * Выдаёт статистику урока для текущего пользователя из одного снимка публикации.
+ *
+ * @param array $args Аргументы Fragment API с контекстом, установленным ядром.
+ * @return string Содержимое штатного блока статистики.
+ */
+function mod_smoothlingua_output_fragment_lesson_statistics(array $args): string {
+    global $PAGE, $USER;
+
+    [, $cm, $context] = smoothlingua_require_fragment_module($args['context'] ?? null);
+    if (count($args) !== 1) {
+        throw new moodle_exception('lessonpageinvalid', 'mod_smoothlingua');
+    }
+    $snapshot = snapshot::read($cm, $context, (int) $USER->id);
+    $statistics = $snapshot->statistics();
+    $snapshot->assert_current();
+    return $PAGE->get_renderer('core')->render_from_template(
+        'mod_smoothlingua/lesson_statistics',
+        lesson_statistics::export($statistics, (int) $cm->id),
+    );
+}
+
+/**
+ * Регистрирует требования редакторов для фактически смонтированных разрешённых полей.
+ *
+ * @param array $args Аргументы Fragment API с контекстом, установленным ядром.
+ * @return string Подтверждение в порядке запроса для полей допущенного просмотра.
+ */
+function mod_smoothlingua_output_fragment_answer_editors(array $args): string {
+    global $USER;
+
+    [, $cm, $context] = smoothlingua_require_fragment_module($args['context'] ?? null);
+    $userid = (int) $USER->id;
+    if ($userid < 1 || isguestuser($userid)) {
+        throw new moodle_exception('viewexpired', 'mod_smoothlingua');
+    }
+    if (!has_any_capability(['mod/smoothlingua:viewallvariants', 'mod/smoothlingua:submit'], $context, $userid)) {
+        throw new moodle_exception('accessdenied', 'mod_smoothlingua');
+    }
+    $request = smoothlingua_parse_answer_editors_fragment($args);
+    if ($request === null) {
+        throw new moodle_exception('lessonpageinvalid', 'mod_smoothlingua');
+    }
+    return page_view::prepare_answer_editors($cm, $context, $userid, $request);
+}
+
+/**
  * Разрешает только реальный модуль из контекста Fragment API.
  *
  * @internal
@@ -621,7 +765,90 @@ function smoothlingua_require_fragment_module(mixed $context): array {
     }
     require_login($course, false, $cm, false, true);
     require_capability('mod/smoothlingua:view', $context);
+    if (!CLI_SCRIPT) {
+        header('Cache-Control: private, no-store, max-age=0, no-transform');
+    }
     return [$course, $cm, $context];
+}
+
+/**
+ * Разбирает координаты просмотра и упорядоченный список полей редактора.
+ *
+ * @internal
+ * @param array $args Сырые аргументы Fragment API.
+ * @return array|null Типизированный запрос или неверная форма.
+ */
+function smoothlingua_parse_answer_editors_fragment(array $args): ?array {
+    $hasassignment = array_key_exists('assignment', $args);
+    $page = $args['page'] ?? null;
+    $nonce = $args['viewnonce'] ?? null;
+    $fields = $args['fields'] ?? null;
+    $contentid = smoothlingua_work_variant_id($args['contentid'] ?? null);
+    if (count($args) !== 5 + (int) $hasassignment || $contentid === null
+            || !is_string($page) || preg_match('/\A[0-9a-f]{64}\z/', $page) !== 1
+            || !is_string($nonce) || preg_match('/\A[0-9a-f]{32}\z/', $nonce) !== 1
+            || !is_string($fields) || strlen($fields) > 65_536
+            || ($hasassignment && !is_string($args['assignment']))) {
+        return null;
+    }
+    try {
+        $items = json_decode($fields, false, 8, JSON_THROW_ON_ERROR);
+    } catch (JsonException) {
+        return null;
+    }
+    if (!is_array($items) || $items === [] || count($items) > 32) {
+        return null;
+    }
+    $accepted = [];
+    foreach ($items as $item) {
+        $field = smoothlingua_parse_answer_editor_field($item);
+        if ($field === null || isset($accepted[$field['mount']])) {
+            return null;
+        }
+        $accepted[$field['mount']] = $field;
+    }
+    $request = ['page' => $page, 'viewnonce' => $nonce, 'contentid' => $contentid, 'fields' => array_values($accepted)];
+    if ($hasassignment) {
+        $request['assignment'] = $args['assignment'];
+    }
+    return $request;
+}
+
+/**
+ * Подтверждает форму одного поля редактора и его локальных ветвей.
+ *
+ * @internal
+ * @param mixed $item Объект JSON с координатами поля.
+ * @return array|null Координаты для подтверждения в снимке или неверная форма.
+ */
+function smoothlingua_parse_answer_editor_field(mixed $item): ?array {
+    if (!$item instanceof stdClass || count((array) $item) !== 7 || !property_exists($item, 'stepid')) {
+        return null;
+    }
+    $ownerid = smoothlingua_work_variant_id($item->ownerid ?? null);
+    $nodeid = smoothlingua_work_variant_id($item->nodeid ?? null);
+    $stepid = smoothlingua_work_variant_id($item->stepid);
+    $mount = $item->mount ?? null;
+    $workversion = $item->workversion ?? null;
+    if ($ownerid === null || $nodeid === null || ($item->stepid !== null && $stepid === null)
+            || !is_string($mount) || preg_match('/\A[0-9a-f]{32}\z/', $mount) !== 1
+            || !is_int($workversion) || $workversion < 0) {
+        return null;
+    }
+    $managed = smoothlingua_index_work_variant_choices($item->managedchoices ?? null, true);
+    $free = smoothlingua_index_work_variant_choices($item->freechoices ?? null, false);
+    if ($managed === null || $free === null || array_intersect_key($managed, $free) !== []) {
+        return null;
+    }
+    return [
+        'ownerid' => $ownerid,
+        'nodeid' => $nodeid,
+        'stepid' => $stepid,
+        'workversion' => $workversion,
+        'mount' => $mount,
+        'managedchoices' => array_values($managed),
+        'freechoices' => array_values($free),
+    ];
 }
 
 /**
@@ -684,6 +911,18 @@ function smoothlingua_parse_work_variant_choices(string $raw, bool $managed): ?a
     } catch (JsonException) {
         return null;
     }
+    return smoothlingua_index_work_variant_choices($items, $managed);
+}
+
+/**
+ * Проверяет декодированные пары и индексирует их точными ID без повторов.
+ *
+ * @internal
+ * @param mixed $items Список после декодирования JSON.
+ * @param bool $managed Обязателен ли ключ управляемой пары.
+ * @return array<int,array{blockid:int,branchid:int,viewkey?:string}>|null Пары по ID блока или неверная форма.
+ */
+function smoothlingua_index_work_variant_choices(mixed $items, bool $managed): ?array {
     if (!is_array($items)) {
         return null;
     }

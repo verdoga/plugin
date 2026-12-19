@@ -46,7 +46,7 @@ final class widget_input {
      * Сверяет авторские поля и подписи с проекцией допущенного виджета.
      *
      * @param array $widget Виджет с исходным типом и плеерными данными.
-     * @return array{items:array<int,?string>,options:array<int,?string>,initial:?string,named:bool}
+     * @return array{items:array<int,?string>,options:array<int,?string>,initial:?string,named:bool,written:bool}
      *     Координаты и подписи конкретной формы.
      * @throws UnexpectedValueException При несогласованной проекции.
      */
@@ -57,7 +57,7 @@ final class widget_input {
             throw new UnexpectedValueException('Invalid widget data');
         }
         $type = $widget['nodetype'];
-        $form = ['items' => [], 'options' => [], 'initial' => null, 'named' => false];
+        $form = ['items' => [], 'options' => [], 'initial' => null, 'named' => false, 'written' => false];
         if ($type === 'question' || $type === 'multifill') {
             return self::text_form($type, $widget['checkable'] === true, $display) + $form;
         }
@@ -93,7 +93,7 @@ final class widget_input {
             return ['items' => [1 => $labels === [] ? null : reset($labels)]];
         }
         if (!$checkable) {
-            return ['items' => [1 => null], 'initial' => implode("\n", $bodies)];
+            return ['items' => [1 => null], 'initial' => implode("\n", $bodies), 'written' => true];
         }
         if ($display['gaps'] === []) {
             throw new UnexpectedValueException('Missing prepared gaps');
@@ -140,10 +140,10 @@ final class widget_input {
      * Проверяет адреса одного виджета и добавляет точные исходные подписи.
      *
      * @param string $type Авторский тип виджета.
-     * @param array{items:array<int,?string>,options:array<int,?string>,initial?:?string,named:bool} $form
+     * @param array{items:array<int,?string>,options:array<int,?string>,initial?:?string,named:bool,written?:bool} $form
      *     Исходные поля и доступные экземпляры.
-     * @param list<array{inputindex:int,choiceindex?:int,placeindex?:int,textvalue?:string}> $input Ввод в исходном порядке.
-     * @return list<array{sortindex:int,inputindex:int,choiceindex:?int,placeindex:?int,textvalue:?string,itemlabel:?string,
+     * @param list<array{inputindex:int,choiceindex?:int,placeindex?:int,textvalue?:string,textformat?:int}> $input Ввод в исходном порядке.
+     * @return list<array{sortindex:int,inputindex:int,choiceindex:?int,placeindex:?int,textvalue:?string,textformat:?int,itemlabel:?string,
      *     choicelabel:?string,iscorrect:null}>|array{reason:string,inputindex?:int,choiceindex?:int}
      *     Подтверждённые значения либо причина и адрес ошибки.
      */
@@ -152,13 +152,18 @@ final class widget_input {
         $seen = [];
         $placements = [];
         $text = $type === 'question' || $type === 'multifill';
+        $written = $type === 'multifill' && ($form['written'] ?? false);
         foreach ($input as $value) {
             $index = $value['inputindex'];
             $choice = $value['choiceindex'] ?? null;
             $place = $value['placeindex'] ?? null;
             $address = $type === 'multipleChoice' ? "$index:$choice" : $index;
             if (!array_key_exists($index, $form['items']) || ($text !== array_key_exists('textvalue', $value))
-                    || (!$text && !array_key_exists($choice, $form['options'])) || ($form['named'] !== ($place !== null))) {
+                    || ($text && (!is_string($value['textvalue']) || array_key_exists('choiceindex', $value)))
+                    || (!$text && !array_key_exists($choice, $form['options'])) || ($form['named'] !== ($place !== null))
+                    || ($written !== array_key_exists('textformat', $value))
+                    || ($written && (count($value) !== 3 || $index !== 1
+                        || !is_int($value['textformat']) || !written_response::supports($value['textformat'])))) {
                 return self::value_error('invalidinput', $index, $choice);
             }
             if (isset($seen[$address])) {
@@ -178,6 +183,7 @@ final class widget_input {
                 'choiceindex' => $choice,
                 'placeindex' => $place,
                 'textvalue' => $value['textvalue'] ?? null,
+                'textformat' => $value['textformat'] ?? null,
                 'itemlabel' => $form['items'][$index],
                 'choicelabel' => $form['options'][$choice] ?? null,
                 'iscorrect' => null,

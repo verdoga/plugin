@@ -23,16 +23,20 @@
 import {Dropdown} from 'bootstrap';
 import Fragment from 'core/fragment';
 import Templates from 'core/templates';
+import {notifyFilterContentUpdated} from 'core_filters/events';
 import {get_string as getString} from 'core/str';
-import {setUserPreference} from 'core_user/repository';
+import Ajax from 'core/ajax';
+import * as AnswerEditor from './answer_editor';
 import * as Media from './material_media';
 import * as Ordering from './ordering';
 
 const component = 'mod_smoothlingua';
+const preferenceFlags = ['hidecompleted', 'autoexpand', 'expandmedia', 'subtitles'];
 const variant = '[data-sl-variant]';
 const managed = `${variant}[data-sl-mode="managed"]`;
 const tab = '[data-sl-tab]';
 const assignmentLink = 'a[data-sl-assignment-link]';
+const keyboardSwapKey = 'mod_smoothlingua/keyboard-swap';
 const tablist = '[data-sl-tablist]';
 const panel = '[data-sl-variant-panel]';
 const entry = '[data-sl-entry]';
@@ -45,6 +49,8 @@ const workStep = '[data-sl-work-step]';
 const widget = '[data-sl-widget][data-sl-node-source]';
 const answerKey = '[data-sl-answer-key]';
 const workAction = 'button[data-sl-work-action]';
+const answerEditor = 'textarea[data-sl-answer-editor]';
+const fieldAddress = field => field.dataset.slLogicalFieldId ?? field.id;
 const workOperations = ['check', 'submit', 'nextstep', 'redostep', 'redo'];
 const stepOperations = ['check', 'nextstep', 'redostep'];
 const workReasons = ['accessdenied', 'viewexpired', 'lessonchanged', 'workchanged', 'requestconflict',
@@ -87,6 +93,22 @@ const readMap = (json, validValue) => {
     }
     return new Map(pairs);
 };
+
+const one = (scope, selector) => {
+    const matches = scope.querySelectorAll(selector);
+    return matches.length === 1 ? matches[0] : null;
+};
+
+const readPreferences = json => {
+    const values = JSON.parse(json);
+    if (!values || Object.keys(values).length !== preferenceFlags.length
+            || !preferenceFlags.every(flag => typeof values[flag] === 'boolean')) {
+        throw new Error('Invalid lesson preferences');
+    }
+    return values;
+};
+
+const controlTitle = control => (control?.querySelector('[data-sl-card-title-text]') ?? control)?.textContent.trim();
 
 const encodeChoices = choices => [...choices].sort(([left], [right]) => compareIds(left, right))
     .map(([block, branch]) => `${block}.${branch}`).join(',');
@@ -172,6 +194,9 @@ const isEditable = field => !field.matches(':disabled, [readonly]') && field.clo
 const fields = scope => [...scope.querySelectorAll(editable)].filter(isEditable);
 
 const fieldValue = (field, initial = false) => {
+    if (field.matches(answerEditor)) {
+        return initial ? {textvalue: field.defaultValue, textformat: Number(field.dataset.slTextFormat)} : AnswerEditor.read(field);
+    }
     if (field.matches('select')) {
         const options = [...field.options];
         const first = !field.multiple && !options.some(option => option.defaultSelected) ? options[0] : null;
@@ -185,6 +210,9 @@ const fieldValue = (field, initial = false) => {
 };
 
 const restoreField = (field, value) => {
+    if (field.matches(answerEditor)) {
+        return AnswerEditor.restore(field, value);
+    }
     if (field.matches('select') && Array.isArray(value) && value.every(item => [...field.options].some(o => o.value === item))) {
         [...field.options].forEach(option => {
             option.selected = value.includes(option.value);
@@ -194,6 +222,7 @@ const restoreField = (field, value) => {
     } else if (field.matches('textarea, [type="text"]') && typeof value === 'string') {
         field.value = value;
     }
+    return true;
 };
 
 /**
@@ -240,8 +269,8 @@ const workNodes = (owner, step, selector, choice = null) => {
 const workValue = (field, dirty) => {
     if (field.matches(textField)) {
         const inputindex = Number(field.dataset.slInputIndex);
-        return isIndex(inputindex) && (field.value !== '' || dirty.has(field))
-            ? {inputindex, textvalue: field.value} : null;
+        const value = field.matches(answerEditor) ? AnswerEditor.read(field) : {textvalue: field.value};
+        return isIndex(inputindex) && (value.textvalue !== '' || dirty.has(field)) ? {inputindex, ...value} : null;
     }
     const inputindex = Number(field.closest('fieldset[data-sl-input-index]')?.dataset.slInputIndex);
     const choiceindex = Number(field.dataset.slChoiceIndex);
@@ -303,6 +332,19 @@ const readWorkHtml = (html, selector) => {
         throw new Error('Invalid lesson work fragment');
     }
     return frame;
+};
+
+/**
+ * Вставляет проверенную карточку без повторного разбора начального перевода строки textarea.
+ * @param {HTMLElement} owner Прежняя карточка.
+ * @param {HTMLElement} card Карточка из инертного шаблона.
+ */
+const replaceWorkCard = (owner, card) => {
+    const parent = owner.parentNode;
+    const next = owner.nextSibling;
+    Templates.replaceNode(owner, '', '');
+    parent.insertBefore(card, next);
+    notifyFilterContentUpdated([card]);
 };
 
 /**
@@ -434,7 +476,8 @@ const readFragment = (html, request, view) => {
     const {slOutcome: outcome, slPage: page, slBlock: block, slBranch: branch, slNavKey: navKey,
         slBranchKey: branchKey, slReason: reason, slAssignmentId: assignment = ''} = fragment.dataset;
     const url = lessonUrl(fragment.dataset.slCanonicalUrl, view, request.cmid);
-    if (block !== request.block || !['selected', 'denied', 'refresh'].includes(outcome) || page && !isKey(page)
+    if (fragment.dataset.slCmid !== request.cmid || fragment.dataset.slNavigationMode !== request.navigationmode
+            || block !== request.block || !['selected', 'denied', 'refresh'].includes(outcome) || page && !isKey(page)
             || (outcome === 'selected' ? branch !== request.branch : !!branch)
             || (outcome === 'selected' && request.assignment && assignment !== request.assignment)) {
         throw new Error('Invalid lesson fragment route');
@@ -461,7 +504,7 @@ const readReplacement = (fragment, request, metadata) => {
     const choices = readMap(fragment.dataset.slChoices, isId);
     const keepKeys = readMap(fragment.dataset.slKeepKeys, isKey);
     const viewKeys = readMap(fragment.dataset.slViewKeys, isKey);
-    const target = fragment.querySelector(':scope > [data-sl-fragment-target]');
+    const target = one(fragment, ':scope > [data-sl-fragment-target]');
     const {slViewNonce: viewnonce, slBaseViewNonce: baseviewnonce,
         slAssignmentChoices: assignments = ''} = fragment.dataset;
     const expectedAssignments = decodeChoices(request.assignments);
@@ -477,9 +520,21 @@ const readReplacement = (fragment, request, metadata) => {
         throw new Error('Invalid lesson fragment scope');
     }
     fragment.querySelectorAll('script').forEach(script => script.remove());
-    return {...metadata, choices, keepKeys, viewKeys, target, assignments, viewnonce,
-        select: fragment.querySelector(':scope > [data-sl-fragment-select]'),
-        navigation: fragment.querySelector(':scope > [data-sl-fragment-nav]')};
+    const slots = [...fragment.children].filter(element => element.matches(
+        '[data-sl-fragment-select], [data-sl-fragment-nav], [data-sl-fragment-footer], [data-sl-fragment-statistics]',
+    ));
+    const changed = navKey !== request.navKey;
+    const slotKind = request.navigationmode === 'panel' ? 'select' : 'nav';
+    const navigation = one(fragment, `:scope > [data-sl-fragment-${slotKind}]`);
+    const footer = one(fragment, ':scope > [data-sl-fragment-footer]');
+    const statistics = one(fragment, ':scope > [data-sl-fragment-statistics]');
+    const expectsStatistics = outcome === 'selected';
+    const expectedSlots = (changed ? 2 : 0) + Number(expectsStatistics);
+    if (Boolean(statistics) !== expectsStatistics || slots.length !== expectedSlots || (changed && (!navigation || !footer))) {
+        throw new Error('Invalid lesson fragment slots');
+    }
+    return {...metadata, choices, keepKeys, viewKeys, target, assignments, viewnonce, navigation, footer, statistics,
+        preferences: readPreferences(fragment.dataset.slPlayerPreferences)};
 };
 
 /** Координирует делегированные обработчики и состояние одного открытого документа. */
@@ -502,10 +557,23 @@ class Lesson {
         this.exit = root.querySelector('[data-sl-exit]');
         this.status = root.querySelector('[data-sl-status]');
         this.heading = document.getElementById(`smoothlingua-page-title-${this.cmid}`);
-        this.title = document.getElementById(`smoothlingua-lesson-title-${this.cmid}`)?.closest('h2');
-        this.navSelector = `[data-sl-nav="${this.cmid}"][data-sl-cmid="${this.cmid}"]`;
+        this.title = document.getElementById(`smoothlingua-lesson-title-${this.cmid}`)?.closest('h1')
+            ?? (root.hasAttribute('data-sl-core-lesson-title') ? one(document, 'header[data-for="page-heading"] h1') : null);
+        this.navigationMode = root.dataset.slNavigationMode;
+        this.navSelector = this.navigationMode === 'contents'
+            ? `[data-sl-nav="${this.cmid}"][data-sl-cmid="${this.cmid}"]`
+            : `[data-sl-page-select][data-sl-cmid="${this.cmid}"]`;
+        this.settings = one(document, `[data-sl-settings][data-sl-cmid="${this.cmid}"]`);
+        this.statisticsSelector = `[data-sl-statistics][data-sl-cmid="${this.cmid}"]`;
+        this.footer = one(this.protected, `:scope > [data-sl-footer-navigation][data-sl-cmid="${this.cmid}"]`);
+        this.preferenceValues = readPreferences(root.dataset.slPlayerPreferences);
+        this.confirmedSubtitles = this.preferenceValues.subtitles;
+        this.disclosureVersions = {card: 0, media: 0};
+        this.preferenceSeen = new Map();
+        this.editorRequests = new WeakSet();
+        this.requestSequence = 0;
+        this.statisticsSequence = 0;
         this.goId = `smoothlingua-page-go-${this.cmid}`;
-        this.selectId = `smoothlingua-page-select-${this.cmid}`;
         this.canonical = lessonUrl(root.dataset.slCanonicalUrl, view, this.cmid) ?? view;
         this.pendingBlocks = new Map();
         this.memory = new Map();
@@ -528,11 +596,11 @@ class Lesson {
 
     /** Привязывает обработчики один раз, включая внешнее оглавление Moodle. */
     bind() {
-        this.root.querySelectorAll('[data-sl-preference]').forEach(control => {
-            this.preferences.set(control, {saved: control.checked, wanted: control.checked, writing: false, failed: false});
-        });
+        this.bindPreferences();
+        this.mountEditors(this.root);
+        this.requestEditors(this.root);
         const announce = message => this.announce(message);
-        Media.bind(this.root, announce);
+        Media.bind(this.root, announce, this.confirmedSubtitles);
         Ordering.bind(this.root, announce);
         this.promoteTabs(this.root);
         this.enableWork(this.root);
@@ -557,7 +625,8 @@ class Lesson {
         });
         this.root.addEventListener('change', event => this.change(event));
         document.addEventListener('click', event => this.click(event));
-        this.root.addEventListener('submit', event => this.submit(event));
+        this.root.addEventListener('submit', event => this.submit(event), {capture: true});
+        window.addEventListener('focus', () => this.refreshStatistics());
         window.addEventListener('pagehide', () => this.pagehide());
         window.addEventListener('pageshow', event => {
             if (event.persisted && this.suspended) {
@@ -568,6 +637,13 @@ class Lesson {
 
     /** Восстанавливает фокус и объявляет состояние по точному якорю текущего состава. */
     restoreAssignmentFocus() {
+        let keyboardSwap = null;
+        try {
+            keyboardSwap = sessionStorage.getItem(keyboardSwapKey);
+            sessionStorage.removeItem(keyboardSwapKey);
+        } catch {
+            // Обычное восстановление работает и при недоступном хранилище браузера.
+        }
         const current = lessonUrl(window.location.href, this.view, this.cmid);
         if (!this.live() || this.exited || !current?.hash || !this.assignments
                 || current.searchParams.get('page') !== this.page || current.searchParams.get('assignment') !== this.assignments) {
@@ -582,48 +658,77 @@ class Lesson {
         if (target?.hash !== current.hash || target.searchParams.get('assignment') !== this.assignments) {
             return;
         }
+        const notice = row.querySelector(':scope > [role="status"]')?.textContent.trim();
         const active = document.activeElement;
         if (!active || active === document.body || active === document.documentElement || active === link) {
             this.focus(link);
-            this.keepAssignmentFocus(link);
+            if (notice && document.activeElement === link && keyboardSwap === `${this.page}${current.hash}`
+                    && performance.getEntriesByType('navigation')[0]?.redirectCount > 0
+                    && lessonUrl(document.referrer, this.view, this.cmid)) {
+                this.keepAssignmentFocus(link, current.href, notice);
+            }
         }
-        this.announce(row.querySelector(':scope > [role="status"]')?.textContent.trim());
+        this.announce(notice);
     }
 
     /**
-     * Возвращает фокус, если Boost после закрытия индекса курса переводит его на кнопку открытия.
-     *
-     * @param {HTMLElement} link Уже проверенная ссылка текущего состава.
+     * Запоминает адрес только для клавиатурной активации штатной формы обмена.
+     * @param {MouseEvent} event Нативная активация кнопки формы.
      */
-    keepAssignmentFocus(link) {
-        const indexToggle = document.querySelector('[data-toggler="drawers"][data-target="theme_boost-drawers-courseindex"]'
-            + '[data-action="toggle"]');
-        if (!indexToggle || document.activeElement !== link) {
+    rememberKeyboardSwap(event) {
+        const form = event.target.closest('button[type="submit"]')?.form;
+        const link = form?.closest('[data-sl-assignment-row]')?.querySelector(assignmentLink);
+        const action = form?.getAttribute('action');
+        const endpoint = new URL('assignmentaction.php', this.view).href;
+        if (!event.isTrusted || !link || !action || new URL(action, document.baseURI).href !== endpoint
+                || !form.querySelector('input[name="action"][value="swap_roles"]')) {
             return;
         }
-        const href = window.location.href;
+        try {
+            sessionStorage.removeItem(keyboardSwapKey);
+            if (event.detail === 0) {
+                sessionStorage.setItem(keyboardSwapKey, `${this.page}#${link.id}`);
+            }
+        } catch {
+            // Результат формы не зависит от возможности запомнить фокус.
+        }
+    }
+
+    /**
+     * Однократно возвращает фокус, если загрузка перенесла его на кнопку вне урока.
+     * @param {HTMLElement} link Проверенная ссылка текущего состава.
+     * @param {string} href Адрес результата штатной формы.
+     * @param {string} notice Сообщение в подтверждённой строке состава.
+     */
+    keepAssignmentFocus(link, href, notice) {
         const controller = new AbortController();
         const {signal} = controller;
         const stop = () => controller.abort();
         const timer = window.setTimeout(stop, 1000);
+        const confirmed = getString('assignmentconfirmed', component).then(message => notice === message).catch(() => false);
         signal.addEventListener('abort', () => window.clearTimeout(timer), {once: true});
         const options = {capture: true, passive: true, signal};
-        ['pointerdown', 'keydown', 'click', 'wheel'].forEach(event => document.addEventListener(event, stop, options));
+        ['keydown', 'pointerdown', 'click', 'wheel'].forEach(type => document.addEventListener(type, stop, options));
+        window.addEventListener('pagehide', stop, {signal});
         document.addEventListener('focusin', event => {
-            if (event.target === link) {
+            const target = event.target;
+            if (target === link) {
                 return;
             }
-            if (event.target !== indexToggle) {
+            if (!(target instanceof HTMLButtonElement) || this.root.contains(target) || target.closest('[role="dialog"], dialog')) {
                 stop();
                 return;
             }
-            window.requestAnimationFrame(() => {
-                const restore = !signal.aborted && this.live() && !this.exited && window.location.href === href
-                    && document.activeElement === indexToggle && this.root.contains(link) && link.matches('a[aria-current="true"]');
-                stop();
-                if (restore) {
-                    this.focus(link);
-                }
+            confirmed.then(accepted => {
+                window.requestAnimationFrame(() => {
+                    const restore = accepted && !signal.aborted && this.live() && !this.exited && window.location.href === href
+                        && document.activeElement === target && this.root.contains(link) && link.matches('a[aria-current="true"]');
+                    stop();
+                    if (restore) {
+                        this.focus(link);
+                    }
+                });
+                return;
             });
         }, options);
     }
@@ -655,12 +760,14 @@ class Lesson {
         if (!target || new URL(target, this.view).href !== action.href || !button || !status || !refresh) {
             return;
         }
+        const scope = this.statisticsScope();
         const body = new URLSearchParams(new FormData(form));
         body.set('response', 'json');
         try {
             const response = await fetch(action, {method: 'POST', credentials: 'same-origin', body});
             const result = await response.json();
-            if (!this.live() || !form.isConnected) {
+            if (!this.live() || this.exited || !form.isConnected || this.viewnonce !== scope.nonce
+                    || this.canonical.href !== scope.branch) {
                 return;
             }
             const url = lessonUrl(result.url, this.view, this.cmid);
@@ -671,6 +778,9 @@ class Lesson {
             if (response.ok && ['recorded', 'already_recorded'].includes(result.status)) {
                 status.textContent = await getString('assignmentmaterialviewed', component);
                 button.hidden = true;
+                if (this.acceptsStatistics(scope)) {
+                    this.refreshStatistics();
+                }
                 return;
             }
             const reason = result.status === 'stale' ? 'assignmentstale' : 'temporarilyunavailable';
@@ -790,7 +900,7 @@ class Lesson {
             delete owner.dataset.slWorkKeepOpen;
             this.refreshFilter();
         }
-        this.say(open ? 'playeropened' : 'playerclosed', toggle.textContent.trim(), paused);
+        this.say(open ? 'playeropened' : 'playerclosed', controlTitle(toggle), paused);
     }
 
     /**
@@ -801,7 +911,7 @@ class Lesson {
      */
     refreshFilter(filter = null) {
         const hidden = new Map();
-        const view = projectScope(this.scope, this.root.dataset.slHideCompleted === 'true', hidden);
+        const view = projectScope(this.scope, this.preferenceValues.hidecompleted, hidden);
         const closing = [...hidden].filter(([element, hide]) => hide && !element.hidden).map(([element]) => element);
         const visibleClosing = closing.filter(element => isVisible(element)
             && !closing.some(ancestor => ancestor !== element && ancestor.contains(element)));
@@ -914,7 +1024,8 @@ class Lesson {
     /** @param {HTMLElement} link Вкладка в действующем селекторе. */
     selectVariant(link) {
         const block = link.closest(variant);
-        if (!block || !isVisible(link) || !controlled(block, link)) {
+        const selectedPanel = block && controlled(block, link);
+        if (!selectedPanel || !isVisible(link)) {
             return;
         }
         if (block.matches(managed)) {
@@ -942,7 +1053,9 @@ class Lesson {
             item.classList.toggle('active', selected);
             controlled(block, item).hidden = !selected;
         });
-        this.say('playerselected', link.textContent.trim(), this.refreshFilter() || paused);
+        const filterPaused = this.refreshFilter();
+        this.requestEditors(selectedPanel);
+        this.say('playerselected', controlTitle(link), filterPaused || paused);
     }
 
     /** @param {MouseEvent} event Активация в уроке или его боковом оглавлении. */
@@ -951,6 +1064,7 @@ class Lesson {
             return;
         }
         if (this.root.contains(event.target) && !this.exited) {
+            this.rememberKeyboardSwap(event);
             const action = event.target.closest(workAction);
             if (action) {
                 this.startWork(action);
@@ -993,43 +1107,22 @@ class Lesson {
                 this.selectVariant(link);
                 return;
             }
-            if (event.target.closest('[data-sl-preference-retry]')) {
-                this.preferences.forEach((state, control) => {
-                    if (state.failed) {
-                        this.savePreference(control, state);
-                    }
-                });
-                return;
-            }
         }
         const link = event.target.closest('a[href]');
-        if (link && sameTab(link) && (this.root.contains(link) || link.closest(this.navSelector))
-                && lessonUrl(link.href, this.view, this.cmid) && this.preferencesPending()) {
+        const nav = one(document, this.navSelector);
+        const ownLink = nav?.contains(link) || this.footer?.contains(link)
+            || (link && this.root.contains(link) && lessonUrl(link.href, this.view, this.cmid));
+        if (!this.exited && link && sameTab(link) && ownLink && this.preferencesPending()) {
             event.preventDefault();
             const url = link.href;
             this.deferNavigation(() => window.location.assign(url));
         }
     }
 
-    /** @param {Event} event Изменение поля или настройки представления. */
+    /** @param {Event} event Изменение поля виджета. */
     change(event) {
         const field = event.target;
-        const preference = this.preferences.get(field);
-        if (preference) {
-            preference.wanted = field.checked;
-            if (field.dataset.slPreference === 'hidecompleted') {
-                this.root.dataset.slHideCompleted = String(field.checked);
-                this.root.querySelectorAll('[data-sl-work-keep-open]').forEach(owner => delete owner.dataset.slWorkKeepOpen);
-                if (this.refreshFilter(field)) {
-                    this.say('playerplaybackpaused');
-                }
-            } else {
-                this.root.dataset.slAutoExpand = String(field.checked);
-            }
-            if (this.root.dataset.slCanPersistPreferences === 'true') {
-                this.savePreference(field, preference);
-            }
-        } else if (field.matches(editable) && isEditable(field)) {
+        if (field.matches(editable) && isEditable(field)) {
             this.editWork(field);
             this.say('playeranswerchanged');
         }
@@ -1042,6 +1135,109 @@ class Lesson {
                 button.disabled = false;
             });
         }
+    }
+
+    /** @param {HTMLElement} scope Выданная область полей. */
+    mountEditors(scope) {
+        AnswerEditor.mount(scope, field => this.editWork(field));
+    }
+
+    /**
+     * Сохраняет исходный черновик при изменившемся формате подстановки.
+     *
+     * @param {HTMLElement} field Поле текущей выдачи.
+     * @param {object} pair Несовместимая пара.
+     */
+    retainEditorDraft(field, pair) {
+        const owner = field.closest(workOwner);
+        if (!owner) {
+            return;
+        }
+        const route = this.workChoices(owner);
+        const key = this.workDraftKey(owner.dataset.slWorkOwner, route);
+        const history = this.workVariantDrafts.get(key) ?? this.captureWorkDraft(owner);
+        const value = history.values.find(entry => entry.id === fieldAddress(field));
+        if (value) {
+            value.value = pair;
+            value.dirty = true;
+        }
+        this.workVariantDrafts.set(key, history);
+    }
+
+    /**
+     * Возвращает проверяемые координаты редактора без отправки HTML и физического ID.
+     *
+     * @param {HTMLTextAreaElement} field Новое поле.
+     * @returns {object|null}
+     */
+    editorCoordinates(field) {
+        const owner = field.closest(workOwner);
+        const node = field.closest('[data-sl-editor-node]');
+        const candidateStep = field.closest(workStep);
+        const step = owner?.contains(candidateStep) ? candidateStep : null;
+        const mount = node?.dataset.slEditorMount;
+        const nodeid = node?.dataset.slEditorNode;
+        const ownerid = owner?.dataset.slWorkOwner;
+        const stepid = step?.dataset.slWorkStep ?? null;
+        const workversion = Number(owner?.dataset.slWorkVersion);
+        if (!isId(ownerid) || !isId(nodeid) || !isNonce(mount) || !isVersion(workversion)
+                || String(workversion) !== owner.dataset.slWorkVersion
+                || (step && (!isId(stepid) || !step.hasAttribute('data-sl-active-work-step'))) || !activePath(field)) {
+            return null;
+        }
+        const {managedchoices, freechoices, missing} = this.workChoices(owner);
+        return missing ? null : {ownerid, nodeid, stepid, workversion, mount, managedchoices, freechoices};
+    }
+
+    /** @param {HTMLElement} scope Вновь смонтированная допущённая область. */
+    requestEditors(scope) {
+        if (!this.live() || this.exited || !this.workEnabled) {
+            return;
+        }
+        const batch = [];
+        scope.querySelectorAll(answerEditor).forEach(field => {
+            if (!field.matches(':disabled, [readonly]') && field.dataset.slAnswerEditor !== 'textarea'
+                    && !field.closest('[data-sl-editor-registered]') && !this.editorRequests.has(field)) {
+                const coordinates = this.editorCoordinates(field);
+                if (coordinates) {
+                    batch.push({field, coordinates});
+                    this.editorRequests.add(field);
+                }
+            }
+        });
+        for (let index = 0; index < batch.length; index += 32) {
+            this.loadEditors(batch.slice(index, index + 32));
+        }
+    }
+
+    /** @param {object[]} batch Один пакет актуальных редакторов. */
+    loadEditors(batch) {
+        const {viewnonce, page, contentid, assignments, cmid} = this;
+        const fields = batch.map(({coordinates}) => coordinates);
+        const releasePending = () => batch.forEach(({field}) => this.editorRequests.delete(field));
+        Fragment.loadFragment(component, 'answer_editors', this.root.dataset.slContextid, {
+            viewnonce, page, contentid, fields: JSON.stringify(fields), ...(assignments ? {assignment: assignments} : {}),
+        }).done((html, javascript) => {
+            if (!this.live() || this.exited || this.viewnonce !== viewnonce || this.assignments !== assignments
+                    || !batch.every(({field, coordinates}) => this.root.contains(field)
+                        && JSON.stringify(this.editorCoordinates(field)) === JSON.stringify(coordinates))) {
+                // Скрытая локальная ветвь остаётся в DOM и при повторном выборе может запросить редактор.
+                releasePending();
+                return;
+            }
+            try {
+                const marker = readWorkHtml(html, '[data-sl-answer-editors]');
+                const children = [...marker.children];
+                if (marker.dataset.slCmid === cmid && marker.dataset.slPage === page
+                        && marker.dataset.slContentId === contentid && marker.dataset.slViewNonce === viewnonce
+                        && children.length === fields.length && typeof javascript === 'string'
+                        && children.every((child, index) => child.dataset.slEditorMount === fields[index].mount)) {
+                    Templates.runTemplateJS(javascript);
+                }
+            } catch {
+                // Нативное поле сохраняет черновик и остаётся доступным.
+            }
+        }).fail(releasePending);
     }
 
     /** @param {HTMLElement} target Пользовательский ввод в текущем дереве. */
@@ -1148,7 +1344,8 @@ class Lesson {
         const route = this.workChoices(owner);
         const {managedchoices, freechoices} = this.workChoices(owner, {block, branch});
         const request = {owner, ownerid, block, link, branch, route, status, pending: true,
-            version: owner.dataset.slWorkVersion, contentid: this.contentid, viewnonce: this.viewnonce};
+            version: owner.dataset.slWorkVersion, contentid: this.contentid, viewnonce: this.viewnonce,
+            preferenceStamp: this.preferenceStamp()};
         request.locked = workNodes(owner, null, workAction).filter(button => !button.disabled);
         request.locked.forEach(button => {
             button.disabled = true;
@@ -1250,7 +1447,7 @@ class Lesson {
                 if (!url || frame.childElementCount > 0) {
                     throw new Error('Invalid lesson work variant refresh');
                 }
-                this.workVariantFailure(request, url, frame.dataset.slReason);
+                this.failRead(url);
                 return;
             }
             const card = this.readWorkCard(frame, request.owner, this.page, this.viewnonce);
@@ -1260,7 +1457,8 @@ class Lesson {
                     || selected?.getAttribute('aria-selected') !== 'true') {
                 throw new Error('Invalid selected lesson work route');
             }
-            this.replaceWorkVariant(request, card);
+            const preferences = readPreferences(frame.dataset.slPlayerPreferences);
+            this.replaceWorkVariant(request, card, preferences);
         } catch {
             this.workVariantFailure(request);
         }
@@ -1268,9 +1466,10 @@ class Lesson {
 
     /**
      * @param {object} request Чтение карточки.
-     * @param {HTMLElement} card Серверная карточка выбранного маршрута.
+     * @param {HTMLElement} current Серверная карточка выбранного маршрута.
+     * @param {object} preferences Эффективные флажки принятой карточки.
      */
-    replaceWorkVariant(request, card) {
+    replaceWorkVariant(request, current, preferences) {
         const {owner, ownerid, route} = request;
         const previous = this.workDraftKey(ownerid, route);
         this.workVariantDrafts.set(previous, this.captureWorkDraft(owner));
@@ -1279,20 +1478,23 @@ class Lesson {
         const open = owner.hasAttribute('data-sl-work-keep-open');
         this.finishWorkVariant(request);
         Media.dispose(owner);
-        Templates.replaceNode(owner, card.outerHTML, '');
-        const current = document.getElementById(card.id);
+        AnswerEditor.dispose(owner);
+        replaceWorkCard(owner, current);
         this.promoteTabs(current);
         this.enableWork(current);
         const next = this.workDraftKey(ownerid, this.workChoices(current));
         this.restoreWorkDraft(current, this.workVariantDrafts.get(next));
         this.restoreWorkNeighbors(current, nested);
+        this.mountEditors(current);
+        this.requestEditors(current);
+        this.acceptPreferences(request.preferenceStamp, preferences, current);
         if (open && current.dataset.slCompleted === 'true') {
             current.dataset.slWorkKeepOpen = 'true';
         }
         const filterPaused = this.refreshFilter();
         const link = document.getElementById(request.link.id);
         this.focus(link ?? current.querySelector('[data-sl-title]'));
-        this.say('playerselected', link?.textContent.trim(), paused || filterPaused);
+        this.say('playerselected', controlTitle(link), paused || filterPaused);
     }
 
     /**
@@ -1306,13 +1508,13 @@ class Lesson {
 
     /** @param {HTMLElement} owner Открытая карточка маршрута. @returns {object} */
     captureWorkDraft(owner) {
-        const values = workNodes(owner, null, '[data-sl-field]').map(field => ({id: field.id, value: fieldValue(field),
+        const values = workNodes(owner, null, '[data-sl-field]').map(field => ({id: fieldAddress(field), value: fieldValue(field),
             dirty: this.dirty.has(field), nodeid: field.closest(widget)?.dataset.slNodeSource}));
         const ordering = workNodes(owner, null, '[data-sl-ordering-editable="true"]').flatMap(root => Ordering.capture(root));
         const disclosures = workNodes(owner, null, disclosureControls).map(toggle => [
             toggle.id || toggle.getAttribute('aria-controls'), toggle.getAttribute('aria-expanded') === 'true',
         ]);
-        return {values, ordering, disclosures: new Map(disclosures)};
+        return {values, ordering, disclosures: new Map(disclosures), disclosureVersions: {...this.disclosureVersions}};
     }
 
     /**
@@ -1328,7 +1530,8 @@ class Lesson {
         workNodes(owner, null, disclosureControls).forEach(toggle => {
             const open = draft.disclosures.get(toggle.id || toggle.getAttribute('aria-controls'));
             const content = controlled(owner, toggle);
-            if (toggle !== ownerTitle && content && typeof open === 'boolean' && !toggle.closest(answerKey)) {
+            if (toggle !== ownerTitle && content && typeof open === 'boolean' && !toggle.closest(answerKey)
+                    && this.canRestoreDisclosure(toggle, draft.disclosureVersions)) {
                 toggle.setAttribute('aria-expanded', String(open));
                 content.hidden = !open;
             }
@@ -1383,6 +1586,7 @@ class Lesson {
             request.body = new URLSearchParams({
                 id: this.cmid,
                 sesskey: this.root.dataset.slSesskey,
+                navigationmode: this.navigationMode,
                 payload: JSON.stringify(payload),
             });
             this.sendWork(request);
@@ -1437,6 +1641,8 @@ class Lesson {
         if (this.workRequest || !this.acceptsWork(request)) {
             return;
         }
+        request.preferenceStamp = this.preferenceStamp();
+        request.statisticsScope = this.statisticsScope();
         this.workRequest = request;
         this.workRetries.delete(request.owner);
         this.clearWorkFeedback(request.slot);
@@ -1450,6 +1656,10 @@ class Lesson {
                 if (response?.state === 'error') {
                     this.showWorkError(request, response);
                 } else if (reply.ok) {
+                    if (['accepted', 'replayed'].includes(response?.state)
+                            && response.requestid === request.payload.requestid && response.ownerid === request.payload.ownerid) {
+                        request.accepted = true;
+                    }
                     this.acceptWorkResponse(request, response);
                 } else {
                     throw new Error('Invalid lesson work response');
@@ -1458,7 +1668,11 @@ class Lesson {
         } catch {
             if (this.workRequest === request && this.acceptsWork(request)) {
                 this.setWorkBusy(request, false);
-                this.showWorkError(request, {reason: 'playerworkfailed', retryable: true, refreshurl: this.canonical.href});
+                if (request.accepted) {
+                    this.failRead(this.canonical);
+                } else {
+                    this.showWorkError(request, {reason: 'playerworkfailed', retryable: true, refreshurl: this.canonical.href});
+                }
             }
         } finally {
             this.setWorkBusy(request, false);
@@ -1573,7 +1787,8 @@ class Lesson {
         const current = card?.dataset.slWorkVersion;
         const version = Number(current);
         const pendingChoice = current === '' && !workNodes(card, null, `${workAction}, [data-sl-active-work-step]`).length;
-        if (frame.childElementCount !== 1 || frame.dataset.slPage !== page || frame.dataset.slViewNonce !== viewnonce
+        if (frame.childElementCount !== 1 || frame.dataset.slCmid !== this.cmid
+                || frame.dataset.slPage !== page || frame.dataset.slViewNonce !== viewnonce
                 || card?.id !== owner.id || card.dataset.slWorkOwner !== owner.dataset.slWorkOwner
                 || (!pendingChoice && (!isVersion(version) || current !== String(version)))) {
             throw new Error('Invalid lesson work card');
@@ -1621,22 +1836,31 @@ class Lesson {
             branch: readMap(frame.dataset.slBranchKeys, isKey),
             view: readMap(frame.dataset.slViewKeys, isKey),
         };
-        this.replaceWork(request, card, guards, this.workNavigation(response.navigation));
+        const navigation = this.workNavigation(response.navigation);
+        const statistics = readWorkHtml(response.statistics, this.statisticsSelector);
+        const preferences = readPreferences(frame.dataset.slPlayerPreferences);
+        this.replaceWork(request, card, guards, navigation, preferences);
+        if (this.acceptsStatistics(request.statisticsScope)) {
+            this.applyStatistics(statistics, request.statisticsScope.sequence);
+        }
     }
 
     /** @param {object|null} navigation Подтверждённое обновление меню. @returns {object|null} */
     workNavigation(navigation) {
-        if (!navigation || navigation.basekey !== this.navKey) {
+        if (navigation === null) {
             return null;
         }
-        if (!isKey(navigation.key)) {
+        if (!navigation || navigation.basekey !== this.navKey
+                || navigation.mode !== this.navigationMode || !isKey(navigation.key)) {
             throw new Error('Invalid lesson work navigation');
         }
-        const frame = readWorkHtml(navigation.html, '[data-sl-work-navigation]');
-        const slots = this.newNavigation({navKey: navigation.key,
-            select: frame.querySelector(':scope > [data-sl-fragment-select]'),
-            navigation: frame.querySelector(':scope > [data-sl-fragment-nav]')});
-        return slots && {...slots, key: navigation.key};
+        const contents = readWorkHtml(navigation.html, this.navSelector);
+        const footer = document.createElement('template');
+        footer.innerHTML = navigation.footer;
+        if (typeof navigation.footer !== 'string' || footer.content.querySelector('script')) {
+            throw new Error('Invalid lesson work footer');
+        }
+        return this.newNavigation(navigation.key, contents, footer.content);
     }
 
     /**
@@ -1650,7 +1874,7 @@ class Lesson {
     workNeighbors(owner, step, entire) {
         const outside = element => element.closest(workOwner) !== owner
             || (step ? element.closest(workStep) !== step : !entire && !activePath(element));
-        const values = fields(owner).filter(outside).map(field => ({id: field.id, value: fieldValue(field),
+        const values = fields(owner).filter(outside).map(field => ({id: fieldAddress(field), value: fieldValue(field),
             dirty: this.dirty.has(field), nodeid: field.closest(widget)?.dataset.slNodeSource}));
         const ordering = [...owner.querySelectorAll('[data-sl-ordering-editable="true"]')]
             .filter(outside).flatMap(root => Ordering.capture(root));
@@ -1662,11 +1886,16 @@ class Lesson {
      * @param {object} neighbors Совместимые локальные черновики.
      */
     restoreWorkNeighbors(card, neighbors) {
-        for (const {id, value, dirty, nodeid} of neighbors.values) {
-            const field = document.getElementById(id);
+        const candidates = new Map(fields(card).map(field => [fieldAddress(field), field]));
+        for (const draft of neighbors.values) {
+            const {id, value, dirty, nodeid} = draft;
+            const field = candidates.get(id);
             if (field && card.contains(field) && isEditable(field) && activePath(field)
                     && field.closest(widget)?.dataset.slNodeSource === nodeid) {
-                restoreField(field, value);
+                if (!restoreField(field, value)) {
+                    this.retainEditorDraft(field, value);
+                    continue;
+                }
                 if (dirty && field.matches(textField)) {
                     this.dirty.add(field);
                 }
@@ -1680,7 +1909,7 @@ class Lesson {
         const owner = region.closest(workOwner);
         const assignment = owner?.dataset.slAssignmentId ?? '';
         const pass = owner?.dataset.slPassNo ?? '';
-        const ids = new Set([...region.querySelectorAll('[id]')].map(element => element.id));
+        const ids = new Set([...region.querySelectorAll('[id]')].map(fieldAddress));
         const prefixes = [...region.querySelectorAll(variant)].map(block => `${block.id}-panel-`);
         for (const [id, record] of this.memory) {
             if (record.assignment !== assignment || record.pass !== pass) {
@@ -1702,11 +1931,12 @@ class Lesson {
      * Обновляет только принятую карточку с расположенными внутри неё действиями.
      *
      * @param {object} request Принятая команда и её прежняя область.
-     * @param {HTMLElement} card Проверенная новая оболочка.
+     * @param {HTMLElement} current Проверенная новая оболочка.
      * @param {object} guards Свежие ключи проекции вариантов.
      * @param {object|null} navigation Согласованная навигация.
+     * @param {object} preferences Эффективные флажки принятой карточки.
      */
-    replaceWork(request, card, guards, navigation) {
+    replaceWork(request, current, guards, navigation, preferences) {
         const {owner, step, payload} = request;
         const prior = new Set(workNodes(owner, null, answerKey).map(key => key.id));
         const before = workNodes(owner, null, '[data-sl-active-work-step]')[0]?.id;
@@ -1717,11 +1947,14 @@ class Lesson {
         }
         const paused = this.pause(owner);
         Media.dispose(owner);
-        Templates.replaceNode(owner, card.outerHTML, '');
-        const current = document.getElementById(card.id);
+        AnswerEditor.dispose(owner);
+        replaceWorkCard(owner, current);
         this.promoteTabs(current);
         this.enableWork(current);
         this.restoreWorkNeighbors(current, neighbors);
+        this.mountEditors(current);
+        this.requestEditors(current);
+        this.acceptPreferences(request.preferenceStamp, preferences, current);
         this.confirmWorkGuards(guards);
         const navFocus = navigation && this.replaceNavigation(navigation);
         if (navigation) {
@@ -1729,7 +1962,7 @@ class Lesson {
             this.root.dataset.slNavKey = navigation.key;
             this.updateLinks();
         }
-        if (current.dataset.slCompleted === 'true' && this.root.dataset.slHideCompleted === 'true') {
+        if (current.dataset.slCompleted === 'true' && this.preferenceValues.hidecompleted) {
             current.dataset.slWorkKeepOpen = 'true';
         }
         const filterPaused = this.refreshFilter();
@@ -1765,7 +1998,9 @@ class Lesson {
         const result = workNodes(card, null, '[data-sl-work-result]')
             .find(element => (scope && element.closest(workStep) === scope) || (!scope && !element.closest(workStep)));
         const focus = next ? active.querySelector('[data-sl-title]') : workNodes(card, scope || null, workAction).find(isVisible);
-        this.focus(navFocus || focus || (isVisible(result) ? result : null) || card.querySelector('[data-sl-title]'));
+        if (navFocus || !isVisible(document.activeElement) || document.activeElement === document.body) {
+            this.focus(navFocus || focus || (isVisible(result) ? result : null) || card.querySelector('[data-sl-title]'));
+        }
         const messages = [];
         if (['redo', 'redostep'].includes(request.payload.operation)) {
             messages.push(getString('playerworkreset', component));
@@ -1783,71 +2018,270 @@ class Lesson {
         this.announceWithPause(Promise.all(messages).then(values => values.join(' ')), paused);
     }
 
-    /** @returns {boolean} Идёт запись хотя бы одной настройки. */
+    /** Подключает единственный блок настроек после проверки всех четырёх полей. */
+    bindPreferences() {
+        if (!this.settings || this.root.dataset.slCanPersistPreferences !== 'true') {
+            return;
+        }
+        const controls = [...this.settings.querySelectorAll('input[type="checkbox"][data-sl-preference]')];
+        if (controls.length !== preferenceFlags.length || controls.some((control, index) => {
+            const flag = preferenceFlags[index];
+            return control.dataset.slPreference !== flag || control.checked !== this.preferenceValues[flag];
+        })) {
+            return;
+        }
+        this.preferenceStatus = one(this.settings, '[data-sl-preference-status]');
+        this.preferenceRetry = one(this.settings, '[data-sl-preference-retry]');
+        if (!this.preferenceStatus || !this.preferenceRetry) {
+            return;
+        }
+        this.preferencesController = new AbortController();
+        const options = {signal: this.preferencesController.signal};
+        controls.forEach((control, index) => {
+            const flag = preferenceFlags[index];
+            this.preferences.set(flag, {control, generation: 0, confirmed: 0, failed: false});
+            control.disabled = false;
+        });
+        this.settings.addEventListener('change', event => this.changePreference(event.target), options);
+        this.preferenceRetry.addEventListener('click', () => {
+            const failed = [...this.preferences.values()].filter(state => state.failed);
+            this.retryFocus = failed[0]?.control;
+            failed.forEach(state => {
+                state.failed = false;
+            });
+            this.savePreferences();
+        }, options);
+    }
+
+    /** @param {HTMLElement} control Переключатель текущего урока. */
+    changePreference(control) {
+        const flag = control.dataset.slPreference;
+        const state = this.preferences.get(flag);
+        if (!this.live() || this.exited || state?.control !== control || this.preferenceValues[flag] === control.checked) {
+            return;
+        }
+        state.generation++;
+        state.failed = false;
+        this.applyPreferences({...this.preferenceValues, [flag]: control.checked}, control);
+        this.savePreferences();
+    }
+
+    /** @returns {boolean} В очереди ещё есть неподтверждённое намерение. */
     preferencesPending() {
-        return [...this.preferences.values()].some(state => state.writing);
+        return [...this.preferences.values()].some(state => state.generation !== state.confirmed);
+    }
+
+    /** Записывает по одному последнему значению и учитывает новое намерение в ходе запроса. */
+    async savePreferences() {
+        if (this.writingPreference || !this.live() || this.exited) {
+            return;
+        }
+        const next = [...this.preferences].find(([, state]) => state.generation !== state.confirmed && !state.failed);
+        if (!next) {
+            this.preferenceFeedback();
+            this.finishNavigation();
+            return;
+        }
+        const [flag, state] = next;
+        const generation = state.generation;
+        const cmid = this.cmid;
+        const value = this.preferenceValues[flag] ? '1' : '0';
+        this.writingPreference = true;
+        this.preferenceFeedback();
+        try {
+            const [promise] = Ajax.call([{methodname: 'mod_smoothlingua_set_lesson_preference', args: {cmid, flag, value}}]);
+            const result = await promise;
+            if (result?.cmid !== cmid || result.flag !== flag || result.value !== value) {
+                throw new Error('Unconfirmed lesson preference');
+            }
+            state.confirmed = generation;
+            if (flag === 'subtitles' && state.generation === generation && this.live() && !this.exited) {
+                this.setConfirmedSubtitles(result.value === '1');
+            }
+        } catch {
+            state.failed = state.generation === generation;
+        } finally {
+            this.writingPreference = false;
+            this.savePreferences();
+        }
+    }
+
+    /** Обновляет статус очереди и возвращает фокус с исчезающей кнопки повтора. */
+    preferenceFeedback() {
+        const failed = [...this.preferences.values()].find(state => state.failed);
+        const button = this.preferenceRetry;
+        const status = this.preferenceStatus;
+        if (!button || !status) {
+            return;
+        }
+        if (!failed && button.contains(document.activeElement)) {
+            this.focus(isVisible(this.retryFocus) ? this.retryFocus : this.heading);
+        }
+        button.hidden = !failed;
+        const version = this.preferenceMessageVersion = (this.preferenceMessageVersion ?? 0) + 1;
+        const key = failed ? 'preferencesavefailed' : (this.writingPreference ? 'preferencesaving' : '');
+        const message = key ? getString(key, component) : Promise.resolve('');
+        message.then(text => {
+            if (this.live() && !this.exited && version === this.preferenceMessageVersion) {
+                status.textContent = text;
+            }
+        }).catch(() => {});
+    }
+
+    /** @returns {object} Порядок чтения и поколения четырёх ключей на момент отправки. */
+    preferenceStamp() {
+        return {
+            sequence: ++this.requestSequence,
+            states: new Map([...this.preferences].map(([flag, state]) => [flag, {
+                generation: state.generation, pending: state.generation !== state.confirmed,
+            }])),
+        };
     }
 
     /**
-     * Записывает одно значение и затем обрабатывает последнее поступившее изменение.
+     * Применяет свежие значения чтения, сохраняя любые более новые локальные изменения.
      *
-     * @param {HTMLInputElement} control Переключатель настройки.
-     * @param {object} state Локальное состояние её очереди.
+     * @param {object} stamp Поколения на момент отправки.
+     * @param {object} server Флажки из допущённого ответа.
+     * @param {HTMLElement} scope Вновь вставленная область.
      */
-    async savePreference(control, state) {
-        if (state.writing || !state.failed && state.saved === state.wanted) {
-            return;
-        }
-        state.writing = true;
-        const wanted = state.wanted;
-        const value = wanted ? '1' : '0';
-        const key = `smoothlingua_${control.dataset.slPreference}`;
-        try {
-            const saved = await setUserPreference(key, value);
-            state.failed = !Object.hasOwn(saved, key) || ![value, Number(value), wanted].includes(saved[key]);
-        } catch {
-            state.failed = true;
-        }
-        if (!state.failed) {
-            state.saved = wanted;
-        }
-        state.writing = false;
-        if (state.wanted !== wanted) {
-            this.savePreference(control, state);
-        }
-        this.preferenceFeedback();
-        this.finishNavigation();
+    acceptPreferences(stamp, server, scope) {
+        const accepted = {...this.preferenceValues};
+        preferenceFlags.forEach(flag => {
+            const state = this.preferences.get(flag);
+            const start = stamp.states.get(flag);
+            const seen = this.preferenceSeen.get(flag) ?? 0;
+            if (stamp.sequence > seen && (!state || (start && !start.pending && state.generation === state.confirmed
+                    && state.generation === start.generation))) {
+                this.preferenceSeen.set(flag, stamp.sequence);
+                accepted[flag] = server[flag];
+                if (flag === 'subtitles') {
+                    this.setConfirmedSubtitles(server.subtitles);
+                }
+            }
+        });
+        this.applyPreferences(accepted);
+        this.applyPresentation(scope, server, accepted);
     }
 
-    /** Отображает состояние записи и возвращает фокус с исчезающего повтора. */
-    preferenceFeedback() {
-        if (!this.live() || this.exited) {
+    /**
+     * Обновляет только реально изменившуюся политику живого документа.
+     *
+     * @param {object} values Текущие значения флажков.
+     * @param {HTMLElement|null} focus Пользовательский переключатель.
+     */
+    applyPreferences(values, focus = null) {
+        const previous = this.preferenceValues;
+        if (previous.autoexpand !== values.autoexpand) {
+            this.disclosureVersions.card++;
+        }
+        if ((previous.autoexpand || previous.expandmedia) !== (values.autoexpand || values.expandmedia)) {
+            this.disclosureVersions.media++;
+        }
+        this.preferenceValues = values;
+        this.root.dataset.slPlayerPreferences = JSON.stringify(values);
+        this.preferences.forEach((state, flag) => {
+            state.control.checked = values[flag];
+        });
+        this.applyPresentation(this.scope, previous, values);
+        if (previous.hidecompleted !== values.hidecompleted) {
+            this.root.querySelectorAll('[data-sl-work-keep-open]').forEach(owner => delete owner.dataset.slWorkKeepOpen);
+            if (this.refreshFilter(focus)) {
+                this.say('playerplaybackpaused');
+            }
+        }
+    }
+
+    /**
+     * Обновляет раскрытие только при изменении соответствующей политики.
+     *
+     * @param {HTMLElement} scope Допущённые ноды.
+     * @param {object} previous Исходная политика этих нод.
+     * @param {object} values Текущая политика.
+     */
+    applyPresentation(scope, previous, values) {
+        const mediaOpen = values.autoexpand || values.expandmedia;
+        const ordinaryChanged = values.autoexpand !== previous.autoexpand;
+        const mediaChanged = mediaOpen !== (previous.autoexpand || previous.expandmedia);
+        if (ordinaryChanged || mediaChanged) {
+            scope.querySelectorAll('[data-sl-preference-disclosure]').forEach(toggle => {
+                const media = toggle.dataset.slPreferenceDisclosure === 'media';
+                if ((media && mediaChanged) || (!media && ordinaryChanged)) {
+                    this.applyDisclosurePreference(toggle, media ? mediaOpen : values.autoexpand);
+                }
+            });
+        }
+    }
+
+    /**
+     * Сохраняет ручное раскрытие, если политика этого контрола не менялась.
+     *
+     * @param {HTMLElement} toggle Кнопка открываемой части.
+     * @param {object} versions Поколения политики при сохранении черновика.
+     * @returns {boolean}
+     */
+    canRestoreDisclosure(toggle, versions) {
+        const kind = toggle.dataset.slPreferenceDisclosure;
+        return !kind || versions[kind] === this.disclosureVersions[kind];
+    }
+
+    /**
+     * Применяет только подтверждённое изменение режима дорожек ко всему уроку.
+     *
+     * @param {boolean} enabled Последнее применимое значение записи или чтения.
+     */
+    setConfirmedSubtitles(enabled) {
+        if (enabled !== this.confirmedSubtitles) {
+            this.confirmedSubtitles = enabled;
+            Media.setSubtitles(this.root, enabled);
+        }
+    }
+
+    /**
+     * Обновляет раскрытие без объявления и без перемещения постороннего фокуса.
+     *
+     * @param {HTMLElement} toggle Кнопка раскрытия.
+     * @param {boolean} expanded Действует настройка принудительного раскрытия.
+     */
+    applyDisclosurePreference(toggle, expanded) {
+        const content = controlled(this.root, toggle);
+        const open = expanded || toggle.hasAttribute('data-sl-open-by-default');
+        if (!content || content.hidden === !open) {
             return;
         }
-        const alert = this.root.querySelector('[data-sl-preference-error]');
-        const failed = [...this.preferences].find(([, state]) => state.failed);
-        if (!failed && alert.contains(document.activeElement)) {
-            this.focus(this.preferences.keys().next().value);
+        if (!open) {
+            if (content.contains(document.activeElement)) {
+                this.focus(isVisible(toggle) ? toggle : this.heading);
+            }
+            this.pause(content);
         }
-        const announce = alert.hidden && failed;
-        alert.hidden = !failed;
-        if (announce) {
-            this.announce(alert.querySelector('p').textContent.trim());
-        }
+        content.hidden = !open;
+        toggle.setAttribute('aria-expanded', String(open));
     }
 
     /** @param {SubmitEvent} event Штатная отправка url_select. */
     submit(event) {
-        if (event.defaultPrevented || event.target.id !== this.goId || !this.preferencesPending() || this.resubmitting) {
+        const current = one(document, this.navSelector);
+        if (event.defaultPrevented || this.navigationMode !== 'panel' || event.target.id !== this.goId
+                || !current?.contains(event.target) || !this.preferencesPending() || this.resubmitting) {
             return;
         }
-        const form = event.target;
-        const submitter = event.submitter;
+        const selected = one(event.target, 'select[name="jump"]')?.value;
+        if (!selected) {
+            return;
+        }
         event.preventDefault();
         this.deferNavigation(() => {
+            const live = one(document, this.navSelector);
+            const form = live && one(live, `form[id="${this.goId}"]`);
+            const select = form && one(form, 'select[name="jump"]');
+            if (!select || ![...select.options].some(option => option.value === selected)) {
+                return;
+            }
+            select.value = selected;
             this.resubmitting = true;
             try {
-                form.requestSubmit(submitter ?? undefined);
+                form.requestSubmit(form.querySelector('[type="submit"]') ?? undefined);
             } finally {
                 this.resubmitting = false;
             }
@@ -1857,16 +2291,68 @@ class Lesson {
     /** @param {function(): void} navigate Последнее намерение обычного перехода. */
     deferNavigation(navigate) {
         this.navigation = navigate;
-        ++this.intent;
         this.finishNavigation();
     }
 
-    /** Выпускает последнее намерение после обработки обеих очередей. */
+    /** Выпускает последнее намерение после подтверждения настроек. */
     finishNavigation() {
-        if (this.navigation && !this.preferencesPending() && this.live()) {
+        if (this.navigation && !this.preferencesPending() && this.live() && !this.exited) {
             const navigate = this.navigation;
             this.navigation = null;
             navigate();
+        }
+    }
+
+    /** @returns {object} Область и порядок чтения статистики. */
+    statisticsScope() {
+        return {sequence: ++this.requestSequence, nonce: this.viewnonce, branch: this.canonical.href};
+    }
+
+    /** @param {object} scope Область чтения. @returns {boolean} */
+    acceptsStatistics(scope) {
+        return this.live() && !this.exited && this.viewnonce === scope.nonce && this.canonical.href === scope.branch
+            && scope.sequence > this.statisticsSequence;
+    }
+
+    /** Читает сводку после принятия внешнего результата или возврата к уроку. */
+    refreshStatistics() {
+        if (!this.live() || this.exited || !one(document, this.statisticsSelector)) {
+            return;
+        }
+        const scope = this.statisticsScope();
+        Fragment.loadFragment(component, 'lesson_statistics', this.root.dataset.slContextid, {})
+            .done(html => {
+                if (this.acceptsStatistics(scope)) {
+                    try {
+                        this.applyStatistics(readWorkHtml(html, this.statisticsSelector), scope.sequence);
+                    } catch {
+                        // Следующее допущённое чтение обновит сводку.
+                    }
+                }
+            }).fail(error => {
+                const denied = ['required_capability_exception', 'require_login_exception'].includes(error?.exception)
+                    || ['accessdenied', 'nopermissions', 'requireloginerror', 'invalidcoursemodule'].includes(error?.errorcode);
+                if (denied && this.acceptsStatistics(scope)) {
+                    this.failRead();
+                }
+            });
+    }
+
+    /**
+     * Обновляет тело нужного блока, сохраняя оболочку Moodle.
+     *
+     * @param {HTMLElement} statistics Допущённый блок сводки.
+     * @param {number} sequence Порядок чтения.
+     */
+    applyStatistics(statistics, sequence) {
+        const current = one(document, this.statisticsSelector);
+        if (sequence > this.statisticsSequence && current) {
+            const focused = current.contains(document.activeElement);
+            current.replaceWith(statistics);
+            this.statisticsSequence = sequence;
+            if (focused) {
+                this.focus(this.heading);
+            }
         }
     }
 
@@ -1910,14 +2396,17 @@ class Lesson {
         }
         const assignments = encodeChoices(choices);
         const request = {intent: ++this.intent, cmid: this.cmid, page: this.page, block: blockId,
-            branch, assignment, assignments, keepKey, blockElement: block, link, viewnonce: this.viewnonce};
+            branch, assignment, assignments, keepKey, blockElement: block, link, viewnonce: this.viewnonce,
+            navKey: this.navKey, navigationmode: this.navigationMode, preferenceStamp: this.preferenceStamp(),
+            statisticsScope: this.statisticsScope()};
         this.request = request;
         this.focus(link);
         this.waiting(block);
         this.say('playervariantloading');
         Fragment.loadFragment(component, 'managed_variant', this.root.dataset.slContextid, {
             page: request.page, variant: encodeChoices(this.targetChoices(block, link)), block: blockId,
-            branch, keepkey: keepKey, navkey: this.navKey, ...(this.viewnonce ? {viewnonce: this.viewnonce} : {}),
+            branch, keepkey: keepKey, navkey: this.navKey, navigationmode: this.navigationMode,
+            ...(this.viewnonce ? {viewnonce: this.viewnonce} : {}),
             ...(assignments ? {assignment: assignments} : {}),
         }).done((html, fragmentJavascript) => this.receive(request, html, fragmentJavascript)).fail(() => {
             if (this.accepts(request)) {
@@ -1948,7 +2437,8 @@ class Lesson {
         return this.live() && !this.exited && this.intent === request.intent && this.request === request
             && request.cmid === this.root.dataset.slCmid && request.page === this.root.dataset.slLocator
             && this.root.contains(request.blockElement) && request.blockElement.dataset.slBlock === request.block
-            && request.viewnonce === this.viewnonce && request.blockElement.contains(request.link)
+            && request.viewnonce === this.viewnonce && request.navKey === this.navKey
+            && request.blockElement.contains(request.link)
             && request.link.dataset.slBranch === request.branch
             && (request.link.dataset.slAssignmentId ?? '') === request.assignment;
     }
@@ -1958,7 +2448,7 @@ class Lesson {
      *
      * @param {object} request Связанное намерение.
      * @param {string} html Разметка Fragment API.
-     * @param {string} fragmentJavascript Служебные требования Core, уже исполненные исходным GET.
+     * @param {string} fragmentJavascript Служебные требования Core для проверяемого конверта.
      */
     receive(request, html, fragmentJavascript) {
         if (!this.accepts(request)) {
@@ -1980,48 +2470,64 @@ class Lesson {
     }
 
     /**
-     * Сверяет навигационные слоты до каких-либо изменений DOM.
+     * Сверяет выбранную навигацию и нижние ссылки до изменения DOM.
      *
-     * @param {object} response Принятый ответ с двумя областями навигации.
+     * @param {string} key Ключ принятой проекции.
+     * @param {HTMLElement|null} contents Новая навигация выбранного режима.
+     * @param {DocumentFragment|HTMLElement|null} footer Новое тело нижней навигации.
      * @returns {object|null}
      */
-    newNavigation(response) {
-        if (response.navKey === this.navKey) {
+    newNavigation(key, contents, footer) {
+        if (key === this.navKey) {
             return null;
         }
-        const select = this.protected.querySelector(':scope > [data-sl-page-select]');
-        const oldNav = document.querySelector(this.navSelector);
-        const newNav = response.navigation?.querySelector(this.navSelector);
-        if (!select || !response.select || !newNav) {
+        const current = one(document, this.navSelector);
+        if (!contents?.matches(this.navSelector) || !footer || !this.footer?.isConnected
+                || (!current && (this.navigationMode !== 'contents' || document.querySelector(this.navSelector)))) {
             throw new Error('Invalid lesson navigation');
         }
-        return {select, oldNav, newNav, contents: response.select};
+        if (footer.childElementCount > 1 || (footer.firstElementChild && !footer.firstElementChild.matches('nav'))) {
+            throw new Error('Invalid lesson footer');
+        }
+        return {key, current, contents, footer};
     }
 
     /**
-     * Сопоставляет фокус заменяемой навигации по прежней логической ссылке или действию.
+     * Сопоставляет фокус с прежней логической ссылкой или действием.
      *
-     * @param {object} navigation Две подготовленные области навигации.
+     * @param {object} navigation Подтверждённые области навигации.
      * @returns {HTMLElement|null}
      */
     replaceNavigation(navigation) {
-        const {select, contents, oldNav, newNav} = navigation;
+        const {current, contents, footer} = navigation;
         const active = document.activeElement;
-        const selectFocused = select.contains(active);
-        const navFocused = oldNav?.contains(active);
-        select.replaceChildren(...contents.childNodes);
-        oldNav?.replaceWith(newNav);
-        if (selectFocused) {
-            return document.getElementById(active.id) ?? (active.type === 'submit'
-                ? document.getElementById(this.goId)?.querySelector('[type="submit"]') : this.heading);
+        const oldArea = current?.contains(active) ? current : (this.footer.contains(active) ? this.footer : null);
+        const nextArea = oldArea === this.footer ? this.footer : contents;
+        const activeLink = active.closest('a[href]');
+        const activeUrl = activeLink?.href;
+        const activeRel = activeLink?.getAttribute('rel');
+        const activePage = lessonUrl(activeUrl, this.view, this.cmid)?.searchParams.get('page');
+        const oldForm = current?.querySelector('select');
+        const pendingOption = oldForm?.selectedOptions[0]?.defaultSelected === false ? oldForm.value : null;
+        current?.replaceWith(contents);
+        const newForm = contents.querySelector('select');
+        if (pendingOption !== null && newForm && [...newForm.options].some(option => option.value === pendingOption)) {
+            newForm.value = pendingOption;
         }
-        if (navFocused) {
-            const previous = active.closest('a[href]');
-            const previousPage = lessonUrl(previous?.href, this.view, this.cmid)?.searchParams.get('page');
-            return [...newNav.querySelectorAll('a[href]')].find(link => link.href === previous?.href || (previousPage
-                && lessonUrl(link.href, this.view, this.cmid)?.searchParams.get('page') === previousPage)) ?? this.heading;
+        this.footer.replaceChildren(...footer.childNodes);
+        if (!oldArea) {
+            return null;
         }
-        return null;
+        if (activeUrl) {
+            return [...nextArea.querySelectorAll('a[href]')].find(link => {
+                if (nextArea === this.footer) {
+                    return link.href === activeUrl && link.getAttribute('rel') === activeRel;
+                }
+                return link.href === activeUrl
+                    || (activePage && lessonUrl(link.href, this.view, this.cmid)?.searchParams.get('page') === activePage);
+            }) ?? this.heading;
+        }
+        return nextArea.querySelector(active.type === 'submit' ? '[type="submit"]' : 'select') ?? this.heading;
     }
 
     /**
@@ -2033,9 +2539,15 @@ class Lesson {
     replaceVariant(request, response) {
         const block = request.blockElement;
         const scope = getOwned(block, '[data-sl-variant-content]')[0];
-        const navigation = this.newNavigation(response);
+        const navigation = this.newNavigation(response.navKey, response.navigation && one(response.navigation, this.navSelector),
+            response.footer);
+        const statistics = response.statistics && one(response.statistics, `:scope > ${this.statisticsSelector}`);
+        if (response.statistics && (!statistics || response.statistics.childElementCount !== 1)) {
+            throw new Error('Invalid lesson statistics fragment');
+        }
         const active = document.activeElement;
-        const oldFocus = scope.contains(active);
+        const common = this.sharedVariantNodes(scope);
+        const oldFocus = scope.contains(active) && ![...common.values()].some(node => node.contains(active));
         const {paused} = this.pendingBlocks.get(block);
         const selected = response.outcome === 'selected';
         this.checkVariant(scope, request, response);
@@ -2043,7 +2555,7 @@ class Lesson {
         if (oldFocus) {
             this.focus(this.heading);
         }
-        const replacementPaused = this.replaceVariantContent(scope, block, request, response);
+        const replacementPaused = this.replaceVariantContent(scope, common, response);
         const selector = request.assignment ? assignmentLink : tab;
         const newLink = selected ? getOwned(block, selector).find(link => link.id === request.link.id) : null;
         block.dataset.slSelectedBranch = selected ? request.branch : '';
@@ -2056,7 +2568,13 @@ class Lesson {
         if (selected) {
             this.restoreBranch(block, request.branch);
         }
+        this.mountEditors(scope);
+        this.requestEditors(scope);
+        this.acceptPreferences(request.preferenceStamp, response.preferences, scope);
         const navFocus = navigation ? this.replaceNavigation(navigation) : null;
+        if (statistics) {
+            this.applyStatistics(statistics, request.statisticsScope.sequence);
+        }
         this.updateLinks();
         const filterPaused = this.refreshFilter();
         if (oldFocus || navFocus) {
@@ -2067,33 +2585,55 @@ class Lesson {
     }
 
     /**
-     * Заменяет панели и управление, сохраняя подтверждённый общий материал на месте.
+     * Заменяет панели и управление, сохраняя общий материал подключённым к документу.
      *
      * @param {HTMLElement} scope Пределы заменяемого блока.
-     * @param {HTMLElement} block Блок вариантов.
-     * @param {object} request Проверенное намерение.
+     * @param {Map<string, HTMLElement>} common Неизменяемые узлы прежней версии.
      * @param {object} response Проверенная выдача.
      * @returns {boolean}
      */
-    replaceVariantContent(scope, block, request, response) {
-        if (!request.assignment) {
-            const paused = this.pause(scope);
-            Media.dispose(scope);
-            Templates.replaceNodeContents(scope, response.target.innerHTML, '');
-            return paused;
-        }
-        const previous = this.sharedVariantNodes(scope);
+    replaceVariantContent(scope, common, response) {
         const incoming = this.sharedVariantNodes(response.target);
-        if (JSON.stringify([...previous.keys()]) !== JSON.stringify([...incoming.keys()])) {
+        const currentItems = one(scope, ':scope > [data-sl-variant-items]');
+        const nextItems = one(response.target, ':scope > [data-sl-variant-items]');
+        if (!currentItems || !nextItems || JSON.stringify([...common.keys()]) !== JSON.stringify([...incoming.keys()])) {
             throw new Error('Invalid shared lesson material');
         }
+        const anchors = new Map([...incoming].map(([key, element]) => [element, common.get(key)]));
+        const changedPanels = this.replaceVariantChildren(currentItems, nextItems, anchors);
+        anchors.set(nextItems, currentItems);
+        const changedControls = this.replaceVariantChildren(scope, response.target, anchors);
+        notifyFilterContentUpdated([scope]);
+        return changedPanels || changedControls;
+    }
+
+    /**
+     * Обновляет соседние диапазоны между подтверждёнными DOM-узлами.
+     *
+     * @param {HTMLElement} current Смонтированный контейнер.
+     * @param {HTMLElement} replacement Инертная новая проекция.
+     * @param {Map<HTMLElement, HTMLElement>} anchors Соответствие сохраняемых узлов.
+     * @returns {boolean}
+     */
+    replaceVariantChildren(current, replacement, anchors) {
+        const children = [...replacement.children];
+        const retained = new Set(children.map(child => anchors.get(child)));
         let paused = false;
-        getOwned(block, panel).forEach(element => {
-            paused = this.pause(element) || paused;
-            Media.dispose(element);
+        [...current.children].filter(child => !retained.has(child)).forEach(child => {
+            paused = this.pause(child) || paused;
+            Media.dispose(child);
+            AnswerEditor.dispose(child);
+            Templates.replaceNode(child, '', '');
         });
-        Templates.replaceNodeContents(scope, response.target.innerHTML, '');
-        this.sharedVariantNodes(scope).forEach((node, id) => node.replaceWith(previous.get(id)));
+        let next = null;
+        children.reverse().forEach(child => {
+            if (anchors.has(child)) {
+                next = anchors.get(child);
+            } else {
+                current.insertBefore(child, next);
+                next = child;
+            }
+        });
         return paused;
     }
 
@@ -2162,7 +2702,7 @@ class Lesson {
      */
     reportVariant(response, request, paused, link) {
         if (link) {
-            this.say('playerselected', link.textContent.trim(), paused);
+            this.say('playerselected', controlTitle(link), paused);
         } else if (response.reason) {
             this.announceWithPause(response.reason, paused);
         } else {
@@ -2215,7 +2755,7 @@ class Lesson {
             const value = fieldValue(field);
             const dirty = this.dirty.has(field);
             if (dirty || JSON.stringify(value) !== JSON.stringify(fieldValue(field, true))) {
-                values.set(field.id, {value, dirty});
+                values.set(fieldAddress(field), {value, dirty});
             }
         }
         const disclosures = new Map([...previous.querySelectorAll(disclosureControls)].map(toggle => [
@@ -2228,7 +2768,7 @@ class Lesson {
         const assignment = block.dataset.slSelectedAssignment ?? '';
         const pass = block.dataset.slSelectedPass ?? '';
         this.memory.set(`${previous.id}:${assignment}:${pass}`, {path, assignment, pass, key: block.dataset.slBranchKey,
-            values, disclosures, ordering: Ordering.capture(previous)});
+            values, disclosures, disclosureVersions: {...this.disclosureVersions}, ordering: Ordering.capture(previous)});
     }
 
     /**
@@ -2248,9 +2788,13 @@ class Lesson {
         }
         const scope = getOwned(block, panel).find(element => element.id === id);
         for (const field of fields(scope)) {
-            if (previous.values.has(field.id)) {
-                const {value, dirty} = previous.values.get(field.id);
-                restoreField(field, value);
+            const valueRecord = previous.values.get(fieldAddress(field));
+            if (valueRecord) {
+                const {value, dirty} = valueRecord;
+                if (!restoreField(field, value)) {
+                    this.retainEditorDraft(field, value);
+                    continue;
+                }
                 if (dirty && field.matches(textField)) {
                     this.dirty.add(field);
                 }
@@ -2258,7 +2802,7 @@ class Lesson {
         }
         scope.querySelectorAll(disclosureControls).forEach(toggle => {
             const content = controlled(scope, toggle);
-            if (content && previous.disclosures.has(content.id)) {
+            if (content && previous.disclosures.has(content.id) && this.canRestoreDisclosure(toggle, previous.disclosureVersions)) {
                 const open = previous.disclosures.get(content.id);
                 toggle.setAttribute('aria-expanded', String(open));
                 content.hidden = !open;
@@ -2362,8 +2906,9 @@ class Lesson {
             });
         });
         const current = this.route(this.choices);
-        const sidebar = document.querySelector(`${this.navSelector} a[aria-current="page"]`);
-        const option = document.getElementById(this.selectId)?.querySelector('option[selected]');
+        const navigation = one(document, this.navSelector);
+        const sidebar = navigation?.querySelector('a[aria-current="page"]');
+        const option = navigation?.querySelector('option[selected]');
         if (sidebar) {
             sidebar.href = current;
         }
@@ -2384,10 +2929,9 @@ class Lesson {
         Media.dispose(this.protected);
         this.protected.remove();
         this.title?.remove();
-        document.querySelector(this.navSelector)?.remove();
         this.canonical = url ?? this.view;
         if (url) {
-            this.deferNavigation(() => this.visit(url));
+            this.visit(url);
         } else {
             window.history.replaceState(null, '', this.view.href);
             this.say('playervariantreadfailed');
@@ -2412,11 +2956,14 @@ class Lesson {
         if (this.title) {
             this.title.hidden = true;
         }
-        const nav = document.querySelector(this.navSelector);
-        if (nav) {
-            nav.hidden = true;
-            nav.inert = true;
-        }
+        AnswerEditor.dispose(this.protected);
+        this.preferencesController?.abort();
+        [one(document, this.navSelector), one(document, this.statisticsSelector), this.settings].forEach(slot => {
+            if (slot) {
+                slot.hidden = true;
+                slot.inert = true;
+            }
+        });
         this.status.textContent = '';
     }
 
@@ -2452,6 +2999,9 @@ export const init = rootId => {
     }
     const view = new URL(root.dataset.slViewUrl, window.location.href);
     if (view.origin !== window.location.origin || !lessonUrl(view.href, view, root.dataset.slCmid)) {
+        return;
+    }
+    if (!['contents', 'panel'].includes(root.dataset.slNavigationMode)) {
         return;
     }
     const lesson = new Lesson(root, view);

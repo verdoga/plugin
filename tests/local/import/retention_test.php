@@ -21,6 +21,7 @@ namespace mod_smoothlingua\local\import;
 use mod_smoothlingua\fixture_data;
 use core\context\module;
 use core\context\system;
+use core\lock\file_lock_factory;
 use core\lock\lock_config;
 use core\task\manager;
 use file_system_filedir;
@@ -33,7 +34,9 @@ use mod_smoothlingua\task\purge_import_logs;
 use mod_smoothlingua\task\recover_imports;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
+use RuntimeException;
 use stdClass;
+use Throwable;
 
 require_once(__DIR__ . '/../../fixture_data.php');
 
@@ -609,7 +612,7 @@ final class retention_test extends \advanced_testcase {
         $courseid = (int) $this->getDataGenerator()->create_course(['visible' => 0])->id;
         $jobid = $this->job([
             'courseid' => $courseid, 'mode' => 'replace', 'status' => 'running', 'phase' => 'checking',
-            'timefinished' => null, 'timecleaned' => null,
+            'timefinished' => null, 'timecleaned' => null, 'coursevisible' => 1,
         ]);
         $other = $this->job(['courseid' => $courseid, 'status' => 'paused']);
         $lesson = $this->publication($jobid, $courseid, 'Published from target');
@@ -624,6 +627,7 @@ final class retention_test extends \advanced_testcase {
         $this->assertDirectoryDoesNotExist(workspace_path::job($jobid));
 
         $author = (int) get_admin()->id;
+        $this->assertSame('accepted', workflow::pause($jobid, $author));
         $this->assertSame('accepted', workflow::request_cleanup($jobid, $author));
         $this->assertSame('stale', workflow::pause($jobid, $author));
         $this->assertSame('stale', workflow::request_cleanup($jobid, $author));
@@ -712,6 +716,7 @@ final class retention_test extends \advanced_testcase {
         $permanent->delete();
         $this->queue_old_copy($jobid);
 
+        $this->assertSame('accepted', workflow::pause($jobid, $author));
         $this->assertSame('accepted', workflow::request_cleanup($jobid, $author));
         $this->run_active_cleanup($jobid);
         $report = status_page::get($jobid, $author);
@@ -736,6 +741,209 @@ final class retention_test extends \advanced_testcase {
         $this->assertFalse($storage->get_file_by_id($staged->get_id()));
         $this->assertSame([false, [], [], []], $this->journal($jobid));
         $this->assert_published_asset_retained($lesson, $repaired);
+    }
+
+    /** @return array<string, array{string}> Состояния с разрешённой паузой. */
+    public static function active_cleanup_provider(): array {
+        return [
+            'ожидание очереди' => ['queued'],
+            'работа' => ['running'],
+            'повтор' => ['retrying'],
+            'ожидание решения' => ['awaitingchoice'],
+        ];
+    }
+
+    /** Прямой запрос при активной работе возвращает busy либо stale и ничего не отзывает. */
+    #[DataProvider('active_cleanup_provider')]
+    public function test_active_cleanup_request_preserves_worker_and_files(string $status): void {
+        global $CFG, $DB;
+        $waiting = $status === 'awaitingchoice';
+        $courseid = (int) $this->getDataGenerator()->create_course()->id;
+        $jobid = $this->job([
+            'courseid' => $courseid, 'mode' => 'replace', 'status' => $status,
+            'phase' => $waiting ? 'planning' : 'checking', 'pendingaction' => $waiting ? 'course' : null,
+            'timefinished' => null, 'timecleaned' => null,
+        ]);
+        $lesson = $this->publication($jobid, $courseid, 'Protected during active work');
+        if (!$waiting) {
+            $this->queue_old_copy($jobid);
+        }
+        $zip = get_file_storage()->create_file_from_string([
+            'contextid' => system::instance()->id, 'component' => 'mod_smoothlingua', 'filearea' => 'importzip',
+            'itemid' => $jobid, 'filepath' => '/', 'filename' => 'sample.zip',
+        ], 'active zip bytes');
+        $author = (int) get_admin()->id;
+        $before = $this->journal($jobid);
+        $queue = $DB->get_records('task_adhoc', ['component' => 'mod_smoothlingua'], 'id');
+        $publication = $DB->get_record('smoothlingua_content', ['id' => $lesson->contentid], '*', MUST_EXIST);
+        // Файловая фабрика проверяет конфликт двух дескрипторов в одном процессе PHPUnit.
+        $originalfactory = $CFG->lock_factory ?? null;
+        $CFG->lock_factory = file_lock_factory::class;
+        $lock = false;
+        try {
+            $lock = lock_config::get_lock_factory('mod_smoothlingua_import')->get_lock('job:' . $jobid, 0, 15);
+            $this->assertNotFalse($lock);
+            $this->assertSame('busy', workflow::request_cleanup($jobid, $author));
+            $this->assertEquals($before, $this->journal($jobid));
+        } finally {
+            $CFG->lock_factory = $originalfactory;
+            if ($lock !== false) {
+                $lock->release();
+            }
+        }
+        $this->assertSame('stale', workflow::request_cleanup($jobid, $author));
+        $this->assertEquals($before, $this->journal($jobid));
+        $this->assertEquals($queue, $DB->get_records('task_adhoc', ['component' => 'mod_smoothlingua'], 'id'));
+        $this->assertEquals($publication, $DB->get_record('smoothlingua_content', ['id' => $lesson->contentid]));
+        $this->assertSame('active zip bytes', get_file_storage()->get_file_by_id($zip->get_id())->get_content());
+    }
+
+    /** @return array<string, array{string}> Итоговые состояния с подтверждённой уборкой. */
+    public static function terminal_cleanup_provider(): array {
+        return ['успех' => ['done'], 'ошибка' => ['failed']];
+    }
+
+    /** Ручное удаление свежего журнала сохраняет курсы, одноимённые уроки, общие байты и историю учащихся. */
+    #[DataProvider('terminal_cleanup_provider')]
+    public function test_confirmed_terminal_cleanup_retains_independent_course(string $status): void {
+        global $DB;
+        $generator = $this->getDataGenerator();
+        $courseid = (int) $generator->create_course(['visible' => 0])->id;
+        $othercourseid = (int) $generator->create_course()->id;
+        $jobid = $this->job([
+            'courseid' => $courseid, 'status' => $status, 'terminaltarget' => $status,
+            'timecleaned' => self::NOW - 2, 'timefinished' => self::NOW - 1, 'coursevisible' => 1,
+        ]);
+        $otherjobid = $this->job(['courseid' => $othercourseid, 'status' => 'paused']);
+        $sourceid = 'Same package in two courses';
+        $lesson = $this->publication($jobid, $courseid, $sourceid);
+        $otherlesson = $this->publication($otherjobid, $othercourseid, $sourceid);
+        $bytes = fixture_data::bytes('assets/retention.png');
+        $permanent = $this->attach_asset($lesson, $bytes);
+        $foreignfile = $this->attach_asset($otherlesson, $bytes);
+        $this->assertSame($permanent->get_contenthash(), $foreignfile->get_contenthash());
+        $this->historical_answers($lesson->lessonid, $courseid);
+        $this->historical_answers($otherlesson->lessonid, $othercourseid);
+        $learning = $this->learning_rows();
+        $foreign = $this->journal($otherjobid);
+        $foreignrevision = $DB->get_record('smoothlingua_content', ['id' => $otherlesson->contentid], '*', MUST_EXIST);
+
+        $this->assertSame('accepted', workflow::request_cleanup($jobid, (int) get_admin()->id));
+        $this->assert_verified_purging($jobid);
+        $this->assertSame([], manager::get_adhoc_tasks(process_import_piece::class));
+        $lock = deletion_fence::lock_course($othercourseid, 0, 30);
+        $this->assertNotFalse($lock);
+        try {
+            $this->recover_until_removed($jobid);
+        } finally {
+            $lock->release();
+        }
+        $this->assertSame([false, [], [], []], $this->journal($jobid));
+        $this->assertEquals($foreign, $this->journal($otherjobid));
+        $this->assertEquals($foreignrevision, $DB->get_record('smoothlingua_content', ['id' => $otherlesson->contentid]));
+        $this->assertSame($bytes, get_file_storage()->get_file_by_id($foreignfile->get_id())->get_content());
+        $this->assertEquals($learning, $this->learning_rows());
+        $this->assertSame(0, (int) $DB->get_field('course', 'visible', ['id' => $courseid], MUST_EXIST));
+        $this->assert_published_asset_retained($lesson, $permanent);
+    }
+
+    /** Откат последней порции оставляет родителя и его очередь для следующего штатного запуска. */
+    public function test_purge_final_group_and_outbox_roll_back_together(): void {
+        global $DB;
+        $jobid = $this->job(['terminaltarget' => 'done', 'timefinished' => self::NOW - 1]);
+        $otherid = $this->job(['terminaltarget' => 'done', 'timefinished' => self::NOW - 1]);
+        $this->store_completion_notice($jobid);
+        $this->store_completion_notice($otherid);
+        $this->assertSame('accepted', workflow::request_cleanup($jobid, (int) get_admin()->id));
+        $before = $this->journal($jobid);
+        $notices = $DB->get_records('smoothlingua_imp_notice', [], 'id');
+        $this->assertCount(2, $notices);
+        $lock = lock_config::get_lock_factory('mod_smoothlingua_import')->get_lock('job:' . $jobid, 0, 30);
+        $this->assertNotFalse($lock);
+        try {
+            $transaction = $DB->start_delegated_transaction();
+            $interruption = new RuntimeException('Имитация обрыва до фиксации последней порции');
+            try {
+                try {
+                    $this->assertSame('removed', retention::purge_requested($before[0], hrtime(true) + 4_000_000_000));
+                    $this->assertFalse($DB->record_exists('smoothlingua_import', ['id' => $jobid]));
+                    $this->assertFalse($DB->record_exists('smoothlingua_imp_notice', ['importid' => $jobid]));
+                    throw $interruption;
+                } catch (Throwable $failure) {
+                    $transaction->rollback($failure);
+                }
+            } catch (RuntimeException $failure) {
+                $this->assertSame($interruption, $failure);
+            }
+        } finally {
+            $lock->release();
+        }
+        $this->assertEquals($before, $this->journal($jobid));
+        $this->assertEquals($notices, $DB->get_records('smoothlingua_imp_notice', [], 'id'));
+        $this->recover_until_removed($jobid);
+        $this->assertFalse($DB->record_exists('smoothlingua_import', ['id' => $jobid]));
+        $this->assertFalse($DB->record_exists('smoothlingua_imp_notice', ['importid' => $jobid]));
+        $this->assertEquals(
+            array_filter($notices, static fn (stdClass $notice): bool => (int) $notice->importid === $otherid),
+            $DB->get_records('smoothlingua_imp_notice', ['importid' => $otherid], 'id'),
+        );
+    }
+
+    /** @return array<string, array{string}> Независимые подтверждения существования снимка. */
+    public static function summary_residue_provider(): array {
+        return ['файл' => ['file'], 'пустое описание' => ['text'], 'нулевой формат' => ['format']];
+    }
+
+    /** Подтверждённый timecleaned не разрешает удаление при остатке снимка описания. */
+    #[DataProvider('summary_residue_provider')]
+    public function test_requested_purge_preserves_summary_residue_until_repaired(string $residue): void {
+        global $DB;
+        $fields = match ($residue) {
+            'text' => ['newsummary' => ''],
+            'format' => ['newsummaryformat' => FORMAT_MOODLE],
+            default => [],
+        };
+        $jobid = $this->job($fields + ['terminaltarget' => 'done', 'timefinished' => self::NOW - 1]);
+        $this->piece($jobid);
+        $storage = get_file_storage();
+        $systemid = system::instance()->id;
+        $file = $residue === 'file' ? $storage->create_file_from_string([
+            'contextid' => $systemid, 'component' => 'mod_smoothlingua', 'filearea' => 'importsummary',
+            'itemid' => $jobid, 'filepath' => '/', 'filename' => 'attachment.txt',
+        ], 'snapshot dependency') : null;
+        $author = (int) get_admin()->id;
+        $this->assertSame('accepted', workflow::request_cleanup($jobid, $author));
+        $this->assert_verified_purging($jobid);
+        $DB->set_field('smoothlingua_import', 'nextcheck', time(), ['id' => $jobid]);
+        $this->expectOutputString(get_string('importlogpurgeskipped', 'mod_smoothlingua', $jobid) . "\n");
+        recovery::run(hrtime(true) + 4_000_000_000);
+        $report = status_page::get($jobid, $author);
+        $this->assertSame('cleanupblocked', $report['summary']['status']);
+        $this->assertSame('importpurgeconflict', $report['cleanupdiagnostic']['code']);
+        $this->assertSame(['cleanup'], $report['actions']);
+        $this->assertSame(1, $DB->count_records('smoothlingua_imp_piece', ['importid' => $jobid]));
+        $this->assertSame(1, $DB->count_records('smoothlingua_imp_notice', [
+            'importid' => $jobid, 'eventkind' => 'blockedpurge', 'occurrenceid' => 0,
+        ]));
+        if ($file !== null) {
+            $this->assertSame('snapshot dependency', $storage->get_file_by_id($file->get_id())->get_content());
+            $storage->delete_area_files($systemid, 'mod_smoothlingua', 'importsummary', $jobid);
+        }
+        $DB->update_record('smoothlingua_import', ['id' => $jobid, 'newsummary' => null, 'newsummaryformat' => null]);
+        $this->assertSame('accepted', workflow::request_cleanup($jobid, $author));
+        $this->recover_until_removed($jobid);
+        $this->assertSame([false, [], [], []], $this->journal($jobid));
+        $this->assertFalse($DB->record_exists('smoothlingua_imp_notice', ['importid' => $jobid]));
+    }
+
+    /** Подтверждённая квитанция нужна для проверки точной области удаления и её транзакции. */
+    private function store_completion_notice(int $jobid): void {
+        global $DB;
+        $DB->insert_record('smoothlingua_imp_notice', [
+            'importid' => $jobid, 'recipientid' => get_admin()->id, 'eventkind' => 'complete', 'occurrenceid' => 0,
+            'status' => 'pending', 'attempts' => 0, 'nextattempt' => self::NOW,
+            'timecreated' => self::NOW - 1, 'timemodified' => self::NOW - 1,
+        ]);
     }
 
     /** Выдаёт задачу, которую подтверждённая уборка должна отозвать. */

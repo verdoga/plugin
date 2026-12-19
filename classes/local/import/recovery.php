@@ -263,10 +263,15 @@ final class recovery {
 
         $transaction = $DB->start_delegated_transaction();
         try {
-            self::detach_plan_sections($importid, $courseid);
+            $sectionschanged = self::detach_plan_sections($importid);
+            $lessonschanged = false;
+            $coursechanged = false;
             if ($courseid !== null) {
-                self::detach_plan_lessons($importid, $courseid);
-                self::detach_job_course($importid);
+                $lessonschanged = self::detach_plan_lessons($importid);
+                $coursechanged = self::detach_job_course($importid);
+            }
+            if ($job->status === 'purging' && ($sectionschanged || $lessonschanged || $coursechanged)) {
+                $DB->set_field('smoothlingua_import', 'timemodified', time(), ['id' => $importid]);
             }
         } catch (Throwable $exception) {
             $transaction->rollback($exception);
@@ -278,26 +283,24 @@ final class recovery {
      * Снимает отдельно отсутствующий раздел и отсутствующую привязку плана.
      *
      * @param int $importid Точное задание под его блокировкой.
-     * @param int|null $courseid Курс, в котором должен находиться раздел, если владелец известен.
+     * @return bool Снята хотя бы одна связь.
      */
-    private static function detach_plan_sections(int $importid, ?int $courseid): void {
+    private static function detach_plan_sections(int $importid): bool {
         global $DB;
 
-        $sectioncourse = $courseid === null ? '' : ' AND cs.course = :courseid';
-        $params = ['importid' => $importid];
-        if ($courseid !== null) {
-            $params['courseid'] = $courseid;
-        }
+        // Раздел другого курса остаётся живой ссылкой и не считается исчезнувшим.
+        $DB->mark_tables_for_primary('smoothlingua_imp_scope', 'course_sections', 'smoothlingua_scope');
         $missingsection = self::MISSING_PLAN_SECTION;
         $missingscope = self::MISSING_PLAN_SCOPE;
         $sql = "SELECT p.id, CASE WHEN $missingsection THEN 1 ELSE 0 END AS detachsection,
                              CASE WHEN $missingscope THEN 1 ELSE 0 END AS detachscope
                   FROM {smoothlingua_imp_scope} p
-             LEFT JOIN {course_sections} cs ON cs.id = p.sectionid$sectioncourse
+             LEFT JOIN {course_sections} cs ON cs.id = p.sectionid
              LEFT JOIN {smoothlingua_scope} s ON s.id = p.scopeid
                  WHERE p.importid = :importid AND (($missingsection) OR ($missingscope))
               ORDER BY p.id ASC";
-        foreach ($DB->get_records_sql($sql, $params, 0, self::PAGE_SIZE) as $plan) {
+        $plans = $DB->get_records_sql($sql, ['importid' => $importid], 0, self::PAGE_SIZE);
+        foreach ($plans as $plan) {
             $changes = ['id' => $plan->id];
             if ((int) $plan->detachsection === 1) {
                 $changes['sectionid'] = null;
@@ -307,20 +310,28 @@ final class recovery {
             }
             $DB->update_record('smoothlingua_imp_scope', $changes);
         }
+        return $plans !== [];
     }
 
     /**
      * Отвязывает исчезнувшие объекты планов завершённого задания.
      *
      * @param int $importid Точное задание под его блокировкой.
-     * @param int $courseid Удалённый курс под его блокировкой.
+     * @return bool Снята хотя бы одна связь.
      */
-    private static function detach_plan_lessons(int $importid, int $courseid): void {
+    private static function detach_plan_lessons(int $importid): bool {
         global $DB;
 
+        $DB->mark_tables_for_primary(
+            'smoothlingua_imp_lesson', 'smoothlingua_lesson', 'smoothlingua_content', 'smoothlingua',
+            'smoothlingua_node', 'course_modules', 'context',
+        );
         // Пока маркер существует, его обрабатывает владелец нативной уборки.
         $missingcm = 'p.cmid IS NOT NULL AND cm.id IS NULL AND cx.id IS NULL AND sm.id IS NULL';
-        $missinglesson = 'p.lessonid IS NOT NULL AND l.id IS NULL';
+        $missinglesson = 'p.lessonid IS NOT NULL AND l.id IS NULL
+            AND NOT EXISTS (SELECT 1 FROM {smoothlingua} carrier WHERE carrier.lessonid = p.lessonid)
+            AND NOT EXISTS (SELECT 1 FROM {smoothlingua_content} c WHERE c.lessonid = p.lessonid OR c.importlessonid = p.id)
+            AND NOT EXISTS (SELECT 1 FROM {smoothlingua_node} n WHERE n.lessonid = p.lessonid)';
         $missingcontent = 'p.previouscontentid IS NOT NULL AND rev.id IS NULL';
         $sql = "SELECT DISTINCT p.id, CASE WHEN $missingcm THEN 1 ELSE 0 END AS detachcm,
                              CASE WHEN $missinglesson THEN 1 ELSE 0 END AS detachlesson,
@@ -328,13 +339,14 @@ final class recovery {
                   FROM {smoothlingua_imp_lesson} p
              LEFT JOIN {course_modules} cm ON cm.id = p.cmid
              LEFT JOIN {context} cx ON cx.contextlevel = :modulelevel AND cx.instanceid = p.cmid
-             LEFT JOIN {smoothlingua} sm ON sm.course = :courseid AND sm.deletioncmid = p.cmid
+             LEFT JOIN {smoothlingua} sm ON sm.deletioncmid = p.cmid
              LEFT JOIN {smoothlingua_lesson} l ON l.id = p.lessonid
              LEFT JOIN {smoothlingua_content} rev ON rev.id = p.previouscontentid
                  WHERE p.importid = :importid AND (($missingcm) OR ($missinglesson) OR ($missingcontent))
               ORDER BY p.id ASC";
-        $params = ['importid' => $importid, 'courseid' => $courseid, 'modulelevel' => CONTEXT_MODULE];
-        foreach ($DB->get_records_sql($sql, $params, 0, self::PAGE_SIZE) as $plan) {
+        $params = ['importid' => $importid, 'modulelevel' => CONTEXT_MODULE];
+        $plans = $DB->get_records_sql($sql, $params, 0, self::PAGE_SIZE);
+        foreach ($plans as $plan) {
             $changes = ['id' => $plan->id];
             if ((int) $plan->detachcm === 1) {
                 $changes['cmid'] = null;
@@ -347,14 +359,16 @@ final class recovery {
             }
             $DB->update_record('smoothlingua_imp_lesson', $changes);
         }
+        return $plans !== [];
     }
 
     /**
      * Отвязывает удалённый курс после завершения уборки ссылок плана.
      *
      * @param int $importid Терминальное задание под блокировкой задания и курса.
+     * @return bool Снята связь с курсом.
      */
-    private static function detach_job_course(int $importid): void {
+    private static function detach_job_course(int $importid): bool {
         global $DB;
 
         $params = ['importid' => $importid];
@@ -367,9 +381,10 @@ final class recovery {
             'importid = :importid AND (cmid IS NOT NULL OR lessonid IS NOT NULL OR previouscontentid IS NOT NULL)',
             $params,
         )) {
-            return;
+            return false;
         }
         $DB->set_field('smoothlingua_import', 'courseid', null, ['id' => $importid]);
+        return true;
     }
 
     /**
@@ -416,6 +431,7 @@ final class recovery {
             'smoothlingua',
             'smoothlingua_coursecfg',
             'smoothlingua_reviewwork',
+            'smoothlingua_reviewnotice',
             'smoothlingua_peerrule',
             'smoothlingua_scope',
             'smoothlingua_lesson',
@@ -446,6 +462,10 @@ final class recovery {
                   FROM {smoothlingua_reviewwork} w
                  WHERE w.courseid > :afterreview AND NOT EXISTS (SELECT 1 FROM {course} c WHERE c.id = w.courseid)
                  UNION
+                SELECT n.courseid
+                  FROM {smoothlingua_reviewnotice} n
+                 WHERE n.courseid > :afterreviewnotice AND NOT EXISTS (SELECT 1 FROM {course} c WHERE c.id = n.courseid)
+                 UNION
                 SELECT peer.courseid
                   FROM {smoothlingua_peerrule} peer
                  WHERE peer.courseid > :afterpeer
@@ -458,7 +478,7 @@ final class recovery {
                 SELECT j.courseid
                   FROM {smoothlingua_imp_scope} p
                   JOIN {smoothlingua_import} j ON j.id = p.importid
-             LEFT JOIN {course_sections} cs ON cs.id = p.sectionid AND cs.course = j.courseid
+             LEFT JOIN {course_sections} cs ON cs.id = p.sectionid
              LEFT JOIN {smoothlingua_scope} s ON s.id = p.scopeid
                  WHERE j.courseid > :afterplan AND (($missingsection) OR ($missingscope))
               ORDER BY courseid ASC";
@@ -468,6 +488,7 @@ final class recovery {
             'aftercfg' => $afterid,
             'afterpeer' => $afterid,
             'afterreview' => $afterid,
+            'afterreviewnotice' => $afterid,
             'peersection' => 'section',
             'afterscope' => $afterid,
             'sectionkind' => 'section',
@@ -650,14 +671,17 @@ final class recovery {
         }
         $now = time();
         if ($result === 'deferred') {
-            $lastprogress = (int) $DB->get_field('smoothlingua_import', 'timemodified', ['id' => $importid]);
-            if ($now - $lastprogress >= self::PURGE_WAIT) {
+            $lastprogress = $DB->get_field('smoothlingua_import', 'timemodified', ['id' => $importid, 'status' => 'purging']);
+            if ($lastprogress === false) {
+                return;
+            }
+            if ($now - (int) $lastprogress >= self::PURGE_WAIT) {
                 workflow::block_purge($importid, 'importpurgefailed');
                 return;
             }
         }
         $delay = $result === 'deferred' ? 60 : 5;
-        $DB->set_field('smoothlingua_import', 'nextcheck', $now + $delay, ['id' => $importid]);
+        $DB->set_field('smoothlingua_import', 'nextcheck', $now + $delay, ['id' => $importid, 'status' => 'purging']);
     }
 
     /**

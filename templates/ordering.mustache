@@ -31,6 +31,8 @@
 
     Context variables required for this template:
     * domid — неизменяемый ID виджета в документе.
+    * heading — ложь для самостоятельной карточки либо контекст H6 с id, экранированным html и cardtype.
+    * uncheckedstatus — локализованный статус сохранённого свободного ответа либо null.
     * editable, groupsmode — разрешение локального редактирования и режим именованных групп.
     * help, status, banklabel, destinationslabel — локализованная инструкция, счётчик и заголовки колонок.
     * bank — список экземпляров с inputindex, литеральными label, accessiblelabel и hint, флагом hashint и mark.
@@ -40,6 +42,12 @@
     Example context (json):
     {
         "domid": "lesson-example-ordering",
+        "heading": {
+            "id": "lesson-example-title",
+            "html": "Task 1",
+            "cardtype": {"pixkey": "t/sort_by", "typelabel": "Ordering"}
+        },
+        "uncheckedstatus": null,
         "editable": true,
         "groupsmode": false,
         "help": "Select an item, then select where to move it. Press Escape to cancel the selection.",
@@ -61,6 +69,12 @@
 <div id="{{domid}}" class="mb-3" data-sl-ordering
         data-sl-ordering-editable="{{#editable}}true{{/editable}}{{^editable}}false{{/editable}}"
         data-sl-ordering-mode="{{#groupsmode}}groups{{/groupsmode}}{{^groupsmode}}positions{{/groupsmode}}">
+    {{#heading}}
+        <h6 id="{{id}}" class="text-break" data-sl-ordering-heading>
+            {{#cardtype}}{{> mod_smoothlingua/card_type_icon }}{{/cardtype}}
+            <span data-sl-ordering-heading-text>{{{html}}}</span>
+        </h6>
+    {{/heading}}
     {{#editable}}
         <p data-sl-ordering-help>{{help}}</p>
     {{/editable}}
@@ -157,4 +171,7 @@
             {{#str}}orderingreset, mod_smoothlingua{{/str}}
         </button>
     {{/editable}}
+    {{#uncheckedstatus}}
+        <p class="mt-2 mb-0" data-sl-ordering-unchecked>{{uncheckedstatus}}</p>
+    {{/uncheckedstatus}}
 </div>

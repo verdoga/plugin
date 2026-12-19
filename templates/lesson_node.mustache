@@ -85,6 +85,8 @@
     {{#activeworkstep}}data-sl-active-work-step{{/activeworkstep}}
     {{#hassourceid}}data-sl-node-source="{{{nodeidhtml}}}"{{/hassourceid}}
     {{#interactivewidget}}data-sl-widget{{/interactivewidget}}
+    {{#editornode}}data-sl-editor-node="{{.}}" data-sl-editor-mount="{{editormount}}"{{/editornode}}
+    {{#editorregistered}}data-sl-editor-registered{{/editorregistered}}
     {{#answerkey}}data-sl-answer-key{{/answerkey}}
     {{#variant}}
         data-sl-variant data-sl-block="{{blockid}}" data-sl-mode="{{#free}}free{{/free}}{{#managed}}managed{{/managed}}"
@@ -114,10 +116,13 @@
                     {{^hasdisclosure}}tabindex="-1" data-sl-title{{/hasdisclosure}}>{{/h6}}
                     {{#hasdisclosure}}
                         <button type="button" class="btn btn-secondary text-start text-wrap text-break" data-sl-disclosure
-                            data-sl-title aria-controls="{{panelid}}" aria-expanded="{{expandedvalue}}">{{{titlehtml}}}</button>
+                            data-sl-title aria-controls="{{panelid}}" aria-expanded="{{expandedvalue}}"
+                            {{#preferencedisclosure}}data-sl-preference-disclosure="{{.}}"{{/preferencedisclosure}}
+                            {{#openbydefault}}data-sl-open-by-default{{/openbydefault}}>{{#cardtype}}{{> mod_smoothlingua/card_type_icon }}{{/cardtype}}<span data-sl-card-title-text>{{{titlehtml}}}</span></button>
                     {{/hasdisclosure}}
-                    {{^hasdisclosure}}{{{titlehtml}}}{{/hasdisclosure}}
+                    {{^hasdisclosure}}{{#cardtype}}{{> mod_smoothlingua/card_type_icon }}{{/cardtype}}<span data-sl-card-title-text>{{{titlehtml}}}</span>{{/hasdisclosure}}
                 {{#h4}}</h4>{{/h4}}{{#h5}}</h5>{{/h5}}{{#h6}}</h6>{{/h6}}
+                {{#hasauthortitletext}}<p class="mb-0 text-break">{{{authortitlehtml}}}</p>{{/hasauthortitletext}}
                 {{{menuhtml}}}
                 {{#exerciseowner}}
                     {{#completed}}
@@ -150,6 +155,9 @@
         {{#body}}
             {{> mod_smoothlingua/material }}
         {{/body}}
+        {{#widgeterroricon}}
+            <span>{{> mod_smoothlingua/card_type_icon }}<span data-sl-card-title-text>{{widgeterrortitle}}</span></span>
+        {{/widgeterroricon}}
         {{#hasfields}}
             {{#fields}}
                 {{> mod_smoothlingua/exercise_fields }}
@@ -175,6 +183,9 @@
                     {{#actions}}
                         <button type="button" class="btn btn-primary" data-sl-work-action="{{action}}"
                             {{#collect}}data-sl-work-collect{{/collect}} aria-label="{{{namehtml}}}" disabled>{{label}}</button>
+                        {{#perfectresult}}
+                            <span class="align-self-center" data-sl-work-perfect>{{#str}}playerwelldone, mod_smoothlingua{{/str}}</span>
+                        {{/perfectresult}}
                     {{/actions}}
                 </div>
                 <p class="mt-2 mb-0" data-sl-work-pending hidden>{{#str}}playerworkpending, mod_smoothlingua{{/str}}</p>

@@ -18,7 +18,12 @@ declare(strict_types=1);
 
 namespace mod_smoothlingua\local\export;
 
+use advanced_testcase;
+use context_module;
+use mod_smoothlingua\local\assignment\assignment_fixture;
 use PHPUnit\Framework\Attributes\CoversClass;
+
+require_once(__DIR__ . '/../assignment/assignment_fixture.php');
 
 /**
  * Побайтовая проверка TXT по допущенной проекции карточек.
@@ -28,10 +33,24 @@ use PHPUnit\Framework\Attributes\CoversClass;
  * @license    http://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
  */
 #[CoversClass(text::class)]
-final class text_test extends \basic_testcase {
+final class text_test extends advanced_testcase {
+    use assignment_fixture;
+
+    /** Контекст для текстовой выдачи принятых ответов. */
+    private context_module $context;
+
+    /** Создаёт Moodle-контекст редакторных форматов. */
+    protected function setUp(): void {
+        parent::setUp();
+        $this->resetAfterTest();
+        set_config('sendcoursewelcomemessage', ENROL_DO_NOT_SEND_EMAIL, 'enrol_manual');
+        $this->create_assignment_activity(NOGROUPS);
+        $this->context = context_module::instance($this->cmid);
+    }
+
     /** Без карточек экспорт не добавляет даже конечный перенос строки. */
     public function test_empty_export_has_no_bytes(): void {
-        self::assertSame('', text::render('Course', 'Lesson', []));
+        self::assertSame('', text::render('Course', 'Lesson', [], $this->context));
     }
 
     /** Сохраняет авторский порядок, исходные подписи экземпляров, литералы и пустые ответы. */
@@ -76,7 +95,7 @@ final class text_test extends \basic_testcase {
                 self::value(8, 4, text: ''),
             ]),
             self::field('textarea', values: [
-                self::value(1, 1, text: " \t<письмо> &amp; \\n\r\n\r0\rпоследняя\n"),
+                self::value(1, 1, text: " \t<письмо> &amp; \\n\r\n\r0\rпоследняя\n", format: (int) FORMAT_PLAIN),
             ]),
         ];
         $card = [
@@ -116,7 +135,7 @@ _ответ_ + __
 TXT;
         $expected .= "\n8:  \t<письмо> &amp; \\n\n\n0\nпоследняя\n";
         $expected .= "\n\nКурс → разговор → Урок → Проверка → Exercise 1\n1:\n";
-        $actual = text::render('Курс → разговор', 'Урок', [$card, $next]);
+        $actual = text::render('Курс → разговор', 'Урок', [$card, $next], $this->context);
         self::assertSame($expected, $actual);
         self::assertSame(3, substr_count(strtok($actual, "\n"), ' → '));
         self::assertStringNotContainsString('PRIVATE-', $actual);
@@ -130,7 +149,7 @@ TXT;
             'instructions' => [],
             'fields' => [self::field('question')],
         ];
-        $actual = text::render('Курс →', '→ Урок', [$card]);
+        $actual = text::render('Курс →', '→ Урок', [$card], $this->context);
         $path = explode("\n", $actual, 2)[0];
         $components = explode(' → ', $path);
 
@@ -159,12 +178,12 @@ TXT;
                 self::field('matching', items: [1 => 'Пара'], values: [self::value(1, 1, 2)]),
                 self::field('ordering', positions: [1 => 'Группа'], values: [self::value(1, 1, 1)]),
                 self::field('inline', segments: [[['text' => 'Поле '], ['inputindex' => 1]]]),
-                self::field('textarea', 'Письмо', values: [self::value(1, 1, text: '')]),
+                self::field('textarea', 'Письмо', values: [self::value(1, 1, text: '', format: (int) FORMAT_PLAIN)]),
             ],
         ];
         self::assertSame(
             "Course → Lesson → Page → Task\n1:\n2:\n3:\nПара:\nГруппа:\nПоле __\nПисьмо:\n",
-            text::render('Course', 'Lesson', [$card]),
+            text::render('Course', 'Lesson', [$card], $this->context),
         );
     }
 
@@ -189,10 +208,11 @@ TXT;
         ?string $text = null,
         ?string $item = null,
         ?string $choice = null,
+        ?int $format = null,
     ): array {
         return [
             'sortindex' => $sortindex, 'inputindex' => $inputindex, 'choiceindex' => $choiceindex,
-            'placeindex' => $placeindex, 'textvalue' => $text, 'itemlabel' => $item, 'choicelabel' => $choice,
+            'placeindex' => $placeindex, 'textvalue' => $text, 'itemlabel' => $item, 'choicelabel' => $choice, 'textformat' => $format,
         ];
     }
 }

@@ -18,18 +18,18 @@ Feature: Read, open and play the materials published in a SmoothLingua lesson
   # The fixture publishes through Moodle. Node IDs below address this activity's authored node, not a document-wide text match.
   # "listen" is the only passive child card of "listening-practice"; its other child is the editable Observation.
   # "table" and "prose" share the exact title below. "numeric" has title, text and hint "0".
-  # A separate untitled download-only file named "Leaf &#65;.bin" supplies its own fallback heading.
+  # A separate untitled download-only file named "Leaf &#65;.bin" uses the Media fallback heading.
   Scenario Outline: An authored title and its content survive opening just that material
     Given the SmoothLingua materials lesson is published as "Material library" in course "CEDAR"
     And I am on the "materials" "activity" page logged in as "robin"
-    Then the SmoothLingua heading for node "<node>" should have the exact literal text "<title>"
+    Then the visible literal material title of "<node>" is "<title>"
     And I should read the published SmoothLingua "<content>" structure of node "<node>"
     When I focus the Moodle action menu for SmoothLingua node "<node>"
     And I press the enter key
     And I click on "Show in new tab" "link" in the ".dropdown-menu.show" "css_element"
     And I switch to a second window
     Then "//h3[not(.//em)]" "xpath_element" should exist
-    And the SmoothLingua heading for node "<node>" should have the exact literal text "<title>"
+    And the visible literal material title of "<node>" is "<title>"
     And I should read the published SmoothLingua "<content>" structure of node "<node>"
     And "[data-sl-lesson], [data-sl-page-select], [data-sl-entry='exercise'], audio, video" "css_element" should not exist
     And "[role='main'] input:not([type='hidden']), [role='main'] textarea, [role='main'] a[target='_blank'][href*='card.php']" "css_element" should not exist
@@ -42,7 +42,7 @@ Feature: Read, open and play the materials published in a SmoothLingua lesson
       | prose      | Unit &#65; / &#x42; / <em>Name</em> | paragraphs and emphasis  |
       | numeric    | 0                                   | zero body and zero hint  |
       | collection | A small collection                  | nested leaves and hints  |
-      | leaf-file  | Leaf &#65;.bin                      | named original download  |
+      | leaf-file  | Media                               | named original download  |
 
   # "table": | H1 || H2 |, | A || B |, ---, | x\|y || <first|second> |. First and last columns are empty.
   # Check thead × 2, five th[scope=col] per row, tbody × 1, five td, two visual lines in td[4],
@@ -58,12 +58,14 @@ Feature: Read, open and play the materials published in a SmoothLingua lesson
     And the published SmoothLingua stored file for node "broken-script" role "script" is removed from "Material library"
     And I am on the "materials" "activity" page logged in as "robin"
     Then I should see a local SmoothLingua material error in node "unequal-table" for "Unequal columns"
-    And I should see a local SmoothLingua material error in node "broken-script" for "missing.txt"
+    When I press Enter on the published media disclosure on "broken-script"
+    Then the published media disclosure on "broken-script" is "expanded"
+    And the only visible material error in "broken-script" is "Could not open missing.txt."
     And I should read the published SmoothLingua "five-column double header" structure of node "table"
     And I press "Listening practice"
     And I set the field "Observation" to "Still editable"
     And the field "Observation" matches value "Still editable"
-    And "Lesson pages" "select" should be visible
+    And "[data-sl-lesson]" "css_element" should be visible
 
   # "listen" is a child media node of "Listening practice". Its sound and the neighbouring video's sidecars
   # both use the names lines.txt and cues.vtt. Bytes, cue text and stored_file item IDs differ by owner.
@@ -75,6 +77,9 @@ Feature: Read, open and play the materials published in a SmoothLingua lesson
     And I record the SmoothLingua learning state in "Material library"
     And I press "Listening practice"
     And I should see "Listening practice opened." in the "[data-sl-status]" "css_element"
+    And I press Enter on the published media disclosure on "listen"
+    And the published media disclosure on "listen" is "expanded"
+    And the "stock" player on "listen" is ready and starts paused without autoplay
     And I set the focus on the "Observation" "field"
     And I type "My listening draft"
     And I observe the next SmoothLingua material announcement
@@ -99,17 +104,17 @@ Feature: Read, open and play the materials published in a SmoothLingua lesson
     And I should not see "Jay watched the leaves."
     And I should not see "Listening practice"
     And "[data-sl-lesson], [data-sl-page-select], audio, video, [role='main'] textarea" "css_element" should not exist
-    And the SmoothLingua heading for node "listen" should have the exact literal text "Bell recording"
+    And the visible literal material title of "listen" is "Bell recording"
     And I focus the Moodle action menu for SmoothLingua node "listen"
     And I observe the next SmoothLingua material announcement
     And I press the enter key
     And the open SmoothLingua menu should belong only to node "listen" with actions "Download media,Download script,Download subtitles"
-    And I should receive one SmoothLingua material announcement for "menu opened" on node "listen"
+    And I should receive one material menu announcement "Actions for Bell recording opened."
     And the open SmoothLingua downloads for node "listen" should match its stored originals by role, filename and bytes
     And I observe the next SmoothLingua material announcement
     And I press the escape key
     And the Moodle action menu trigger for SmoothLingua node "listen" should have focus
-    And I should receive one SmoothLingua material announcement for "menu closed" on node "listen"
+    And I should receive one material menu announcement "Actions for Bell recording closed."
     And I return from the material card to the remembered SmoothLingua lesson window
     And the field "Observation" matches value "My listening draft"
     And the Moodle action menu trigger for SmoothLingua node "listen" should have focus
@@ -122,8 +127,14 @@ Feature: Read, open and play the materials published in a SmoothLingua lesson
     Given the SmoothLingua materials lesson is published as "Material library" in course "CEDAR"
     And I am on the "materials" "activity" page logged in as "robin"
     And I press "Listening practice"
-    Then the only SmoothLingua new-tab card destination in "Listening practice" should open "Bell recording"
+    Then the only new-tab material action in exercise "listening-practice" belongs to node "listen"
     And the direct SmoothLingua card URL for exercise "listening-practice" in "Material library" should deny its exercise content
+    When I focus the Moodle action menu for SmoothLingua node "listen"
+    And I press the enter key
+    And I click on "Show in new tab" "link" in the ".dropdown-menu.show" "css_element"
+    And I switch to a second window
+    Then the visible literal material title of "listen" is "Bell recording"
+    And I should see "Robin heard the bell."
 
   Scenario Outline: Menu items follow the selected node's actual attachments and inline support
     Given the SmoothLingua materials lesson is published as "Material library" in course "CEDAR"
@@ -155,14 +166,18 @@ Feature: Read, open and play the materials published in a SmoothLingua lesson
     And I press the enter key
     And the open SmoothLingua menu should belong only to node "written" with actions "Show in new tab,Download media,Start from beginning"
 
-  Scenario: The default audio and video disclosures expose their own stock controls
+  Scenario: Audio and video open on demand and expose their own stock controls
     Given the SmoothLingua materials lesson is published as "Material library" in course "CEDAR"
     And I am on the "materials" "activity" page logged in as "robin"
     And I press "Listening practice"
-    Then "//button[@aria-controls and @aria-expanded='true' and normalize-space(.)='Bell recording']" "xpath_element" should exist
-    And "//button[@aria-controls and @aria-expanded='false' and normalize-space(.)='Leaf film']" "xpath_element" should exist
+    Then the published media disclosure on "listen" is "collapsed"
+    And the published media disclosure on "video" is "collapsed"
+    When I press Enter on the published media disclosure on "listen"
+    Then the published media disclosure on "listen" is "expanded"
+    And the published media disclosure on "video" is "collapsed"
     And the SmoothLingua Script for node "listen" should be "collapsed"
     And node "listen" should have one ready Moodle Video.js "audio" with its stock play, seek, volume and subtitle controls
+    And the "stock" player on "listen" is ready and starts paused without autoplay
     And I observe the next SmoothLingua material announcement
     When I start playback using the stock player on SmoothLingua node "listen"
     Then I should receive one SmoothLingua material announcement for "playing" on node "listen"
@@ -172,8 +187,10 @@ Feature: Read, open and play the materials published in a SmoothLingua lesson
     And I observe the next SmoothLingua material announcement
     And I activate the stock Video.js "mute" control on SmoothLingua node "listen"
     And I should receive one SmoothLingua material announcement for "muted" on node "listen"
-    And I press "Leaf film"
+    When I press Enter on the published media disclosure on "video"
+    Then the published media disclosure on "video" is "expanded"
     And node "video" should have one ready Moodle Video.js "video" with its stock play, seek, volume and subtitle controls
+    And the "stock" player on "video" is ready and starts paused without autoplay
     And the SmoothLingua Script for node "video" should be "collapsed"
 
   Scenario Outline: The stock Moodle player loads and displays this material's selected subtitle
@@ -235,7 +252,11 @@ Feature: Read, open and play the materials published in a SmoothLingua lesson
     Given the SmoothLingua materials lesson is published as "Material library" in course "CEDAR"
     And I am on the "materials" "activity" page logged in as "robin"
     And I press "Listening practice"
+    And I press Enter on the published media disclosure on "listen"
+    And the published media disclosure on "listen" is "expanded"
     And node "listen" should have one ready Moodle Video.js "audio" with its stock play, seek, volume and subtitle controls
+    And the "stock" player on "listen" is ready and starts paused without autoplay
+    And the SmoothLingua Script for node "listen" should be "collapsed"
     And I activate the Script disclosure in SmoothLingua node "listen"
     And I pause SmoothLingua node "listen" at 5 seconds
     When I press Home on the stock Video.js seek slider of SmoothLingua node "listen"
@@ -261,6 +282,10 @@ Feature: Read, open and play the materials published in a SmoothLingua lesson
     Given the SmoothLingua materials lesson is published as "Material library" in course "CEDAR"
     And I am on the "materials" "activity" page logged in as "robin"
     And I press "North"
+    And I press Enter on the published media disclosure on "north-audio"
+    And the published media disclosure on "north-audio" is "expanded"
+    And the "stock" player on "north-audio" is ready and starts paused without autoplay
+    And the SmoothLingua Script for node "north-audio" should be "collapsed"
     And I activate the Script disclosure in SmoothLingua node "north-audio"
     And I start playback using the stock player on SmoothLingua node "north-audio"
     And I observe the next SmoothLingua material announcement
@@ -277,14 +302,19 @@ Feature: Read, open and play the materials published in a SmoothLingua lesson
     And the following SmoothLingua exercise attempts exist in "Material library" using "complete-listening"
     And I am on the "materials" "activity" page logged in as "robin"
     And I press "Listening practice"
+    And I press Enter on the published media disclosure on "listen"
+    And the published media disclosure on "listen" is "expanded"
+    And the "stock" player on "listen" is ready and starts paused without autoplay
+    And the SmoothLingua Script for node "listen" should be "collapsed"
     And I activate the Script disclosure in SmoothLingua node "listen"
     And I start playback using the stock player on SmoothLingua node "listen"
     And I observe the next SmoothLingua material announcement
-    When I set the field "Hide completed" to "1"
+    And I open the SmoothLingua settings drawer
+    When I set the field "Hide all completed cards" to "1"
     Then SmoothLingua node "listen" should stop advancing and keep its volume
     And I should receive one SmoothLingua material announcement for "filter enabled with playback paused" on node "listening-practice"
-    And the focused element is "Hide completed" "checkbox"
-    And I set the field "Hide completed" to "0"
+    And the focused element is "Hide all completed cards" "checkbox"
+    And I set the field "Hide all completed cards" to "0"
     And SmoothLingua node "listen" should remain paused at the preserved position and volume
     And the SmoothLingua Script for node "listen" should be "expanded"
 
@@ -294,7 +324,11 @@ Feature: Read, open and play the materials published in a SmoothLingua lesson
     And I open the SmoothLingua material for node "damaged-audio"
     Then I should see a local SmoothLingua material error in node "damaged-audio" for "Damaged sound.wav"
     And I press "Listening practice"
+    And I press Enter on the published media disclosure on "listen"
+    And the published media disclosure on "listen" is "expanded"
+    And the "stock" player on "listen" is ready and starts paused without autoplay
     And I start playback using the stock player on SmoothLingua node "listen"
+    And the SmoothLingua Script for node "listen" should be "collapsed"
     And I activate the Script disclosure in SmoothLingua node "listen"
     And I should see "Robin heard the bell."
     And I focus the Moodle action menu for SmoothLingua node "listen"
@@ -318,3 +352,210 @@ Feature: Read, open and play the materials published in a SmoothLingua lesson
     And I activate the Script disclosure in SmoothLingua node "video"
     And I should see "Jay watched the leaves."
     And I should read the published SmoothLingua "five-column double header" structure of node "table"
+
+  @sl_b01
+  Scenario Outline: Published tracks have the same author order in the English and Russian stock menus
+    Given the following config values are set as admin:
+      | media_plugins_sortorder | videojs |
+    And the SmoothLingua materials lesson is published as "Material library" in course "CEDAR"
+    And I am on the "materials" "activity" page logged in as "robin"
+    Then the published "<node>" AV has its own localized name and separate literal author text in "en"
+    When I open the SmoothLingua material for node "<node>"
+    Then the "stock" player on "<node>" is ready and starts paused without autoplay
+    And the "stock" tracks on "<node>" in "en" follow publication order with "none" default
+    And only caption "0" is showing on "<node>"
+    And the stock caption menu and cues on "<node>" follow the "en" publication
+    When I follow "Preferences" in the user menu
+    And I follow "Preferred language"
+    And I set the field "Preferred language" to "ru"
+    And I press "Save changes"
+    And I am on the "materials" "activity" page
+    Then the published "<node>" AV has its own localized name and separate literal author text in "ru"
+    When I open the SmoothLingua material for node "<node>"
+    Then the "stock" player on "<node>" is ready and starts paused without autoplay
+    And the "stock" tracks on "<node>" in "ru" follow publication order with "none" default
+    And only caption "0" is showing on "<node>"
+    And the stock caption menu and cues on "<node>" follow the "ru" publication
+
+    Examples:
+      | node           |
+      | bare-audio     |
+      | track-audio    |
+      | audio-versions |
+      | video-zero     |
+      | video          |
+      | video-versions |
+
+  @sl_b02
+  Scenario Outline: The live lesson setting changes the active player and survives replacement by a managed fragment
+    Given the following config values are set as admin:
+      | media_plugins_sortorder | <players> |
+    And the following "users" exist:
+      | username | firstname | lastname | email             | lang |
+      | coach    | Taylor    | Finch    | coach@example.com | en   |
+      | wren     | Wren      | Wood     | wren@example.com  | en   |
+      | jay      | Jay       | Finch    | jay@example.com   | en   |
+    And the following "course enrolments" exist:
+      | user  | course | role           |
+      | coach | CEDAR  | editingteacher |
+      | wren  | CEDAR  | student        |
+      | jay   | CEDAR  | student        |
+    And the following "groups" exist:
+      | name   | course | idnumber |
+      | Pair A | CEDAR  | cedar-a  |
+      | Pair B | CEDAR  | cedar-b  |
+    And the following "group members" exist:
+      | group   | user  |
+      | cedar-a | robin |
+      | cedar-a | wren  |
+      | cedar-b | robin |
+      | cedar-b | jay   |
+    And the SmoothLingua materials lesson is published as "Material library" in course "CEDAR"
+    And the SmoothLingua lesson "Material library" has group mode "Visible groups"
+    And I log in as "coach"
+    And I open the SmoothLingua "speech" assignments page for "CEDAR"
+    And I set the field "Select Directions" to "1"
+    And I preview SmoothLingua "Replace groups" in "Pair" mode for "Pair A,Pair B"
+    And I press "Apply changes"
+    And I log out
+    And I am on the "materials" "activity" page logged in as "robin"
+    And I choose the SmoothLingua composition "Pair A"
+    And I open the material in the current assigned caption branch
+    Then the "<engine>" player on "branch-media" is ready and starts paused without autoplay
+    And the "<engine>" tracks on "branch-media" in "en" follow publication order with "none" default
+    And only caption "0" is showing on "branch-media"
+    And I remember the browser player on "branch-media"
+    And I open the SmoothLingua settings drawer
+    When I toggle the SmoothLingua lesson setting "subtitles"
+    Then only caption "1" is showing on "branch-media"
+    And the remembered player on "branch-media" stays paused in place without playback
+    When I manually start the "<engine>" player on "branch-media"
+    And I remember the browser player on "branch-media"
+    And I toggle the disclosure of published material "branch-media"
+    Then the remembered player on "branch-media" is paused at its playing position
+    And I toggle the disclosure of published material "branch-media"
+    And the remembered player on "branch-media" stays paused in place without playback
+    When I select "<engine>" caption "2" on "branch-media"
+    And I toggle the disclosure of published material "branch-media"
+    And I toggle the disclosure of published material "branch-media"
+    Then only caption "2" is showing on "branch-media"
+    When I select "<engine>" caption "0" on "branch-media"
+    And I toggle the disclosure of published material "branch-media"
+    And I toggle the disclosure of published material "branch-media"
+    Then only caption "0" is showing on "branch-media"
+    And the remembered player on "branch-media" stays paused in place without playback
+    And I remember the browser player on "branch-media"
+    When I toggle the SmoothLingua lesson setting "subtitles"
+    Then the SmoothLingua lesson settings should be "0000" and enabled
+    And only caption "0" is showing on "branch-media"
+    When I toggle the SmoothLingua lesson setting "subtitles"
+    Then the SmoothLingua lesson settings should be "0001" and enabled
+    And only caption "1" is showing on "branch-media"
+    And the remembered player on "branch-media" stays paused in place without playback
+    When I choose the SmoothLingua composition "Pair B"
+    Then the SmoothLingua composition "Pair B" should show "Pair B"
+    And I open the material in the current assigned caption branch
+    Then "branch-media" in the accepted material fragment has a new player
+    And the material icon register in "en" is visible in its card and title order:
+      | node        | title | en    | ru    | icon          |
+      | branch-media | Media | Media | Медиа | fa-photo-film |
+    And the "<engine>" player on "branch-media" is ready and starts paused without autoplay
+    And the "<engine>" tracks on "branch-media" in "en" follow publication order with "first" default
+    And only caption "1" is showing on "branch-media"
+    When I reload the page
+    And I open the material in the current assigned caption branch
+    Then the "<engine>" player on "branch-media" is ready and starts paused without autoplay
+    And the "<engine>" tracks on "branch-media" in "en" follow publication order with "first" default
+    And only caption "1" is showing on "branch-media"
+
+    Examples:
+      | engine | players               |
+      | stock  | videojs               |
+      | native | html5audio,html5video |
+
+  @sl_b03
+  Scenario: Standalone downloads are original and a different course cannot supply a missing subtitle
+    Given the following "courses" exist:
+      | fullname      | shortname | format |
+      | Course Willow | WILLOW    | topics |
+    And the SmoothLingua materials lesson is published as "Material library" in course "CEDAR"
+    And the SmoothLingua materials lesson is published as "Willow materials" in course "WILLOW"
+    And I log in as "robin"
+    And I block the initial subtitle download for SmoothLingua node "video" in "Material library"
+    And I am on the "Material library" "smoothlingua activity" page
+    And I open the SmoothLingua material for node "video"
+    And the published subtitle track for SmoothLingua node "video" should start disabled without loaded cues
+    And the published SmoothLingua stored file for node "video" role "subtitles" is removed from "Material library"
+    And I release the initial SmoothLingua subtitle download block
+    When I select the attached subtitles using the stock Video.js menu on SmoothLingua node "video"
+    Then the selected subtitle request for SmoothLingua node "video" should receive a file-not-found response
+    And I should see a local SmoothLingua material error in node "video" for "cues.vtt"
+    And I start playback using the stock player on SmoothLingua node "video"
+    And I activate the Script disclosure in SmoothLingua node "video"
+    And I should see "Jay watched the leaves."
+    And I press "Listening practice"
+    And I remember the current SmoothLingua lesson window
+    And I focus the Moodle action menu for SmoothLingua node "listen"
+    And I press the enter key
+    And I click on "Show in new tab" "link" in the ".dropdown-menu.show" "css_element"
+    And I switch to a second window
+    Then the visible literal material title of "listen" is "Bell recording"
+    And I should see "Robin heard the bell."
+    And I should not see "Jay watched the leaves."
+    And I focus the Moodle action menu for SmoothLingua node "listen"
+    And I press the enter key
+    And the open SmoothLingua downloads for node "listen" should match its stored originals by role, filename and bytes
+    And the original VTT for "listen" in course "WILLOW" is denied by Moodle File API
+    And I return from the material card to the remembered SmoothLingua lesson window
+    And I close all opened windows
+    And the original published filename of "leaf-file" is "Leaf &#65;.bin"
+    And I focus the Moodle action menu for SmoothLingua node "leaf-file"
+    And I press the enter key
+    And I click on "Show in new tab" "link" in the ".dropdown-menu.show" "css_element"
+    And I switch to a second window
+    Then the visible literal material title of "leaf-file" is "Media"
+    And "audio, video" "css_element" should not exist
+    And I focus the Moodle action menu for SmoothLingua node "leaf-file"
+    And I press the enter key
+    And the open original download of "leaf-file" serves literal filename "Leaf &#65;.bin" and bytes from "leaf-file-body"
+
+  @sl_b04
+  Scenario Outline: Material types have one accessible label and a decorative pix in the lesson and in a separate card
+    Given the SmoothLingua materials lesson is published as "Material library" in course "CEDAR"
+    And I log in as "robin"
+    And I follow "Preferences" in the user menu
+    And I follow "Preferred language"
+    And I set the field "Preferred language" to "<locale>"
+    And I press "Save changes"
+    And I am on the "materials" "activity" page
+    Then the material icon register in "<locale>" is visible in its card and title order:
+      | node                  | title                                | en           | ru          | icon             |
+      | listening-practice    | Listening practice                   | Exercise     | Упражнение  | fa-list-check    |
+      | directions            | Directions                           | Variants     | Варианты    | fa-layer-group   |
+      | directions            | North                                | Variant      | Вариант     | fa-rectangle-list |
+      | material-heading      | Reading the map                      | Heading      | Заголовок   | fa-font          |
+      | prose                 | Unit &#65; / &#x42; / <em>Name</em>  | Text         | Текст       | fa-align-left    |
+      | material-instructions | Read first                           | Instructions | Инструкции  | fa-flag          |
+      | material-note         | At the station                       | Note         | Примечание  | fa-file-text     |
+      | image-description     | <description>                        | Description  | Описание    | fa-circle-info   |
+      | material-script       | Station script                       | Script       | Текст к записи | fa-quote-left |
+      | material-hint         | Listening tip                        | Hint         | Подсказка   | fa-circle-question |
+      | material-example      | Station example                      | Example      | Пример      | fa-star          |
+      | material-wordlist     | Weather terms                        | Word list    | Список слов | fa-list-ul       |
+      | table                 | Unit &#65; / &#x42; / <em>Name</em>  | Table        | Таблица     | fa-table         |
+      | video                 | <media>                              | Media        | Медиа       | fa-photo-film    |
+    And the published image "illustration" retains its alternative text and description link
+    And I should read the published SmoothLingua "five-column double header" structure of node "table"
+    When I focus the Moodle action menu for SmoothLingua node "table"
+    And I press the enter key
+    And I click on "<popup>" "link" in the ".dropdown-menu.show" "css_element"
+    And I switch to a second window
+    Then the material icon register in "<locale>" is visible in its card and title order:
+      | node  | title                               | en    | ru      | icon     |
+      | table | Unit &#65; / &#x42; / <em>Name</em> | Table | Таблица | fa-table |
+    And I should read the published SmoothLingua "five-column double header" structure of node "table"
+
+    Examples:
+      | locale | description | media | popup                  |
+      | en     | Description | Media | Show in new tab        |
+      | ru     | Описание    | Медиа | Открыть в новой вкладке |

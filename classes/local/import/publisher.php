@@ -145,6 +145,9 @@ final class publisher {
             'timepublished' => time(),
             'status' => 'published',
         ]);
+        if ($current !== $published) {
+            rebuild_course_cache((int) $plan->courseid, true);
+        }
     }
 
     /**
@@ -245,6 +248,12 @@ final class publisher {
         if (!$DB->is_transaction_started()) {
             throw new coding_exception('SmoothLingua publication requires the import worker transaction');
         }
+        $DB->mark_tables_for_primary(
+            'course', 'course_categories', 'context', 'course_sections', 'course_modules', 'modules', 'subsection',
+            'smoothlingua_import', 'smoothlingua_imp_lesson', 'smoothlingua_imp_scope', 'smoothlingua_scope',
+            'smoothlingua', 'smoothlingua_lesson', 'smoothlingua_content', 'smoothlingua_node',
+            'smoothlingua_groupcfg', 'smoothlingua_meetgoal', 'smoothlingua_meet',
+        );
         $sql = "SELECT p.id, p.importid, p.planscopeid, p.lessonid, p.sourcekey, p.version,
                        p.expectedversion, p.status, p.cmid, p.createdcm, p.timeprepared, p.timepublished,
                        i.courseid, i.createdcourse, i.userid, i.mode
@@ -264,20 +273,12 @@ final class publisher {
         }
         $courseid = (int) $plan->courseid;
         $course = $courseid > 0 && $courseid !== SITEID ? $DB->get_record('course', ['id' => $courseid]) : false;
-        if ($course === false || $course->format !== 'topics' || !empty($course->deletioninprogress)) {
-            throw new moodle_exception('coursetargetchanged', 'mod_smoothlingua');
-        }
-        // Worker заново проверяет активность и системные права инициатора и устанавливает его контекст.
+        // Worker устанавливает инициатора и перед каждой порцией перепроверяет его системные права.
         if ((int) $plan->userid <= 0 || (int) $plan->userid !== (int) $USER->id) {
             throw new moodle_exception('importactorunavailable', 'mod_smoothlingua');
         }
-        $context = course_context::instance($courseid, IGNORE_MISSING);
-        if ($context === false) {
-            throw new moodle_exception('coursetargetchanged', 'mod_smoothlingua');
-        }
-        require_capability('moodle/course:manageactivities', $context, (int) $plan->userid);
-        if (empty($plan->createdcourse) && empty($course->visible)) {
-            require_capability('moodle/course:viewhiddencourses', $context, (int) $plan->userid);
+        if ($course === false || !choices::can_use_course($course, (int) $plan->userid, !empty($plan->createdcourse))) {
+            throw new moodle_exception('importtargetunavailable', 'mod_smoothlingua');
         }
         self::check_content($plan);
         placement::require_course_bounds($courseid, $operation);
@@ -549,6 +550,9 @@ final class publisher {
         global $USER;
 
         require_capability('mod/smoothlingua:addinstance', course_context::instance((int) $course->id), $userid);
+        if (!\core\plugininfo\mod::get_enabled_plugin('smoothlingua')) {
+            throw new moodle_exception('importcourseformatunsupported', 'mod_smoothlingua');
+        }
         if (!course_allowed_module($course, 'smoothlingua', $USER)) {
             throw new moodle_exception('importpermissiondenied', 'mod_smoothlingua');
         }
@@ -720,7 +724,7 @@ final class publisher {
             return;
         }
         $cmid = (int) $cm->id;
-        if (!formatactions::cm($course)->set_visibility($cmid, $visible, 1, true) && !$DB->record_exists('course_modules', [
+        if (!formatactions::cm($course)->set_visibility($cmid, $visible, 1, false) && !$DB->record_exists('course_modules', [
             'id' => $cmid, 'course' => $course->id, 'section' => $cm->section, 'visible' => $visible, 'visibleoncoursepage' => 1,
         ])) {
             throw new moodle_exception('importio', 'mod_smoothlingua', '', [

@@ -27,6 +27,7 @@ declare(strict_types=1);
 use core\exception\moodle_exception;
 use mod_smoothlingua\event\lesson_read_failed;
 use mod_smoothlingua\local\player\snapshot;
+use mod_smoothlingua\output\card_type;
 use mod_smoothlingua\output\material;
 
 require_once(__DIR__ . '/../../config.php');
@@ -111,7 +112,7 @@ $PAGE->set_pagelayout('popup');
 $PAGE->set_cacheable(false);
 $PAGE->activityheader->disable();
 
-$projected = material::project($node, $card['siblings'], $domid, $context, null);
+$projected = material::project($node, $card['siblings'], $domid, $context, null, false);
 $literal = $projected['title'];
 $PAGE->set_title($literal);
 $titlehtml = htmlspecialchars($literal, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8', true);
@@ -120,6 +121,7 @@ $html = $OUTPUT->render_from_template('mod_smoothlingua/material_standalone', [
     'rootid' => $domid,
     'headingid' => "$domid-title",
     'titlehtml' => $titlehtml,
+    'cardtype' => card_type::export($node['nodetype'], $literal),
     'menuhtml' => $projected['menuhtml'],
     'body' => ['parts' => $projected['parts']],
 ]);

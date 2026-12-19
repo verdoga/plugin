@@ -77,6 +77,10 @@ try {
     }
 
     $stage = 'request';
+    $navigationmode = $_POST['navigationmode'] ?? null;
+    if (!in_array($navigationmode, ['contents', 'panel'], true)) {
+        throw new moodle_exception('invalidrequest');
+    }
     $request = smoothlingua_check_request($_POST['payload'] ?? null);
     $action = $request['operation'];
     $stage = 'scope';
@@ -88,7 +92,7 @@ try {
         $PAGE->set_url(new moodle_url('/mod/smoothlingua/check.php', ['id' => $cmid]));
         $stage = 'render';
         try {
-            $response = page_view::action_response($snapshot->reload(), $request, $response);
+            $response = page_view::action_response($snapshot->reload(), $request, $response, $navigationmode);
         } catch (moodle_exception $exception) {
             $failure = smoothlingua_check_exception($exception);
             if ($failure === null) {
@@ -98,7 +102,7 @@ try {
             // Работа уже принята. Выдаём подтверждение и оставляем HTML свежему GET.
             $response = array_replace($response, [
                 'workversion' => null, 'stepid' => null, 'actions' => [], 'outcome' => null,
-                'cardhtml' => null, 'navigation' => null,
+                'cardhtml' => null, 'navigation' => null, 'statistics' => null,
                 'refreshurl' => (new moodle_url('/mod/smoothlingua/view.php', ['id' => $cmid]))->out(false),
             ]);
         }
@@ -336,10 +340,19 @@ function smoothlingua_check_value(mixed $entry): array {
     if (!$text && property_exists($entry, 'placeindex')) {
         $keys[] = 'placeindex';
     }
+    if ($text && property_exists($entry, 'textformat')) {
+        $keys[] = 'textformat';
+    }
     $value = smoothlingua_check_fields($entry, $keys);
     $value['inputindex'] = smoothlingua_check_index($value['inputindex']);
     if ($text) {
-        if (!is_string($value['textvalue'])) {
+        if (!is_string($value['textvalue'])
+                || array_key_exists('textformat', $value)
+                    && (!is_int($value['textformat']) || !in_array(
+                        $value['textformat'],
+                        [(int) FORMAT_HTML, (int) FORMAT_PLAIN, (int) FORMAT_MOODLE, (int) FORMAT_MARKDOWN],
+                        true,
+                    ))) {
             throw new moodle_exception('invalidrequest');
         }
     } else {

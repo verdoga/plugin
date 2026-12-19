@@ -349,6 +349,7 @@ final class intake {
     private static function retract_stages(cm_info $cm, stdClass $row, array $links, array $lostkinds, string $reason): void {
         $affected = [];
         foreach ($lostkinds as $kind) {
+            notice::retract((int) $row->id, $kind, time());
             foreach (coverage::clear($row, $kind, $links) as $id) {
                 $affected[$id] = $id;
             }
@@ -411,7 +412,7 @@ final class intake {
         } else {
             $updated = route::inspect($cm, $row, $links, $proof, $modes, $decisions, $lostproof);
         }
-        route::apply($cm, $row, $links, $decisions, $updated, 0);
+        route::apply($cm, $row, $links, $decisions, $updated, 0, recordnotices: false);
         if ($updated['state'] === 'superseded') {
             audit::superseded($cm, 0, (int) $row->id, null);
         }

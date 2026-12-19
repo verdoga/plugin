@@ -1,0 +1,52 @@
+{
+  "plain": {
+    "pair": {"textvalue": "\nÉcrit 一 &#8212; &amp; <img> _\n\nКонец\n", "textformat": 2},
+    "plain": "\nÉcrit 一 &#8212; &amp; <img> _\n\nКонец\n",
+    "visible": ["Écrit 一 &#8212; &amp; <img> _", "Конец"]
+  },
+  "html": {
+    "pair": {"textvalue": "<p>Первый &amp; début</p><p>Second <em>一</em><br>Новая строка</p><ul><li>Элемент _</li></ul>", "textformat": 1},
+    "structure": {
+      "//p[1]": "Первый & début",
+      "//p[2]/em": "一",
+      "//p[2]/br": "",
+      "//ul/li": "Элемент _"
+    },
+    "plainlines": ["Первый & début", "Second", "Новая строка", "Элемент _"]
+  },
+  "markdown": {
+    "pair": {"textvalue": "Un **mot**\n\nDeuxième\n\n- Пункт", "textformat": 4},
+    "structure": {
+      "//p/strong": "mot",
+      "//p[2]": "Deuxième",
+      "//ul/li": "Пункт"
+    },
+    "plainlines": ["Un", "Deuxième", "Пункт"]
+  },
+  "moodle": {
+    "pair": {"textvalue": "Ответ нулевого формата", "textformat": 0},
+    "visible": ["Ответ нулевого формата"]
+  },
+  "empty": {
+    "body": ["\nИсходный &#8212; <em>текст</em> _\n", "\nСледующая часть\n"],
+    "seed": "\nИсходный &#8212; <em>текст</em> _\n\n\nСледующая часть\n",
+    "pair": {"textvalue": "", "textformat": 2},
+    "plain": ""
+  },
+  "absent": {
+    "body": [],
+    "seed": "",
+    "pair": null
+  },
+  "embedded": {
+    "pair": {
+      "textvalue": "<p onclick=\"return false\">Avant <a href=\"https://example.invalid/glossary\">lexique</a></p><img src=\"https://example.invalid/photo.png\" srcset=\"https://example.invalid/large.png 2x\"><picture><source srcset=\"blob:https://example.invalid/local\"></picture><video poster=\"data:image/png;base64,AA==\"><track src=\"/draftfile.php/1/user/draft/2/sub.vtt\"></video><iframe src=\"https://example.invalid/frame\"></iframe><object data=\"https://example.invalid/document\"></object><svg></svg><p><a href=\"/draftf&#105;le.php/1/user/draft/2/file\">brochure</a> <a href=\"@@PLUGINFILE@@/notes.txt\">notes</a> Après</p>",
+      "textformat": 1
+    },
+    "visible": ["Avant", "lexique", "brochure", "notes", "Après"],
+    "safehref": "https://example.invalid/glossary"
+  },
+  "embeddedmarkdown": {
+    "pair": {"textvalue": "Avant ![illustration](https://example.invalid/illustration.png) Après", "textformat": 4}
+  }
+}

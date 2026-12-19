@@ -26,19 +26,25 @@ declare(strict_types=1);
 
 namespace mod_smoothlingua\local\import;
 
-use mod_smoothlingua\fixture_data;
 use advanced_testcase;
+use core\context\course;
+use core\context\coursecat;
 use core\context\module;
 use core\context\system;
 use core\context\user;
 use core\task\manager;
+use core_courseformat\base as course_format;
+use mod_smoothlingua\fixture_data;
+use mod_smoothlingua\local\content\identity;
 use mod_smoothlingua\local\content\reader;
+use mod_smoothlingua\local\player\snapshot;
 use mod_smoothlingua\task\process_import_piece;
 use mod_smoothlingua\task\reconcile_reviews;
 use moodle_exception;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
 use stdClass;
+use stored_file;
 use ZipArchive;
 
 require_once(__DIR__ . '/../../fixture_data.php');
@@ -85,20 +91,19 @@ final class prepare_multifill_test extends advanced_testcase {
      * @param int $version Ожидаемая входная ревизия всех уроков.
      * @param int $padding Число пробелов JSON для пересечения границы копирования ZIP.
      * @param bool $nested Поместить уроки в подраздел юнита.
-     * @return int Задание, принятое из настоящей черновой области Moodle.
+     * @param string|null $subtitle Подзаголовок каждого урока в обеих исходных записях.
+     * @return string Путь к готовому тестовому ZIP.
      */
-    private function submit(array $lessons, int $version = 1, int $padding = 0, bool $nested = false): int {
-        global $USER;
-
+    private function package(array $lessons, int $version, int $padding, bool $nested, ?string $subtitle = null): string {
         $path = make_request_directory() . '/package.zip';
         $archive = new ZipArchive();
-        self::assertTrue($archive->open($path, ZipArchive::CREATE));
+        self::assertTrue($archive->open($path, ZipArchive::CREATE | ZipArchive::OVERWRITE));
         $listed = [];
         foreach ($lessons as $index => $nodes) {
             $number = $index + 1;
             $name = sprintf('l%03d.json', $number);
             $metadata = [
-                'id' => "lesson-$number", 'title' => "Lesson $number", 'subtitle' => null,
+                'id' => "lesson-$number", 'title' => "Lesson $number", 'subtitle' => $subtitle,
                 'createdAt' => self::CREATED, 'lineCount' => 10, 'version' => $version,
             ];
             $listed[] = $metadata + ['order' => (string) $number, 'fileName' => $name];
@@ -118,6 +123,13 @@ final class prepare_multifill_test extends advanced_testcase {
         ];
         self::assertTrue($archive->addFromString('manifest.json', json_encode($manifest, JSON_THROW_ON_ERROR)));
         self::assertTrue($archive->close());
+        return $path;
+    }
+
+    /** Подаёт готовый ZIP из пользовательского черновика. */
+    private function submit_archive(string $path): int {
+        global $USER;
+
         $itemid = file_get_unused_draft_itemid();
         get_file_storage()->create_file_from_pathname([
             'contextid' => user::instance($USER->id)->id, 'component' => 'user', 'filearea' => 'draft',
@@ -126,17 +138,36 @@ final class prepare_multifill_test extends advanced_testcase {
         return submissions::accept((int) $USER->id, $itemid);
     }
 
+    /** Подаёт отдельно собранный пакет с указанными уроками. */
+    private function submit(array $lessons, int $version = 1, int $padding = 0, bool $nested = false): int {
+        return $this->submit_archive($this->package($lessons, $version, $padding, $nested));
+    }
+
+    /** Читает состояние отдельной задачи импорта. */
+    private function job(int $importid): stdClass {
+        global $DB;
+        return $DB->get_record('smoothlingua_import', ['id' => $importid], '*', MUST_EXIST);
+    }
+
     /** Перечитывает именно разрешённую на этот момент порцию из БД. */
     private function active(int $importid): stdClass {
         global $DB;
-        $job = $DB->get_record('smoothlingua_import', ['id' => $importid], '*', MUST_EXIST);
+        $job = $this->job($importid);
         self::assertNotNull($job->activepieceid, "$job->status $job->errorcode $job->errorparams");
         return $DB->get_record('smoothlingua_imp_piece', ['id' => $job->activepieceid, 'importid' => $importid], '*', MUST_EXIST);
     }
 
-    /** Выполняет одну порцию с текущим разрешённым ID задачи и рабочим бюджетом. */
+    /** Выполняет порцию как отдельный cron-запрос и возвращает сеанс инициатора формы. */
     private function run_piece(stdClass $piece): void {
-        worker::run((int) $piece->id, (int) $piece->taskid, hrtime(true) + deadline::profile()['maxfreshworkns']);
+        global $PAGE, $USER;
+        $browseruser = $USER;
+        $browserpage = $PAGE;
+        try {
+            worker::run((int) $piece->id, (int) $piece->taskid, hrtime(true) + deadline::profile()['maxfreshworkns']);
+        } finally {
+            $this->setUser($browseruser);
+            $PAGE = $browserpage;
+        }
     }
 
     /** Исполняет только предшествующие указанной операции порции. */
@@ -147,15 +178,18 @@ final class prepare_multifill_test extends advanced_testcase {
                 return $piece;
             }
             $this->run_piece($piece);
+            $job = $this->job($importid);
+            if ($piece->phase === 'coursechoice' && $job->pendingaction === 'course') {
+                $this->choose_existing($job, $this->matching_course());
+            }
         }
         self::fail("Не достигнут этап $phase.");
     }
 
     /** Проверяет итог завершённой уборки. */
     private function finish(int $importid, string $expected): stdClass {
-        global $DB;
         $this->run_piece($this->reach($importid, 'finish'));
-        $job = $DB->get_record('smoothlingua_import', ['id' => $importid], '*', MUST_EXIST);
+        $job = $this->job($importid);
         self::assertSame($expected, $job->status, "$job->errorcode $job->errorparams");
         self::assertNull($job->activepieceid);
         return $job;
@@ -476,86 +510,596 @@ final class prepare_multifill_test extends advanced_testcase {
         self::assertNull($prepared['l002.json']);
     }
 
-    /** Появление одного совпадения после подтверждения создания требует нового выбора. */
+    /** Возвращает заранее созданную цель для проверок, не связанных с выбором курса. */
+    private function matching_course(): int {
+        global $DB;
+        return (int) $DB->get_field('course', 'id', ['fullname' => self::COURSE], MUST_EXIST);
+    }
+
+    /** Доводит обработку ZIP до ожидания явного решения. */
+    private function await_target(int $importid): stdClass {
+        $this->run_piece($this->reach($importid, 'coursechoice'));
+        $job = $this->job($importid);
+        self::assertSame('awaitingchoice', $job->status);
+        self::assertSame('course', $job->pendingaction);
+        self::assertNull($job->courseid);
+        self::assertNull($job->activepieceid);
+        return $job;
+    }
+
+    /** @return array{type:string,courseid:int,visible:null} Ответ с сохранением видимости цели. */
+    private function existing_choice(int $courseid): array {
+        return ['type' => 'course', 'courseid' => $courseid, 'visible' => null];
+    }
+
+    /** Привязывает явно выбранную существующую цель. */
+    private function choose_existing(stdClass $job, int $courseid): void {
+        self::assertSame('accepted', choices::submit(
+            (int) $job->id,
+            (int) $job->userid,
+            (int) $job->choiceversion,
+            $this->existing_choice($courseid),
+        ));
+    }
+
+    /** @return array Действительный ответ на создание курса с пустым штатным редактором. */
+    private function creation_choice(int $categoryid, string $fullname, string $shortname, bool $visible): array {
+        return [
+            'type' => 'createcourse', 'categoryid' => $categoryid, 'fullname' => $fullname,
+            'shortname' => $shortname, 'visible' => $visible,
+            'summaryeditor' => ['text' => '', 'format' => (int) FORMAT_MOODLE, 'itemid' => file_get_unused_draft_itemid()],
+        ];
+    }
+
+    /** Позднее совпадение не перехватывает подтверждённое создание курса. */
     public function test_new_course_decision_does_not_bind_late_single_match(): void {
         global $DB;
 
-        $DB->set_field('course', 'fullname', 'Other course', ['fullname' => self::COURSE]);
+        $DB->set_field('course', 'fullname', 'Other course', ['id' => $this->matching_course()]);
         $category = $this->getDataGenerator()->create_category();
-        $userid = (int) get_admin()->id;
         $id = $this->submit([[self::node('target', '_____{answer}')]]);
-        $this->run_piece($this->reach($id, 'coursechoice'));
-        $pending = status_page::get($id, $userid)['pending'];
-        self::assertSame('createcourse', $pending['type']);
-        $choice = ['type' => 'createcourse', 'categoryid' => (int) $category->id, 'shortname' => 'new', 'visible' => false];
-        self::assertSame('accepted', choices::submit($id, $userid, $pending['choiceversion'], $choice));
-        $target = $this->getDataGenerator()->create_course(['fullname' => self::COURSE, 'format' => 'topics', 'visible' => 1]);
-        self::assertNotEquals($category->id, $target->category);
-
-        $this->run_piece($this->reach($id, 'createcourse'));
-        $job = $DB->get_record('smoothlingua_import', ['id' => $id], '*', MUST_EXIST);
-        self::assertSame('awaitingchoice', $job->status);
-        self::assertNull($job->courseid);
-        self::assertNull($job->activepieceid);
-        self::assertSame($category->id, $job->newcategoryid);
-        self::assertSame('new', $job->newshortname);
-        self::assertEquals(0, $job->coursevisible);
-        self::assertFalse($DB->record_exists('smoothlingua', ['course' => $target->id]));
-        $new = status_page::get($id, $userid)['pending'];
-        self::assertSame('course', $new['type']);
-        self::assertGreaterThan($pending['choiceversion'], $new['choiceversion']);
-        self::assertSame([(int) $target->id], array_column($new['options'], 'id'));
-        self::assertSame('stale', choices::submit($id, $userid, $pending['choiceversion'], $choice));
-
-        $useexisting = ['type' => 'course', 'courseid' => (int) $target->id];
+        $job = $this->await_target($id);
+        $userid = (int) $job->userid;
+        $version = (int) $job->choiceversion;
+        $choice = $this->creation_choice((int) $category->id, self::COURSE, 'new', false);
         $tasks = count(manager::get_adhoc_tasks(process_import_piece::class));
-        self::assertSame('accepted', choices::submit($id, $userid, $new['choiceversion'], $useexisting));
-        $continuation = $this->active($id);
-        self::assertSame('classify', $continuation->phase);
-        self::assertSame('duplicate', choices::submit($id, $userid, $new['choiceversion'], $useexisting));
-        self::assertEquals($continuation, $this->active($id));
+        self::assertSame('accepted', choices::submit($id, $userid, $version, $choice));
+        $classify = $this->active($id);
+        self::assertSame('classify', $classify->phase);
+        self::assertSame('duplicate', choices::submit($id, $userid, $version, $choice));
+        self::assertEquals($classify, $this->active($id));
         self::assertCount($tasks + 1, manager::get_adhoc_tasks(process_import_piece::class));
-        self::assertSame($target->id, $this->finish($id, 'done')->courseid);
+
+        $target = $this->getDataGenerator()->create_course(['fullname' => self::COURSE, 'format' => 'topics']);
+        $create = $this->reach($id, 'createcourse');
+        $this->run_piece($create);
+        $created = $this->job($id);
+        self::assertEquals(1, $created->createdcourse);
+        self::assertNotEquals($target->id, $created->courseid);
+        $this->run_piece($create);
+        self::assertSame(1, $DB->count_records('course', ['shortname' => 'new', 'category' => $category->id]));
+        self::assertEquals($created->courseid, $this->finish($id, 'done')->courseid);
+        self::assertFalse($DB->record_exists('smoothlingua', ['course' => $target->id]));
     }
 
-    /** Два совпадения при первичном поиске отображаются для явного выбора курса. */
+    /** Оба точных совпадения остаются подсказками до явного решения. */
     public function test_initial_course_choice_preserves_both_matches(): void {
         global $DB;
 
-        $firstid = (int) $DB->get_field('course', 'id', ['fullname' => self::COURSE], MUST_EXIST);
+        $firstid = $this->matching_course();
         $second = $this->getDataGenerator()->create_course(['fullname' => self::COURSE, 'format' => 'topics']);
         $id = $this->submit([[self::node('target', '_____{answer}')]]);
-        $this->run_piece($this->reach($id, 'coursechoice'));
-        $pending = status_page::get($id, (int) get_admin()->id)['pending'];
+        $job = $this->await_target($id);
+        $pending = status_page::get($id, (int) $job->userid, coursesearch: '')['pending'];
         self::assertSame('course', $pending['type']);
-        self::assertSame([$firstid, (int) $second->id], array_column($pending['options'], 'id'));
-        self::assertNull($DB->get_field('smoothlingua_import', 'courseid', ['id' => $id], MUST_EXIST));
+        self::assertEqualsCanonicalizing([$firstid, (int) $second->id], array_column($pending['options'], 'courseid'));
+        self::assertSame([true, true], array_column($pending['options'], 'exact'));
+        self::assertFalse($DB->record_exists('smoothlingua', ['course' => $firstid]));
+        self::assertFalse($DB->record_exists('smoothlingua', ['course' => $second->id]));
     }
 
-    /** Скрытие категории после подтверждения видимости снова открывает форму создания. */
+    /** Скрытие категории после подтверждения видимости снова открывает форму выбора цели. */
     public function test_new_course_choice_reopens_if_category_is_hidden(): void {
         global $DB;
 
-        $DB->set_field('course', 'fullname', 'Other course', ['fullname' => self::COURSE]);
         $category = $this->getDataGenerator()->create_category();
-        $userid = (int) get_admin()->id;
         $id = $this->submit([[self::node('target', '_____{answer}')]]);
-        $this->run_piece($this->reach($id, 'coursechoice'));
-        $pending = status_page::get($id, $userid)['pending'];
-        $choice = ['type' => 'createcourse', 'categoryid' => (int) $category->id, 'shortname' => 'new', 'visible' => true];
-        self::assertSame('accepted', choices::submit($id, $userid, $pending['choiceversion'], $choice));
+        $job = $this->await_target($id);
+        $userid = (int) $job->userid;
+        $version = (int) $job->choiceversion;
+        $choice = $this->creation_choice((int) $category->id, 'Selected name', 'new', true);
+        self::assertSame('accepted', choices::submit($id, $userid, $version, $choice));
         \core_course_category::get($category->id)->hide();
 
         $this->run_piece($this->reach($id, 'createcourse'));
-        $new = status_page::get($id, $userid)['pending'];
-        self::assertSame('createcourse', $new['type']);
-        self::assertGreaterThan($pending['choiceversion'], $new['choiceversion']);
+        $new = $this->job($id);
+        self::assertSame('course', $new->pendingaction);
+        self::assertGreaterThan($version, (int) $new->choiceversion);
+        self::assertNull($new->courseid);
+        self::assertSame('Selected name', $new->newfullname);
         self::assertFalse($DB->record_exists('course', ['shortname' => 'new']));
-        self::assertSame('stale', choices::submit($id, $userid, $new['choiceversion'], $choice));
+        self::assertSame('stale', choices::submit($id, $userid, $version, $choice));
+        self::assertSame('stale', choices::submit($id, $userid, (int) $new->choiceversion, $choice));
+        self::assertEquals($new, $this->job($id));
         $choice['visible'] = false;
-        self::assertSame('accepted', choices::submit($id, $userid, $new['choiceversion'], $choice));
+        self::assertSame('accepted', choices::submit($id, $userid, (int) $new->choiceversion, $choice));
         $job = $this->finish($id, 'done');
         self::assertEquals(0, $DB->get_field('course', 'visible', ['id' => $job->courseid], MUST_EXIST));
+    }
+
+    /** Один ZIP создаёт независимые уроки во всех трёх подтверждённых целях. */
+    public function test_same_archive_can_be_published_in_three_courses_and_revised_in_one(): void {
+        global $DB;
+        $this->configure_course_defaults();
+        $generator = $this->getDataGenerator();
+        $matching = $this->matching_course();
+        $alternate = $generator->create_course([
+            'fullname' => 'Weekly destination', 'shortname' => 'week-destination', 'format' => 'weeks',
+            'startdate' => 1800000000, 'enddate' => 1802592000, 'automaticenddate' => 0, 'newsitems' => 5,
+        ]);
+        $alternateid = (int) $alternate->id;
+        $coursefields = 'id,format,startdate,enddate,newsitems';
+        $originalweeks = $DB->get_record('course', ['id' => $alternateid], $coursefields, MUST_EXIST);
+        self::assertSame('weeks', $originalweeks->format);
+        self::assertSame(1800000000, (int) $originalweeks->startdate);
+        self::assertSame(1802592000, (int) $originalweeks->enddate);
+        self::assertSame(5, (int) $originalweeks->newsitems);
+        course_format::reset_course_cache($alternateid);
+        self::assertSame(0, course_get_format($alternateid)->get_format_options()['automaticenddate']);
+        $category = $generator->create_category();
+        $bytes = fixture_data::bytes('assets/restore.png');
+        $lessons = [[self::node('answer', '_____{original}'), $this->media_node($bytes)]];
+        $archive = $this->package($lessons, 1, 0, true, 'Initial subtitle');
+
+        $a = $this->publish_to_existing($archive, $matching, 'done');
+        $b = $this->publish_to_existing($archive, $alternateid, 'done');
+        course_format::reset_course_cache($alternateid);
+        self::assertSame(0, course_get_format($alternateid)->get_format_options()['automaticenddate']);
+        $c = $this->publish_to_new_course($archive, (int) $category->id);
+        $copies = array_map(fn(stdClass $job): array => $this->publication((int) $job->courseid, 1, $bytes), [$a, $b, $c]);
+        foreach (['lessonid', 'instanceid', 'cmid', 'contentid', 'nodeid', 'assetid', 'fileid'] as $field) {
+            self::assertCount(3, array_unique(array_column($copies, $field)), $field);
+        }
+        $this->assert_asset_access_is_course_scoped($a, $b, $copies[0], $copies[1]);
+        $this->assert_course_subtitles([$a, $b, $c], $copies, ['Initial subtitle', 'Initial subtitle', 'Initial subtitle']);
+        $failed = $this->publish_to_existing($archive, $matching, 'failed');
+        self::assertSame('revisionmismatch', $failed->errorcode);
+        self::assertSame($copies[0], $this->publication($matching, 1, $bytes));
+
+        $lessons[0][0] = self::node('answer', '_____{replacement}');
+        $replacement = $this->package($lessons, 2, 0, true, 'Replacement subtitle');
+        $this->publish_to_existing($replacement, $matching, 'done');
+        $new = $this->publication($matching, 2, $bytes);
+        foreach (['lessonid', 'instanceid', 'cmid', 'nodeid'] as $field) {
+            self::assertSame($copies[0][$field], $new[$field], $field);
+        }
+        self::assertNotSame($copies[0]['contentid'], $new['contentid']);
+        $this->assert_course_subtitles([$a, $b, $c], $copies, ['Replacement subtitle', 'Initial subtitle', 'Initial subtitle']);
+        $this->assert_native_course_defaults((int) $c->courseid, (int) $category->id, true);
+        $this->assert_import_removal_is_local($a, $b, $c, $new, $copies[1], $copies[2], $bytes);
+        $retainedweeks = $DB->get_record('course', ['id' => $alternateid], $coursefields, MUST_EXIST);
+        self::assertSame((array) $originalweeks, (array) $retainedweeks);
+        course_format::reset_course_cache($alternateid);
+        self::assertSame(0, course_get_format($alternateid)->get_format_options()['automaticenddate']);
+    }
+
+    /** Включает отличимые нативные значения по умолчанию и поддержку подразделов этого пакета. */
+    private function configure_course_defaults(): void {
+        \core\plugininfo\mod::enable_plugin('subsection', 1);
+        set_config('courseenddateenabled', 1, 'moodlecourse');
+        set_config('courseduration', 2592000, 'moodlecourse');
+        set_config('newsitems', 5, 'moodlecourse');
+        set_config('coursebinenable', 0, 'tool_recyclebin');
+        set_config('categorybinenable', 0, 'tool_recyclebin');
+    }
+
+    /** Формирует исходную медианоду того же пакета. */
+    private function media_node(string $bytes): array {
+        return [
+            'id' => 'picture', 'type' => 'media', 'flags' => (object) [], 'nodes' => [],
+            'data' => [[
+                'type' => 'media', 'role' => 'body', 'hint' => '', 'answers' => [],
+                'value' => ['fileName' => 'pixel.png', 'mimeType' => 'image/png', 'content' => base64_encode($bytes)],
+            ]],
+        ];
+    }
+
+    /** Запускает новый импорт того же файла с явным решением по существующему курсу. */
+    private function publish_to_existing(string $archive, int $courseid, string $expected): stdClass {
+        $this->setAdminUser();
+        $id = $this->submit_archive($archive);
+        $this->choose_existing($this->await_target($id), $courseid);
+        $job = $this->finish($id, $expected);
+        self::assertEquals($courseid, $job->courseid);
+        self::assertNull($job->coursevisible);
+        return $job;
+    }
+
+    /** Создаёт третью цель с именами оператора и конечным показом. */
+    private function publish_to_new_course(string $archive, int $categoryid): stdClass {
+        $this->setAdminUser();
+        $id = $this->submit_archive($archive);
+        $job = $this->await_target($id);
+        $choice = $this->creation_choice($categoryid, 'Selected course name', 'selected-course', true);
+        self::assertSame('accepted', choices::submit($id, (int) $job->userid, (int) $job->choiceversion, $choice));
+        $this->run_piece($this->reach($id, 'createcourse'));
+        $this->assert_native_course_defaults((int) $this->job($id)->courseid, $categoryid, false);
+        $this->reach($id, 'finish');
+        $this->assert_native_course_defaults((int) $this->job($id)->courseid, $categoryid, false);
+        return $this->finish($id, 'done');
+    }
+
+    /** Сверяет явные настройки и отсутствие форума в реальных данных Moodle. */
+    private function assert_native_course_defaults(int $courseid, int $categoryid, bool $visible): void {
+        global $DB;
+        $course = $DB->get_record('course', ['id' => $courseid], '*', MUST_EXIST);
+        self::assertEquals($categoryid, $course->category);
+        self::assertSame('Selected course name', $course->fullname);
+        self::assertSame('selected-course', $course->shortname);
+        self::assertSame('topics', $course->format);
+        foreach (['startdate', 'enddate', 'newsitems'] as $field) {
+            self::assertSame(0, (int) $course->$field, $field);
+        }
+        self::assertSame((int) $visible, (int) $course->visible);
+        self::assertSame((int) $visible, (int) $course->visibleold);
+        self::assertFalse($DB->record_exists('forum', ['course' => $courseid, 'type' => 'news']));
+        $forumid = $DB->get_field('modules', 'id', ['name' => 'forum'], MUST_EXIST);
+        self::assertFalse($DB->record_exists('course_modules', ['course' => $courseid, 'module' => $forumid]));
+    }
+
+    /** @return array<string,int> Независимые идентификаторы опубликованного графа и вложения. */
+    private function publication(int $courseid, int $version, string $bytes): array {
+        global $DB;
+        $this->setAdminUser();
+        $lesson = $DB->get_record('smoothlingua_lesson', [
+            'courseid' => $courseid, 'sourcekey' => identity::lesson_key('lesson-1'),
+        ], '*', MUST_EXIST);
+        self::assertSame('lesson-1', $lesson->sourceid);
+        $instanceid = (int) $DB->get_field('smoothlingua', 'id', ['course' => $courseid, 'lessonid' => $lesson->id], MUST_EXIST);
+        $cm = get_coursemodule_from_instance('smoothlingua', $instanceid, $courseid, false, MUST_EXIST);
+        $cmid = (int) $cm->id;
+        $contentid = (int) $lesson->currentcontentid;
+        self::assertTrue($DB->record_exists('smoothlingua_content', [
+            'id' => $contentid, 'lessonid' => $lesson->id, 'version' => $version, 'status' => 'published',
+        ]));
+        $sourceid = $DB->get_field('smoothlingua_page', 'sourceid', ['contentid' => $contentid], MUST_EXIST);
+        self::assertSame('one', $sourceid);
+        $nodes = $this->with_fresh_page(static fn(): array => reader::read_page($cmid)['nodes']);
+        self::assertSame(['answer', 'picture'], array_column($nodes, 'sourceid'));
+        $assetid = (int) $nodes[1]['data'][0]['value']['assetid'];
+        $file = get_file_storage()->get_file(
+            module::instance($cmid)->id,
+            'mod_smoothlingua',
+            'lessonasset',
+            $assetid,
+            '/',
+            'asset.png',
+        );
+        self::assertInstanceOf(stored_file::class, $file);
+        self::assertSame($bytes, $file->get_content());
+        return [
+            'lessonid' => (int) $lesson->id, 'instanceid' => $instanceid, 'cmid' => $cmid,
+            'contentid' => $contentid, 'nodeid' => (int) $nodes[0]['nodeid'],
+            'assetid' => $assetid, 'fileid' => (int) $file->get_id(),
+        ];
+    }
+
+    /** Обычное чтение курса получает актуальный подзаголовок из Moodle modinfo. */
+    private function assert_course_subtitles(array $jobs, array $copies, array $expected): void {
+        foreach ($jobs as $index => $job) {
+            $courseid = (int) $job->courseid;
+            $cmid = $copies[$index]['cmid'];
+            $subtitle = $expected[$index];
+            $this->with_fresh_page(static function () use ($courseid, $cmid, $subtitle): void {
+                global $PAGE;
+
+                $cm = get_fast_modinfo($courseid)->get_cm($cmid);
+                $PAGE->set_course($cm->get_course());
+                self::assertStringContainsString($subtitle, $cm->get_formatted_content());
+                self::assertSame('Lesson 1', $cm->name);
+            });
+        }
+    }
+
+    /** Равные байты не дают права читать соседнюю публикацию через File API. */
+    private function assert_asset_access_is_course_scoped(stdClass $a, stdClass $b, array $copya, array $copyb): void {
+        global $CFG;
+        require_once($CFG->dirroot . '/mod/smoothlingua/lib.php');
+        $generator = $this->getDataGenerator();
+        $student = $generator->create_user();
+        self::assertTrue($generator->enrol_user($student->id, (int) $b->courseid, 'student'));
+        $this->setUser($student);
+
+        $allowed = get_fast_modinfo((int) $b->courseid)->get_cm($copyb['cmid']);
+        $denied = get_fast_modinfo((int) $a->courseid)->get_cm($copya['cmid']);
+        $allowedcontext = module::instance($allowed->id);
+        $deniedcontext = module::instance($denied->id);
+        $snapshot = snapshot::read($allowed, $allowedcontext, (int) $student->id);
+        self::assertNotNull($snapshot->asset($copyb['assetid']));
+        self::assertNull($snapshot->asset($copya['assetid']));
+        $args = [(string) $copya['assetid'], 'asset.png'];
+        $this->expectOutputString('');
+        self::assertFalse($this->with_fresh_page(static fn(): bool => smoothlingua_pluginfile(
+            $denied->get_course(), $denied, $deniedcontext, 'lessonasset', $args, false,
+        )));
+        self::assertFalse($this->with_fresh_page(static fn(): bool => smoothlingua_pluginfile(
+            $allowed->get_course(), $allowed, $allowedcontext, 'lessonasset', $args, false,
+        )));
+        $this->setAdminUser();
+    }
+
+    /**
+     * Исполняет чтение как отдельный запрос Moodle с собственным контекстом и выводом.
+     *
+     * @template T
+     * @param callable(): T $read Чтение в новой странице.
+     * @return T Результат чтения.
+     */
+    private function with_fresh_page(callable $read): mixed {
+        global $COURSE, $OUTPUT, $PAGE;
+
+        [$course, $output, $page] = [$COURSE, $OUTPUT, $PAGE];
+        try {
+            $PAGE = new \moodle_page();
+            return $read();
+        } finally {
+            [$COURSE, $OUTPUT, $PAGE] = [$course, $output, $page];
+        }
+    }
+
+    /** Уборка журнала и штатное удаление курса сохраняют публикации и задачи других целей. */
+    private function assert_import_removal_is_local(
+        stdClass $a,
+        stdClass $b,
+        stdClass $c,
+        array $new,
+        array $copyb,
+        array $copyc,
+        string $bytes,
+    ): void {
+        global $CFG, $DB;
+        require_once($CFG->dirroot . '/course/lib.php');
+        self::assertSame('accepted', workflow::request_cleanup((int) $a->id, (int) $a->userid));
+        for ($count = 0; $count < 10 && $DB->record_exists('smoothlingua_import', ['id' => $a->id]); $count++) {
+            recovery::run(hrtime(true) + deadline::profile()['maxfreshworkns']);
+        }
+        self::assertFalse($DB->record_exists('smoothlingua_import', ['id' => $a->id]));
+        self::assertSame($new, $this->publication((int) $a->courseid, 2, $bytes));
+        self::assertTrue(delete_course((int) $a->courseid, false, false));
+        self::assertFalse($DB->record_exists('smoothlingua_lesson', ['id' => $new['lessonid']]));
+        self::assertSame($copyb, $this->publication((int) $b->courseid, 1, $bytes));
+        self::assertSame($copyc, $this->publication((int) $c->courseid, 1, $bytes));
+        foreach ([$b, $c] as $other) {
+            $job = $this->job((int) $other->id);
+            self::assertEquals($other->courseid, $job->courseid);
+            self::assertSame('done', $job->status);
+        }
+    }
+
+    /** Сохранённый ID переживает паузу, восстановление и смену имени. */
+    public function test_confirmed_nonmatching_course_survives_resume_and_recovery(): void {
+        global $DB;
+        $matching = $this->matching_course();
+        $alternate = $this->getDataGenerator()->create_course(['fullname' => 'Explicit destination', 'format' => 'topics']);
+        $id = $this->submit([[self::node('target', '_____{answer}')]]);
+        $job = $this->await_target($id);
+        $actor = (int) $job->userid;
+        $this->choose_existing($job, (int) $alternate->id);
+        $original = $this->active($id);
+        self::assertSame('accepted', workflow::pause($id, $actor));
+        $DB->set_field('course', 'fullname', 'Renamed destination', ['id' => $alternate->id]);
+        self::assertSame('accepted', workflow::resume($id, $actor));
+        $resumed = $this->active($id);
+        manager::delete_adhoc_task((int) $resumed->taskid);
+        $DB->set_field('smoothlingua_import', 'nextcheck', time() - 1, ['id' => $id]);
+        recovery::run(hrtime(true) + deadline::profile()['maxfreshworkns']);
+        $recovered = $this->active($id);
+        self::assertSame((int) $original->id, (int) $recovered->id);
+        self::assertNotEquals($resumed->taskid, $recovered->taskid);
+        $this->run_piece($original);
+        self::assertEquals($recovered, $this->active($id));
+        self::assertEquals($alternate->id, $this->finish($id, 'done')->courseid);
+        self::assertFalse($DB->record_exists('smoothlingua', ['course' => $matching]));
+    }
+
+    /** Право администрировать импорт не позволяет отвечать за его инициатора. */
+    public function test_site_admin_cannot_confirm_another_importers_course_target(): void {
+        $target = $this->matching_course();
+        [$actor] = $this->delegated_importer();
+        $this->setUser($actor);
+        $id = $this->submit([[self::node('target', '_____{answer}')]]);
+        $pending = $this->await_target($id);
+        $this->setAdminUser();
+        $admin = (int) get_admin()->id;
+        self::assertNotSame($actor, $admin);
+        $choice = $this->existing_choice($target);
+        $version = (int) $pending->choiceversion;
+        $tasks = manager::get_adhoc_tasks(process_import_piece::class);
+        $foreign = $this->choice_denial($id, $admin, $version, $choice);
+        self::assertSame('nopermissions', $foreign);
+        self::assertSame($foreign, $this->choice_denial(PHP_INT_MAX, $admin, $version, $choice));
+        self::assertEquals($pending, $this->job($id));
+        self::assertEquals($tasks, manager::get_adhoc_tasks(process_import_piece::class));
+        $this->setUser($actor);
+        $this->choose_existing($pending, $target);
+    }
+
+    /** Возвращает публичную диагностику отказа без данных курса или задания. */
+    private function choice_denial(int $id, int $userid, int $version, array $choice): string {
+        try {
+            choices::submit($id, $userid, $version, $choice);
+        } catch (moodle_exception $exception) {
+            return $exception->errorcode;
+        }
+        self::fail('Запрос чужого задания не получил отказ в доступе.');
+    }
+
+    /** Повреждённое подтверждённое описание останавливает создание нативного курса. */
+    public function test_incomplete_summary_snapshot_does_not_create_course(): void {
+        global $DB;
+        $category = $this->getDataGenerator()->create_category();
+        $id = $this->submit([[self::node('target', '_____{answer}')]]);
+        $pending = $this->await_target($id);
+        $choice = $this->creation_choice((int) $category->id, 'Broken snapshot', 'broken-snapshot', false);
+        $choice['summaryeditor']['text'] = 'Confirmed original text';
+        self::assertSame('accepted', choices::submit($id, (int) $pending->userid, (int) $pending->choiceversion, $choice));
+        $piece = $this->reach($id, 'createcourse');
+        self::assertNotNull($this->job($id)->newsummaryformat);
+        $DB->set_field('smoothlingua_import', 'newsummaryformat', null, ['id' => $id]);
+
+        $this->run_piece($piece);
+        $result = $this->job($id);
+        self::assertNull($result->courseid);
+        self::assertEquals(0, $result->createdcourse);
+        self::assertSame('importworkspacemissing', $result->errorcode);
+        self::assertFalse($DB->record_exists('course', ['shortname' => 'broken-snapshot']));
+    }
+
+    /** @return array<string,array{bool}> Причины отзыва допуска после исходного просмотра цели. */
+    public static function target_access_losses(): array {
+        return [
+            'запрет в контексте курса' => [false],
+            'скрытие родительской категории' => [true],
+        ];
+    }
+
+    /** Подтверждение ждёт актуальной проверки категории и прав именно своего инициатора. */
+    #[DataProvider('target_access_losses')]
+    public function test_course_choice_rechecks_access_for_each_owner(bool $hideancestor): void {
+        global $DB;
+        [$parentid, $categoryid, $courseid] = $this->course_in_nested_category();
+        [$restricted, $restrictedrole] = $this->delegated_importer();
+        [$allowed, $allowedrole] = $this->delegated_importer();
+        $coursecontext = course::instance($courseid);
+        $parentcontext = coursecat::instance($parentid);
+        foreach ([$restrictedrole, $allowedrole] as $role) {
+            assign_capability('moodle/course:viewhiddencourses', CAP_ALLOW, $role, $coursecontext->id, true);
+        }
+        assign_capability('moodle/category:viewhiddencategories', CAP_ALLOW, $allowedrole, $parentcontext->id, true);
+        $before = $DB->get_record('course', ['id' => $courseid], '*', MUST_EXIST);
+        self::assertTrue(choices::can_use_course($before, $restricted));
+        $first = $this->prepare_course_choice($restricted);
+        $second = $this->prepare_course_choice($allowed);
+
+        $this->restrict_course_target($parentid, $courseid, $restrictedrole, $hideancestor);
+        $current = $DB->get_record('course', ['id' => $courseid], '*', MUST_EXIST);
+        $category = $DB->get_record('course_categories', ['id' => $categoryid], 'id,visible', MUST_EXIST);
+        $parent = $DB->get_record('course_categories', ['id' => $parentid], 'id,visible', MUST_EXIST);
+        self::assertSame(!$hideancestor, (bool) $category->visible);
+        self::assertSame($hideancestor, has_capability('moodle/course:manageactivities', $coursecontext, $restricted));
+        self::assertTrue(has_capability('moodle/course:viewhiddencourses', $coursecontext, $restricted));
+        self::assertFalse(choices::can_use_course($current, $restricted));
+        self::assertTrue(choices::can_use_course($current, $allowed));
+        self::assertFalse(choices::can_use_course_in_category($current, $category, $restricted));
+        self::assertTrue(choices::can_use_course_in_category($current, $category, $allowed));
+        self::assertFalse(choices::can_use_course_in_category($current, $parent, $allowed));
+
+        $this->setUser($restricted);
+        $this->assert_stale_course_choice($first, $courseid);
+        $this->setUser($allowed);
+        $this->choose_existing($second, $courseid);
+        self::assertSame($courseid, (int) $this->job((int) $second->id)->courseid);
+        self::assertEquals($first, $this->job((int) $first->id));
+    }
+
+    /** Фоновый исполнитель заново проверяет курс и категорию после подтверждения. */
+    #[DataProvider('target_access_losses')]
+    public function test_revoked_target_permission_cannot_redirect_to_matching_course(bool $hideancestor): void {
+        global $DB;
+        $matching = $this->matching_course();
+        [$parentid, , $courseid] = $this->course_in_nested_category();
+        [$actor, $role] = $this->delegated_importer();
+        assign_capability('moodle/course:viewhiddencourses', CAP_ALLOW, $role, course::instance($courseid)->id, true);
+        $pending = $this->prepare_course_choice($actor);
+        $this->choose_existing($pending, $courseid);
+        $this->restrict_course_target($parentid, $courseid, $role, $hideancestor);
+        $target = $DB->get_record('course', ['id' => $courseid], '*', MUST_EXIST);
+        self::assertFalse(choices::can_use_course($target, $actor));
+
+        $job = $this->finish((int) $pending->id, 'failed');
+        self::assertSame($courseid, (int) $job->courseid);
+        self::assertSame('importtargetunavailable', $job->errorcode);
+        foreach ([$matching, $courseid] as $targetid) {
+            self::assertFalse($DB->record_exists('smoothlingua', ['course' => $targetid]));
+        }
+    }
+
+    /** Собственный подготовительный курс доступен его задаче при обычном запрете выбора скрытого курса. */
+    public function test_only_own_creation_continues_in_hidden_course(): void {
+        global $DB;
+        set_config('creatornewroleid', 0);
+        $category = $this->getDataGenerator()->create_category();
+        [$owner, $role] = $this->delegated_importer();
+        [$other] = $this->delegated_importer();
+        $contextid = coursecat::instance((int) $category->id)->id;
+        assign_capability('moodle/course:create', CAP_ALLOW, $role, $contextid, true);
+        assign_capability('moodle/course:update', CAP_ALLOW, $role, $contextid, true);
+        $pending = $this->prepare_course_choice($owner);
+        $id = (int) $pending->id;
+        $choice = $this->creation_choice((int) $category->id, 'Hidden import owner', 'hidden-import-owner', false);
+        self::assertSame('accepted', choices::submit($id, $owner, (int) $pending->choiceversion, $choice));
+        $this->run_piece($this->reach($id, 'createcourse'));
+        $created = $this->job($id);
+        $courseid = (int) $created->courseid;
+        self::assertSame(1, (int) $created->createdcourse);
+        self::assertNotNull($created->activepieceid);
+
+        $target = $DB->get_record('course', ['id' => $courseid], '*', MUST_EXIST);
+        self::assertSame(0, (int) $target->visible);
+        $coursecontext = course::instance($courseid);
+        self::assertFalse(has_capability('moodle/course:viewhiddencourses', $coursecontext, $owner));
+        self::assertFalse(has_capability('moodle/course:viewhiddencourses', $coursecontext, $other));
+        self::assertTrue(has_capability('moodle/course:manageactivities', $coursecontext, $other));
+        self::assertFalse(choices::can_use_course($target, $owner));
+        self::assertTrue(choices::can_use_course($target, $owner, true));
+        $this->assert_stale_course_choice($this->prepare_course_choice($other), $courseid);
+        self::assertEquals($created, $this->job($id));
+
+        $this->setUser($owner);
+        $finished = $this->finish($id, 'done');
+        self::assertSame($courseid, (int) $finished->courseid);
+        self::assertTrue($DB->record_exists('smoothlingua', ['course' => $courseid]));
+        self::assertSame(0, (int) $DB->get_field('course', 'visible', ['id' => $courseid], MUST_EXIST));
+    }
+
+    /** @return array{int,int,int} Родительская категория, дочерняя категория и курс. */
+    private function course_in_nested_category(): array {
+        $generator = $this->getDataGenerator();
+        $parent = $generator->create_category();
+        $category = $generator->create_category(['parent' => $parent->id]);
+        $target = $generator->create_course(['fullname' => 'Explicit restricted destination', 'category' => $category->id]);
+        return [(int) $parent->id, (int) $category->id, (int) $target->id];
+    }
+
+    /** Скрывает родительскую ветвь штатным способом или запрещает работу с выбранным курсом. */
+    private function restrict_course_target(int $parentid, int $courseid, int $role, bool $hideancestor): void {
+        $this->setAdminUser();
+        if ($hideancestor) {
+            \core_course_category::get($parentid)->hide();
+            return;
+        }
+        $context = course::instance($courseid);
+        assign_capability('moodle/course:manageactivities', CAP_PROHIBIT, $role, $context->id, true);
+    }
+
+    /** Доводит реальный ZIP указанного инициатора до ожидания выбора цели. */
+    private function prepare_course_choice(int $userid): stdClass {
+        $this->setUser($userid);
+        return $this->await_target($this->submit([[self::node('target', '_____{answer}')]]));
+    }
+
+    /** Запрещённый курс не потребляет решение и не добавляет рабочую порцию. */
+    private function assert_stale_course_choice(stdClass $pending, int $courseid): void {
+        $id = (int) $pending->id;
+        $tasks = manager::get_adhoc_tasks(process_import_piece::class);
+        self::assertSame('stale', choices::submit(
+            $id,
+            (int) $pending->userid,
+            (int) $pending->choiceversion,
+            $this->existing_choice($courseid),
+        ));
+        self::assertEquals($pending, $this->job($id));
+        self::assertEquals($tasks, manager::get_adhoc_tasks(process_import_piece::class));
     }
 
     /** Запрет на второй CM обнаруживается до подготовки любого из двух элементов. */

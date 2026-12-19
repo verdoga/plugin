@@ -357,6 +357,7 @@ Feature: Accepted work, confirmations and exact history
     Then SmoothLingua review stage "Teacher review" shows "Reviewed"
     And the author sees only the winning SmoothLingua confirmation
 
+  @sl_q02
   Scenario: 10 Draft redo preserves the old review until final acceptance replaces it
     Given the following SmoothLingua lesson "L" is published in "C":
       | id     | parent | type     | title             |
@@ -382,6 +383,7 @@ Feature: Accepted work, confirmations and exact history
     And I log in as "a"
     And I open the accepted SmoothLingua history for "old"
     And I remember the current SmoothLingua review address as "old author"
+    And I save the author result for SmoothLingua review "peer old" as "old exact result"
     And I log out
     And I log in as "t"
     And I open the SmoothLingua teacher queue for "C"
@@ -427,14 +429,20 @@ Feature: Accepted work, confirmations and exact history
       | reviewer | role          | comment     |
       | Pat Peer | Peer reviewer | NOTE-NEW-10 |
     And the SmoothLingua review address "teacher old" should deny access without exposing "OBSOLETE-10,OLD-10"
+    When I remember the current SmoothLingua review address as "teacher new"
+    And I save the author result for SmoothLingua review "teacher new" as "new exact result"
+    And I press "Confirm review"
+    Then I should see "Review confirmed."
     When I log out
     And I log in as "a"
     And I open the accepted SmoothLingua history for "new"
     Then I should see "NEW-10"
     And the SmoothLingua review receipts are:
-      | reviewer | role          | comment     |
-      | Pat Peer | Peer reviewer | NOTE-NEW-10 |
+      | reviewer      | role             | comment     |
+      | Pat Peer      | Peer reviewer    | NOTE-NEW-10 |
+      | Terry Teacher | Teacher reviewer |             |
     And I should not see "OBSOLETE-10"
+    And I should not see "OLD-10"
     When I visit the remembered SmoothLingua review address "old author"
     Then I should see "OLD-10"
     And I should see "Replaced"
@@ -442,3 +450,90 @@ Feature: Accepted work, confirmations and exact history
       | reviewer | role          | comment     |
       | Pat Peer | Peer reviewer | NOTE-OLD-10 |
     And I should not see "OBSOLETE-10"
+    And I should not see "NEW-10"
+    When I visit the remembered SmoothLingua review address "old exact result"
+    Then SmoothLingua review stage "Peer review" shows "Reviewed"
+    And I should see "NOTE-OLD-10"
+    And I should not see "NOTE-NEW-10"
+    When I visit the remembered SmoothLingua review address "new exact result"
+    Then SmoothLingua review stage "Teacher review" shows "Reviewed"
+    And I should see "NOTE-NEW-10"
+    And I should not see "NOTE-OLD-10"
+    When I log out
+    And I log in as "q"
+    Then the SmoothLingua review address "old author" should deny access without exposing "OLD-10,NEW-10"
+    And the SmoothLingua review address "new exact result" should deny access without exposing "NOTE-NEW-10"
+
+  @sl_q01 @javascript
+  Scenario Outline: Q01 The author and each authorized reviewer read the exact accepted written response
+    Given SmoothLingua recipient "a" uses language "<locale>"
+    And the SmoothLingua submission fixture "answer-editor" is published as "Editor notebook" in course "C"
+    And I log in as "e"
+    And I open SmoothLingua review settings for "C"
+    And I save SmoothLingua review settings with peer "1" and teacher "1"
+    And I open the SmoothLingua "peer" assignments page for "C"
+    And I use "Add" for SmoothLingua peer group "Pair P"
+    And I log out
+    And I log in as "a"
+    And I choose the Moodle answer editor "<editor>"
+    And I am on the "Editor notebook" "smoothlingua activity" page
+    And I open SmoothLingua work "editor-owner"
+    Then "html[lang='<locale>']" "css_element" should exist
+    When I write the "<editor>" SmoothLingua answer in node "editor-note"
+    And I replace the SmoothLingua answer in node "editor-empty" with:
+      """
+      Temporary response
+      """
+    And I clear the SmoothLingua answer in node "editor-empty"
+    And the SmoothLingua answer draft in "editor-empty" should be ""
+    And I enter "cedar" in input "1" of SmoothLingua node "editor-question"
+    And I enter "one" in input "1" of SmoothLingua node "editor-inline"
+    And I submit the SmoothLingua editor work "editor-owner" using "submit"
+    Then SmoothLingua node "editor-note" should render the accepted "<editor>" answer
+    And SmoothLingua node "editor-empty" should render the accepted "empty" answer
+    And "[data-sl-node-source='editor-owner'] button[data-sl-work-action='redo']:enabled" "css_element" should exist
+    And "[data-sl-node-source='editor-owner'] button[data-sl-work-action='submit']" "css_element" should not exist
+    And "[data-sl-node-source='editor-owner'] [data-sl-work-feedback]:not([hidden])" "css_element" should not exist
+    When I reload the page
+    And I open the latest SmoothLingua answer history for "editor-owner"
+    And I remember the current SmoothLingua review address as "author journal"
+    Then the SmoothLingua history should render the "<editor>" answer
+    And the SmoothLingua history distinguishes an empty written answer from "<omitted>"
+    And "#region-main textarea[data-sl-answer-editor]" "css_element" should not exist
+    When I run all adhoc tasks
+    And I log out
+    And I log in as "p"
+    And I open the SmoothLingua peer queue for "C"
+    And I follow "Open review for Journal"
+    And I remember the current SmoothLingua review address as "peer journal"
+    And I open the SmoothLingua saved submission
+    And I remember the current SmoothLingua review address as "peer journal history"
+    Then the SmoothLingua history should render the "<editor>" answer
+    And the SmoothLingua history distinguishes an empty written answer from "No answer submitted"
+    And "#region-main textarea[data-sl-answer-editor]" "css_element" should not exist
+    When I visit the remembered SmoothLingua review address "peer journal"
+    And I press "Confirm review"
+    Then I should see "Review confirmed."
+    When I log out
+    And I log in as "t"
+    And I open the SmoothLingua teacher queue for "C"
+    And I follow "Open review for Journal"
+    And I remember the current SmoothLingua review address as "teacher journal"
+    And I open the SmoothLingua saved submission
+    And I remember the current SmoothLingua review address as "teacher journal history"
+    Then the SmoothLingua history should render the "<editor>" answer
+    And the SmoothLingua history distinguishes an empty written answer from "No answer submitted"
+    And "#region-main textarea[data-sl-answer-editor]" "css_element" should not exist
+    When I visit the remembered SmoothLingua review address "teacher journal"
+    And I press "Confirm review"
+    Then I should see "Review confirmed."
+    When I log out
+    And I log in as "q"
+    Then the SmoothLingua review address "author journal" should deny access without exposing "Second paragraph,List item"
+    And the SmoothLingua review address "peer journal history" should deny access without exposing "Second paragraph,List item"
+    And the SmoothLingua review address "teacher journal history" should deny access without exposing "Second paragraph,List item"
+
+    Examples:
+      | editor          | locale | omitted             |
+      | TinyMCE         | ru     | Ответ не сдан       |
+      | Plain text area | en     | No answer submitted |

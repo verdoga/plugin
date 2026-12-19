@@ -287,6 +287,7 @@ final class staging_test extends \advanced_testcase {
     public function test_replay_checks_decoded_bytes(string $decoded): void {
         global $DB;
         $this->resetAfterTest();
+        $this->preventResetByRollback();
         $this->setAdminUser();
         $course = $this->getDataGenerator()->create_course();
         $plan = $this->plan((int)$course->id, 'Media lesson');
@@ -353,6 +354,7 @@ final class staging_test extends \advanced_testcase {
     public function test_store_asset_rejects_foreign_files(bool $hardlink): void {
         global $DB;
         $this->resetAfterTest();
+        $this->preventResetByRollback();
         $this->setAdminUser();
         $course = $this->getDataGenerator()->create_course();
         $plan = $this->plan((int)$course->id, 'Media');
@@ -413,6 +415,7 @@ final class staging_test extends \advanced_testcase {
     ): void {
         global $DB;
         $this->resetAfterTest();
+        $this->preventResetByRollback();
         $this->setAdminUser();
         $course = $this->getDataGenerator()->create_course();
         $plan = $this->plan((int)$course->id, 'Media');

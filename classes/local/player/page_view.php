@@ -22,7 +22,10 @@ use cm_info;
 use coding_exception;
 use context_module;
 use core\exception\moodle_exception;
+use html_writer;
+use mod_smoothlingua\output\exercise_fields;
 use mod_smoothlingua\output\lesson;
+use mod_smoothlingua\output\lesson_statistics;
 use moodle_url;
 use stored_file;
 
@@ -174,9 +177,10 @@ final class page_view {
      * @param snapshot $snapshot Свежий снимок после применения команды.
      * @param array $request Проверенные координаты команды.
      * @param array $response Уже подтверждённый итог, включая применимый attemptid.
+     * @param string $navigationmode Режим уже открытого документа.
      * @return array Итог со свежими слотами или безопасным адресом чтения.
      */
-    public static function action_response(snapshot $snapshot, array $request, array $response): array {
+    public static function action_response(snapshot $snapshot, array $request, array $response, string $navigationmode): array {
         global $PAGE;
 
         if ($response['workversion'] === null) {
@@ -188,15 +192,27 @@ final class page_view {
         $pages = [];
         try {
             $page = $snapshot->action_page($request);
-            $pages = $snapshot->pages();
+            $pages = $snapshot->visible_pages();
             if ($page !== null) {
-                $page = self::keyed_page($page, $pages, $viewer, $snapshot->lesson());
+                $metadata = $snapshot->lesson();
+                $cm = get_fast_modinfo($viewer['courseid'], $viewer['userid'])->get_cm($cmid);
+                $footer = footer_navigation::project($cm, $viewer['userid'], $pages, $page['locator']);
+                $page = self::keyed_page($page, $pages, $viewer, $metadata, $footer);
+                $output = $PAGE->get_renderer('core');
+                $statistics = $output->render_from_template(
+                    'mod_smoothlingua/lesson_statistics',
+                    lesson_statistics::export($snapshot->statistics(), $cmid),
+                );
+                $preferences = preferences::effective($metadata['lessonid'], $viewer['userid'])
+                    + ['editable' => true, 'navigation' => $navigationmode];
                 $snapshot->assert_current();
                 $basekey = $snapshot->view_navigation_key($request['requestid']);
-                $export = lesson::export_action($PAGE->get_renderer('core'), $cmid, $page, $pages, $request['ownerid'], $basekey);
+                $export = lesson::export_action(
+                    $output, $cmid, $page, $pages, $request['ownerid'], $basekey, $preferences, $footer,
+                );
                 if ($export !== null) {
                     $snapshot->save_navigation_key($page['navkey'], $page['selectedchoices'], $request['requestid']);
-                    return array_replace($response, $export);
+                    return array_replace($response, $export, ['statistics' => $statistics]);
                 }
             }
         } catch (moodle_exception $exception) {
@@ -223,6 +239,7 @@ final class page_view {
             'outcome' => null,
             'cardhtml' => null,
             'navigation' => null,
+            'statistics' => null,
             'refreshurl' => self::view_url($cmid, self::confirmed_locator($pages, $route))->out(false),
         ]);
     }
@@ -246,9 +263,14 @@ final class page_view {
         try {
             $snapshot = snapshot::read($cm, $context, $userid);
             $page = $snapshot->work_variant_page($request);
-            $page = self::keyed_page($page, [], $viewer, $snapshot->lesson());
+            $metadata = $snapshot->lesson();
+            $page = self::keyed_page($page, [], $viewer, $metadata);
+            $preferences = preferences::effective($metadata['lessonid'], $userid)
+                + ['editable' => true, 'navigation' => 'contents'];
             $snapshot->assert_current();
-            $export = lesson::export_action($output, $viewer['cmid'], $page, [], $request['ownerid'], null);
+            $export = lesson::export_action(
+                $output, $viewer['cmid'], $page, [], $request['ownerid'], null, $preferences, null,
+            );
             if ($export !== null) {
                 return $export['cardhtml'];
             }
@@ -274,6 +296,95 @@ final class page_view {
             'refreshurl' => $safe->out(false),
             'reason' => get_string($reason, 'mod_smoothlingua'),
         ]);
+    }
+
+    /**
+     * Регистрирует требования редакторов только для подтверждённых редактируемых полей просмотра.
+     *
+     * @param cm_info $cm Допущённый элемент курса.
+     * @param context_module $context Его установленный контекст.
+     * @param int $userid Пользователь сессии.
+     * @param array $request Проверенные координаты и типизированный список полей.
+     * @return string Служебная метка принятого пакета.
+     */
+    public static function prepare_answer_editors(cm_info $cm, context_module $context, int $userid, array $request): string {
+        $snapshot = snapshot::read($cm, $context, $userid);
+        $projections = [];
+        $plans = [];
+        foreach ($request['fields'] as $field) {
+            $scope = array_intersect_key($field, array_flip(['ownerid', 'managedchoices', 'freechoices']));
+            $key = self::digest($scope);
+            $page = $projections[$key] ??= $snapshot->work_variant_page($scope + $request);
+            $owner = $page['nodes'][0] ?? null;
+            $state = $owner['workstate'] ?? null;
+            if ($owner === null || $state === null || ($state['workversion'] ?? null) !== $field['workversion']
+                    || ($state['stepid'] ?? null) !== $field['stepid'] || !empty($state['finalized'])) {
+                throw new moodle_exception('workchanged', 'mod_smoothlingua');
+            }
+            $node = self::editable_answer_node($owner, $field['nodeid'], $field['stepid']);
+            if ($node === null) {
+                throw new moodle_exception('accessdenied', 'mod_smoothlingua');
+            }
+            $plans[] = [$node, $field['mount'], $field['ownerid'] === $field['nodeid']];
+        }
+        $snapshot->assert_current();
+        $markers = '';
+        foreach ($plans as [$node, $mount, $standalone]) {
+            $domid = "smoothlingua-node-{$cm->id}-{$node['nodeid']}";
+            exercise_fields::export(
+                $node + ['editormount' => $mount, 'registereditor' => true],
+                $domid,
+                $context,
+                ['nested' => !$standalone, 'authortitle' => lesson::node_title($node), 'cardtype' => false],
+                false,
+            );
+            $markers .= html_writer::span('', '', ['data-sl-editor-mount' => $mount]);
+        }
+        return html_writer::div($markers, '', [
+            'data-sl-answer-editors' => '',
+            'data-sl-cmid' => (string) $cm->id,
+            'data-sl-page' => $request['page'],
+            'data-sl-content-id' => (string) $request['contentid'],
+            'data-sl-view-nonce' => $request['viewnonce'],
+        ]);
+    }
+
+    /**
+     * Находит свободный редактируемый ответ в подтверждённом шаге и выбранной ветви.
+     *
+     * @param array $node Допущённый владелец или его потомок.
+     * @param int $nodeid Идентификатор ожидаемого виджета.
+     * @param int|null $stepid Активный шаг работы.
+     * @param int|null $within Ближайший шаг на пути.
+     * @return array|null Совместимая нода с полем либо отсутствие.
+     */
+    private static function editable_answer_node(array $node, int $nodeid, ?int $stepid, ?int $within = null): ?array {
+        if ($node['nodetype'] === 'answerKey') {
+            return null;
+        }
+        if ($node['nodetype'] === 'step') {
+            $within = $node['nodeid'];
+        }
+        if ($node['nodeid'] === $nodeid) {
+            $work = $node['work'] ?? null;
+            if ($stepid !== $within || $node['nodetype'] !== 'multifill' || !empty($node['widgeterror'])
+                    || ($work !== null && empty($work['editable']))) {
+                return null;
+            }
+            return ($node['checkable'] ?? null) === false ? $node : null;
+        }
+        foreach ($node['nodes'] as $child) {
+            if ($child['nodetype'] === 'task'
+                    || ($node['nodetype'] === 'variants' && $child['nodetype'] === 'variant'
+                        && $child['nodeid'] !== ($node['selectedbranch'] ?? null))) {
+                continue;
+            }
+            $found = self::editable_answer_node($child, $nodeid, $stepid, $within);
+            if ($found !== null) {
+                return $found;
+            }
+        }
+        return null;
     }
 
     /**
@@ -321,7 +432,7 @@ final class page_view {
                 'contextid' => (int) $context->id,
                 'userid' => $userid,
             ];
-            $prepared = self::prepare_snapshot($snapshot, $context, $viewer, $route, $pick, $openview);
+            $prepared = self::prepare_snapshot($snapshot, $cm, $context, $viewer, $route, $pick, $openview);
         } catch (moodle_exception $exception) {
             if (!self::is_failure(
                 $exception,
@@ -352,6 +463,7 @@ final class page_view {
      * Подготавливает разрешённый лист, общую навигацию и конечный исход запроса.
      *
      * @param snapshot $snapshot Один закреплённый источник чтения.
+     * @param cm_info $cm Текущий элемент курса.
      * @param context_module $context Модульный контекст диагностики.
      * @param array{cmid:int,courseid:int,contextid:int,userid:int} $viewer Привязка для сравнения проекции.
      * @param array $route Точный маршрут.
@@ -361,6 +473,7 @@ final class page_view {
      */
     private static function prepare_snapshot(
         snapshot $snapshot,
+        cm_info $cm,
         context_module $context,
         array $viewer,
         array $route,
@@ -369,20 +482,23 @@ final class page_view {
     ): array {
         $metadata = $snapshot->lesson();
         [$page, $reason] = self::read_view_page($snapshot, $route, $pick, $openview);
-        $pages = $snapshot->pages();
+        $pages = $snapshot->visible_pages();
         if ($pick === null && $reason !== null) {
             $safe = self::view_url($viewer['cmid'], self::confirmed_locator($pages, $route));
             throw new moodle_exception($reason, 'mod_smoothlingua', $safe->out(false));
         }
 
+        $footer = footer_navigation::project($cm, $viewer['userid'], $pages, $page['locator'] ?? null);
         if ($pick === null) {
             if ($page !== null) {
-                $page = self::keyed_page($page, $pages, $viewer, $metadata);
+                $page = self::keyed_page($page, $pages, $viewer, $metadata, $footer);
             }
-            return self::prepared($metadata, $pages, $page, null, $snapshot->failures());
+            return self::prepared(
+                $metadata, $snapshot->pages(), $page, null, $snapshot->failures(), $footer, $snapshot->statistics(),
+            );
         }
 
-        [$page, $managed, $refusal] = self::prepare_managed($viewer, $metadata, $pages, $page, $route, $pick, $reason);
+        [$page, $managed, $refusal] = self::prepare_managed($viewer, $metadata, $pages, $page, $route, $pick, $reason, $footer);
         $failures = $snapshot->failures();
         if ($refusal) {
             $failures[] = [
@@ -392,7 +508,16 @@ final class page_view {
                 'mode' => has_capability('mod/smoothlingua:viewallvariants', $context) ? 'staff' : 'learner',
             ];
         }
-        return self::prepared($metadata, $page === null ? [] : $pages, $page, $managed, $failures);
+        $selected = $managed['outcome'] === 'selected';
+        return self::prepared(
+            $metadata,
+            $selected ? $snapshot->pages() : ($page === null ? [] : $pages),
+            $page,
+            $managed,
+            $failures,
+            $page === null ? null : $footer,
+            $selected ? $snapshot->statistics() : null,
+        );
     }
 
     /**
@@ -445,11 +570,12 @@ final class page_view {
      * @param list<array> $pages Допущенное оглавление.
      * @param array $viewer Привязка зрителя.
      * @param array $metadata Метаданные урока.
+     * @param array|null $footer Допущенные цели нижней навигации.
      * @return array Лист с ключами сравнения.
      */
-    private static function keyed_page(array $page, array $pages, array $viewer, array $metadata): array {
+    private static function keyed_page(array $page, array $pages, array $viewer, array $metadata, ?array $footer = null): array {
         $index = self::index_nodes($page['nodes'], $page['viewkeys']);
-        return self::add_keys($page, $index, $pages, self::page_identity($viewer, $metadata, $page));
+        return self::add_keys($page, $index, $pages, self::page_identity($viewer, $metadata, $page), $footer);
     }
 
     /**
@@ -498,6 +624,7 @@ final class page_view {
      * @param array $route Проверенный синтаксически маршрут.
      * @param array $pick Цель и ключи сравнения из запроса.
      * @param string|null $reason Причина первичного отказа, если он был.
+     * @param array $footer Допущенные цели нижней навигации.
      * @return array{?array,array,bool} Страница, конверт и необходимость итоговой диагностики отказа.
      */
     private static function prepare_managed(
@@ -508,6 +635,7 @@ final class page_view {
         array $route,
         array $pick,
         ?string $reason,
+        array $footer,
     ): array {
         $block = $pick['block'];
         $locator = self::confirmed_locator($pages, $route);
@@ -530,7 +658,7 @@ final class page_view {
             $page = self::without_target_panel($page, $target, $index);
             $index = self::index_nodes($page['nodes'], $page['viewkeys']);
         }
-        $page = self::add_keys($page, $index, $pages, $identity);
+        $page = self::add_keys($page, $index, $pages, $identity, $footer);
         $canonical = self::view_url($viewer['cmid'], $locator, $page['selectedchoices'], $page['assignmentchoices'] ?? []);
         if (!hash_equals($page['keepkeys'][$block], $pick['keepkey'])) {
             $safe = $reason === null ? $canonical : $safe;
@@ -689,9 +817,16 @@ final class page_view {
      * @param array<int,array> $index Индекс допущенного дерева.
      * @param list<array> $pages Допущенное оглавление из того же снимка.
      * @param array $identity Идентичность общей проекции.
+     * @param array|null $footer Допущенные цели нижней навигации.
      * @return array Лист с внутренними ключами сравнения для Output.
      */
-    private static function add_keys(array $page, array $index, array $pages, array $identity): array {
+    private static function add_keys(
+        array $page,
+        array $index,
+        array $pages,
+        array $identity,
+        ?array $footer,
+    ): array {
         $keepkeys = [];
         $branchkeys = [];
         $proofs = array_column($index, 'proof');
@@ -720,7 +855,7 @@ final class page_view {
         return $page + [
             'keepkeys' => $keepkeys,
             'branchkeys' => $branchkeys,
-            'navkey' => self::navigation_key($pages, $page['locator']),
+            'navkey' => self::navigation_key($pages, $page['locator'], $footer),
         ];
     }
 
@@ -782,26 +917,22 @@ final class page_view {
     }
 
     /**
-     * Сравнивает обе навигации по одному списку, текущей позиции и счётчику.
+     * Сравнивает список, текущий лист и нижние цели, которые требуют замены DOM.
+     *
+     * Принятый выбор ветви обновляет URL текущей ссылки или опции на месте.
      *
      * @param list<array> $pages Допущенные листы в авторском порядке.
-     * @param string $locator Текущий лист.
+     * @param string $locator Канонический локатор текущего листа.
+     * @param array|null $footer Допущенные цели нижней навигации.
      * @return string Ключ сравнения навигации.
      */
-    private static function navigation_key(array $pages, string $locator): string {
-        $entries = [];
-        $required = 0;
-        $completed = 0;
-        foreach ($pages as $page) {
-            $label = $page['title'];
-            $entries[] = [
-                $page['locator'], $label === null || $label === '' ? $page['sortindex'] + 1 : $label,
-                $page['locator'] === $locator, $page['required'], $page['completed'],
-            ];
-            $required += (int) $page['required'];
-            $completed += (int) ($page['required'] && $page['completed']);
-        }
-        return self::digest(['navigation', $entries, $required, $completed]);
+    private static function navigation_key(array $pages, string $locator, ?array $footer): string {
+        return self::digest([
+            'navigation',
+            array_map(static fn(array $entry): array => [$entry['locator'], lesson::page_title($entry)], $pages),
+            $locator,
+            $footer,
+        ]);
     }
 
     /**
@@ -869,20 +1000,16 @@ final class page_view {
      * @param int $cmid ID элемента курса.
      * @param string|null $locator Подтверждённый локатор листа.
      * @param array<int,int> $choices Только подтверждённые пары, если есть.
+     * @param array<int,int> $assignments Применимые пары блока и состава текущего листа.
      * @return moodle_url Канонический URL просмотра.
      */
-    private static function view_url(int $cmid, ?string $locator, array $choices = [], array $assignments = []): moodle_url {
+    public static function view_url(int $cmid, ?string $locator, array $choices = [], array $assignments = []): moodle_url {
         $params = ['id' => $cmid];
         if ($locator !== null) {
             $params['page'] = $locator;
         }
         if ($choices !== []) {
-            ksort($choices, SORT_NUMERIC);
-            $pairs = [];
-            foreach ($choices as $block => $branch) {
-                $pairs[] = "$block.$branch";
-            }
-            $params['variant'] = implode(',', $pairs);
+            $params['variant'] = self::encode_choices($choices);
         }
         if ($assignments !== []) {
             $params['assignment'] = self::encode_choices($assignments);
@@ -924,9 +1051,27 @@ final class page_view {
      * @param array|null $page Допущенное тело.
      * @param array|null $managed Конверт фрагмента, если запрошен.
      * @param list<array> $failures Безопасные данные событий на принятой границе.
+     * @param array|null $footer Допущенные нижние цели.
+     * @param array|null $statistics Статистика того же снимка.
      * @return array Подготовленный ответ.
      */
-    private static function prepared(array $metadata, array $pages, ?array $page, ?array $managed, array $failures): array {
-        return ['metadata' => $metadata, 'pages' => $pages, 'page' => $page, 'managed' => $managed, 'failures' => $failures];
+    private static function prepared(
+        array $metadata,
+        array $pages,
+        ?array $page,
+        ?array $managed,
+        array $failures,
+        ?array $footer,
+        ?array $statistics,
+    ): array {
+        return [
+            'metadata' => $metadata,
+            'pages' => $pages,
+            'page' => $page,
+            'managed' => $managed,
+            'failures' => $failures,
+            'footernavigation' => $footer,
+            'statistics' => $statistics,
+        ];
     }
 }

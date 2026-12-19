@@ -530,7 +530,15 @@
           "id": "directions",
           "type": "variants",
           "flags": {},
-          "data": [],
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Directions",
+              "answers": [],
+              "hint": ""
+            }
+          ],
           "nodes": [
             {
               "id": "north",
@@ -579,6 +587,28 @@
                       },
                       "answers": [],
                       "hint": ""
+                    },
+                    {
+                      "type": "media",
+                      "role": "subtitles",
+                      "value": {
+                        "fileName": "Z-first.vtt",
+                        "mimeType": "text/vtt",
+                        "source": "versions-first.vtt"
+                      },
+                      "answers": [],
+                      "hint": ""
+                    },
+                    {
+                      "type": "media",
+                      "role": "subtitles",
+                      "value": {
+                        "fileName": "A-second.vtt",
+                        "mimeType": "text/vtt",
+                        "source": "versions-second.vtt"
+                      },
+                      "answers": [],
+                      "hint": ""
                     }
                   ],
                   "nodes": []
@@ -608,6 +638,54 @@
                       "type": "text",
                       "role": "body",
                       "value": "Southern view.",
+                      "answers": [],
+                      "hint": ""
+                    }
+                  ],
+                  "nodes": []
+                },
+                {
+                  "id": "south-video",
+                  "type": "media",
+                  "flags": {},
+                  "data": [
+                    {
+                      "type": "text",
+                      "role": "title",
+                      "value": "Southern video",
+                      "answers": [],
+                      "hint": ""
+                    },
+                    {
+                      "type": "media",
+                      "role": "body",
+                      "value": {
+                        "fileName": "Эпизод \"А\" 01.mp4",
+                        "mimeType": "video/mp4",
+                        "source": "video-body"
+                      },
+                      "answers": [],
+                      "hint": ""
+                    },
+                    {
+                      "type": "media",
+                      "role": "subtitles",
+                      "value": {
+                        "fileName": "Z-first.vtt",
+                        "mimeType": "text/vtt",
+                        "source": "versions-first.vtt"
+                      },
+                      "answers": [],
+                      "hint": ""
+                    },
+                    {
+                      "type": "media",
+                      "role": "subtitles",
+                      "value": {
+                        "fileName": "A-second.vtt",
+                        "mimeType": "text/vtt",
+                        "source": "versions-second.vtt"
+                      },
                       "answers": [],
                       "hint": ""
                     }
@@ -674,6 +752,323 @@
               "nodes": []
             }
           ]
+        },
+        {
+          "id": "audio-versions",
+          "type": "media",
+          "flags": {},
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Rain & \"Wind\" <em>station</em>",
+              "answers": [],
+              "hint": ""
+            },
+            {
+              "type": "media",
+              "role": "body",
+              "value": {
+                "fileName": "Glossary.wav",
+                "mimeType": "audio/wav",
+                "source": "pcm"
+              },
+              "answers": [],
+              "hint": ""
+            },
+            {
+              "type": "media",
+              "role": "subtitles",
+              "value": {
+                "fileName": "Z-first.vtt",
+                "mimeType": "text/vtt",
+                "source": "versions-first.vtt"
+              },
+              "answers": [],
+              "hint": ""
+            },
+            {
+              "type": "text",
+              "role": "script",
+              "value": "Independent subtitle variants.",
+              "answers": [],
+              "hint": ""
+            },
+            {
+              "type": "media",
+              "role": "subtitles",
+              "value": {
+                "fileName": "A-second.vtt",
+                "mimeType": "text/vtt",
+                "source": "versions-second.vtt"
+              },
+              "answers": [],
+              "hint": ""
+            }
+          ],
+          "nodes": []
+        },
+        {
+          "id": "video-versions",
+          "type": "media",
+          "flags": {},
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Cloud & \"Light\" <em>station</em>",
+              "answers": [],
+              "hint": ""
+            },
+            {
+              "type": "media",
+              "role": "body",
+              "value": {
+                "fileName": "Glossary.mp4",
+                "mimeType": "video/mp4",
+                "source": "video-body"
+              },
+              "answers": [],
+              "hint": ""
+            },
+            {
+              "type": "media",
+              "role": "subtitles",
+              "value": {
+                "fileName": "Z-first.vtt",
+                "mimeType": "text/vtt",
+                "source": "versions-first.vtt"
+              },
+              "answers": [],
+              "hint": ""
+            },
+            {
+              "type": "text",
+              "role": "script",
+              "value": "Independent subtitle variants.",
+              "answers": [],
+              "hint": ""
+            },
+            {
+              "type": "media",
+              "role": "subtitles",
+              "value": {
+                "fileName": "A-second.vtt",
+                "mimeType": "text/vtt",
+                "source": "versions-second.vtt"
+              },
+              "answers": [],
+              "hint": ""
+            }
+          ],
+          "nodes": []
+        },
+        {
+          "id": "video-zero",
+          "type": "media",
+          "flags": {},
+          "data": [
+            {
+              "type": "media",
+              "role": "body",
+              "value": {
+                "fileName": "Technical video.mp4",
+                "mimeType": "video/mp4",
+                "source": "video-body"
+              },
+              "answers": [],
+              "hint": ""
+            }
+          ],
+          "nodes": []
+        },
+        {
+          "id": "illustration",
+          "type": "media",
+          "flags": {},
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Weather map",
+              "answers": [],
+              "hint": ""
+            },
+            {
+              "type": "media",
+              "role": "body",
+              "value": {
+                "fileName": "weather.png",
+                "mimeType": "image/png",
+                "source": "image-body.png"
+              },
+              "answers": [],
+              "hint": ""
+            }
+          ],
+          "nodes": []
+        },
+        {
+          "id": "image-description",
+          "type": "alt",
+          "flags": {},
+          "data": [
+            {
+              "type": "text",
+              "role": "body",
+              "value": "A square pixel.\nA sample image for the weather map.",
+              "answers": [],
+              "hint": ""
+            }
+          ],
+          "nodes": []
+        },
+        {
+          "id": "material-heading",
+          "type": "heading",
+          "flags": {},
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Reading the map",
+              "answers": [],
+              "hint": ""
+            }
+          ],
+          "nodes": []
+        },
+        {
+          "id": "material-instructions",
+          "type": "instruction",
+          "flags": {},
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Read first",
+              "answers": [],
+              "hint": ""
+            },
+            {
+              "type": "text",
+              "role": "body",
+              "value": "Read the map.",
+              "answers": [],
+              "hint": ""
+            }
+          ],
+          "nodes": []
+        },
+        {
+          "id": "material-note",
+          "type": "note",
+          "flags": {},
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "At the station",
+              "answers": [],
+              "hint": ""
+            },
+            {
+              "type": "text",
+              "role": "body",
+              "value": "Listen for the bell.",
+              "answers": [],
+              "hint": ""
+            }
+          ],
+          "nodes": []
+        },
+        {
+          "id": "material-script",
+          "type": "script",
+          "flags": {},
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Station script",
+              "answers": [],
+              "hint": ""
+            },
+            {
+              "type": "text",
+              "role": "body",
+              "value": "First the bell rings.",
+              "answers": [],
+              "hint": ""
+            }
+          ],
+          "nodes": []
+        },
+        {
+          "id": "material-hint",
+          "type": "hint",
+          "flags": {},
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Listening tip",
+              "answers": [],
+              "hint": ""
+            },
+            {
+              "type": "text",
+              "role": "body",
+              "value": "The wind follows.",
+              "answers": [],
+              "hint": ""
+            }
+          ],
+          "nodes": []
+        },
+        {
+          "id": "material-example",
+          "type": "example",
+          "flags": {},
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Station example",
+              "answers": [],
+              "hint": ""
+            },
+            {
+              "type": "text",
+              "role": "body",
+              "value": "Rain is expected.",
+              "answers": [],
+              "hint": ""
+            }
+          ],
+          "nodes": []
+        },
+        {
+          "id": "material-wordlist",
+          "type": "wordList",
+          "flags": {},
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Weather terms",
+              "answers": [],
+              "hint": ""
+            },
+            {
+              "type": "text",
+              "role": "body",
+              "value": "cloud\nrain",
+              "answers": [],
+              "hint": ""
+            }
+          ],
+          "nodes": []
         }
       ]
     }

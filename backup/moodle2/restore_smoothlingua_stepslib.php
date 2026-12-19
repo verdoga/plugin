@@ -24,6 +24,7 @@ use mod_smoothlingua\local\content\staging;
 use mod_smoothlingua\local\content\text_storage;
 use mod_smoothlingua\local\import\placement;
 use mod_smoothlingua\local\player\work;
+use mod_smoothlingua\local\player\written_response;
 use mod_smoothlingua\local\player\review_snapshot;
 use mod_smoothlingua\local\review\archive_parts;
 use mod_smoothlingua\local\review\course_settings;
@@ -340,7 +341,7 @@ final class restore_smoothlingua_archive_guard extends progressive_parser {
 
     /** Проверяет v4 до любых связанных записей. */
     private function check_header(): void {
-        if (!$this->instance || ($this->header['archiveversion'] ?? null) !== '4'
+        if (!$this->instance || ($this->header['archiveversion'] ?? null) !== '5'
                 || !in_array($this->header['state'] ?? null, ['published', 'pending_add', 'delete_retry'], true)
                 || !in_array($this->header['historyincluded'] ?? null, ['0', '1'], true)
                 || ($this->header['state'] === 'published'
@@ -535,7 +536,7 @@ final class restore_smoothlingua_prepare_structure_step extends restore_structur
     /** @param array $data Поля архивного экземпляра. */
     protected function process_smoothlingua(array $data): void {
         $this->instance = $this->single($this->instance, $data);
-        if ($this->number($this->instance['archiveversion'] ?? null, 1) !== 4) {
+        if ($this->number($this->instance['archiveversion'] ?? null, 1) !== 5) {
             throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
         }
     }
@@ -841,12 +842,22 @@ final class restore_smoothlingua_prepare_structure_step extends restore_structur
         if (!in_array($row['iscorrect'], [null, '0', '1'], true)) {
             throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
         }
+        $text = text_storage::decode(self::decode_text($row['textvalue']));
+        $format = $row['textformat'] === null ? null : $this->number($row['textformat'], 0);
+        if ($format !== null) {
+            if ($text === null || $row['choiceindex'] !== null || $row['placeindex'] !== null || $row['iscorrect'] !== null
+                    || $this->number($row['inputindex'], 0) !== 1) {
+                throw new moodle_exception('restoreinvalidarchive', 'mod_smoothlingua');
+            }
+            written_response::validate($text, $format);
+        }
         return [
             'sortindex' => $sort,
             'inputindex' => $this->number($row['inputindex'], 0),
             'choiceindex' => $row['choiceindex'] === null ? null : $this->number($row['choiceindex'], 0),
             'placeindex' => $row['placeindex'] === null ? null : $this->number($row['placeindex'], 0),
-            'textvalue' => text_storage::decode(self::decode_text($row['textvalue'])),
+            'textvalue' => $text,
+            'textformat' => $format,
             'itemlabel' => text_storage::decode(self::decode_text($row['itemlabel'])),
             'choicelabel' => text_storage::decode(self::decode_text($row['choicelabel'])),
             'iscorrect' => $row['iscorrect'] === null ? null : (bool) $row['iscorrect'],
@@ -854,18 +865,18 @@ final class restore_smoothlingua_prepare_structure_step extends restore_structur
     }
 
     /**
-     * Сверяет постановленные ссылки с точной геометрией ответа и историей речи.
+     * Сверяет исторические ответы и ссылки проверок с исходными формами и историей речи.
      *
      * @return array<int,bool> Применимость сохранённой попытки.
      */
     private function archived_applicability(): array {
         $spoken = array_column($this->speaking['works'], null, 'attemptid');
         $applicability = [];
+        $attempts = array_fill_keys(array_keys($this->responsesbyattempt), true);
         foreach ($this->reviews['reviewattempt'] as $link) {
-            $id = $this->number($link['attemptid'], 1);
-            if (isset($applicability[$id])) {
-                continue;
-            }
+            $attempts[$this->number($link['attemptid'], 1)] = true;
+        }
+        foreach (array_keys($attempts) as $id) {
             if (isset($spoken[$id])) {
                 // Границы, принадлежность автора и живая запись голосового доказательства уже проверены выше.
                 if (isset($this->snapshots[$id]) || isset($this->responsesbyattempt[$id])) {
@@ -2664,6 +2675,7 @@ final class restore_smoothlingua_activity_structure_step extends restore_activit
             'choiceindex' => $this->optional_number($data['choiceindex'] ?? null),
             'placeindex' => $this->optional_number($data['placeindex'] ?? null),
             'textvalue' => $this->stored_text($data['textvalue'] ?? null, true),
+            'textformat' => $this->optional_number($data['textformat'] ?? null),
             'itemlabel' => $this->stored_text($data['itemlabel'] ?? null, true),
             'choicelabel' => $this->stored_text($data['choicelabel'] ?? null, true),
             'iscorrect' => $this->optional_flag($data['iscorrect'] ?? null),

@@ -1,0 +1,415 @@
+{
+  "id": "WIDGETSEMANTICS",
+  "subtitle": null,
+  "pages": [
+    {
+      "id": "main",
+      "title": "Notebook",
+      "nodes": [
+        {
+          "id": "semantic-choice",
+          "type": "task",
+          "flags": {
+            "stepped": false
+          },
+          "data": [
+            {"type": "text", "role": "title", "value": "Fieldwork", "hint": "", "answers": []}
+          ],
+          "nodes": [
+            {
+              "id": "semantic-match",
+              "type": "matching",
+              "flags": {
+                "checkable": true
+              },
+              "data": [
+                {"type": "text", "role": "title", "value": "North bank", "hint": "", "answers": []},
+                {
+                  "type": "collection",
+                  "role": "items",
+                  "value": [
+                    {"type": "text", "role": "item", "value": "North bank", "hint": "Across the path", "answers": ["Green"]},
+                    {"type": "text", "role": "item", "value": "South bank", "hint": "Down the path", "answers": ["Green"]},
+                    {"type": "text", "role": "item", "value": "East bank", "hint": "By the stream", "answers": ["Gold"]}
+                  ],
+                  "hint": "",
+                  "answers": []
+                },
+                {
+                  "type": "collection",
+                  "role": "options",
+                  "value": [
+                    {"type": "text", "role": "option", "value": "Green", "hint": "Green clue", "answers": []},
+                    {"type": "text", "role": "option", "value": "Gold", "hint": "Gold clue", "answers": []}
+                  ],
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "nodes": []
+            },
+            {
+              "id": "semantic-single",
+              "type": "singleChoice",
+              "flags": {
+                "checkable": true
+              },
+              "data": [
+                {"type": "text", "role": "instruction", "value": "Pick one", "hint": "", "answers": []},
+                {
+                  "type": "collection",
+                  "role": "options",
+                  "value": [
+                    {"type": "text", "role": "option", "value": "Oak", "hint": "Oak clue", "answers": ["Oak"]},
+                    {"type": "text", "role": "option", "value": "Ash", "hint": "First ash", "answers": []},
+                    {"type": "text", "role": "option", "value": "Ash", "hint": "Second ash", "answers": []}
+                  ],
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "nodes": []
+            },
+            {
+              "id": "semantic-multiple",
+              "type": "multipleChoice",
+              "flags": {
+                "checkable": true
+              },
+              "data": [
+                {"type": "text", "role": "instruction", "value": "Pick two", "hint": "", "answers": []},
+                {
+                  "type": "collection",
+                  "role": "options",
+                  "value": [
+                    {"type": "text", "role": "option", "value": "Leaf", "hint": "First leaf", "answers": ["Leaf"]},
+                    {"type": "text", "role": "option", "value": "Leaf", "hint": "Second leaf", "answers": ["Leaf"]},
+                    {"type": "text", "role": "option", "value": "Fruit", "hint": "Fruit clue", "answers": []}
+                  ],
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "nodes": []
+            }
+          ]
+        },
+        {
+          "id": "free-order-owner",
+          "type": "task",
+          "flags": {
+            "stepped": false
+          },
+          "data": [
+            {"type": "text", "role": "title", "value": "Free arrangement", "hint": "", "answers": []}
+          ],
+          "nodes": [
+            {
+              "id": "free-numbered",
+              "type": "ordering",
+              "flags": {
+                "checkable": false
+              },
+              "data": [
+                {
+                  "type": "collection",
+                  "role": "items",
+                  "value": [
+                    {"type": "text", "role": "item", "value": "Seed", "hint": "First seed", "answers": []},
+                    {"type": "text", "role": "item", "value": "Seed", "hint": "Second seed", "answers": []},
+                    {"type": "text", "role": "item", "value": "Cone", "hint": "", "answers": []}
+                  ],
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "nodes": []
+            },
+            {
+              "id": "free-named",
+              "type": "ordering",
+              "flags": {
+                "checkable": false
+              },
+              "data": [
+                {"type": "text", "role": "title", "value": "Garden groups", "hint": "Keep the groups in order", "answers": []},
+                {
+                  "type": "collection",
+                  "role": "items",
+                  "value": [
+                    {"type": "text", "role": "item", "value": "Pebble", "hint": "First pebble", "answers": []},
+                    {"type": "text", "role": "item", "value": "Pebble", "hint": "Second pebble", "answers": []},
+                    {"type": "text", "role": "item", "value": "Shell", "hint": "", "answers": []}
+                  ],
+                  "hint": "",
+                  "answers": []
+                },
+                {
+                  "type": "collection",
+                  "role": "positions",
+                  "value": [
+                    {"type": "text", "role": "position", "value": "Brook", "hint": "", "answers": []},
+                    {"type": "text", "role": "position", "value": "Grove", "hint": "", "answers": []}
+                  ],
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "nodes": []
+            }
+          ]
+        },
+        {
+          "id": "widget-draft-owner",
+          "type": "task",
+          "flags": {
+            "stepped": false
+          },
+          "data": [
+            {"type": "text", "role": "title", "value": "Neighbouring notes", "hint": "", "answers": []}
+          ],
+          "nodes": [
+            {
+              "id": "widget-draft",
+              "type": "question",
+              "flags": {
+                "checkable": false
+              },
+              "data": [
+                {"type": "text", "role": "body", "value": "Neighbour draft", "hint": "", "answers": []}
+              ],
+              "nodes": []
+            }
+          ]
+        },
+        {
+          "id": "semantic-text",
+          "type": "task",
+          "flags": {
+            "stepped": false
+          },
+          "data": [
+            {"type": "text", "role": "title", "value": "Reading notes", "hint": "", "answers": []}
+          ],
+          "nodes": [
+            {
+              "id": "question-body",
+              "type": "question",
+              "flags": {
+                "checkable": true
+              },
+              "data": [
+                {"type": "text", "role": "body", "value": "Are they the same?", "hint": "", "answers": ["yes"]}
+              ],
+              "nodes": []
+            },
+            {
+              "id": "question-fallback",
+              "type": "question",
+              "flags": {
+                "checkable": false
+              },
+              "data": [],
+              "nodes": []
+            },
+            {
+              "id": "question-equal",
+              "type": "question",
+              "flags": {
+                "checkable": false
+              },
+              "data": [
+                {"type": "text", "role": "title", "value": "Which bank?", "hint": "", "answers": []},
+                {"type": "text", "role": "body", "value": "Which bank?", "hint": "", "answers": []}
+              ],
+              "nodes": []
+            },
+            {
+              "id": "question-distinct",
+              "type": "question",
+              "flags": {
+                "checkable": false
+              },
+              "data": [
+                {"type": "text", "role": "title", "value": "Last observation", "hint": "", "answers": []},
+                {"type": "text", "role": "body", "value": "What changed?", "hint": "", "answers": []}
+              ],
+              "nodes": []
+            },
+            {
+              "id": "question-zero",
+              "type": "question",
+              "flags": {
+                "checkable": false
+              },
+              "data": [
+                {"type": "text", "role": "title", "value": "0", "hint": "", "answers": []},
+                {"type": "text", "role": "body", "value": "Which count?", "hint": "", "answers": []}
+              ],
+              "nodes": []
+            },
+            {
+              "id": "inline-title",
+              "type": "multifill",
+              "flags": {
+                "checkable": true
+              },
+              "data": [
+                {"type": "text", "role": "title", "value": "Complete the pair", "hint": "", "answers": []},
+                {"type": "text", "role": "body", "value": "A _____{cedar} and a _____{willow}.", "hint": "", "answers": []}
+              ],
+              "nodes": []
+            },
+            {
+              "id": "manual-first",
+              "type": "multifill",
+              "flags": {
+                "checkable": false
+              },
+              "data": [
+                {"type": "text", "role": "body", "value": "Record the first observation.", "hint": "", "answers": []}
+              ],
+              "nodes": []
+            },
+            {
+              "id": "inline-untitled",
+              "type": "multifill",
+              "flags": {
+                "checkable": true
+              },
+              "data": [
+                {"type": "text", "role": "body", "value": "An _____{oak}.", "hint": "", "answers": []}
+              ],
+              "nodes": []
+            },
+            {
+              "id": "manual-title",
+              "type": "multifill",
+              "flags": {
+                "checkable": false
+              },
+              "data": [
+                {"type": "text", "role": "title", "value": "Write a note", "hint": "", "answers": []},
+                {"type": "text", "role": "body", "value": "Record the second observation.", "hint": "", "answers": []}
+              ],
+              "nodes": []
+            },
+            {
+              "id": "manual-last",
+              "type": "multifill",
+              "flags": {
+                "checkable": false
+              },
+              "data": [
+                {"type": "text", "role": "body", "value": "Record the third observation.", "hint": "", "answers": []}
+              ],
+              "nodes": []
+            }
+          ]
+        },
+        {
+          "id": "question-standalone",
+          "type": "question",
+          "flags": {
+            "checkable": false
+          },
+          "data": [
+            {"type": "text", "role": "title", "value": "Standalone question", "hint": "", "answers": []},
+            {"type": "text", "role": "body", "value": "Which way?", "hint": "", "answers": []}
+          ],
+          "nodes": []
+        },
+        {
+          "id": "writing-standalone",
+          "type": "multifill",
+          "flags": {
+            "checkable": false
+          },
+          "data": [
+            {"type": "text", "role": "title", "value": "Standalone note", "hint": "", "answers": []},
+            {"type": "text", "role": "body", "value": "Write an observation.", "hint": "", "answers": []}
+          ],
+          "nodes": []
+        },
+        {
+          "id": "semantic-route",
+          "type": "task",
+          "flags": {
+            "stepped": true
+          },
+          "data": [
+            {"type": "text", "role": "title", "value": "Observation routes", "hint": "", "answers": []}
+          ],
+          "nodes": [
+            {
+              "id": "semantic-variants",
+              "type": "variants",
+              "flags": {},
+              "data": [],
+              "nodes": [
+                {
+                  "id": "river-route",
+                  "type": "variant",
+                  "flags": {},
+                  "data": [
+                    {"type": "text", "role": "title", "value": "River route", "hint": "", "answers": []}
+                  ],
+                  "nodes": [
+                    {
+                      "id": "river-route-step",
+                      "type": "step",
+                      "flags": {},
+                      "data": [],
+                      "nodes": [
+                        {
+                          "id": "river-route-question",
+                          "type": "question",
+                          "flags": {
+                            "checkable": false
+                          },
+                          "data": [
+                            {"type": "text", "role": "body", "value": "What did you see by the river?", "hint": "", "answers": []}
+                          ],
+                          "nodes": []
+                        }
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "id": "hill-route",
+                  "type": "variant",
+                  "flags": {},
+                  "data": [
+                    {"type": "text", "role": "title", "value": "Hill route", "hint": "", "answers": []}
+                  ],
+                  "nodes": [
+                    {
+                      "id": "hill-route-step",
+                      "type": "step",
+                      "flags": {},
+                      "data": [],
+                      "nodes": [
+                        {
+                          "id": "hill-route-question",
+                          "type": "question",
+                          "flags": {
+                            "checkable": false
+                          },
+                          "data": [
+                            {"type": "text", "role": "body", "value": "What did you see on the hill?", "hint": "", "answers": []}
+                          ],
+                          "nodes": []
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

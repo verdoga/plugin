@@ -15,7 +15,7 @@
 // along with Moodle.  If not, see <https://www.gnu.org/licenses/>.
 
 /**
- * Расписание восстановления прерванных импортов и очистки журналов SmoothLingua.
+ * Расписание фоновых задач SmoothLingua.
  *
  * @package    mod_smoothlingua
  * @category   task
@@ -68,6 +68,22 @@ $tasks = [
     ],
     [
         'classname' => '\mod_smoothlingua\task\dispatch_meeting_notices',
+        'minute' => '*',
+        'hour' => '*',
+        'day' => '*',
+        'month' => '*',
+        'dayofweek' => '*',
+    ],
+    [
+        'classname' => '\mod_smoothlingua\task\dispatch_import_notices',
+        'minute' => '*',
+        'hour' => '*',
+        'day' => '*',
+        'month' => '*',
+        'dayofweek' => '*',
+    ],
+    [
+        'classname' => '\mod_smoothlingua\task\dispatch_review_notices',
         'minute' => '*',
         'hour' => '*',
         'day' => '*',

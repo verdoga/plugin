@@ -1,0 +1,38 @@
+{{!
+    This file is part of Moodle - http://moodle.org/
+
+    Moodle is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+
+    Moodle is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with Moodle.  If not, see <http://www.gnu.org/licenses/>.
+}}
+{{!
+    @template mod_smoothlingua/card_type_icon
+
+    Графический значок и доступная подпись типа перед названием карточки.
+
+    Classes required for JS:
+    * none
+
+    Data attributes required for JS:
+    * none
+
+    Context variables required for this template:
+    * pixkey Ключ значка ядра Moodle.
+    * typelabel Локализованный тип или пустая строка, если тип уже читается в названии.
+
+    Example context (json):
+    {
+        "pixkey": "e/table",
+        "typelabel": "Table"
+    }
+}}
+<span data-sl-card-icon aria-hidden="true">{{#pix}}{{pixkey}}, core{{/pix}}</span>{{#typelabel}}<span class="visually-hidden">{{typelabel}} </span>{{/typelabel}}

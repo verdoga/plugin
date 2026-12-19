@@ -157,6 +157,10 @@ final class plan {
         if ($deadlinens - hrtime(true) < $minimum) {
             return $result;
         }
+        $DB->mark_tables_for_primary(
+            'smoothlingua_import', 'smoothlingua_imp_lesson', 'smoothlingua_lesson',
+            'smoothlingua_content', 'smoothlingua', 'course_modules',
+        );
         $job = $DB->get_record('smoothlingua_import', ['id' => $importid], 'id,courseid', MUST_EXIST);
         $courseid = $job->courseid === null ? null : (int) $job->courseid;
         $lessons = $DB->get_records_select('smoothlingua_imp_lesson', 'importid = :importid AND id > :afterid', [
@@ -192,8 +196,8 @@ final class plan {
     private static function classify_lesson(stdClass $planned, ?int $courseid, ?string $detectedmode): ?string {
         global $DB;
 
-        $lesson = $DB->get_record('smoothlingua_lesson', [
-            'sourcekey' => $planned->sourcekey,
+        $lesson = $courseid === null ? false : $DB->get_record('smoothlingua_lesson', [
+            'courseid' => $courseid, 'sourcekey' => $planned->sourcekey,
         ], 'id,courseid,sourceid,currentcontentid');
         $mode = $lesson === false ? 'add' : 'replace';
         if ($lesson !== false) {
@@ -204,9 +208,6 @@ final class plan {
             if ($lesson->currentcontentid === null) {
                 self::check_reservation($planned, $lesson);
                 return null;
-            }
-            if ((int) $lesson->courseid !== $courseid) {
-                self::reject_lesson('lessondifferentcourse', $planned);
             }
         }
         if ($detectedmode !== null && $mode !== $detectedmode) {

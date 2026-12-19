@@ -145,7 +145,8 @@ final class work {
      * @param array<int,array{state:string,rows:array,accepted:array,completed:bool}> $speaking Подтверждённый контекст speaking.
      * @param int|null $contentversion Версия отображаемой публикации.
      * @param array<int,array> $contexts Совместные ключи по владельцам.
-     * @return array{accepted:array<int,array{attemptid:int,ownerid:int,timesubmitted:int,steps:?array}>,work:array<int,array>,
+     * @return array{accepted:array<int,array{attemptid:int,ownerid:int,timesubmitted:int,steps:?array,
+     *     result:?array{correctunits:int,totalunits:int}}>,work:array<int,array>,
      *     completed:array<int,bool>,responseattempts:array<int,int>,historicalowners:array<int,int>}
      *     Работы и внутренние подтверждения снимка. historicalowners связывает виджет с прежним владельцем
      *     для проверки доступа к описанию источника перед показом.
@@ -175,6 +176,7 @@ final class work {
         $history = self::read_history($cm, $lessonid, $userid, $ownerbynode, $responses, $speaking, $contexts);
         $values = self::read_values($responses + $history);
 
+        $results = self::attempt_results($lessonid, $attempts);
         $accepted = [];
         foreach ($ordinary as $ownerid => $attempt) {
             $accepted[$ownerid] = [
@@ -182,6 +184,7 @@ final class work {
                 'ownerid' => $ownerid,
                 'timesubmitted' => (int) $attempt->timesubmitted,
                 'steps' => self::decode_steps($attempt->steps),
+                'result' => $results[$ownerid] ?? null,
             ];
         }
         $completed = self::completed($owners, $attempts, $speaking);
@@ -195,7 +198,7 @@ final class work {
             $completed,
             $reviews,
             $contentversion,
-            self::attempt_results($lessonid, $attempts),
+            $results,
         );
         return [
             'accepted' => $accepted,
@@ -219,6 +222,164 @@ final class work {
     public static function completion(cm_info $cm, int $lessonid, int $userid, array $owners, array $contexts = []): array {
         $attempts = self::latest_attempts($cm, $lessonid, $userid, $owners, identityonly: false, contexts: $contexts);
         return self::completed($owners, $attempts, []);
+    }
+
+    /**
+     * Читает календарные факты и готовность итоговых работ по полным допущенным ключам.
+     *
+     * @param cm_info $cm Проверенный элемент курса.
+     * @param int $lessonid Зафиксированный урок.
+     * @param int $userid Автор сдач.
+     * @param list<array{ownerid:int,assignmentid:?int,passno:?int}> $keys Допущенные ключи.
+     * @param list<int>|null $history Индексы ключей внутри OR, null запрашивает все границы.
+     * @return array<int,array> Готовность, календарные границы и интервалы по индексам входа.
+     */
+    public static function progress_facts(
+        cm_info $cm,
+        int $lessonid,
+        int $userid,
+        array $keys,
+        ?array $history = null,
+    ): array {
+        global $DB;
+
+        $facts = [];
+        $groups = [];
+        $history = array_fill_keys($history ?? array_keys($keys), true);
+        foreach ($keys as $index => $key) {
+            $valid = $key['ownerid'] > 0 && (($key['assignmentid'] === null && $key['passno'] === null)
+                || ($key['assignmentid'] > 0 && $key['passno'] > 0));
+            $facts[$index] = [
+                'ready' => $valid ? false : null, 'firstsubmitted' => null, 'lastsubmitted' => null,
+                'lastid' => null, 'readysince' => null, 'readysinceid' => null, 'intervals' => [],
+            ];
+            if ($valid) {
+                $group = self::progress_key($key['ownerid'], $key['assignmentid'], $key['passno']);
+                $groups[$group]['key'] = $key;
+                $groups[$group]['indexes'][] = $index;
+                $groups[$group]['history'] = ($groups[$group]['history'] ?? false) || isset($history[$index]);
+            }
+        }
+        if ($groups === []) {
+            return $facts;
+        }
+
+        $DB->mark_tables_for_primary('smoothlingua_attempt', 'smoothlingua_grpwork');
+        foreach (array_chunk($groups, self::BATCH_SIZE, true) as $batch) {
+            foreach (self::progress_batch($cm, $lessonid, $userid, $batch) as $group => $rows) {
+                foreach ($batch[$group]['indexes'] as $index) {
+                    $facts[$index] = self::progress_intervals($rows, isset($history[$index]));
+                }
+            }
+        }
+        return $facts;
+    }
+
+    /** Кодирует точный трёхчастный рабочий ключ внутри одной области автора. */
+    private static function progress_key(int $nodeid, ?int $assignmentid, ?int $passno): string {
+        return $nodeid . ':' . $assignmentid . ':' . $passno;
+    }
+
+    /** Возвращает итоги и только нужные границы смены готовности, без ответов и тел попыток. */
+    private static function progress_batch(cm_info $cm, int $lessonid, int $userid, array $batch): array {
+        global $DB;
+
+        $params = ['instanceid' => $cm->instance, 'lessonid' => $lessonid, 'courseid' => $cm->course, 'userid' => $userid];
+        $predicates = [];
+        $history = [];
+        foreach (array_values($batch) as $index => $entry) {
+            $key = $entry['key'];
+            $params["progressnode$index"] = $key['ownerid'];
+            $scope = 'g.id IS NULL';
+            if ($key['assignmentid'] !== null) {
+                $scope = "g.assignmentid = :progressassignment$index AND g.passno = :progresspass$index";
+                $params["progressassignment$index"] = $key['assignmentid'];
+                $params["progresspass$index"] = $key['passno'];
+            }
+            $match = "(a.nodeid = :progressnode$index AND $scope)";
+            $predicates[] = $match;
+            if ($entry['history']) {
+                $history[] = "WHEN $match THEN 1";
+            }
+        }
+        // Moodle DML требует уникальных имён каждого вхождения параметра.
+        $historycase = '0';
+        if (count($history) === count($batch)) {
+            $historycase = '1';
+        } else if ($history !== []) {
+            $historycase = 'CASE ' . implode(' ', $history) . ' ELSE 0 END';
+            $historycase = preg_replace_callback('/:(progress\w+)/', static function (array $match) use (&$params): string {
+                $params['hist' . $match[1]] = $params[$match[1]];
+                return ':hist' . $match[1];
+            }, $historycase);
+        }
+
+        $allowed = implode(' OR ', $predicates);
+        $from = self::attempt_scope_sql();
+        $part = 'PARTITION BY a.nodeid, g.assignmentid, g.passno';
+        $sequence = "$part ORDER BY a.timesubmitted, a.id";
+        $partition = 'PARTITION BY nodeid, assignmentid, passno';
+        $sql = "SELECT id, nodeid, assignmentid, passno, timesubmitted, iscomplete, previousready,
+                       firstsubmitted, lastsubmitted, seq, lastseq, lastbad, keepshistory
+                  FROM (
+                        SELECT bounds.*,
+                               MAX(CASE WHEN iscomplete = 1 THEN 0 ELSE seq END) OVER ($partition) AS lastbad
+                          FROM (
+                                SELECT a.id, a.nodeid, g.assignmentid, g.passno, a.timesubmitted, a.iscomplete,
+                                       COALESCE(LAG(a.iscomplete) OVER ($sequence), 0) AS previousready,
+                                       MIN(a.timesubmitted) OVER ($part) AS firstsubmitted,
+                                       MAX(a.timesubmitted) OVER ($part) AS lastsubmitted,
+                                       ROW_NUMBER() OVER ($sequence) AS seq,
+                                       COUNT(*) OVER ($part) AS lastseq,
+                                       $historycase AS keepshistory
+                                  $from AND a.timesubmitted > 0 AND ($allowed)
+                               ) bounds
+                       ) runs
+                 WHERE seq = lastseq
+                    OR (seq = lastbad + 1 AND iscomplete = 1)
+                    OR (keepshistory = 1 AND previousready <> iscomplete)
+              ORDER BY timesubmitted, id";
+
+        $result = [];
+        foreach ($DB->get_records_sql($sql, $params) as $row) {
+            $key = self::progress_key(
+                (int) $row->nodeid,
+                $row->assignmentid === null ? null : (int) $row->assignmentid,
+                $row->passno === null ? null : (int) $row->passno,
+            );
+            $result[$key][] = $row;
+        }
+        return $result;
+    }
+
+    /** Сворачивает упорядоченные границы в полуоткрытые интервалы и точный последний результат. */
+    private static function progress_intervals(array $rows, bool $history): array {
+        $last = end($rows);
+        $intervals = [];
+        $readysince = null;
+        foreach ($rows as $row) {
+            $point = [(int) $row->timesubmitted, (int) $row->id];
+            $ready = (int) $row->iscomplete === 1;
+            if ($ready && (int) $row->seq === (int) $row->lastbad + 1) {
+                $readysince = $point;
+            }
+            if (!$history || $ready === ((int) $row->previousready === 1)) {
+                continue;
+            }
+            if ($ready) {
+                $intervals[] = ['from' => $point, 'until' => null];
+            } else if ($intervals !== []) {
+                $intervals[array_key_last($intervals)]['until'] = $point;
+            }
+        }
+        if (!$history && $readysince !== null) {
+            $intervals[] = ['from' => $readysince, 'until' => null];
+        }
+        return [
+            'ready' => (int) $last->iscomplete === 1, 'firstsubmitted' => (int) $last->firstsubmitted,
+            'lastsubmitted' => (int) $last->lastsubmitted, 'lastid' => (int) $last->id,
+            'readysince' => $readysince[0] ?? null, 'readysinceid' => $readysince[1] ?? null, 'intervals' => $intervals,
+        ];
     }
 
     /**
@@ -346,14 +507,9 @@ final class work {
         [$current, $later, $scopeparams] = self::work_conditions($context);
         $fields = $identityonly ? 'a.id, a.nodeid' : 'a.id, a.nodeid, a.timesubmitted,
             a.iscomplete, a.ispeerreviewed, a.isteacherreviewed, a.steps';
+        $from = self::attempt_scope_sql();
         $sql = "SELECT $fields
-                  FROM {smoothlingua_attempt} a
-                  JOIN {smoothlingua_node} n ON n.id = a.nodeid
-                  JOIN {smoothlingua_lesson} l ON l.id = n.lessonid
-                  JOIN {smoothlingua} s ON s.lessonid = l.id AND s.course = l.courseid
-             LEFT JOIN {smoothlingua_grpwork} g ON g.attemptid = a.id
-                 WHERE s.id = :instanceid AND l.id = :lessonid AND l.courseid = :courseid
-                   AND a.userid = :userid AND a.nodeid $in AND a.timesubmitted IS NOT NULL AND $current
+                 $from AND a.nodeid $in AND a.timesubmitted IS NOT NULL AND $current
                    AND NOT EXISTS (SELECT 1
                                      FROM {smoothlingua_attempt} later
                                 LEFT JOIN {smoothlingua_grpwork} gl ON gl.attemptid = later.id
@@ -363,6 +519,16 @@ final class work {
         $params += ['instanceid' => $cm->instance, 'lessonid' => $lessonid, 'courseid' => $cm->course, 'userid' => $userid];
         $attempts = $DB->get_records_sql($sql, $params + $scopeparams);
         return array_column($attempts, null, 'nodeid');
+    }
+
+    /** Ограничивает попытки разрешённым экземпляром урока и точным автором. */
+    private static function attempt_scope_sql(): string {
+        return "FROM {smoothlingua_attempt} a
+                JOIN {smoothlingua_node} n ON n.id = a.nodeid
+                JOIN {smoothlingua_lesson} l ON l.id = n.lessonid
+                JOIN {smoothlingua} s ON s.lessonid = l.id AND s.course = l.courseid
+           LEFT JOIN {smoothlingua_grpwork} g ON g.attemptid = a.id
+               WHERE s.id = :instanceid AND l.id = :lessonid AND l.courseid = :courseid AND a.userid = :userid";
     }
 
     /**
@@ -633,23 +799,34 @@ final class work {
                 || (!$checkable && ($row->timechecked !== null || ($result['totalunits'] ?? 0) !== 0))) {
             throw new UnexpectedValueException('Invalid SmoothLingua saved response geometry.');
         }
+        $written = $type === 'multifill' && !$checkable;
+        if ($written && ($answer['feedback']['marks'] ?? []) !== []) {
+            throw new UnexpectedValueException('Automatic feedback in SmoothLingua saved written response.');
+        }
+        self::validate_written_values($row, $answer['values']);
         $form = $widget + [
+            'written' => $written,
             'named' => $type === 'ordering' && array_filter($widget['options'], static fn(?string $label): bool => $label !== null) !== [],
         ];
         $inputs = [];
         foreach ($answer['values'] as $value) {
             $inputs[] = array_filter(
-                array_intersect_key($value, array_flip(['inputindex', 'textvalue', 'choiceindex', 'placeindex'])),
+                array_intersect_key($value, array_flip(['inputindex', 'textvalue', 'textformat', 'choiceindex', 'placeindex'])),
                 static fn(mixed $input): bool => $input !== null,
             );
         }
         $validated = widget_input::values($type, $form, $inputs);
-        $saved = array_map(static function (array $value): array {
-            $value['iscorrect'] = null;
-            return $value;
-        }, $answer['values']);
-        if ($validated !== $saved) {
+        if (isset($validated['reason'])) {
             throw new UnexpectedValueException('Invalid SmoothLingua saved response address.');
+        }
+        foreach ($validated as $index => $value) {
+            $saved = $answer['values'][$index] + ['textformat' => null];
+            $saved['iscorrect'] = null;
+            ksort($value);
+            ksort($saved);
+            if ($value !== $saved) {
+                throw new UnexpectedValueException('Invalid SmoothLingua saved response value.');
+            }
         }
         foreach ($answer['feedback']['marks'] ?? [] as $mark) {
             if (($mark['inputindex'] !== null && !array_key_exists($mark['inputindex'], $widget['items']))
@@ -858,14 +1035,15 @@ final class work {
         global $DB;
 
         $values = [];
-        $ids = array_map(static fn(stdClass $response): int => (int) $response->id, $responses);
-        foreach (array_chunk($ids, self::BATCH_SIZE) as $batch) {
+        $byid = array_column($responses, null, 'id');
+        foreach (array_chunk(array_keys($byid), self::BATCH_SIZE) as $batch) {
             $rows = $DB->get_records_list(
                 'smoothlingua_responsevalue',
                 'responseid',
                 $batch,
                 'responseid, sortindex',
-                'id, responseid, sortindex, inputindex, choiceindex, placeindex, textvalue, itemlabel, choicelabel, iscorrect',
+                'id, responseid, sortindex, inputindex, choiceindex, placeindex, textvalue, textformat,
+                 itemlabel, choicelabel, iscorrect',
             );
             foreach ($rows as $row) {
                 $values[(int) $row->responseid][] = [
@@ -874,17 +1052,42 @@ final class work {
                     'choiceindex' => $row->choiceindex === null ? null : (int) $row->choiceindex,
                     'placeindex' => $row->placeindex === null ? null : (int) $row->placeindex,
                     'textvalue' => self::decode($row->textvalue),
+                    'textformat' => self::nullable_response_integer($row->textformat),
                     'itemlabel' => self::decode($row->itemlabel),
                     'choicelabel' => self::decode($row->choicelabel),
                     'iscorrect' => match ($row->iscorrect) {
                         1, '1' => true,
                         0, '0' => false,
-                        default => null,
+                        null => null,
+                        default => throw new UnexpectedValueException('Invalid SmoothLingua saved correctness flag.'),
                     },
                 ];
             }
         }
+        foreach ($byid as $id => $response) {
+            self::validate_written_values($response, $values[$id] ?? []);
+        }
         return $values;
+    }
+
+    /** Сверяет хранимую пару с режимом, координатами и отсутствием автоматической оценки. */
+    private static function validate_written_values(stdClass $response, array $values): void {
+        $written = $response->inputkind === 'multifill' && $response->timechecked === null;
+        if ($written && (count($values) > 1 || $response->correctunits !== null || $response->totalunits !== null)) {
+            throw new UnexpectedValueException('Invalid SmoothLingua saved written response geometry.');
+        }
+        foreach ($values as $value) {
+            $format = $value['textformat'] ?? null;
+            if (!$written && $format === null) {
+                continue;
+            }
+            if (!$written || !is_int($format) || !is_string($value['textvalue'])
+                    || $value['sortindex'] !== 1 || $value['inputindex'] !== 1
+                    || $value['choiceindex'] !== null || $value['placeindex'] !== null || $value['iscorrect'] !== null) {
+                throw new UnexpectedValueException('Invalid SmoothLingua saved written response value.');
+            }
+            written_response::validate($value['textvalue'], $format);
+        }
     }
 
     /**
@@ -991,14 +1194,14 @@ final class work {
             $sql = "SELECT r.attemptid, SUM(r.correctunits) AS correctunits, SUM(r.totalunits) AS totalunits
                       FROM {smoothlingua_response} r
                       JOIN {smoothlingua_node} n ON n.id = r.nodeid AND n.lessonid = :lessonid
-                     WHERE r.attemptid $in
+                     WHERE r.attemptid $in AND r.timechecked IS NOT NULL
                   GROUP BY r.attemptid
                     HAVING COUNT(*) = COUNT(CASE WHEN r.correctunits >= 0 AND r.totalunits >= r.correctunits THEN 1 END)";
             foreach ($DB->get_records_sql($sql, $params + ['lessonid' => $lessonid]) as $row) {
-                $results[$owners[(int) $row->attemptid]] = [
-                    'correctunits' => (int) $row->correctunits,
-                    'totalunits' => (int) $row->totalunits,
-                ];
+                $result = self::result($row);
+                if ($result !== null) {
+                    $results[$owners[(int) $row->attemptid]] = $result;
+                }
             }
         }
         return $results;
@@ -1269,8 +1472,8 @@ final class work {
     /**
      * Принимает только парные валидные сохранённые счётчики.
      *
-     * @param stdClass|null $response Строка ответа, если она существует.
-     * @return array{correctunits:int,totalunits:int}|null Подтверждённые числа ноды.
+     * @param stdClass|null $response Строка ответа или агрегат счётчиков попытки.
+     * @return array{correctunits:int,totalunits:int}|null Подтверждённые счётчики.
      */
     private static function result(?stdClass $response): ?array {
         if (!isset($response->correctunits, $response->totalunits)) {
@@ -1318,11 +1521,15 @@ final class work {
         if ($kind !== 'question' && $kind !== 'multifill') {
             return array_any($values, static fn(array $value): bool => $value['choiceindex'] > 0);
         }
-        $seed = $initial === null ? null : widget_input::normalize_lines($initial);
+        $seed = $initial === null ? null : written_response::meaning($initial, (int) FORMAT_PLAIN);
         foreach ($values as $value) {
             $text = $value['textvalue'];
-            if ($text !== null && widget_input::has_nonblank_text($text)
-                    && ($seed === null || widget_input::normalize_lines($text) !== $seed)) {
+            if ($text === null) {
+                continue;
+            }
+            $format = $value['textformat'] ?? null;
+            $meaning = $format === null ? widget_input::normalize_lines($text) : written_response::meaning($text, $format);
+            if (widget_input::has_nonblank_text($meaning) && ($seed === null || $meaning !== $seed)) {
                 return true;
             }
         }

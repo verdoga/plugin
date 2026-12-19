@@ -26,6 +26,7 @@ declare(strict_types=1);
 
 namespace mod_smoothlingua\local\player;
 
+use context_module;
 use core\exception\moodle_exception;
 use core\lock\lock;
 use core\lock\lock_config;
@@ -35,6 +36,7 @@ use core\task\manager as task_manager;
 use mod_smoothlingua\completion\custom_completion;
 use mod_smoothlingua\local\assignment\cycle;
 use mod_smoothlingua\local\content\deletion_fence;
+use mod_smoothlingua\local\content\identity;
 use mod_smoothlingua\local\review\course_settings;
 use mod_smoothlingua\task\process_review_source;
 use mod_smoothlingua\task\refresh_assignment_completion;
@@ -118,7 +120,10 @@ final class submission {
         }
         $lesson = $lock = null;
         try {
-            $lesson = self::take_lock('mod_smoothlingua_import', 'lesson:' . $owner['sourcekey']);
+            $lesson = self::take_lock(
+                'mod_smoothlingua_import',
+                identity::lesson_lock_key($owner['courseid'], $owner['sourcekey']),
+            );
             $lock = cycle::lock_assignment($request['assignmentid']);
             if ($lock === false) {
                 $lock = null;
@@ -220,7 +225,7 @@ final class submission {
     private static function intent_value(array $value): array {
         $result = ['inputindex' => $value['inputindex']];
         if (array_key_exists('textvalue', $value)) {
-            return $result + ['textvalue' => $value['textvalue']];
+            return $result + ['textvalue' => $value['textvalue']] + array_intersect_key($value, ['textformat' => true]);
         }
         return $result + ['choiceindex' => $value['choiceindex']]
             + (isset($value['placeindex']) ? ['placeindex' => $value['placeindex']] : []);
@@ -668,7 +673,8 @@ final class submission {
             $answers[$address] = self::sort_values($entry['values']);
         }
 
-        $validated = self::validate_values($byid, $answers);
+        $context = context_module::instance((int) $scope['publication']['cmid']);
+        $validated = self::validate_values($byid, $answers, $context, $scope['editorcontext']['formats'] ?? null);
         if (isset($validated['kind'])) {
             return $validated;
         }
@@ -692,9 +698,16 @@ final class submission {
      *
      * @param array<string,array> $widgets Допущенные виджеты по исходному ID.
      * @param array<string,list<array>> $answers Исходные записи по этому же адресу.
+     * @param context_module $context Авторизованный контекст редактора.
+     * @param list<int>|null $formats Форматы закреплённого живого просмотра.
      * @return array Значения с авторскими подписями либо адресная ошибка.
      */
-    private static function validate_values(array $widgets, array $answers): array {
+    private static function validate_values(
+        array $widgets,
+        array $answers,
+        context_module $context,
+        ?array $formats,
+    ): array {
         $values = [];
         $count = 0;
         $actual = false;
@@ -711,15 +724,26 @@ final class submission {
             if (isset($rows['reason'])) {
                 return self::error('requesterror', $rows['reason']) + $rows + ['nodeid' => $widget['sourceid']];
             }
-            $values[$address] = $rows;
-            foreach ($rows as $row) {
-                $text = $row['textvalue'];
-                $actual = $actual || $text === null || widget_input::has_nonblank_text($text);
-                if ($form['initial'] !== null && $text !== null) {
-                    $initial = $form['initial'];
-                    $changed = widget_input::normalize_lines($text) !== widget_input::normalize_lines($initial);
+            if ($form['written'] && $rows !== []) {
+                $formats ??= written_response::editor_formats();
+                $format = $rows[0]['textformat'];
+                try {
+                    if (!in_array($format, $formats, true)) {
+                        throw new UnexpectedValueException('Unsupported editor format.');
+                    }
+                    $rows[0]['textvalue'] = written_response::prepare($rows[0]['textvalue'], $format, $context);
+                    $meaning = written_response::meaning($rows[0]['textvalue'], $format);
+                } catch (UnexpectedValueException) {
+                    return self::error('requesterror', 'invalidinput') + ['inputindex' => 1, 'nodeid' => $widget['sourceid']];
                 }
+                $initial = $form['initial'];
+                $changed = $meaning !== written_response::meaning($initial, (int) FORMAT_PLAIN);
+                $actual = $actual || ($changed && widget_input::has_nonblank_text($meaning));
+            } else {
+                $actual = $actual || array_any($rows, static fn(array $row): bool =>
+                    $row['textvalue'] === null || widget_input::has_nonblank_text($row['textvalue']));
             }
+            $values[$address] = $rows;
         }
         if ($count === 0 || ($count === 1 && $initial !== null && $initial !== '' ? $changed : $actual)) {
             return $values;
@@ -787,11 +811,13 @@ final class submission {
             $value['iscorrect'] = $marks[$address] ?? null;
         }
         unset($value);
+        $checked = $widget['checkable'] === true;
+        $written = $widget['nodetype'] === 'multifill' && !$checked;
         return [
             'nodeid' => $widget['nodeid'],
             'inputkind' => $widget['nodetype'],
-            'result' => ['correctunits' => $result['correctunits'], 'totalunits' => $result['totalunits']],
-            'checked' => $widget['checkable'] === true,
+            'result' => $written ? null : ['correctunits' => $result['correctunits'], 'totalunits' => $result['totalunits']],
+            'checked' => $checked,
             'values' => $values,
             'feedback' => ['marks' => $structural] + array_intersect_key($result, ['incomplete' => true]),
         ];
@@ -919,7 +945,10 @@ final class submission {
         }
         $lesson = $assignmentlock = $worklock = null;
         try {
-            $lesson = self::take_lock('mod_smoothlingua_import', 'lesson:' . $owner['sourcekey']);
+            $lesson = self::take_lock(
+                'mod_smoothlingua_import',
+                identity::lesson_lock_key($owner['courseid'], $owner['sourcekey']),
+            );
             if (isset($owner['assignment']['assignmentid'])) {
                 $assignmentlock = cycle::lock_assignment($owner['assignment']['assignmentid']);
                 if ($assignmentlock === false) {
@@ -1077,7 +1106,7 @@ final class submission {
             'timechecked' => $response['checked'] ? $now : null,
             'timecreated' => $now,
             'timemodified' => $now,
-        ] + $response['result']));
+        ] + ($response['result'] ?? [])));
         self::insert_response_values($id, $response['values']);
     }
 
@@ -1086,7 +1115,7 @@ final class submission {
      *
      * @param int $responseid Ответ, уже созданный в этой транзакции.
      * @param list<array{sortindex:int,inputindex:int,choiceindex:?int,placeindex:?int,
-     *     textvalue:?string,itemlabel:?string,choicelabel:?string,iscorrect:?bool}> $values Проверенные значения.
+     *     textvalue:?string,textformat:?int,itemlabel:?string,choicelabel:?string,iscorrect:?bool}> $values Проверенные значения.
      */
     private static function insert_response_values(int $responseid, array $values): void {
         global $DB;

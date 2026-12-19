@@ -19,4 +19,25 @@ defined('MOODLE_INTERNAL') || die();
 $messageproviders = [
     'speakingmessage' => [],
     'meetingnotification' => [],
+    'importnotification' => [
+        'capability' => 'mod/smoothlingua:import',
+        'defaults' => [
+            'popup' => MESSAGE_PERMITTED + MESSAGE_DEFAULT_ENABLED,
+            'email' => MESSAGE_PERMITTED + MESSAGE_DEFAULT_ENABLED,
+        ],
+    ],
+    'peerreviewcompleted' => [
+        'capability' => 'mod/smoothlingua:view',
+        'defaults' => [
+            'popup' => MESSAGE_PERMITTED + MESSAGE_DEFAULT_ENABLED,
+            'email' => MESSAGE_PERMITTED + MESSAGE_DEFAULT_ENABLED,
+        ],
+    ],
+    'teacherreviewcompleted' => [
+        'capability' => 'mod/smoothlingua:view',
+        'defaults' => [
+            'popup' => MESSAGE_PERMITTED + MESSAGE_DEFAULT_ENABLED,
+            'email' => MESSAGE_PERMITTED + MESSAGE_DEFAULT_ENABLED,
+        ],
+    ],
 ];

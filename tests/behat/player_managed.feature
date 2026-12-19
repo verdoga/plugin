@@ -91,16 +91,17 @@ Feature: Read the currently assigned SmoothLingua variant
     And SmoothLingua branch work "1" should be editable with value "Current composition"
 
   @javascript @sl_managed_native
-  Scenario: A progress change on another page updates both navigation regions together
+  Scenario: A progress change on another page updates the dedicated statistics block
     Given I am on the "Cedar fieldwork" "smoothlingua activity" page logged in as "robin"
     And I choose the SmoothLingua composition "Pair A"
     And I open SmoothLingua work "sharedjob"
     And I enter "Common draft" in input "1" of SmoothLingua node "sharedq"
     And I remember the SmoothLingua common field node "sharedq"
-    And I should see "0 of 2 practice pages completed" in the "[data-sl-page-select]" "css_element"
-    And I should see "0 of 2 practice pages completed" in the ".block_smoothlingua_toc" "css_element"
+    And I open the SmoothLingua settings drawer
+    And I should see "0 of 2" in the "[data-sl-statistics]" "css_element"
+    And the SmoothLingua navigation mode should be "contents"
     And I open the same SmoothLingua activity in a separate Moodle session for "robin"
-    And I click on "Notes" "link"
+    And I select SmoothLingua page "Notes" in the "contents" navigation
     And I open SmoothLingua work "notesjob"
     And I enter "red" in input "1" of SmoothLingua node "notesq"
     And I activate "Done" in SmoothLingua work "notesjob"
@@ -109,8 +110,9 @@ Feature: Read the currently assigned SmoothLingua variant
     When I choose the SmoothLingua composition "Pair B"
     Then the SmoothLingua common field node "sharedq" should still be mounted
     And SmoothLingua input "1" of "sharedq" should be editable with value "Common draft"
-    And I should see "1 of 2 practice pages completed" in the "[data-sl-page-select]" "css_element"
-    And I should see "1 of 2 practice pages completed" in the ".block_smoothlingua_toc" "css_element"
+    And I open the SmoothLingua settings drawer
+    And I should see "1 of 2" in the "[data-sl-statistics]" "css_element"
+    And the SmoothLingua navigation mode should be "contents"
 
   @javascript @sl_managed_native
   Scenario Outline: An explicit repeat selection removes a revoked branch and keeps confirmed common content
@@ -175,6 +177,7 @@ Feature: Read the currently assigned SmoothLingua variant
     And I open SmoothLingua work "newshared"
     And SmoothLingua input "1" of "sharedq" should be editable with value ""
     And I should not see "Common field work"
+    And the SmoothLingua primary heading should be "Cedar fieldwork"
 
   @javascript @sl_managed_native
   Scenario: Capability loss removes both navigation controls and offers a working exit
@@ -185,9 +188,9 @@ Feature: Read the currently assigned SmoothLingua variant
     When I activate SmoothLingua composition "Pair A" with "pointer"
     Then the SmoothLingua protected content, lesson heading and both lesson navigations should be unavailable
     And the bookmarked SmoothLingua branch resources should be denied
-    And I click on "Go to contents" "link" in the "[data-sl-exit]" "css_element"
-    And the url should match "/course/view\.php\?id=[0-9]+"
-    And I should see "Course Cedar"
+    And "[data-sl-exit] a[href*='/mod/smoothlingua/view.php']" "css_element" should be visible
+    And I click on "Reload" "link" in the "[data-sl-exit]" "css_element"
+    And "[data-sl-lesson]" "css_element" should not exist
 
   @sl_managed_native
   Scenario: Without JavaScript each managed selection is an ordinary authorised page read
@@ -217,7 +220,7 @@ Feature: Read the currently assigned SmoothLingua variant
     And I press "Apply changes"
     And I log out
     And I am on the "Cedar fieldwork" "smoothlingua activity" page logged in as "robin"
-    And "//button[@role='tab' and normalize-space(.)='North' and @tabindex='0']" "xpath_element" should exist
+    And "//button[@role='tab' and @tabindex='0'][.//*[@data-sl-card-title-text][normalize-space(.)='North']]" "xpath_element" should exist
     And "[data-sl-lesson] [role='tab'][aria-selected='true']" "css_element" should not exist
     And I observe the SmoothLingua managed Fragment requests on this page
     When I press "South"
@@ -227,3 +230,61 @@ Feature: Read the currently assigned SmoothLingua variant
     And I should see "North field work"
     And I should not see "South field work"
     And the SmoothLingua tabs should have made no managed Fragment request
+
+  @javascript @sl_v01
+  Scenario Outline: A live managed selection and submission preserve the document's navigation mode
+    Given the test user "robin" has Moodle profile language "<lang>"
+    And I log in as "robin"
+    And I save my SmoothLingua profile navigation as "<before>" through Moodle preferences
+    And I open "Cedar fieldwork" with the SmoothLingua page query "pageid=field"
+    And I choose the SmoothLingua composition "Pair A"
+    And I open SmoothLingua work "sharedjob"
+    And I enter "Common draft" in input "1" of SmoothLingua node "sharedq"
+    And I remember the SmoothLingua common field node "sharedq"
+    And the SmoothLingua navigation mode should be "<before>"
+    And I open the same SmoothLingua activity in a separate Moodle session for "robin"
+    And I save my SmoothLingua profile navigation as "<after>" through Moodle preferences
+    And the SmoothLingua lesson "New neighbour" with one page is published in "CEDAR"
+    And Moodle places SmoothLingua lesson "New neighbour" before "Cedar fieldwork"
+    And I return to the "first" SmoothLingua learner session
+    When I choose the SmoothLingua composition "Pair B"
+    Then the SmoothLingua document language should be "<lang>"
+    And the SmoothLingua common field node "sharedq" should still be mounted
+    And SmoothLingua input "1" of "sharedq" should be editable with value "Common draft"
+    And the SmoothLingua navigation mode should be "<before>"
+    And the SmoothLingua primary heading should be "Cedar fieldwork"
+    And the SmoothLingua page heading should be "Field"
+    And the SmoothLingua footer should list these targets:
+      | rel  | label                           | activity        | page          |
+      | prev | <previous> — New neighbour     | New neighbour   | new-neighbour |
+      | next | <next> — Notes                 | Cedar fieldwork | notes         |
+    When I enter "red" in input "1" of SmoothLingua node "sharedq"
+    And I activate "<done>" in SmoothLingua work "sharedjob"
+    Then SmoothLingua work "sharedjob" should show exactly one perfect result "<perfect>" beside "<redo>"
+    And the SmoothLingua navigation mode should be "<before>"
+    When I reload the page
+    Then the SmoothLingua navigation mode should be "<after>"
+    And the SmoothLingua primary heading should be "Cedar fieldwork"
+    And the SmoothLingua page heading should be "Field"
+
+    Examples:
+      | before   | after    | lang | done   | redo             | perfect    | previous         | next                |
+      | contents | panel    | en   | Done   | Redo             | Well done! | Previous lesson  | Next page           |
+      | panel    | contents | ru   | Готово | Выполнить заново | Отлично!   | Предыдущий урок  | Следующая страница  |
+
+
+  @javascript @sl_v02
+  Scenario Outline: A native managed read withdraws an obsolete protected view and rechecks the learner's access
+    Given I am on the "Cedar fieldwork" "smoothlingua activity" page logged in as "robin"
+    And I choose the SmoothLingua composition "Pair B"
+    And I bookmark the current SmoothLingua branch resources
+    And I open SmoothLingua work "sharedjob"
+    And I enter "Old owner draft" in input "1" of SmoothLingua node "sharedq"
+    When the mounted Cedar lesson becomes stale because of "<reason>"
+    And I activate SmoothLingua composition "Pair A" with "pointer"
+    Then the SmoothLingua protected view should recover correctly after "<reason>"
+
+    Examples:
+      | reason          |
+      | revoked access  |
+      | a revised owner |

@@ -72,6 +72,38 @@ final class upload_form extends moodleform {
     }
 
     /**
+     * Извлекает проверенный черновик для приёма или точного повтора уже принятой загрузки.
+     *
+     * @return int|null ID черновика либо null при ошибке поля.
+     */
+    public function get_import_draft(): ?int {
+        global $DB, $USER;
+
+        $raw = ($this->_ajaxformdata ?? $_POST)['zipfile'] ?? null;
+        if ((!is_string($raw) && !is_int($raw)) || (int) $raw <= 0 || (string) (int) $raw !== (string) $raw) {
+            $this->show_zip_error(get_string('required'));
+            return null;
+        }
+        $draftid = (int) $raw;
+        $DB->mark_tables_for_primary('smoothlingua_import');
+        if ($this->is_submitted() && $DB->record_exists('smoothlingua_import', [
+            'userid' => $USER->id, 'draftitemid' => $draftid,
+        ])) {
+            return $draftid;
+        }
+        return $this->get_data() === null ? null : $draftid;
+    }
+
+    /**
+     * Показывает ошибку повторной проверки при приёме ZIP.
+     *
+     * @param string $message Локализованная ошибка загрузки.
+     */
+    public function show_zip_error(string $message): void {
+        $this->_form->setElementError('zipfile', $message);
+    }
+
+    /**
      * Проверяет метаданные файла в черновой области текущего пользователя.
      *
      * @return string|null Сообщение об ошибке или null при допустимом черновике.

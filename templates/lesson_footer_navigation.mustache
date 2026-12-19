@@ -1,0 +1,58 @@
+{{!
+    This file is part of Moodle - http://moodle.org/
+
+    Moodle is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+
+    Moodle is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with Moodle.  If not, see <http://www.gnu.org/licenses/>.
+}}
+{{!
+    @template mod_smoothlingua/lesson_footer_navigation
+
+    Нижняя навигация по допущенным страницам и урокам.
+
+    Classes required for JS:
+    * none
+
+    Data attributes required for JS:
+    * none
+
+    Context variables required for this template:
+    * haslinks Есть хотя бы одна цель.
+    * previous Допущенная предыдущая цель или null.
+    * next Допущенная следующая цель или null.
+    * previous.url, next.url Канонические адреса целей.
+    * previous.label, next.label Локализованные подписи до экранирования.
+
+    Example context (json):
+    {
+        "haslinks": true,
+        "previous": null,
+        "next": {
+            "kind": "page",
+            "url": "/mod/smoothlingua/view.php?id=4&page=148de9c5a7a44d19e56cd9ae1a554bf67847afb0c58f6e12fa29ac7ddfca9940",
+            "label": "Next page — Practice & review"
+        }
+    }
+}}
+{{#haslinks}}
+    <nav class="d-flex flex-wrap justify-content-between gap-2 mt-3"
+         aria-label="{{#str}}lessonfooternavigation, mod_smoothlingua{{/str}}">
+        {{#previous}}
+            <a class="btn btn-outline-secondary me-auto mw-100 text-wrap text-break"
+               rel="prev" href="{{url}}">{{label}}</a>
+        {{/previous}}
+        {{#next}}
+            <a class="btn btn-outline-secondary ms-auto mw-100 text-wrap text-break"
+               rel="next" href="{{url}}">{{label}}</a>
+        {{/next}}
+    </nav>
+{{/haslinks}}

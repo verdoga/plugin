@@ -29,6 +29,7 @@ declare(strict_types=1);
 use Behat\Gherkin\Node\PyStringNode;
 use Behat\Gherkin\Node\TableNode;
 use Behat\Mink\Driver\BrowserKitDriver;
+use Behat\Mink\Element\DocumentElement;
 use Behat\Mink\Element\NodeElement;
 use Behat\Mink\Selector\Xpath\Escaper;
 use Behat\Mink\Session;
@@ -620,6 +621,363 @@ final class behat_mod_smoothlingua_manualreview extends behat_base {
         }
     }
 
+    /**
+     * @Then /^accepted SmoothLingua work "([^"]+)" has review flags "([01]),([01])"$/
+     * @param string $work Имя фактически принятой попытки.
+     * @param string $peer Отметка взаимопроверки.
+     * @param string $teacher Отметка проверки преподавателем.
+     */
+    public function assert_accepted_review_flags(string $work, string $peer, string $teacher): void {
+        global $DB;
+        $attempt = $DB->get_record('smoothlingua_attempt', ['id' => $this->accepted[$work]['attemptid']],
+            'id,ispeerreviewed,isteacherreviewed', MUST_EXIST);
+        $this->check((int) $attempt->ispeerreviewed === (int) $peer && (int) $attempt->isteacherreviewed === (int) $teacher,
+            "Expected review flags $peer,$teacher for $work.");
+    }
+
+    /**
+     * @Then /^Moodle has SmoothLingua review notifications only for:$/
+     * @param TableNode $recipients Полный перечень пар получателя и стадии с ожидаемым количеством.
+     */
+    public function assert_review_notification_recipients(TableNode $recipients): void {
+        global $DB;
+        [$matches, $params] = $DB->get_in_or_equal(['peerreviewcompleted', 'teacherreviewcompleted']);
+        $rows = $DB->get_records_select('notifications', "component = ? AND eventtype $matches",
+            ['mod_smoothlingua', ...$params], 'id', 'id,useridto,eventtype');
+        $actual = [];
+        foreach ($rows as $row) {
+            $key = $row->useridto . ':' . $row->eventtype;
+            $actual[$key] = ($actual[$key] ?? 0) + 1;
+        }
+        $expected = [];
+        foreach ($recipients->getHash() as $row) {
+            $key = $this->user($row['user'])->id . ':' . $row['provider'];
+            if ((int) $row['count'] > 0) {
+                $expected[$key] = (int) $row['count'];
+            }
+        }
+        ksort($actual);
+        ksort($expected);
+        $this->check($actual === $expected,
+            'Unexpected Moodle notification recipients or counts: ' . json_encode($actual, JSON_THROW_ON_ERROR));
+    }
+
+    /**
+     * @When /^I confirm the remaining SmoothLingua peer position for "([^"]+)" in "([^"]+)" as "(q|none)"$/
+     * @param string $work Заголовок работы в очереди.
+     * @param string $course Краткое имя курса.
+     * @param string $actor Последний проверяющий или сценарий с единственной позицией.
+     */
+    public function confirm_second_peer_position(string $work, string $course, string $actor): void {
+        if ($actor === 'none') {
+            return;
+        }
+        $this->execute('behat_auth::i_log_out');
+        $this->execute('behat_auth::i_log_in_as', [$actor]);
+        $this->open_review_queue('peer', $course);
+        $this->queued_reviews($work);
+        $this->find_link("Open review for $work")->click();
+        $this->find_button('Confirm review')->press();
+        $this->execute('behat_general::assert_page_contains_text', ['Review confirmed.']);
+    }
+
+    /**
+     * @When /^I save the author result for SmoothLingua review "([^"]+)" as "([^"]+)"$/
+     * @param string $review Исходная ссылка отдельной позиции из очереди.
+     * @param string $name Имя ожидаемой авторской ссылки.
+     */
+    public function save_review_author_result(string $review, string $name): void {
+        [$cmid, $workid] = $this->review_identity($this->addresses[$review]);
+        $this->addresses[$name] = $this->url('review.php', ['cmid' => $cmid, 'reviewid' => $workid]);
+    }
+
+    /**
+     * @When /^I follow the SmoothLingua popup notification "([^"]+)" for result "([^"]+)"$/
+     * @param string $subject Полная локализованная тема уведомления.
+     * @param string $name Имя ожидаемой авторской ссылки.
+     */
+    public function follow_review_popup_notice(string $subject, string $name): void {
+        $popover = $this->find('css', '#nav-notification-popover-container');
+        $recipient = (int) $popover->getAttribute('data-userid');
+        $this->check($recipient > 0, 'The notification popover did not identify its recipient.');
+        $xpath = './/*[@data-region="notification-content-item-container"]/a[@data-action="content-item-link"'
+            . ' and contains(@aria-label, ' . (new Escaper())->escapeLiteral($subject) . ')]';
+        $expected = $this->addresses[$name]->out(false);
+        $notification = $this->spin(function () use ($popover, $xpath, $recipient, $subject, $expected): NodeElement|false {
+            foreach ($popover->findAll('xpath', $xpath) as $link) {
+                if ($this->matches_review_popup_notice($link, $recipient, $subject, $expected)) {
+                    return $link;
+                }
+            }
+            return false;
+        }, exception: new RuntimeException("The notification popover did not link $subject to the exact work."));
+        $notification->click();
+        $this->spin(
+            fn(): bool => $this->getSession()->getCurrentUrl() === $expected,
+            exception: new RuntimeException('The notification did not open the exact author result.'),
+        );
+    }
+
+    /**
+     * Сопоставляет ссылку штатного popup с записью получателя и точной работой.
+     *
+     * @param NodeElement $link Ссылка из строки уведомления Moodle.
+     * @param int $recipient Идентификатор пользователя текущего popup.
+     * @param string $subject Полная локализованная тема уведомления.
+     * @param string $expected Канонический URL авторского результата.
+     */
+    private function matches_review_popup_notice(NodeElement $link, int $recipient, string $subject, string $expected): bool {
+        global $DB;
+        $itemid = $link->getParent()->getAttribute('data-id');
+        $id = (int) $itemid;
+        if ($id <= 0 || (string) $id !== $itemid) {
+            return false;
+        }
+        $notice = $DB->get_record('notifications', ['id' => $id, 'useridto' => $recipient, 'component' => 'mod_smoothlingua'],
+            'id,eventtype,subject,contexturl');
+        if ($notice === false || !in_array($notice->eventtype, ['peerreviewcompleted', 'teacherreviewcompleted'], true)
+                || $notice->subject !== $subject || $notice->contexturl !== $expected) {
+            return false;
+        }
+
+        // Штатный popup сначала отмечает запись прочитанной и затем открывает её contexturl.
+        $markread = new moodle_url('/message/output/popup/mark_notification_read.php', ['notificationid' => $id]);
+        $href = $link->getAttribute('href');
+        return $href === $markread->out(false) || $href === $expected;
+    }
+
+    /**
+     * @Then /^the SmoothLingua email to "([^"]+)" with subject "([^"]+)" links result "([^"]+)" labelled "([^"]+)":$/
+     * @param string $username Получатель принятого письма.
+     * @param string $subject Полная тема письма.
+     * @param string $result Имя ожидаемой авторской ссылки.
+     * @param string $label Локализованная подпись ссылки.
+     * @param TableNode $fragments Обязательные и запрещённые фрагменты тела письма.
+     */
+    public function assert_review_mail(
+        string $username,
+        string $subject,
+        string $result,
+        string $label,
+        TableNode $fragments,
+    ): void {
+        $catcher = new \core\test\mailpit_email_catcher(TEST_EMAILCATCHER_API_SERVER);
+        $email = $this->user($username)->email;
+        $matches = new CallbackFilterIterator($catcher->get_messages(showdetails: true),
+            static fn(\core\test\message $mail): bool => $mail->get_subject() === $subject && $mail->has_recipient($email));
+        $bodies = [];
+        foreach ($matches as $mail) {
+            $this->check(iterator_count($mail->get_recipients()) === 1
+                && iterator_count($mail->get_cc()) === 0 && iterator_count($mail->get_bcc()) === 0,
+                'A review email included an unintended recipient.');
+            $bodies[] = $mail->get_body_text();
+        }
+        $this->check(count($bodies) === 1 && is_string($bodies[0]), 'Expected one matching plain-text email.');
+        $url = $this->addresses[$result]->out(false);
+        $plain = str_replace("\r\n", "\n", $bodies[0]);
+        $this->check(str_contains($plain, "$label\n$url") && !str_contains($plain, '&amp;reviewid'),
+            'The plain-text email did not contain the exact unescaped author URL and link label.');
+        foreach ($fragments->getHash() as $row) {
+            $this->check(str_contains($plain, $row['fragment']) === ($row['visible'] === 'yes'),
+                'The review email has unexpected content: ' . $row['fragment']);
+        }
+    }
+
+    /**
+     * @When /^I (allow|prohibit) learners to view SmoothLingua lesson "([^"]+)"$/
+     * @param string $access Решение о полномочии просмотра.
+     * @param string $lesson Элемент курса, для которого меняется право.
+     */
+    public function change_review_author_access(string $access, string $lesson): void {
+        $context = context_module::instance($this->module_id($lesson));
+        $student = get_archetype_roles('student');
+        $role = reset($student);
+        $this->check($role !== false, 'The standard student role is required.');
+        if ($access === 'prohibit') {
+            assign_capability('mod/smoothlingua:view', CAP_PROHIBIT, $role->id, $context->id, true);
+        } else {
+            unassign_capability('mod/smoothlingua:view', $role->id, $context->id);
+        }
+    }
+
+    /**
+     * @Then /^SmoothLingua result "([^"]+)" with (module "([^"]+)"|review "([^"]+)") denies access without exposing "([^"]+)"$/
+     * @param string $name Разрешённый исходный адрес получателя.
+     * @param string $variant Вид изменяемого параметра.
+     * @param string $lesson Подставляемый действительный модуль.
+     * @param string $review Имя наблюдавшейся чужой позиции.
+     * @param string $private Фрагменты закрытых данных.
+     */
+    public function deny_changed_review_result(
+        string $name,
+        string $variant,
+        string $lesson,
+        string $review,
+        string $private,
+    ): void {
+        $url = clone $this->addresses[$name];
+        if (str_starts_with($variant, 'module')) {
+            $url->param('cmid', $this->module_id($lesson));
+        } else {
+            [, $workid] = $this->review_identity($this->addresses[$review]);
+            $url->param('reviewid', $workid);
+        }
+        $this->assert_route_denied($url, $private);
+    }
+
+    /**
+     * @When /^I open the author history from SmoothLingua result "([^"]+)"$/
+     * @param string $name Имя точного авторского результата.
+     */
+    public function open_author_review_attempt(string $name): void {
+        global $DB;
+        $result = $this->addresses[$name];
+        $links = $DB->get_records('smoothlingua_reviewattempt', ['workid' => (int) $result->get_param('reviewid')],
+            'id', 'id,attemptid');
+        $this->check(count($links) === 1, 'Expected exactly one accepted attempt in the reviewed work.');
+        $link = reset($links);
+        $this->visit($this->url('workhistory.php', ['id' => (int) $result->get_param('cmid'), 'attemptid' => $link->attemptid]));
+    }
+
+    /**
+     * @When /^I open the SmoothLingua saved submission$/
+     */
+    public function open_required_saved_submission(): void {
+        $links = $this->member_links();
+        $this->check(count($links) === 1, 'The reviewer was not given the exact saved submission link.');
+        $links[0]->click();
+        $this->check((new moodle_url($this->getSession()->getCurrentUrl()))->get_path() === '/mod/smoothlingua/workhistory.php',
+            'The saved submission did not open the protected work history.');
+    }
+
+    /**
+     * @Given /^SmoothLingua recipient "([^"]+)" uses language "(en|ru)"$/
+     * @param string $username Получатель уведомления.
+     * @param string $language Код установленного языкового пакета.
+     */
+    public function set_recipient_language(string $username, string $language): void {
+        global $CFG;
+        require_once($CFG->dirroot . '/user/lib.php');
+        $this->check(isset(get_string_manager()->get_list_of_translations()[$language]),
+            "Install the $language language pack in the Behat dataroot.");
+        user_update_user((object) ['id' => $this->user($username)->id, 'lang' => $language], false);
+    }
+
+    /**
+     * @When /^I set the SmoothLingua "(importnotification|peerreviewcompleted|teacherreviewcompleted)" notification switches to popup "([01])" and email "([01])"$/
+     * @param string $provider Имя провайдера Moodle.
+     * @param string $popup Желаемое состояние веб-уведомлений.
+     * @param string $email Желаемое состояние электронной почты.
+     */
+    public function set_review_notification_switches(string $provider, string $popup, string $email): void {
+        $switches = ['popup' => $popup, 'email' => $email];
+        foreach ($switches as $channel => $value) {
+            $name = "message_provider_mod_smoothlingua_{$provider}_{$channel}";
+            $toggle = $this->find('css', '#' . $name);
+            if ($toggle->isChecked() !== ($value === '1')) {
+                $toggle->click();
+                $this->execute('behat_general::wait_until_the_page_is_ready');
+            }
+            $this->execute('behat_forms::the_field_matches_value', [$name, $value]);
+        }
+        $this->getSession()->reload();
+        foreach ($switches as $channel => $value) {
+            $this->execute('behat_forms::the_field_matches_value', ["message_provider_mod_smoothlingua_{$provider}_{$channel}", $value]);
+        }
+    }
+
+    /**
+     * @When /^SmoothLingua authors "([^"]+)" submit pass "(\d+)" of "(\d+)" in speaking chat "([^"]+)"$/
+     * @param string $authors Авторы прохода через запятую.
+     * @param string $pass Текущий проход.
+     * @param string $total Число проходов.
+     * @param string $chat Имя сохранённого адреса чата.
+     */
+    public function submit_review_speaking_pass(string $authors, string $pass, string $total, string $chat): void {
+        foreach (explode(',', $authors) as $author) {
+            $this->execute('behat_auth::i_log_in_as', [$author]);
+            $this->execute('behat_mod_smoothlingua_speaking::visit_url', [$chat]);
+            $this->execute('behat_mod_smoothlingua_speaking::cycle_label', ["Pass $pass of $total", 'pass']);
+            $this->execute('behat_mod_smoothlingua_speaking::send_text', ["$author proof in pass $pass"]);
+            $this->execute('behat_mod_smoothlingua_speaking::press_action', ['Done']);
+            $this->execute('behat_mod_smoothlingua_speaking::see_status', ['Speaking work submitted.']);
+            $this->execute('behat_auth::i_log_out');
+        }
+    }
+
+    /**
+     * @When /^I complete speaking pass "([23])" of "([^"]+)" as "([^"]+)"$/
+     * @param string $total Число проходов.
+     * @param string $chat Имя сохранённого чата.
+     * @param string $authors Имена авторов через запятую.
+     */
+    public function complete_final_review_pass(string $total, string $chat, string $authors): void {
+        if ($total === '3') {
+            $this->execute('behat_mod_smoothlingua_speaking::learners_confirm', [$authors, $chat]);
+            $this->submit_review_speaking_pass($authors, '3', '3', $chat);
+        }
+    }
+
+    /**
+     * @Then /^Moodle sent SmoothLingua notifications for "([^"]+)" with "([01]),([01])" per author for result "([^"]+)"(?: plus two to "([^"]+)" for result "([^"]+)")?$/
+     * @param string $authors Имена всех адресатов через запятую.
+     * @param string $peer Число сообщений о взаимопроверке для каждого адресата.
+     * @param string $teacher Число сообщений о проверке преподавателем для каждого адресата.
+     * @param string $result Ожидаемый точный адрес авторского результата.
+     * @param string|null $repeatuser Единственный автор новой попытки после пересдачи.
+     * @param string|null $repeatresult Имя ссылки на версию после пересдачи.
+     */
+    public function assert_rotation_notifications(
+        string $authors,
+        string $peer,
+        string $teacher,
+        string $result,
+        ?string $repeatuser = null,
+        ?string $repeatresult = null,
+    ): void {
+        global $DB;
+        $expected = [];
+        $url = $this->addresses[$result]->out(false);
+        foreach (explode(',', $authors) as $author) {
+            $id = $this->user($author)->id;
+            if ($peer === '1') {
+                $expected[] = "$id:peerreviewcompleted:$url";
+            }
+            if ($teacher === '1') {
+                $expected[] = "$id:teacherreviewcompleted:$url";
+            }
+        }
+        if ($repeatuser !== null && $repeatresult !== null) {
+            $id = $this->user($repeatuser)->id;
+            $repeaturl = $this->addresses[$repeatresult]->out(false);
+            $expected[] = "$id:peerreviewcompleted:$repeaturl";
+            $expected[] = "$id:teacherreviewcompleted:$repeaturl";
+        }
+        [$scope, $params] = $DB->get_in_or_equal(['peerreviewcompleted', 'teacherreviewcompleted']);
+        $rows = $DB->get_records_select('notifications', "component = ? AND eventtype $scope",
+            ['mod_smoothlingua', ...$params], 'id', 'id,useridto,eventtype,contexturl');
+        $actual = [];
+        foreach ($rows as $row) {
+            $actual[] = "$row->useridto:$row->eventtype:$row->contexturl";
+        }
+        sort($expected);
+        sort($actual);
+        $this->check($actual === $expected, 'Unexpected authors, review stages or notification counts for the speaking work.');
+    }
+
+    /**
+     * @Then /^the SmoothLingua history distinguishes an empty written answer from "([^"]+)"$/
+     * @param string $omitted Локализованная подпись отсутствующего ответа.
+     */
+    public function distinguish_empty_review_answer(string $omitted): void {
+        $main = $this->find('css', '#region-main');
+        $empty = array_filter($main->findAll('css', '.sl-written-answer'), static function (NodeElement $answer): bool {
+            return trim($answer->getText()) === '' && $answer->find('css', 'script,iframe,img,textarea') === null;
+        });
+        $this->check(count($empty) === 1, 'Expected one explicit empty written answer in the protected history.');
+        $this->check(str_contains($main->getText(), $omitted), 'Expected the omitted-answer marker on a separate field.');
+    }
+
     /** Проверяет, что предусловие теста выполнено. */
     private function check(bool $condition, string $message): void {
         if (!$condition) {
@@ -752,16 +1110,36 @@ final class behat_mod_smoothlingua_manualreview extends behat_base {
         $return = $this->getSession()->getCurrentUrl();
         try {
             $this->visit($url);
-            $this->check_denial($private);
+            $this->check_denial($private, $url);
         } finally {
             $this->getSession()->visit($return);
         }
     }
 
     /** Проверяет локализованный отказ и отсутствие формы или раскрытых данных. */
-    private function check_denial(string $private): void {
+    private function check_denial(string $private, ?moodle_url $requested = null): void {
         $document = $this->getSession()->getPage();
         $text = $document->getText();
+        $controls = 'form input[name="operationkey"], form textarea[name="comment"], '
+            . '.smoothlingua-review-result, .sl-written-answer';
+        $this->check($document->find('css', $controls) === null, 'Denied response exposed the review form or result.');
+        $html = $document->getContent();
+        foreach (array_filter(explode(',', $private)) as $fragment) {
+            $this->check(!str_contains($html, $fragment) && !str_contains($text, $fragment),
+                'Denied response exposed private work information.');
+        }
+
+        $landing = new moodle_url($this->getSession()->getCurrentUrl());
+        $corepaths = [
+            (new moodle_url('/enrol/index.php'))->get_path(),
+            (new moodle_url('/course/view.php'))->get_path(),
+        ];
+        if (in_array($landing->get_path(), $corepaths, true)) {
+            $this->check($requested !== null && $this->is_core_review_denial($requested, $landing, $document),
+                'Expected a Moodle access refusal for the course of the requested review.');
+            return;
+        }
+
         $expected = [
             'This review work is unavailable.',
             get_string('acceptedworkmissing', 'mod_smoothlingua'),
@@ -772,11 +1150,48 @@ final class behat_mod_smoothlingua_manualreview extends behat_base {
         ];
         $this->check(array_any($expected, static fn(string $notice): bool => stripos($text, $notice) !== false),
             'An explicit unavailable or Moodle permission response was expected.');
-        $this->check($document->find('css', 'form input[name="operationkey"], form textarea[name="comment"]') === null,
-            'Denied response exposed the confirmation form.');
-        foreach (array_filter(explode(',', $private)) as $fragment) {
-            $this->check(!str_contains($document->getContent(), $fragment), 'Denied response exposed private work information.');
+    }
+
+    /**
+     * Распознаёт штатный отказ Moodle в доступе к курсу или элементу запрошенной работы.
+     *
+     * @param moodle_url $requested Исходный GET-адрес проверки или личной истории.
+     * @param moodle_url $landing Конечный адрес браузера до восстановления страницы.
+     * @param DocumentElement $document Ответ, показанный пользователю.
+     */
+    private function is_core_review_denial(moodle_url $requested, moodle_url $landing, DocumentElement $document): bool {
+        global $CFG;
+        $moduleparam = match ($requested->get_path()) {
+            $this->url('review.php')->get_path() => 'cmid',
+            $this->url('workhistory.php')->get_path() => 'id',
+            default => null,
+        };
+        if ($moduleparam === null) {
+            return false;
         }
+        $module = get_coursemodule_from_id('smoothlingua', (int) $requested->get_param($moduleparam));
+        if ($module === false) {
+            return false;
+        }
+        $lang = $document->find('css', 'html')?->getAttribute('lang');
+        $strings = get_string_manager();
+        $enrolment = new moodle_url('/enrol/index.php', ['id' => (int) $module->course]);
+        if ($landing->out(false) === $enrolment->out(false)) {
+            $notice = $document->find('css', '#region-main #notice');
+            $message = $strings->get_string('notenrollable', 'enrol', null, $lang);
+            return $notice !== null && trim($notice->getText()) === $message;
+        }
+
+        require_once($CFG->dirroot . '/course/lib.php');
+        $course = course_get_url((int) $module->course);
+        if ($course === null || $landing->out(false) !== $course->out(false)) {
+            return false;
+        }
+        $message = $strings->get_string('activityiscurrentlyhidden', 'core', null, $lang);
+        $literal = (new Escaper())->escapeLiteral($message);
+        $notices = $document->findAll('css', '#user-notifications .alert-info[role="alert"]');
+        return array_any($notices, static fn(NodeElement $notice): bool =>
+            $notice->find('xpath', './self::*[text()[normalize-space(.) = ' . $literal . ']]') !== null);
     }
 
     /** Возвращает нативный драйвер, сохраняющий исходные значения HTML-формы. */

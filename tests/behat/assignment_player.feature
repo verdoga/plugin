@@ -80,12 +80,12 @@ Feature: SmoothLingua learners work in their own assignment and pass
     And I reload the page
     Then the SmoothLingua composition "Pair A" should show pass "1" as "complete"
     And the SmoothLingua composition "Pair B" should show pass "1" as "incomplete"
-    And SmoothLingua page "Field" should be not completed in both page navigations
+    And the SmoothLingua statistics should report "0" of 1 completed pages
     When I choose the SmoothLingua composition "Pair B"
     And I submit "red" in SmoothLingua branch work "1"
     And I reload the page
     Then the SmoothLingua composition "Pair B" should show pass "1" as "complete"
-    And SmoothLingua page "Field" should be completed in both page navigations
+    And the SmoothLingua statistics should report "1" of 1 completed pages
     And I run all adhoc tasks
     And I log out
     And I am on the "FIELD" course page logged in as "teacher"
@@ -99,7 +99,7 @@ Feature: SmoothLingua learners work in their own assignment and pass
     And I submit "blue" in SmoothLingua branch work "1"
     And I reload the page
     Then the SmoothLingua composition "Pair B" should show pass "1" as "incomplete"
-    And SmoothLingua page "Field" should be not completed in both page navigations
+    And the SmoothLingua statistics should report "0" of 1 completed pages
     And I run all adhoc tasks
     And I log out
     And I am on the "FIELD" course page logged in as "teacher"
@@ -346,12 +346,15 @@ Feature: SmoothLingua learners work in their own assignment and pass
     And I use "Redo" in SmoothLingua branch work "1"
     And I press "South"
     Then SmoothLingua branch work "1" should be ready to submit as "southjob"
-    When I submit "red" in SmoothLingua branch work "1"
-    And I reload the page
+    When I open SmoothLingua work "southjob"
+    And I enter "red" in input "1" of SmoothLingua node "southq"
+    And I activate "Done" in SmoothLingua work "southjob"
+    Then SmoothLingua input "1" of "southq" should be read-only with value "red"
+    When I reload the page
     And I press "South"
     Then SmoothLingua branch work "1" should be ready to submit as "southjob"
     And SmoothLingua branch work "1" should be editable with value ""
-    And SmoothLingua page "Field" should be not completed in both page navigations
+    And "//dl[@data-sl-statistics][count(dt)=1 and count(dd)=1][dt[normalize-space(.)='Lesson progress']][dd[normalize-space(.)='Statistics unavailable']][not(.//time)]" "xpath_element" should exist
     And "Swap roles" "button" should not exist
     And "a[href*='workhistory.php']" "css_element" should not exist
     And I log out
@@ -473,3 +476,118 @@ Feature: SmoothLingua learners work in their own assignment and pass
     And I should see "cedar"
     And I should see "birch"
     And SmoothLingua review stage "Teacher review" shows "Pending"
+
+  @javascript @sl_a01
+  Scenario Outline: Group-assigned practice limits marks and praise to the current participant and assignment
+    Given the following SmoothLingua lesson "Assigned trails" is published in "FIELD":
+      | id          | parent    | type     | title            | answer | include |
+      | live-routes |           | variants | Live routes      |        |         |
+      | live-north  | live-routes | variant | Live North      |        |         |
+      | live-n-job  | live-north | task    | North trail      |        |         |
+      | live-n-q    | live-n-job | question | Field colour    | red    |         |
+      | live-south  | live-routes | variant | Live South      |        |         |
+      | live-s-job  | live-south | task    | South trail      |        |         |
+      | live-s-q    | live-s-job | question | Field colour    | red    |         |
+      | live-west   | live-routes | variant | Live West       |        | <west>    |
+      | live-w-job  | live-west | task     | West trail       |        | <west>    |
+      | live-w-q    | live-w-job | question | Field colour     | red    | <west>    |
+    And the SmoothLingua lesson "Assigned trails" has group mode "Visible groups"
+    And I log in as "teacher"
+    And I open the SmoothLingua "speech" assignments page for "FIELD"
+    And I set the field "Select Live routes" to "1"
+    And I set the field "Swap roles" to "1"
+    And I preview SmoothLingua "Replace groups" in "<mode>" mode for "<group>"
+    And I press "Apply changes"
+    And I log out
+    When I am on the "Assigned trails" "smoothlingua activity" page logged in as "robin"
+    And I choose the SmoothLingua composition "<group>"
+    And I remember the SmoothLingua composition "<group>" as "initial trail"
+    Then the SmoothLingua composition "<group>" should show pass "1" as "incomplete"
+    And the SmoothLingua statistics should report "0" of 1 completed pages
+    And "[data-sl-work-perfect]" "css_element" should not exist
+    When the learners "<participants>" submit and rotate SmoothLingua pass 1 in "Assigned trails" for "<group>"
+    Then SmoothLingua should open pass "2" for "<last>" with branch order "<order>"
+    When I log out
+    And I am on the "Assigned trails" "smoothlingua activity" page logged in as "robin"
+    And I choose the SmoothLingua composition "<group>"
+    Then the SmoothLingua composition "<group>" should show pass "2" as "incomplete"
+    And the SmoothLingua composition "<group>" should have the next role after "initial trail" in "<order>"
+    And SmoothLingua branch work "1" should be editable with value ""
+    And "[data-sl-work-perfect]" "css_element" should not exist
+    When I submit "red" in SmoothLingua branch work "1"
+    Then "[data-sl-work-perfect]" "css_element" should be visible
+    When I log out
+    And I am on the "Assigned trails" "smoothlingua activity" page logged in as "wren"
+    And I choose the SmoothLingua composition "<group>"
+    Then SmoothLingua branch work "1" should be editable with value ""
+    And "[data-sl-work-perfect]" "css_element" should not exist
+    When I log out
+    And I am on the "Assigned trails" "smoothlingua activity" page logged in as "outsider"
+    Then "[data-sl-work-perfect]" "css_element" should not exist
+    And the authenticated SmoothLingua document and player data should omit:
+      | North trail |
+      | South trail |
+      | West trail  |
+
+    Examples:
+      | mode  | group  | participants   | last | order                          | west |
+      | Pair  | Pair A | robin,wren     | wren | Live North,Live South           | no   |
+      | Group | Trio   | robin,wren,jay | jay  | Live North,Live South,Live West | yes  |
+
+  @javascript @sl_a02
+  Scenario Outline: Each participant supplies separate speaking evidence in the joint Moodle chat
+    Given the following SmoothLingua lesson "Paired journal" is published in "FIELD":
+      | id       | parent | type     | title         |
+      | pairtalk |        | speaking | Pair journal  |
+    And the SmoothLingua lesson "Paired journal" has group mode "Visible groups"
+    And I log in as "teacher"
+    And I open the SmoothLingua "speech" assignments page for "FIELD"
+    And I set the field "Select Pair journal" to "1"
+    And I preview SmoothLingua "Replace groups" in "Pair" mode for "Pair A"
+    And I press "Apply changes"
+    And I log out
+    When I am on the "Paired journal" "smoothlingua activity" page logged in as "robin"
+    And I open the player speaking chat for "pairtalk"
+    Then speaking "Done" should be unavailable
+    When I submit SmoothLingua speaking evidence "<kind>" named "Robin first proof"
+    And I press speaking "Done"
+    And I remember the speaking address as "paired journal"
+    And I return to the speaking player tab
+    And I reload the page
+    Then the SmoothLingua statistics should report "1" of 1 completed pages
+    And I remember the first accepted SmoothLingua speaking dates
+    And "[data-sl-work-perfect]" "css_element" should not exist
+    When I log out
+    And I am on the "Paired journal" "smoothlingua activity" page logged in as "wren"
+    And I open the player speaking chat for "pairtalk"
+    Then speaking "Done" should be unavailable
+    When I submit SmoothLingua speaking evidence "<kind>" named "Wren independent proof"
+    And I press speaking "Done"
+    And I return to the speaking player tab
+    And I reload the page
+    Then the SmoothLingua statistics should report "1" of 1 completed pages
+    And "[data-sl-work-perfect]" "css_element" should not exist
+    When I log out
+    And I am on the "Paired journal" "smoothlingua activity" page logged in as "robin"
+    And I open the player speaking chat for "pairtalk"
+    And I press speaking "Redo"
+    Then speaking "Send" should be available
+    And speaking "Done" should be unavailable
+    When I submit SmoothLingua speaking evidence "<kind>" named "Robin new proof"
+    And the next SmoothLingua speaking submission can receive a distinct date
+    And I press speaking "Done"
+    And I return to the speaking player tab
+    And I reload the page
+    Then the SmoothLingua speaking dates should keep the original start and completion with a new latest submission
+    And "[data-sl-work-perfect]" "css_element" should not exist
+    When I log out
+    And I log in as "outsider"
+    Then the speaking address "paired journal" should deny access without revealing "Robin new proof"
+
+    Examples:
+      | kind |
+      | text |
+    @sl_requires_microphone
+    Examples:
+      | kind  |
+      | voice |

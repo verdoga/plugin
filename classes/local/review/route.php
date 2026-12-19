@@ -341,8 +341,17 @@ final class route {
      * @param array<string,array<int,stdClass>> $decisions Текущие позиции.
      * @param array $route Вычисленный маршрут.
      * @param int $actorid Проверенный инициатор или системный 0.
+     * @param bool $recordnotices Принимаются новые события, а не восстанавливается прежнее состояние.
      */
-    public static function apply(cm_info $cm, stdClass $row, array $links, array $decisions, array $route, int $actorid): void {
+    public static function apply(
+        cm_info $cm,
+        stdClass $row,
+        array $links,
+        array $decisions,
+        array $route,
+        int $actorid,
+        bool $recordnotices = true,
+    ): void {
         global $DB;
 
         $changes = [];
@@ -350,7 +359,10 @@ final class route {
         foreach ($route['stages'] as $kind => $stage) {
             self::allocate($cm, $row, $kind, $stage['recipients'], $decisions[$kind], $actorid, $now);
             if ($stage['counted'] !== []) {
-                coverage::stamp($kind, $links, $stage['counted']);
+                $authors = coverage::stamp($kind, $links, $stage['counted']);
+                if ($recordnotices && $stage['state'] === 'reviewed' && $authors !== []) {
+                    notice::record((int) $row->courseid, (int) $row->lessonid, (int) $row->id, $kind, $authors, $now);
+                }
             }
             if ($stage['state'] !== $row->{$kind . 'state'} || $stage['reason'] !== $row->{$kind . 'reason'}) {
                 $changes[$kind . 'state'] = $stage['state'];

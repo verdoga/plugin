@@ -477,7 +477,8 @@ final class behat_mod_smoothlingua_meeting_access extends behat_base {
     public function remember_speaking_branch(string $name): void {
         $source = $this->only_speaking_source();
         $scope = $this->find('css', '[data-sl-node-source="' . $source . '"]');
-        $this->branches[$name] = ['source' => $source, 'title' => $this->find('css', '[data-sl-title]', false, $scope)->getText()];
+        $title = $this->find('css', '[data-sl-title] [data-sl-card-title-text]', false, $scope)->getText();
+        $this->branches[$name] = ['source' => $source, 'title' => $title];
     }
 
     /**

@@ -22,12 +22,14 @@ use core\context\module;
 use core\context\system;
 use core\lock\lock;
 use core\lock\lock_config;
+use core\task\manager;
 use core_course\modinfo;
 use mod_smoothlingua\local\assignment\cycle;
 use mod_smoothlingua\local\assignment\peer_rules;
 use mod_smoothlingua\local\assignment\reconcile;
 use mod_smoothlingua\local\meeting\erasure;
 use mod_smoothlingua\local\review\review_erasure;
+use mod_smoothlingua\task\process_review_source;
 use moodle_exception;
 use stdClass;
 use Throwable;
@@ -74,7 +76,7 @@ final class cleanup {
             throw new moodle_exception('activecontentcleanup', 'mod_smoothlingua');
         }
         self::require_tree_links($content);
-        return self::discard_tree($content, $rowlimit);
+        return self::discard_tree($content, $rowlimit, protectreferences: true);
     }
 
     /**
@@ -153,7 +155,15 @@ final class cleanup {
             return;
         }
         self::require_permanent_file($asset, $contextid);
+        self::require_unreferenced_asset_area($systemid, self::STAGED, $assetid);
+        $files = $storage->get_area_files($systemid, 'mod_smoothlingua', self::STAGED, $assetid, '', false, 0, 0, 2);
+        if ($files !== [] && (count($files) !== 1 || !self::matches_asset(reset($files), $asset))) {
+            throw new moodle_exception('assetmismatch', 'mod_smoothlingua');
+        }
         $storage->delete_area_files($systemid, 'mod_smoothlingua', self::STAGED, $assetid);
+        if ($storage->get_area_files($systemid, 'mod_smoothlingua', self::STAGED, $assetid, '', true, 0, 0, 1) !== []) {
+            throw new moodle_exception('assetmismatch', 'mod_smoothlingua');
+        }
     }
 
     /**
@@ -253,6 +263,21 @@ final class cleanup {
         if ($DB->record_exists_sql($sql, ['contentid' => $content->id])) {
             throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');
         }
+        $sql = "SELECT 1
+                  FROM {smoothlingua_nodecontent} child
+             LEFT JOIN {smoothlingua_page} p ON p.id = child.pageid
+             LEFT JOIN {smoothlingua_nodecontent} parent ON parent.id = child.parentid
+                 WHERE (p.contentid = :pageowner OR parent.contentid = :parentowner) AND child.contentid <> :childowner
+                 UNION ALL
+                SELECT 1
+                  FROM {smoothlingua_data} child
+                  JOIN {smoothlingua_data} parent ON parent.id = child.parentid
+                  JOIN {smoothlingua_nodecontent} n ON n.id = parent.nodecontentid
+                 WHERE n.contentid = :dataowner AND child.nodecontentid <> n.id";
+        $params = array_fill_keys(['pageowner', 'parentowner', 'childowner', 'dataowner'], $content->id);
+        if ($DB->record_exists_sql($sql, $params)) {
+            throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');
+        }
     }
 
     /**
@@ -260,9 +285,10 @@ final class cleanup {
      *
      * @param stdClass $content Набор, право на удаление которого уже проверено.
      * @param int $rowlimit Максимум удаляемых строк.
+     * @param bool $protectreferences Файловые ссылки защищены при уборке импорта.
      * @return bool Удалена сама запись набора.
      */
-    private static function discard_tree(stdClass $content, int $rowlimit): bool {
+    private static function discard_tree(stdClass $content, int $rowlimit, bool $protectreferences): bool {
         global $DB;
 
         $params = ['contentid' => $content->id];
@@ -273,7 +299,7 @@ final class cleanup {
                                        JOIN {smoothlingua_nodecontent} n ON n.id = d.nodecontentid
                                       WHERE n.contentid = :contentid ORDER BY a.id", $params, 0, $rowlimit);
         if ($assets !== []) {
-            self::delete_tree_rows($content, 'smoothlingua_asset', array_keys($assets), 'assetid');
+            self::delete_tree_rows($content, 'smoothlingua_asset', array_keys($assets), 'assetid', $protectreferences);
             return false;
         }
         $groups = [
@@ -314,8 +340,15 @@ final class cleanup {
      * @param string $table Таблица набора из фиксированной последовательности очистки.
      * @param list<int> $ids Идентификаторы строк ограниченной группы.
      * @param string|null $checkpoint Ссылка контрольной точки, если она существует у этого вида строк.
+     * @param bool $protectreferences Файловые ссылки защищены при уборке импорта.
      */
-    private static function delete_tree_rows(stdClass $content, string $table, array $ids, ?string $checkpoint = null): void {
+    private static function delete_tree_rows(
+        stdClass $content,
+        string $table,
+        array $ids,
+        ?string $checkpoint = null,
+        bool $protectreferences = false,
+    ): void {
         global $DB;
 
         $transaction = $DB->start_delegated_transaction();
@@ -324,7 +357,7 @@ final class cleanup {
                 self::clear_tree_checkpoint($content, $checkpoint, $ids);
             }
             if ($table === 'smoothlingua_asset') {
-                self::discard_asset_files($content, $ids);
+                self::discard_asset_files($content, $ids, $protectreferences);
             } else if ($table === 'smoothlingua_page') {
                 [$insql, $params] = $DB->get_in_or_equal($ids);
                 if ($DB->record_exists_select('smoothlingua_nodecontent', "pageid $insql", $params)) {
@@ -391,15 +424,42 @@ final class cleanup {
      *
      * @param stdClass $content Набор с его уроком и исходным планом, если он ещё связан.
      * @param list<int> $ids Подтверждённые ID вложений набора.
+     * @param bool $protectreferences Файловые ссылки защищены при уборке импорта.
      */
-    private static function discard_asset_files(stdClass $content, array $ids): void {
+    private static function discard_asset_files(stdClass $content, array $ids, bool $protectreferences): void {
         $contextid = self::revision_context($content);
         $storage = get_file_storage();
         $systemid = (int) system::instance()->id;
         foreach ($ids as $assetid) {
+            if ($protectreferences) {
+                self::require_unreferenced_asset_area($systemid, self::STAGED, $assetid);
+                if ($contextid !== null) {
+                    self::require_unreferenced_asset_area($contextid, self::PERMANENT, $assetid);
+                }
+            }
             $storage->delete_area_files($systemid, 'mod_smoothlingua', self::STAGED, $assetid);
             if ($contextid !== null) {
                 $storage->delete_area_files($contextid, 'mod_smoothlingua', self::PERMANENT, $assetid);
+            }
+        }
+    }
+
+    /**
+     * Перед удалением проверяет единственный файл вложения и отсутствие внешних ссылок.
+     *
+     * @param int $contextid Контекст подтверждённого вложения.
+     * @param string $area Проверенная рабочая или постоянная область.
+     * @param int $assetid ID вложения.
+     */
+    private static function require_unreferenced_asset_area(int $contextid, string $area, int $assetid): void {
+        $storage = get_file_storage();
+        $files = $storage->get_area_files($contextid, 'mod_smoothlingua', $area, $assetid, '', true, 0, 0, 3);
+        if (count($files) > 2) {
+            throw new moodle_exception('assetmismatch', 'mod_smoothlingua');
+        }
+        foreach ($files as $file) {
+            if (!$file->is_directory() && $storage->get_references_count_by_storedfile($file) !== 0) {
+                throw new moodle_exception('assetmismatch', 'mod_smoothlingua');
             }
         }
     }
@@ -455,7 +515,7 @@ final class cleanup {
                   JOIN {modules} m ON m.id = cm.module
              LEFT JOIN {context} ctx ON ctx.instanceid = cm.id AND ctx.contextlevel = :contextlevel
                  WHERE cm.instance = :instanceid AND m.name = :modname";
-        $DB->mark_tables_for_primary('course_modules');
+        $DB->mark_tables_for_primary('course_modules', 'modules', 'context');
         $cms = $DB->get_records_sql($sql, [
             'contextlevel' => module::LEVEL,
             'instanceid' => $instance->id,
@@ -482,8 +542,7 @@ final class cleanup {
         $files = $storage->get_area_files($contextid, 'mod_smoothlingua', self::PERMANENT, (int) $asset->id, '', false, 0, 0, 2);
         $file = reset($files);
         if (count($files) !== 1 || $file->is_external_file() || $file->get_referencefileid() !== null
-                || (int) $file->get_status() !== 0 || $file->get_filepath() !== '/' || $file->get_filename() !== $asset->filename
-                || (int) $file->get_filesize() !== (int) $asset->filesize || $file->get_contenthash() !== $asset->contenthash) {
+                || !self::matches_asset($file, $asset)) {
             throw new moodle_exception('assetmismatch', 'mod_smoothlingua');
         }
         $filesystem = $storage->get_file_system();
@@ -491,6 +550,18 @@ final class cleanup {
                 && !$filesystem->is_file_readable_remotely_by_storedfile($file)) {
             throw new moodle_exception('assetmismatch', 'mod_smoothlingua');
         }
+    }
+
+    /**
+     * Сверяет имя, размер и хеш файла с метаданными вложения.
+     *
+     * @param \stored_file $file Файл из точной области вложения.
+     * @param stdClass $asset Метаданные проверенного вложения.
+     * @return bool Файл соответствует записи вложения.
+     */
+    private static function matches_asset(\stored_file $file, stdClass $asset): bool {
+        return (int) $file->get_status() === 0 && $file->get_filepath() === '/' && $file->get_filename() === $asset->filename
+            && (int) $file->get_filesize() === (int) $asset->filesize && $file->get_contenthash() === $asset->contenthash;
     }
 
     /**
@@ -520,8 +591,7 @@ final class cleanup {
         if ($lesson->currentcontentid !== null || $sourceid === null || $lessonsourceid === null
                 || $plan->sourcekey !== $lesson->sourcekey || identity::lesson_key($sourceid) !== $lesson->sourcekey
                 || identity::fold_lesson_id($sourceid) !== identity::fold_lesson_id($lessonsourceid)
-                || ($job !== false && (($job->courseid !== null && (int) $job->courseid !== (int) $lesson->courseid)
-                    || ($job->mode !== null && $job->mode !== 'add')))
+                || $job === false || $job->mode !== 'add' || (int) $job->courseid !== (int) $lesson->courseid
                 || $DB->record_exists_select('smoothlingua_imp_lesson', 'lessonid = :lessonid AND id <> :planid', [
                     'lessonid' => $lesson->id, 'planid' => $plan->id,
                 ]) || self::has_teaching_records((int) $lesson->id)) {
@@ -540,7 +610,16 @@ final class cleanup {
 
         $nodes = 'SELECT id FROM {smoothlingua_node} WHERE lessonid = :lessonid';
         $params = ['lessonid' => $lessonid];
-        return $DB->record_exists_select('smoothlingua_attempt', "nodeid IN ($nodes)", $params)
+        $DB->mark_tables_for_primary(
+            'smoothlingua_node', 'smoothlingua_attempt', 'smoothlingua_reviewwork', 'smoothlingua_attemptpart',
+            'smoothlingua_response', 'smoothlingua_spchat', 'smoothlingua_nodecontent', 'smoothlingua_groupcfg',
+            'smoothlingua_meetgoal', 'smoothlingua_player_pref', 'smoothlingua_reviewnotice',
+        );
+        return $DB->record_exists('smoothlingua_player_pref', $params)
+            || $DB->record_exists('smoothlingua_reviewnotice', $params)
+            || $DB->record_exists_select('smoothlingua_groupcfg', "nodeid IN ($nodes)", $params)
+            || $DB->record_exists_select('smoothlingua_meetgoal', "nodeid IN ($nodes)", $params)
+            || $DB->record_exists_select('smoothlingua_attempt', "nodeid IN ($nodes)", $params)
             || $DB->record_exists_select('smoothlingua_reviewwork', "nodeid IN ($nodes)", $params)
             || $DB->record_exists_sql("SELECT 1 FROM {smoothlingua_attemptpart} p
                 JOIN {smoothlingua_attempt} a ON a.id = p.attemptid WHERE a.nodeid IN ($nodes)", $params)
@@ -580,7 +659,7 @@ final class cleanup {
                   FROM {smoothlingua} s
              LEFT JOIN {smoothlingua_lesson} l ON l.id = s.lessonid AND l.courseid = s.course
                  WHERE s.id = :id";
-        $DB->mark_tables_for_primary('smoothlingua');
+        $DB->mark_tables_for_primary('smoothlingua', 'smoothlingua_lesson');
         $instance = $DB->get_record_sql($sql, ['id' => $instanceid]);
         if ($instance === false) {
             return false;
@@ -620,7 +699,8 @@ final class cleanup {
      */
     private static function delete_under_course_lock(stdClass $instance, ?int $cmid): bool {
         $factory = lock_config::get_lock_factory('mod_smoothlingua_import');
-        $lessonlock = $factory->get_lock('lesson:' . $instance->sourcekey, 0, self::NATIVE_LOCK_LIFETIME);
+        $key = identity::lesson_lock_key((int) $instance->course, $instance->sourcekey);
+        $lessonlock = $factory->get_lock($key, 0, self::NATIVE_LOCK_LIFETIME);
         if ($lessonlock === false) {
             throw new moodle_exception('importdefer_lock', 'mod_smoothlingua');
         }
@@ -731,8 +811,11 @@ final class cleanup {
         global $DB;
 
         $lesson = ['lessonid' => $instance->lessonid];
+        $DB->mark_tables_for_primary('smoothlingua_player_pref', 'smoothlingua_reviewnotice');
         if ($instance->currentcontentid !== null || $DB->record_exists('smoothlingua_content', $lesson)
                 || $DB->record_exists('smoothlingua_node', $lesson)
+                || $DB->record_exists('smoothlingua_player_pref', $lesson)
+                || $DB->record_exists('smoothlingua_reviewnotice', $lesson)
                 || ($instance->deletioncmid !== null
                     && $DB->record_exists('smoothlingua_reviewwork', ['cmid' => $instance->deletioncmid]))) {
             throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');
@@ -750,6 +833,7 @@ final class cleanup {
 
         $courseid = (int) $instance->course;
         $lessonid = (int) $instance->lessonid;
+        $tasklocks = [];
         $transaction = $DB->start_delegated_transaction();
         try {
             $fresh = self::load_instance((int) $instance->id);
@@ -763,12 +847,14 @@ final class cleanup {
             $keepreservation = self::require_plan_links($instance, $cmid);
             if ($instance->deletioncmid === null) {
                 self::require_speaking_scope($lessonid);
+                self::cancel_review_source_tasks($lessonid, $cmid, $tasklocks);
                 $context = $cmid === null ? false : module::instance($cmid, IGNORE_MISSING);
                 $auditcontext = $context ?: \core\context\course::instance($courseid, IGNORE_MISSING);
                 $course = $DB->get_record('course', ['id' => $courseid], 'id,deletioninprogress');
                 $reason = $course === false || !empty($course->deletioninprogress) ? 'course_deleted' : 'lesson_deleted';
                 review_erasure::module_fenced($courseid, $cmid, $lessonid, $auditcontext, null, $reason);
                 erasure::module_fenced($courseid, $cmid, $lessonid, 'source_deleted');
+                $DB->delete_records('smoothlingua_player_pref', ['lessonid' => $lessonid]);
                 $DB->set_field('smoothlingua_lesson', 'currentcontentid', null, ['id' => $lessonid]);
                 self::discard_lesson_trees($lessonid);
                 self::discard_history($lessonid);
@@ -780,13 +866,114 @@ final class cleanup {
             } else {
                 self::retain_instance($instance, $cm);
             }
+            $transaction->allow_commit();
         } catch (Throwable $exception) {
-            $transaction->rollback($exception);
+            if (!$transaction->is_disposed()) {
+                $transaction->rollback($exception);
+            }
+            throw $exception;
+        } finally {
+            foreach (array_reverse($tasklocks) as $tasklock) {
+                $tasklock->release();
+            }
         }
-        $transaction->allow_commit();
         if ($cmid !== null) {
             modinfo::purge_course_module_cache($courseid, $cmid);
             rebuild_course_cache($courseid, true);
+        }
+    }
+
+    /**
+     * Снимает ожидающие задачи удаляемых учебных источников до удаления их строк.
+     *
+     * @param int $lessonid Подтверждённый урок под блокировкой.
+     * @param int|null $cmid Точный нативный CM, если он ещё существует.
+     * @param list<lock> $tasklocks Блокировки Moodle, удерживаемые до исхода транзакции.
+     */
+    private static function cancel_review_source_tasks(int $lessonid, ?int $cmid, array &$tasklocks): void {
+        global $DB;
+
+        $DB->mark_tables_for_primary(
+            'task_adhoc', 'smoothlingua_attempt', 'smoothlingua_node', 'smoothlingua_groupcfg', 'smoothlingua_grpassign',
+        );
+        $afterid = 0;
+        do {
+            $tasks = $DB->get_records_select(
+                'task_adhoc',
+                'classname = :classname AND component = :component AND id > :afterid',
+                ['classname' => '\\' . process_review_source::class, 'component' => 'mod_smoothlingua', 'afterid' => $afterid],
+                'id ASC',
+                'id,customdata',
+                0,
+                self::MODULE_BATCH,
+            );
+            foreach ($tasks as $record) {
+                $afterid = (int) $record->id;
+                $data = json_decode((string) $record->customdata, true);
+                if (is_array($data) && self::owns_review_source($data, $lessonid, $cmid)) {
+                    self::cancel_review_source_task($afterid, $lessonid, $cmid, $tasklocks);
+                }
+            }
+        } while (count($tasks) === self::MODULE_BATCH);
+    }
+
+    /**
+     * Подтверждает предметный ключ задачи по её попытке или точному назначению CM.
+     *
+     * @param array $data Параметры кандидата из Task API.
+     * @param int $lessonid Подтверждённый урок.
+     * @param int|null $cmid Точный нативный CM.
+     * @return bool Источник подлежит удалению в этой транзакции.
+     */
+    private static function owns_review_source(array $data, int $lessonid, ?int $cmid): bool {
+        global $DB;
+
+        if (count($data) === 1 && is_int($data['attemptid'] ?? null) && $data['attemptid'] > 0) {
+            return $DB->record_exists_sql(
+                'SELECT 1 FROM {smoothlingua_attempt} a
+                   JOIN {smoothlingua_node} n ON n.id = a.nodeid
+                  WHERE a.id = :source AND n.lessonid = :lessonid',
+                ['source' => $data['attemptid'], 'lessonid' => $lessonid],
+            );
+        }
+        if ($cmid === null || count($data) !== 2 || ($data['cmid'] ?? null) !== $cmid
+                || !is_int($data['assignmentid'] ?? null) || $data['assignmentid'] < 1) {
+            return false;
+        }
+        return $DB->record_exists_sql(
+            'SELECT 1 FROM {smoothlingua_grpassign} a
+               JOIN {smoothlingua_groupcfg} cfg ON cfg.id = a.cfgid
+               JOIN {smoothlingua_node} n ON n.id = cfg.nodeid
+              WHERE a.id = :source AND n.lessonid = :lessonid',
+            ['source' => $data['assignmentid'], 'lessonid' => $lessonid],
+        );
+    }
+
+    /**
+     * Снимает только задачу, которую исполнитель Moodle ещё не удерживает.
+     *
+     * @param int $taskid ID проверенного кандидата.
+     * @param int $lessonid Подтверждённый урок.
+     * @param int|null $cmid Точный нативный CM.
+     * @param list<lock> $tasklocks Блокировки до исхода транзакции.
+     */
+    private static function cancel_review_source_task(int $taskid, int $lessonid, ?int $cmid, array &$tasklocks): void {
+        try {
+            $task = manager::get_adhoc_task($taskid);
+        } catch (moodle_exception $exception) {
+            if ($exception->errorcode === 'invalidtaskid') {
+                return;
+            }
+            throw $exception;
+        }
+        if ($task === null) {
+            // Уже удерживаемый исполнитель сам проверяет существование источника и завершает устаревшую работу.
+            return;
+        }
+        $tasklocks[] = $task->get_lock();
+        if ($task instanceof process_review_source && $task->get_component() === 'mod_smoothlingua'
+                && self::owns_review_source((array) $task->get_custom_data(), $lessonid, $cmid)) {
+            manager::delete_adhoc_task($taskid);
         }
     }
 
@@ -858,7 +1045,8 @@ final class cleanup {
             return true;
         }
         $factory = lock_config::get_lock_factory('mod_smoothlingua_import');
-        $lessonlock = $factory->get_lock('lesson:' . $instance->sourcekey, 0, self::FINISH_LOCK_LIFETIME);
+        $key = identity::lesson_lock_key($courseid, $instance->sourcekey);
+        $lessonlock = $factory->get_lock($key, 0, self::FINISH_LOCK_LIFETIME);
         if ($lessonlock === false) {
             return false;
         }
@@ -965,7 +1153,7 @@ final class cleanup {
                 || $plan->sourcekey !== $instance->sourcekey
                 || identity::fold_lesson_id($sourceid) !== identity::fold_lesson_id($instance->sourceid)
                 || ($plan->previouslessonid !== null && (int) $plan->previouslessonid !== (int) $instance->lessonid)
-                || ($plan->courseid !== null && (int) $plan->courseid !== (int) $instance->course)) {
+                || (int) $plan->courseid !== (int) $instance->course) {
             throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');
         }
         if ($plan->cmid === null) {
@@ -1005,11 +1193,13 @@ final class cleanup {
         global $DB;
 
         $selector = ['lessonid' => $lessonid];
-        while ($rows = $DB->get_records('smoothlingua_content', $selector, 'id', 'id', 0, 1)) {
-            $contentid = (int) array_key_first($rows);
-            do {
-                $done = self::discard_content($contentid, self::MODULE_BATCH);
-            } while (!$done);
+        while ($rows = $DB->get_records('smoothlingua_content', $selector, 'id', 'id,lessonid,importlessonid', 0, 1)) {
+            $content = reset($rows);
+            if ($DB->record_exists('smoothlingua_lesson', ['currentcontentid' => $content->id])) {
+                throw new moodle_exception('activecontentcleanup', 'mod_smoothlingua');
+            }
+            self::require_tree_links($content);
+            self::discard_tree($content, self::MODULE_BATCH, protectreferences: false);
         }
     }
 

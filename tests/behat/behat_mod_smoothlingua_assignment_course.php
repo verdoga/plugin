@@ -391,6 +391,22 @@ final class behat_mod_smoothlingua_assignment_course extends behat_base {
     }
 
     /**
+     * Открывает точный состав в блоке, сохраняя привязку к авторскому заголовку.
+     *
+     * @param string $group Название состава Moodle.
+     * @param string $title Авторский заголовок блока вариантов.
+     * @When /^I choose the SmoothLingua composition "([^"]+)" in the block "([^"]+)"$/
+     */
+    public function choose_block_composition(string $group, string $title): void {
+        $block = $this->assignment_block($title);
+        $name = (new \Behat\Mink\Selector\Xpath\Escaper())->escapeLiteral($group);
+        $link = $this->find('xpath', "./*[@data-sl-assignment-row]//a[@data-sl-assignment-link][normalize-space(.)=$name]",
+            false, $block);
+        $this->ensure_node_is_visible($link);
+        $link->click();
+    }
+
+    /**
      * Запоминает назначение, номер роли и прохода в видимой строке учащегося.
      *
      * @param string $title Текущий заголовок блока.
@@ -419,13 +435,26 @@ final class behat_mod_smoothlingua_assignment_course extends behat_base {
      * @return array{assignment:string, role:string, pass:string} Наблюдаемые факты строки.
      */
     private function block_role(string $title): array {
+        $rows = $this->assignment_block($title)->findAll('xpath', './*[@data-sl-assignment-row]');
+        if (count($rows) !== 1) {
+            throw new RuntimeException("Expected one assignment row in $title.");
+        }
+        return $this->row_role($rows[0]);
+    }
+
+    /**
+     * Находит блок по отдельному литеральному тексту заголовка, сохраняя связь с его собственным ID.
+     *
+     * @param string $title Авторский заголовок блока вариантов.
+     * @return NodeElement Область нативных ссылок и ветви этого блока.
+     */
+    private function assignment_block(string $title): NodeElement {
         $literal = (new \Behat\Mink\Selector\Xpath\Escaper())->escapeLiteral($title);
-        $row = $this->find(
+        return $this->find(
             'xpath',
-            "//*[@data-sl-title][normalize-space(.)=$literal][@id=concat(ancestor::*[@data-sl-variant][1]/@id,'-title')]"
-                . "/ancestor::*[@data-sl-variant-content][1]/*[@data-sl-assignment-row]",
+            "//*[@data-sl-title][.//*[@data-sl-card-title-text][normalize-space(.)=$literal]]"
+                . "[@id=concat(ancestor::*[@data-sl-variant][1]/@id,'-title')]/ancestor::*[@data-sl-variant-content][1]",
         );
-        return $this->row_role($row);
     }
 
     /**
@@ -435,11 +464,14 @@ final class behat_mod_smoothlingua_assignment_course extends behat_base {
      * @return array{assignment:string, role:string, pass:string} Наблюдаемые факты строки.
      */
     private function row_role(NodeElement $row): array {
-        return [
-            'assignment' => $row->getAttribute('data-assignment-id'),
-            'role' => $row->find('css', 'span:nth-last-child(2)')->getText(),
-            'pass' => $row->find('css', 'span:last-child')->getText(),
-        ];
+        $assignment = $row->getAttribute('data-assignment-id') ?? '';
+        $role = $row->find('xpath', './div[1]/span[last() - 1]')?->getText() ?? '';
+        $pass = $row->find('xpath', './div[1]/span[last()]')?->getText() ?? '';
+        if (preg_match('/^[1-9][0-9]*$/D', $assignment) !== 1 || preg_match('/^Role [1-9][0-9]*$/D', $role) !== 1
+                || preg_match('/^Pass [1-9][0-9]* of [1-9][0-9]*$/D', $pass) !== 1) {
+            throw new RuntimeException('The assignment row did not show its own role and pass.');
+        }
+        return ['assignment' => $assignment, 'role' => $role, 'pass' => $pass];
     }
 
     /**

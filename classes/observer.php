@@ -25,10 +25,12 @@ use mod_smoothlingua\task\reconcile_assignments;
 use core\event\course_deleted;
 use core\event\course_module_deleted;
 use core\event\course_section_deleted;
+use core\event\user_deleted;
 use mod_smoothlingua\local\content\cleanup;
 use mod_smoothlingua\local\content\deletion_fence;
 use mod_smoothlingua\local\import\workflow;
 use mod_smoothlingua\local\meeting\erasure;
+use mod_smoothlingua\local\player\preferences;
 use mod_smoothlingua\local\review\course_settings;
 use mod_smoothlingua\local\review\review_erasure;
 use mod_smoothlingua\privacy\meeting as meeting_privacy;
@@ -50,6 +52,18 @@ final class observer {
 
     /** @var int Срок короткой блокировки курса для ремонта привязок. */
     private const int LOCK_LIFETIME = 15;
+
+    /**
+     * Удаляет локальные настройки подтверждённо удалённого пользователя.
+     *
+     * @param user_deleted $event Событие Moodle после подтверждения удаления.
+     */
+    public static function user_deleted(user_deleted $event): void {
+        $userid = self::positive_id($event->objectid);
+        if ($userid > 0 && !$event->is_restored() && get_config('mod_smoothlingua', 'version') !== false) {
+            preferences::delete_for_user($userid);
+        }
+    }
 
     /**
      * Ставит сверку подтверждённых изменений источников состава и полномочий Moodle.
@@ -90,6 +104,12 @@ final class observer {
         $categoryid = $level === CONTEXT_COURSECAT ? self::positive_id($event->contextinstanceid) : 0;
         $actorid = self::positive_id($event->userid);
         self::review_sources_changed($event);
+
+        // Сверка назначений и их выполнения требует сохранённой настройки группы.
+        $DB->mark_tables_for_primary('smoothlingua_groupcfg');
+        if (!$DB->record_exists('smoothlingua_groupcfg', [])) {
+            return;
+        }
         reconcile_assignments::queue($courseid, $groupid, $userid, $categoryid, $actorid, cmid: $cmid);
         if ($courseid > 0 && in_array($shortname, ['course_updated', 'course_module_updated'], true)) {
             // Смена группового режима затрагивает и цели без действующего состава.
@@ -724,7 +744,7 @@ final class observer {
                              CASE WHEN $missingscope THEN 1 ELSE 0 END AS detachscope
                   FROM {smoothlingua_imp_scope} p
                   JOIN {smoothlingua_import} j ON j.id = p.importid
-             LEFT JOIN {course_sections} cs ON cs.id = p.sectionid AND cs.course = j.courseid
+             LEFT JOIN {course_sections} cs ON cs.id = p.sectionid
              LEFT JOIN {smoothlingua_scope} s ON s.id = p.scopeid
                  WHERE j.courseid = :courseid AND (($missingsection) OR ($missingscope))";
         $params = ['courseid' => $courseid];

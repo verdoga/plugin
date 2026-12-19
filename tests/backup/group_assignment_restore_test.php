@@ -28,8 +28,10 @@ use core_courseformat\formatactions;
 use mod_smoothlingua\local\assignment\cycle;
 use mod_smoothlingua\local\assignment\reconcile;
 use mod_smoothlingua\local\content\deletion_fence;
+use mod_smoothlingua\local\content\identity;
 use mod_smoothlingua\local\content\reader;
 use mod_smoothlingua\local\content\text_storage;
+use mod_smoothlingua\local\player\page_view;
 use mod_smoothlingua\local\player\snapshot;
 use mod_smoothlingua\local\player\submission;
 use mod_smoothlingua\local\review\confirmation;
@@ -56,7 +58,7 @@ require_once($CFG->dirroot . '/backup/util/includes/restore_includes.php');
 require_once(__DIR__ . '/../local/speaking/speaking_fixture.php');
 
 /**
- * Проверяет восстановление совместной истории и обязательное переназначение группы в архиве v4.
+ * Проверяет восстановление совместной истории и обязательное переназначение группы в архиве v5.
  *
  * @package    mod_smoothlingua
  * @copyright  2026 SmoothLingua
@@ -127,9 +129,9 @@ final class group_assignment_restore_test extends \advanced_testcase {
         ];
     }
 
-    /** Штатный перенос v4 использует новые ID и действующие настройки включения истории. */
+    /** Штатный перенос v5 использует новые ID и действующие настройки включения истории. */
     #[DataProvider('speaking_history_options')]
-    public function test_native_v4_speaking_text_history(
+    public function test_native_v5_speaking_text_history(
         bool $users,
         bool $backupuserinfo,
         bool $restoreuserinfo,
@@ -142,7 +144,7 @@ final class group_assignment_restore_test extends \advanced_testcase {
         $directory = $this->extract_course_archive($archive, $targetid);
         $xml = $this->speaking_archive_xml($directory);
         $historyincluded = $users && $backupuserinfo;
-        self::assertSame('4', (string) $xml->smoothlingua->archiveversion);
+        self::assertSame('5', (string) $xml->smoothlingua->archiveversion);
         self::assertSame((string) (int) $historyincluded, (string) $xml->smoothlingua->historyincluded);
         self::assertSame([], $xml->xpath('//spnotify | //spnotifications'));
         if (!$historyincluded) {
@@ -878,7 +880,7 @@ final class group_assignment_restore_test extends \advanced_testcase {
         $assignment = false;
         try {
             $lesson = lock_config::get_lock_factory('mod_smoothlingua_import')
-                ->get_lock('lesson:' . $before['sourcekey'], 0, 30);
+                ->get_lock(identity::lesson_lock_key($this->courseid, $before['sourcekey']), 0, 30);
             self::assertNotFalse($lesson);
             $assignment = cycle::lock_assignment($assignmentid);
             self::assertNotFalse($assignment);
@@ -1257,6 +1259,8 @@ final class group_assignment_restore_test extends \advanced_testcase {
             ['south', 'variant', 'block', null, self::BRANCH_TITLE_PREFIX . 'South'],
             ['south-work', 'question', 'south', null, 'Southern question'],
         ]);
+        $this->author_checked_question($nodes['north-work']);
+        $this->author_checked_question($nodes['south-work']);
         [$author, $partner] = $this->assignment_users(2);
         $groupid = $this->assignment_group([$author, $partner], ['name' => 'Source speakers']);
         $saved = $this->apply_assignment($this->assignment_command($nodes['block'], 'pair', [$groupid]));
@@ -1266,27 +1270,61 @@ final class group_assignment_restore_test extends \advanced_testcase {
             'assignmentid' => $assignmentid, 'userid' => $author,
         ], MUST_EXIST);
         $sourceid = $branchid === $nodes['north'] ? 'north-work' : 'south-work';
-        $this->record_joint_attempt($author, $assignmentid, $nodes[$sourceid]);
+        $this->submit_joint_question($author, $assignmentid, $nodes['block'], $branchid, $nodes[$sourceid], $sourceid);
         return [$author, $assignmentid, $nodes[$sourceid]];
     }
 
-    /** Сохраняет принятый ответ с точной связью назначения и номера прохода. */
-    private function record_joint_attempt(int $author, int $assignmentid, int $nodeid): void {
+    /** Добавляет один проверяемый ответ к вопросу в назначаемой ветви. */
+    private function author_checked_question(int $nodeid): void {
         global $DB;
+        $placement = ['nodeid' => $nodeid, 'contentid' => $this->contentid];
+        $placementid = $DB->get_field('smoothlingua_nodecontent', 'id', $placement, MUST_EXIST);
+        $DB->set_field('smoothlingua_nodecontent', 'checkable', 1, $placement);
+        // Общая фикстура сохраняет авторский заголовок вопроса на позиции 0.
+        $dataid = $DB->insert_record('smoothlingua_data', [
+            'nodecontentid' => $placementid, 'sortindex' => 1, 'datatype' => 'text', 'datarole' => 'body',
+            'textvalue' => 'Enter the answer.', 'hint' => '',
+        ]);
+        $DB->insert_record('smoothlingua_answerkey', [
+            'dataid' => $dataid, 'sortindex' => 0, 'answertext' => 'answer',
+        ]);
+    }
 
-        $accepted = time();
-        $attemptid = $DB->insert_record('smoothlingua_attempt', [
-            'nodeid' => $nodeid, 'userid' => $author, 'attemptno' => 1, 'iscomplete' => 1,
-            'timecreated' => $accepted, 'timemodified' => $accepted, 'timesubmitted' => $accepted,
-        ]);
-        $DB->insert_record('smoothlingua_response', [
-            'attemptid' => $attemptid, 'nodeid' => $nodeid, 'inputkind' => 'question',
-            'timecreated' => $accepted, 'timemodified' => $accepted,
-        ]);
-        $DB->insert_record('smoothlingua_grpwork', ['attemptid' => $attemptid, 'assignmentid' => $assignmentid, 'passno' => 1]);
-        $DB->set_field('smoothlingua_grppass', 'timecomplete', $accepted, [
-            'assignmentid' => $assignmentid, 'passno' => 1, 'userid' => $author,
-        ]);
+    /** Сдаёт ответ в фактически назначенную ветвь через плеер. */
+    private function submit_joint_question(
+        int $author,
+        int $assignmentid,
+        int $block,
+        int $branch,
+        int $nodeid,
+        string $sourceid,
+    ): void {
+        global $DB, $PAGE;
+        $previouspage = $PAGE;
+        try {
+            $PAGE = new \moodle_page();
+            $this->setUser($author);
+            $cm = $this->assignment_cm($author);
+            $request = page_view::parse_request([
+                'pageid' => 'Page', 'variant' => "$block.$branch", 'assignment' => "$block.$assignmentid",
+            ]);
+            $opened = page_view::prepare($cm, $cm->context, $author, $request, openview: true);
+            self::assertNotNull($opened['viewnonce']);
+            $page = $opened['page'];
+            $result = submission::execute(snapshot::read($cm, $cm->context, $author, true), [
+                'operation' => 'submit', 'page' => $page['locator'], 'contentid' => $this->contentid, 'ownerid' => $nodeid,
+                'assignmentid' => $assignmentid, 'passno' => 1, 'viewnonce' => $opened['viewnonce'],
+                'workversion' => 0, 'requestid' => bin2hex(random_bytes(16)),
+                'managedchoices' => [['blockid' => $block, 'branchid' => $branch, 'viewkey' => $page['viewkeys'][$block]]],
+                'freechoices' => [],
+                'input' => [['nodeid' => $sourceid, 'values' => [['inputindex' => 1, 'textvalue' => 'answer']]]],
+            ]);
+            self::assertSame('accepted', $result['state'], var_export($result, true));
+            self::assertSame(1, $result['outcome']['correctunits']);
+            self::assertTrue($DB->record_exists('smoothlingua_attemptpart', ['attemptid' => (int) $result['attemptid']]));
+        } finally {
+            $PAGE = $previouspage;
+        }
     }
 
     /** Упаковывает настоящий MBZ курса вместе с данными пользователей и группами Moodle. */
@@ -1397,7 +1435,7 @@ final class group_assignment_restore_test extends \advanced_testcase {
         self::assertNotFalse($xml->save($filename));
     }
 
-    /** Освобождает глобальный исходный ID перед повторным восстановлением того же архива. */
+    /** Удаляет завершившую проверку копию штатным Moodle callback. */
     private function delete_restored_lesson(int $courseid): void {
         global $DB;
 
@@ -1406,7 +1444,7 @@ final class group_assignment_restore_test extends \advanced_testcase {
         formatactions::cm($courseid)->delete((int) $cm->id);
     }
 
-    /** Убирает только Moodle mapping автора после precheck, сохраняя исходный XML v4 целым. */
+    /** Убирает только Moodle mapping автора после precheck, сохраняя исходный XML целым. */
     private function omit_author_mapping(string $restoreid, int $author): void {
         global $DB;
 
@@ -1456,7 +1494,16 @@ final class group_assignment_restore_test extends \advanced_testcase {
         $joint = $DB->get_record('smoothlingua_grpwork', ['attemptid' => $attempt->id], '*', MUST_EXIST);
         self::assertSame($restored['assignmentid'], (int) $joint->assignmentid);
         self::assertSame(1, (int) $joint->passno);
-        self::assertTrue($DB->record_exists('smoothlingua_response', ['attemptid' => $attempt->id, 'nodeid' => $attempt->nodeid]));
+        self::assertNotNull($attempt->reviewsnapshot);
+        self::assertTrue($DB->record_exists('smoothlingua_attemptpart', ['attemptid' => $attempt->id]));
+        $response = $DB->get_record('smoothlingua_response', [
+            'attemptid' => $attempt->id, 'nodeid' => $attempt->nodeid,
+        ], '*', MUST_EXIST);
+        self::assertSame(1, (int) $response->correctunits);
+        self::assertSame(1, (int) $response->totalunits);
+        $value = $DB->get_record('smoothlingua_responsevalue', ['responseid' => $response->id], '*', MUST_EXIST);
+        self::assertSame('answer', text_storage::decode($value->textvalue));
+        self::assertNull($value->textformat);
     }
 
     /** Снимок закрытой роли сохраняет исходную подпись точно, включая зарезервированное начало строки. */

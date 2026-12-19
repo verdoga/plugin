@@ -20,8 +20,9 @@ namespace mod_smoothlingua\local\content;
 
 use advanced_testcase;
 use core\task\manager;
-use mod_smoothlingua\local\assignment\assignment_fixture;
+use mod_smoothlingua\task\dispatch_import_notices;
 use mod_smoothlingua\task\dispatch_meeting_notices;
+use mod_smoothlingua\task\dispatch_review_notices;
 use mod_smoothlingua\task\purge_import_logs;
 use mod_smoothlingua\task\recover_imports;
 use mod_smoothlingua\task\sweep_assignments;
@@ -29,8 +30,6 @@ use mod_smoothlingua\task\sweep_meetings;
 use mod_smoothlingua\task\sweep_reviews;
 use PHPUnit\Framework\Attributes\CoversNothing;
 use PHPUnit\Framework\Attributes\DataProvider;
-
-require_once(__DIR__ . '/../assignment/assignment_fixture.php');
 
 /**
  * Проверяет установленную схему SmoothLingua и её контракт XMLDB.
@@ -41,16 +40,8 @@ require_once(__DIR__ . '/../assignment/assignment_fixture.php');
  */
 #[CoversNothing]
 final class install_schema_test extends advanced_testcase {
-    use assignment_fixture;
-
-    /** @var int Последняя поддерживаемая версия до добавления встреч. */
-    private const int PREVIOUS_VERSION = 2026121302;
-
-    /** @var int Фактический savepoint миграции схемы встреч из выпуска 0.6. */
-    private const int MEETING_VERSION = 2026121400;
-
-    /** @var int Версия метаданных выпуска 0.7.1. */
-    private const int RELEASE_VERSION = 2026121701;
+    /** @var int Номер сборки чистой установки 0.7.2 Beta. */
+    private const int RELEASE_VERSION = 2026121800;
 
     /** @var array Ведущие поля индексов поиска, включая индексы ключей XMLDB. */
     private const array MEETING_SEARCH = [
@@ -204,6 +195,7 @@ final class install_schema_test extends advanced_testcase {
             'choiceindex' => ['I', 10, false, null],
             'placeindex' => ['I', 10, false, null],
             'textvalue' => ['X', null, false, null],
+            'textformat' => ['I', 2, false, null],
             'itemlabel' => ['X', null, false, null],
             'choicelabel' => ['X', null, false, null],
             'iscorrect' => ['I', 1, false, null],
@@ -214,6 +206,9 @@ final class install_schema_test extends advanced_testcase {
             'coursetitle' => ['X', null, false, null],
             'newcategoryid' => ['I', 10, false, null],
             'newshortname' => ['C', 255, false, null],
+            'newfullname' => ['C', 1333, false, null],
+            'newsummary' => ['X', null, false, null],
+            'newsummaryformat' => ['I', 2, false, null],
             'createdcourse' => ['I', 1, true, '0'],
             'coursevisible' => ['I', 1, false, null],
             'zipname' => ['X', null, true, null],
@@ -442,6 +437,41 @@ final class install_schema_test extends advanced_testcase {
             'partno' => ['I', 10, true, null],
             'payload' => ['X', null, true, null],
         ],
+        'smoothlingua_player_pref' => [
+            'lessonid' => ['I', 10, true, null],
+            'userid' => ['I', 10, true, null],
+            'flag' => ['C', 16, true, null],
+            'value' => ['I', 1, true, null],
+        ],
+        'smoothlingua_imp_notice' => [
+            'importid' => ['I', 10, true, null],
+            'recipientid' => ['I', 10, true, null],
+            'eventkind' => ['C', null, true, null],
+            'occurrenceid' => ['I', 10, true, null],
+            'actioncode' => ['C', null, false, null],
+            'status' => ['C', null, true, null],
+            'notificationid' => ['I', 10, false, null],
+            'attempts' => ['I', null, true, null],
+            'nextattempt' => ['I', 10, true, null],
+            'timecreated' => ['I', 10, true, null],
+            'timemodified' => ['I', 10, true, null],
+            'diagnostic' => ['C', null, false, null],
+        ],
+        'smoothlingua_reviewnotice' => [
+            'courseid' => ['I', 10, true, null],
+            'lessonid' => ['I', 10, true, null],
+            'workid' => ['I', 10, false, null],
+            'attemptid' => ['I', 10, true, null],
+            'recipientid' => ['I', 10, true, null],
+            'kind' => ['C', null, true, null],
+            'status' => ['C', null, true, null],
+            'notificationid' => ['I', 10, false, null],
+            'attempts' => ['I', null, true, null],
+            'nextattempt' => ['I', 10, true, null],
+            'timecreated' => ['I', 10, true, null],
+            'timemodified' => ['I', 10, true, null],
+            'diagnostic' => ['C', null, false, null],
+        ],
         'smoothlingua_meet' => [
             'courseid' => ['I', 10, true, null],
             'groupid' => ['I', 10, true, null],
@@ -534,7 +564,7 @@ final class install_schema_test extends advanced_testcase {
         'smoothlingua' => ['lessonid'],
         'smoothlingua_coursecfg' => ['courseid'],
         'smoothlingua_scope' => ['courseid,scopekey'],
-        'smoothlingua_lesson' => ['sourcekey'],
+        'smoothlingua_lesson' => ['courseid,sourcekey'],
         'smoothlingua_node' => ['lessonid,sourcekey'],
         'smoothlingua_content' => ['lessonid,version', 'importlessonid'],
         'smoothlingua_page' => ['contentid,sourcekey', 'contentid,sortindex'],
@@ -566,6 +596,9 @@ final class install_schema_test extends advanced_testcase {
         'smoothlingua_reviewattempt' => ['workid,attemptid'],
         'smoothlingua_reviewdecision' => ['workid,kind,recipientid'],
         'smoothlingua_attemptpart' => ['attemptid,partno'],
+        'smoothlingua_player_pref' => ['lessonid,userid,flag'],
+        'smoothlingua_imp_notice' => ['importid,eventkind,occurrenceid'],
+        'smoothlingua_reviewnotice' => ['attemptid,recipientid,kind'],
         'smoothlingua_meet' => [],
         'smoothlingua_meetgoal' => ['meetingid,cmid,nodeid'],
         'smoothlingua_meetopen' => ['courseid,cmid,nodeid,groupid', 'goalid'],
@@ -615,6 +648,8 @@ final class install_schema_test extends advanced_testcase {
         'smoothlingua_spmsg' => ['chatid,id', 'chatid,userid,passno,id'],
         'smoothlingua_spwork' => ['chatid,attemptid'],
         'smoothlingua_peerrule' => ['groupid' => 'groupid'],
+        'smoothlingua_imp_notice' => ['status,nextattempt,id', 'recipientid,importid'],
+        'smoothlingua_reviewnotice' => ['status,nextattempt,id', 'workid,recipientid,kind,id', 'courseid,lessonid,recipientid'],
         'smoothlingua_reviewwork' => ['courseid,state', 'courseid,id', 'scopekey'],
         'smoothlingua_reviewdecision' => ['kind,state,recipientid,timequeued'],
     ];
@@ -745,6 +780,12 @@ final class install_schema_test extends advanced_testcase {
             'courseid' => 'course',
             'usermodified' => 'user',
         ],
+        'smoothlingua_player_pref' => ['lessonid' => 'smoothlingua_lesson', 'userid' => 'user'],
+        'smoothlingua_imp_notice' => ['importid' => 'smoothlingua_import', 'recipientid' => 'user'],
+        'smoothlingua_reviewnotice' => [
+            'courseid' => 'course', 'lessonid' => 'smoothlingua_lesson', 'workid' => 'smoothlingua_reviewwork',
+            'attemptid' => 'smoothlingua_attempt', 'recipientid' => 'user',
+        ],
         'smoothlingua_reviewwork' => [
             'courseid' => 'course',
             'cmid' => 'course_modules',
@@ -772,7 +813,7 @@ final class install_schema_test extends advanced_testcase {
     public function test_installed_release(): void {
         $plugin = \core\plugin_manager::instance()->get_present_plugins('mod')['smoothlingua'];
         self::assertSame('mod_smoothlingua', $plugin->component);
-        self::assertSame('0.7.1', $plugin->release);
+        self::assertSame('0.7.2', $plugin->release);
         self::assertSame(2026100500, $plugin->requires);
         self::assertSame(self::RELEASE_VERSION, $plugin->version);
         self::assertSame(MATURITY_BETA, $plugin->maturity);
@@ -781,6 +822,11 @@ final class install_schema_test extends advanced_testcase {
 
     /** Задачи доступны через Task API после установки целевой схемы. */
     public function test_installed_tasks(): void {
+        foreach ([dispatch_import_notices::class, dispatch_review_notices::class] as $classname) {
+            $task = manager::get_scheduled_task($classname);
+            self::assertInstanceOf($classname, $task);
+            self::assertSame('*', $task->get_minute());
+        }
         self::assertInstanceOf(recover_imports::class, manager::get_scheduled_task(recover_imports::class));
         self::assertInstanceOf(sweep_assignments::class, manager::get_scheduled_task(sweep_assignments::class));
         self::assertInstanceOf(sweep_reviews::class, manager::get_scheduled_task(sweep_reviews::class));
@@ -960,13 +1006,18 @@ final class install_schema_test extends advanced_testcase {
             self::assertSame($type, $column->meta_type, "$path — тип");
             self::assertSame($required, $column->not_null, "$path — NOT NULL");
             if ($type === 'C') {
-                self::assertSame($length, (int) $column->max_length, "$path — длина строки");
+                if ($length !== null) {
+                    self::assertSame($length, (int) $column->max_length, "$path — длина строки");
+                }
                 // Moodle задаёт пустую строку обязательному char без явного DEFAULT.
                 if ($required && $default === null) {
                     $default = '';
                 }
             } else if ($length !== null) {
                 self::assertGreaterThanOrEqual($length, (int) $column->max_length, "$path — разрядность");
+            }
+            if ($required && in_array($table, ['smoothlingua_imp_notice', 'smoothlingua_reviewnotice', 'smoothlingua_player_pref'], true)) {
+                continue;
             }
             if ($required && array_key_exists($table, self::MEETING_SEARCH)) {
                 continue;
@@ -1019,7 +1070,7 @@ final class install_schema_test extends advanced_testcase {
         self::assertTrue($file->fileExists(), $path);
         self::assertTrue($file->loadXMLStructure(), $path);
         $schema = $file->getStructure();
-        self::assertGreaterThanOrEqual(20261213, (int) $schema->getVersion());
+        self::assertSame(20261218, (int) $schema->getVersion());
         $this->assert_dependent_table_order($schema->getTables());
         $closereason = $schema->getTable('smoothlingua_grpassign')->getField('closereason');
         self::assertInstanceOf(\xmldb_field::class, $closereason);
@@ -1053,7 +1104,9 @@ final class install_schema_test extends advanced_testcase {
                 if ($length !== null) {
                     self::assertSame($length, (int) $field->getLength(), "$path — длина XMLDB");
                 }
-                if (!$required || !array_key_exists($name, self::MEETING_SEARCH)) {
+                $defaultsfree = array_key_exists($name, self::MEETING_SEARCH)
+                    || in_array($name, ['smoothlingua_imp_notice', 'smoothlingua_reviewnotice', 'smoothlingua_player_pref'], true);
+                if (!$required || !$defaultsfree) {
                     self::assertSame($default, $field->getDefault(), "$path — DEFAULT XMLDB");
                 }
             }
@@ -1075,7 +1128,11 @@ final class install_schema_test extends advanced_testcase {
                 }
             }
             $expectedindexes = self::SEARCH_INDEXES[$name] ?? [];
-            if (in_array($name, ['smoothlingua_reviewwork', 'smoothlingua_reviewdecision'], true)
+            if (in_array(
+                $name,
+                ['smoothlingua_reviewwork', 'smoothlingua_reviewdecision', 'smoothlingua_imp_notice', 'smoothlingua_reviewnotice'],
+                true,
+            )
                     || (str_starts_with($name, 'smoothlingua_sp') && $name !== 'smoothlingua_speaking')) {
                 self::assertEqualsCanonicalizing(array_values($expectedindexes), array_values($indexes), $name);
             } else {
@@ -1100,136 +1157,56 @@ final class install_schema_test extends advanced_testcase {
         }
     }
 
-    /** @return array<string,array{bool}> Полное обновление и повтор после прерванной DDL. */
-    public static function upgrade_scenarios(): array {
-        return ['0.5.1' => [false], 'частично применённая DDL' => [true]];
-    }
-
-    /**
-     * Запускает штатный callback версии с исходным учебным графом в тестовой базе Moodle.
-     *
-     * @param bool $partial Оставить некоторые уже применённые изменения схемы.
-     */
-    #[DataProvider('upgrade_scenarios')]
-    public function test_upgrade_from_previous_release_preserves_assignments(bool $partial): void {
+    /** Путь Core для старой беты останавливается до любой записи или изменения схемы. */
+    public function test_unsupported_upgrade_has_no_side_effects(): void {
         global $CFG, $DB;
 
         $this->resetAfterTest();
-        $this->preventResetByRollback();
         require_once($CFG->libdir . '/upgradelib.php');
-        $dbdir = \core\component::get_component_directory('mod_smoothlingua') . '/db';
-        require_once($dbdir . '/upgrade.php');
+        $component = 'mod_smoothlingua';
+        $plugindir = \core\component::get_component_directory($component);
+        require_once($plugindir . '/db/upgrade.php');
+        set_config('version', '2026121701', 'mod_smoothlingua');
+        $writes = $DB->perf_get_writes();
+        $tables = $DB->get_tables(false);
 
-        $assignments = $this->build_legacy_assignments();
-        $freshcolumns = [];
-        foreach (array_keys(self::MEETING_SEARCH) as $table) {
-            $freshcolumns[$table] = $DB->get_columns($table, false);
-        }
-        $installedversion = get_config('mod_smoothlingua', 'version');
-        $verified = false;
         try {
-            $this->restore_prior_schema_for_upgrade($partial);
-            set_config('version', self::PREVIOUS_VERSION, 'mod_smoothlingua');
-            $this->setAdminUser();
-            self::assertTrue(xmldb_smoothlingua_upgrade(self::PREVIOUS_VERSION));
-            self::assertSame((string) self::MEETING_VERSION, get_config('mod_smoothlingua', 'version'));
-            self::assertTrue(xmldb_smoothlingua_upgrade(self::MEETING_VERSION));
-            $this->assert_upgraded_schema($assignments, $freshcolumns);
-            $verified = true;
-        } finally {
-            try {
-                if (!$verified) {
-                    $this->reset_failed_upgrade_schema($dbdir . '/install.xml');
-                }
-            } finally {
-                set_config('version', $installedversion, 'mod_smoothlingua');
-            }
+            xmldb_smoothlingua_upgrade(2026121701);
+            self::fail('Обновление старой беты должно завершиться исключением.');
+        } catch (\core\exception\moodle_exception $failure) {
+            self::assertSame($component, $failure->module);
+            self::assertSame('freshinstallrequired', $failure->errorcode);
+            self::assertTrue(get_string_manager()->string_exists($failure->errorcode, $component));
+            self::assertMatchesRegularExpression(
+                '/clean installation.*uninstall the previous beta/iu',
+                get_string_manager()->get_string($failure->errorcode, $component, $failure->a, 'en'),
+            );
+
+            // Ядро не загружает ru-переводы плагина без официального ru/langconfig.php в dataroot.
+            $string = [];
+            require($plugindir . '/lang/ru/smoothlingua.php');
+            self::assertArrayHasKey($failure->errorcode, $string);
+            self::assertMatchesRegularExpression('/чистая установка.*удалите предыдущую/iu', $string[$failure->errorcode]);
         }
+        self::assertSame($writes, $DB->perf_get_writes());
+        self::assertSame($tables, $DB->get_tables(false));
+        self::assertSame('2026121701', get_config('mod_smoothlingua', 'version'));
     }
 
-    /** Сверяет сохранённые назначения и физическую схему со свежей установкой. */
-    private function assert_upgraded_schema(array $assignments, array $freshcolumns): void {
+    /** Один исходный ключ доступен в двух курсах и уникален внутри каждого курса. */
+    public function test_lesson_identity_is_unique_within_course(): void {
         global $DB;
 
-        foreach ($assignments as $id => $before) {
-            $after = $DB->get_record('smoothlingua_grpassign', ['id' => $id], '*', MUST_EXIST);
-            self::assertNull($after->closereason);
-            unset($after->closereason);
-            self::assertEquals($before, $after);
-        }
-        self::assertTrue($DB->record_exists('smoothlingua_groupbind', ['assignmentid' => array_key_first($assignments)]));
-        $closereason = $DB->get_columns('smoothlingua_grpassign', false)['closereason'];
-        self::assertSame('C', $closereason->meta_type);
-        self::assertSame(32, (int) $closereason->max_length);
-        self::assertFalse($closereason->not_null);
-        foreach ($freshcolumns as $table => $columns) {
-            self::assertEquals($columns, $DB->get_columns($table, false), $table);
-            $this->test_installed_columns($table);
-            $this->test_installed_indexes($table);
-            self::assertSame(0, $DB->count_records($table), $table);
-        }
-    }
-
-    /** Восстанавливает схему PHPUnit после исключения либо неуспешной проверки обновления. */
-    private function reset_failed_upgrade_schema(string $path): void {
-        global $DB;
-
-        $file = new \xmldb_file($path);
-        self::assertTrue($file->loadXMLStructure(), $path);
-        $schema = $file->getStructure();
-        $manager = $DB->get_manager();
-        $assignment = $schema->getTable('smoothlingua_grpassign');
-        $reason = $assignment->getField('closereason');
-        if (!$manager->field_exists($assignment, $reason)) {
-            $manager->add_field($assignment, $reason);
-        }
-        $tables = array_filter(
-            $schema->getTables(),
-            static fn(\xmldb_table $table): bool => array_key_exists($table->getName(), self::MEETING_SEARCH),
-        );
-        foreach (array_reverse($tables) as $table) {
-            if ($manager->table_exists($table)) {
-                $manager->drop_table($table);
-            }
-        }
-        foreach ($tables as $table) {
-            $manager->create_table($table);
-        }
-    }
-
-    /** @return array<int,\stdClass> Действующая и закрытая строки с данными, которые существовали в 0.5.1. */
-    private function build_legacy_assignments(): array {
-        global $DB;
-
-        $this->create_assignment_activity();
-        $nodeid = $this->publish_assignment_revision([['lesson', 'task', null, true]])['lesson'];
-        $groupid = $this->assignment_group($this->assignment_users(2));
-        $saved = $this->apply_assignment($this->assignment_command($nodeid, 'pair', [$groupid]));
-        self::assertSame('saved', $saved['status']);
-        $id = (int) $saved['bindings'][0]['assignmentid'];
-        $active = $DB->get_record('smoothlingua_grpassign', ['id' => $id], '*', MUST_EXIST);
-        unset($active->closereason);
-        $closed = clone $active;
-        unset($closed->id);
-        $closed->timeclosed = time();
-        $closed->id = $DB->insert_record('smoothlingua_grpassign', $closed);
-        return [$id => $active, (int) $closed->id => $closed];
-    }
-
-    /** Воссоздаёт схему непосредственно перед первым запуском либо после части SQL. */
-    private function restore_prior_schema_for_upgrade(bool $partial): void {
-        global $DB;
-
-        $manager = $DB->get_manager();
-        $tables = array_keys(self::MEETING_SEARCH);
-        if ($partial) {
-            $tables = array_slice($tables, 2);
-        } else {
-            $manager->drop_field(new \xmldb_table('smoothlingua_grpassign'), new \xmldb_field('closereason'));
-        }
-        foreach (array_reverse($tables) as $table) {
-            $manager->drop_table(new \xmldb_table($table));
-        }
+        $this->resetAfterTest();
+        $generator = $this->getDataGenerator();
+        $first = $generator->create_course();
+        $second = $generator->create_course();
+        $lesson = ['sourceid' => 'Shared', 'sourcekey' => identity::lesson_key('Shared')];
+        $one = $DB->insert_record('smoothlingua_lesson', $lesson + ['courseid' => $first->id]);
+        $two = $DB->insert_record('smoothlingua_lesson', $lesson + ['courseid' => $second->id]);
+        self::assertNotSame($one, $two);
+        $this->expectException(\dml_write_exception::class);
+        $DB->insert_record('smoothlingua_lesson', $lesson + ['courseid' => $first->id]);
     }
 
     /** Сохраняет порядок прежних полей, а новые проверяет по составу схемы. */
@@ -1239,7 +1216,9 @@ final class install_schema_test extends advanced_testcase {
                 || str_starts_with($table, 'smoothlingua_review') || $table === 'smoothlingua_attemptpart') {
             return;
         }
-        $new = ['reviewsnapshot', 'reviewepoch', 'reviewproofkey', 'teacherreviewgeneration'];
+        $new = ['reviewsnapshot', 'reviewepoch', 'reviewproofkey', 'teacherreviewgeneration',
+            'newfullname', 'newsummary', 'newsummaryformat', 'textformat',
+        ];
         self::assertSame(array_values(array_diff($expected, $new)), array_values(array_diff($actual, $new)), $table);
     }
 
@@ -1252,6 +1231,7 @@ final class install_schema_test extends advanced_testcase {
         $names = array_map(static fn(\xmldb_table $table): string => $table->getName(), array_values($tables));
         $dependents = [
             'spchat', 'spmsg', 'spvoice', 'spwork', 'spnotify', 'reviewwork', 'reviewattempt', 'reviewdecision', 'attemptpart',
+            'imp_notice', 'reviewnotice', 'player_pref',
         ];
         foreach ($dependents as $suffix) {
             $name = 'smoothlingua_' . $suffix;

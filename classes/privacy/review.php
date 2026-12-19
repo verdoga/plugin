@@ -27,6 +27,7 @@ use core_user\fields;
 use mod_smoothlingua\local\assignment\context as assignment_context;
 use mod_smoothlingua\local\player\review_snapshot;
 use mod_smoothlingua\local\review\coverage;
+use mod_smoothlingua\local\review\notice;
 use mod_smoothlingua\local\review\route;
 use mod_smoothlingua\local\review\work;
 
@@ -58,7 +59,13 @@ final class review {
           FROM {smoothlingua_reviewwork} w JOIN {smoothlingua_node} n ON n.id = w.nodeid
           JOIN {smoothlingua_grpassign} g ON g.id = w.assignmentid
           JOIN {smoothlingua_groupcfg} cfg ON cfg.id = g.cfgid AND cfg.nodeid = w.nodeid
-          JOIN {smoothlingua_grprole} r ON r.assignmentid = g.id';
+          JOIN {smoothlingua_grprole} r ON r.assignmentid = g.id
+         UNION
+        SELECT rn.lessonid, rn.courseid, cm.id AS cmid, rn.workid, rn.recipientid AS userid
+          FROM {smoothlingua_reviewnotice} rn
+          JOIN {smoothlingua} s ON s.lessonid = rn.lessonid AND s.course = rn.courseid
+          JOIN {course_modules} cm ON cm.instance = s.id AND cm.course = rn.courseid
+          JOIN {modules} m ON m.id = cm.module AND m.name = \'smoothlingua\'';
 
     /**
      * Выгружает разрешённую историю автора и собственные записи проверяющего.
@@ -69,10 +76,12 @@ final class review {
      */
     public static function export(module $context, \stdClass $lesson, int $userid): void {
         global $DB;
+        self::export_notices($context, $lesson, $userid);
         $cm = assignment_context::visible_cm((int) $context->instanceid, (int) $lesson->courseid, $userid);
         $ids = $DB->get_fieldset_sql(
             'SELECT p.workid FROM (' . self::PARTICIPANTS . ') p
               WHERE p.lessonid = :lessonid AND p.courseid = :courseid AND p.cmid = :cmid AND p.userid = :userid
+                AND p.workid IS NOT NULL
            ORDER BY p.workid',
             ['lessonid' => $lesson->id, 'courseid' => $lesson->courseid, 'cmid' => $context->instanceid, 'userid' => $userid],
         );
@@ -96,6 +105,38 @@ final class review {
                 'ownpositions' => $own,
                 'received' => $received,
             ]);
+        }
+    }
+
+    /**
+     * Выгружает квитанции адресата, включая отвязанные при удалении групповой работы.
+     *
+     * @param module $context Одобренный модульный контекст.
+     * @param \stdClass $lesson Его постоянный урок.
+     * @param int $userid Субъект запроса.
+     */
+    private static function export_notices(module $context, \stdClass $lesson, int $userid): void {
+        global $DB;
+
+        $records = $DB->get_recordset(notice::TABLE, [
+            'courseid' => $lesson->courseid, 'lessonid' => $lesson->id, 'recipientid' => $userid,
+        ], 'id', 'id, kind, status, attemptid, notificationid, timecreated, timemodified');
+        $title = get_string('privacy:reviewnotices', 'mod_smoothlingua');
+        $writer = writer::with_context($context);
+        try {
+            foreach ($records as $receipt) {
+                $provider = $receipt->kind === 'peer' ? 'peerreviewcompleted' : 'teacherreviewcompleted';
+                $writer->export_data([$title, (string) $receipt->id], (object) [
+                    'kind' => get_string('messageprovider:' . $provider, 'mod_smoothlingua'),
+                    'status' => get_string('privacy:reviewnotice' . $receipt->status, 'mod_smoothlingua'),
+                    'attemptid' => (int) $receipt->attemptid,
+                    'notificationid' => $receipt->notificationid === null ? null : (int) $receipt->notificationid,
+                    'timecreated' => transform::datetime($receipt->timecreated),
+                    'timemodified' => transform::datetime($receipt->timemodified),
+                ]);
+            }
+        } finally {
+            $records->close();
         }
     }
 

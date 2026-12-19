@@ -1,0 +1,56 @@
+{{!
+    This file is part of Moodle - https://moodle.org/
+
+    Moodle is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+
+    Moodle is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with Moodle. If not, see <http://www.gnu.org/licenses/>.
+
+    @template mod_smoothlingua/lesson_statistics
+
+    Учебная статистика в штатной боковой области.
+
+    Example context (json):
+    {
+        "cmid": 17,
+        "progress": "25%",
+        "pages": "1 of 2",
+        "start": {"datetime": "2026-12-18T14:00:00Z", "text": "18 December 2026, 2:00 PM"},
+        "finish": false,
+        "last": {"datetime": "2026-12-19T14:01:00Z", "text": "19 December 2026, 2:01 PM"},
+        "duration": "1 day, 0 hours, 1 minute",
+        "durationlabel": "Elapsed period (incomplete)"
+    }
+}}
+<dl class="mb-0" data-sl-statistics data-sl-cmid="{{cmid}}">
+    <dt>{{#str}}lessonstatisticsprogress, mod_smoothlingua{{/str}}</dt>
+    <dd>{{progress}}</dd>
+    {{#pages}}
+        <dt>{{#str}}lessonstatisticspages, mod_smoothlingua{{/str}}</dt>
+        <dd>{{.}}</dd>
+    {{/pages}}
+    {{#start}}
+        <dt>{{#str}}lessonstatisticsstart, mod_smoothlingua{{/str}}</dt>
+        <dd><time datetime="{{datetime}}">{{text}}</time></dd>
+    {{/start}}
+    {{#finish}}
+        <dt>{{#str}}lessonstatisticsfinish, mod_smoothlingua{{/str}}</dt>
+        <dd><time datetime="{{datetime}}">{{text}}</time></dd>
+    {{/finish}}
+    {{#last}}
+        <dt>{{#str}}lessonstatisticslast, mod_smoothlingua{{/str}}</dt>
+        <dd><time datetime="{{datetime}}">{{text}}</time></dd>
+    {{/last}}
+    {{#duration}}
+        <dt>{{durationlabel}}</dt>
+        <dd>{{.}}</dd>
+    {{/duration}}
+</dl>

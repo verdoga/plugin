@@ -26,6 +26,7 @@ use mod_smoothlingua\local\assignment\context;
 use mod_smoothlingua\local\assignment\cycle;
 use mod_smoothlingua\local\content\reader;
 use mod_smoothlingua\local\player\page_view;
+use mod_smoothlingua\local\player\snapshot;
 use mod_smoothlingua\local\player\work;
 use mod_smoothlingua\task\refresh_assignment_completion;
 use PHPUnit\Framework\Attributes\CoversClass;
@@ -69,15 +70,30 @@ final class group_assignment_completion_test extends advanced_testcase {
         $this->setUser($student);
         $role = $this->role($student, $target, $assignment);
         $this->open_material_view($student, $role);
+        $this->assert_material_statistics($student);
         $this->assert_recorded_completion($student, COMPLETION_INCOMPLETE);
         self::assertFalse($this->role($student, $target, $assignment)['complete']);
 
         $this->assert_material_evidence([$student => $role, $partner => $partnerrole], [$student => false, $partner => false]);
         $this->record_material_view($student, $role);
+        $this->assert_material_statistics($student);
         $this->assert_material_evidence([$student => $role, $partner => $partnerrole], [$student => true, $partner => false]);
         $this->setUser($this->teacherid);
         $this->assert_recorded_completion($student, COMPLETION_COMPLETE);
         $this->assert_recorded_completion($partner, COMPLETION_INCOMPLETE);
+    }
+
+    /** Подтверждение материала не добавляет упражнение или время сдачи. */
+    private function assert_material_statistics(int $student): void {
+        $cm = $this->assignment_cm($student);
+        $stats = snapshot::read($cm, $cm->context, $student)->statistics();
+        self::assertTrue($stats['known']);
+        self::assertSame([0, 0, 0, 0], [
+            $stats['requiredwork'], $stats['completedwork'], $stats['requiredpages'], $stats['completedpages'],
+        ]);
+        self::assertSame([null, null, null], [
+            $stats['firstsubmitted'], $stats['lastsubmitted'], $stats['finishedsubmitted'],
+        ]);
     }
 
     /** Отсутствие действующего состава оставляет требование открытым даже в теоретическом уроке. */

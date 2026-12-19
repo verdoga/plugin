@@ -30,6 +30,7 @@
     * rootid Доверенный ID корня.
     * headingid Доверенный ID заголовка материала.
     * titlehtml Литеральный заголовок после htmlspecialchars($plain, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8', true).
+    * cardtype Контекст mod_smoothlingua/card_type_icon.
     * menuhtml Готовый HTML штатного меню Moodle или пустая строка.
     * body Контекст mod_smoothlingua/material с разрешёнными parts.
 
@@ -38,12 +39,16 @@
         "rootid": "smoothlingua-card-example",
         "headingid": "smoothlingua-card-example-title",
         "titlehtml": "Directions &amp; places",
+        "cardtype": {"pixkey": "e/align_left", "typelabel": "Text"},
         "menuhtml": "",
         "body": {"parts": []}
     }
 }}
 <div id="{{rootid}}" data-sl-material-standalone>
-    <h3 id="{{headingid}}">{{{titlehtml}}}</h3>
+    <h3 id="{{headingid}}">
+        {{#cardtype}}{{> mod_smoothlingua/card_type_icon }}{{/cardtype}}
+        <span data-sl-card-title-text>{{{titlehtml}}}</span>
+    </h3>
     {{{menuhtml}}}
     {{#body}}
         {{> mod_smoothlingua/material }}

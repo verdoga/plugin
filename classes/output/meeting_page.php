@@ -26,8 +26,12 @@ use core\exception\moodle_exception;
 use core\output\notification;
 use core\url;
 use core_date as date;
+use DateTimeImmutable;
+use DateTimeZone;
 use mod_smoothlingua\event\meeting_action_failed;
 use mod_smoothlingua\form\meeting_command;
+use mod_smoothlingua\local\meeting\local_time;
+use mod_smoothlingua\local\preference\profile;
 use stdClass;
 
 /**
@@ -144,25 +148,49 @@ final class meeting_page {
         array $offsets = [],
         bool $redisplay = false,
     ): meeting_command {
-        $zone = date::get_user_timezone_object();
+        global $USER;
+
         $data = ['action' => $action, 'ids' => $ids, 'operationkey' => $operationkey ?? bin2hex(random_bytes(16))];
         if (meeting_command::has_interval($action)) {
-            $defaults = ['timezoneid' => $zone->getName()];
-            if ($interval === []) {
-                $date = (new \DateTimeImmutable('@' . ($now + 3600)))->setTimezone($zone);
-                foreach (['year' => 'Y', 'month' => 'n', 'day' => 'j', 'hour' => 'G', 'minute' => 'i'] as $key => $format) {
-                    $defaults[$key] = (int) $date->format($format);
+            $zone = date::get_user_timezone_object();
+            if ($interval === [] && $operationkey === null && !$redisplay) {
+                $preferences = profile::get_meeting((int) $USER->id);
+                $interval = self::initial_interval($now, $zone, $preferences);
+                if ($preferences['startminute'] !== null || $preferences['durationmins'] !== null) {
+                    $offsets = local_time::resolve($interval, $zone, $now)['offsets'];
                 }
-                $defaults['durationmins'] = 30;
             }
             $data += [
-                'interval' => $interval + $defaults,
+                'interval' => $interval + ['timezoneid' => $zone->getName()],
                 'timezone' => empty($interval['timezoneid']) ? $zone->getName() : $interval['timezoneid'],
                 'offsets' => $offsets,
             ];
         }
         // При повторной выдаче ввод уже нормализован, старый POST не загружается в новую форму.
         return new meeting_command(new url(self::PATH), $data, 'post', '', null, true, $redisplay ? ['display' => 1] : null);
+    }
+
+    /**
+     * Совмещает местную дату стартовой формы с личными часами и длительностью.
+     *
+     * @param int $now Серверный момент открытия формы.
+     * @param DateTimeZone $zone Эффективный часовой пояс пользователя.
+     * @param array{startminute:?int,durationmins:?int} $preferences Личные значения.
+     * @return array{year:int,month:int,day:int,hour:int,minute:int,durationmins:int,timezoneid:string}
+     */
+    private static function initial_interval(int $now, DateTimeZone $zone, array $preferences): array {
+        $date = (new DateTimeImmutable('@' . ($now + HOURSECS)))->setTimezone($zone);
+        $startminute = $preferences['startminute'];
+        // Сохраняем компоненты местных часов буквально, в том числе внутри разрыва DST.
+        return [
+            'year' => (int) $date->format('Y'),
+            'month' => (int) $date->format('n'),
+            'day' => (int) $date->format('j'),
+            'hour' => $startminute === null ? (int) $date->format('G') : intdiv($startminute, 60),
+            'minute' => $startminute === null ? (int) $date->format('i') : $startminute % 60,
+            'durationmins' => $preferences['durationmins'] ?? 30,
+            'timezoneid' => $zone->getName(),
+        ];
     }
 
     /**

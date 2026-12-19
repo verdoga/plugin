@@ -30,8 +30,11 @@ use core_filters\filter_manager;
 use mod_smoothlingua\event\course_module_viewed;
 use mod_smoothlingua\event\lesson_read_failed;
 use mod_smoothlingua\local\player\page_view;
+use mod_smoothlingua\local\player\preferences;
 use mod_smoothlingua\local\player\work;
+use mod_smoothlingua\local\preference\profile;
 use mod_smoothlingua\output\lesson;
+use mod_smoothlingua\output\lesson_header;
 
 require_once(__DIR__ . '/../../config.php');
 require_once($CFG->dirroot . '/course/lib.php');
@@ -57,12 +60,6 @@ require_capability('mod/smoothlingua:view', $context);
 
 $viewurl = new moodle_url('/mod/smoothlingua/view.php', ['id' => $cmid]);
 $courseurl = course_get_url($course) ?? new moodle_url('/course/view.php', ['id' => $course->id]);
-$editable = !isguestuser();
-$preferences = [
-    'hidecompleted' => $editable && (bool) get_user_preferences('smoothlingua_hidecompleted', false),
-    'autoexpand' => $editable && (bool) get_user_preferences('smoothlingua_autoexpand', false),
-    'editable' => $editable,
-];
 $instance = $DB->get_record('smoothlingua', ['id' => $cm->instance, 'course' => $course->id], '*', MUST_EXIST);
 
 try {
@@ -107,6 +104,16 @@ try {
     throw $exception;
 }
 
+$userid = (int) $USER->id;
+$editable = !isguestuser($userid);
+$preferences = $editable ? preferences::effective((int) $prepared['metadata']['lessonid'], $userid) : [
+    'hidecompleted' => false,
+    'autoexpand' => false,
+    'expandmedia' => false,
+    'subtitles' => false,
+];
+$preferences['editable'] = $editable;
+$preferences['navigation'] = $editable ? profile::get_player($userid)['navigation'] : 'contents';
 $page = $prepared['page'];
 $urlparams = [];
 if ($page !== null) {
@@ -123,11 +130,13 @@ if ($before !== null) {
 }
 
 $PAGE->set_url($viewurl, $urlparams);
-$PAGE->set_pagelayout('incourse');
+$PAGE->set_pagelayout('standard');
+$PAGE->set_show_navigation_footer(false);
 $PAGE->set_cacheable(false);
 $PAGE->set_activity_record($instance);
 $PAGE->set_title($instance->name);
-$PAGE->set_heading($course->fullname);
+$PAGE->set_heading(lesson::literal(lesson::lesson_title($prepared['metadata'])), false, false);
+$PAGE->activityheader->set_title('');
 
 // Требования нужны и тогда, когда первый разрешённый лист не содержит медиа.
 core_media_manager::instance($PAGE);
@@ -157,27 +166,25 @@ if (count($history) > 20) {
         ->out(false);
 }
 
-$lessontitle = lesson::lesson_title($prepared['metadata']);
-$titlehtml = htmlspecialchars($lessontitle, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8', true);
-$lessonheadingid = 'smoothlingua-lesson-title-' . $cmid;
-if ($PAGE->activityheader->is_title_allowed()) {
-    $PAGE->activityheader->set_title(html_writer::tag('span', $titlehtml, ['id' => $lessonheadingid]));
-} else {
-    $PAGE->activityheader->set_title('');
-    $templatecontext['lessonheadinghtml'] = $output->heading($titlehtml, 2, null, $lessonheadingid);
-}
-
 $region = $PAGE->blocks->get_default_region();
-if (is_string($region) && $region !== '') {
-    $block = new block_contents();
-    $block->title = get_string('lessonpages', 'mod_smoothlingua');
-    $block->attributes['class'] = 'block block_smoothlingua_toc';
-    $block->content = $output->render_from_template('mod_smoothlingua/lesson_navigation', $templatecontext['navigation']);
-    $PAGE->blocks->add_fake_block($block, $region);
+if (is_string($region) && $region !== '' && $PAGE->blocks->is_known_region($region)) {
+    $blocks = [
+        ['lessonstatistics', 'statistics', 'lesson_statistics', $templatecontext['statistics']],
+        ['lessonsettings', 'settings', 'lesson_settings', $templatecontext['settings']],
+    ];
+    if ($preferences['navigation'] === 'contents') {
+        array_unshift($blocks, ['playernavigationcontents', 'toc', 'lesson_navigation', $templatecontext['navigation']]);
+    }
+    foreach ($blocks as [$title, $class, $template, $data]) {
+        $block = new block_contents();
+        $block->title = get_string($title, 'mod_smoothlingua');
+        $block->add_class('block_smoothlingua_' . $class);
+        $block->content = $output->render_from_template('mod_smoothlingua/' . $template, $data);
+        $PAGE->blocks->add_fake_block($block, $region);
+    }
 }
 $PAGE->requires->skip_link_to($templatecontext['headingid'], get_string('skiplessoncontent', 'mod_smoothlingua'));
 $PAGE->requires->js_call_amd('mod_smoothlingua/lesson', 'init', [$templatecontext['rootid']]);
-$lessonhtml = $output->render_from_template('mod_smoothlingua/lesson', $templatecontext);
 
 foreach ($prepared['failures'] as $failure) {
     lesson_read_failed::create(['context' => $context, 'other' => $failure])->trigger();
@@ -190,6 +197,16 @@ if ($page !== null && !isguestuser() && !has_capability('mod/smoothlingua:viewal
     (new completion_info($course))->set_module_viewed($cm);
 }
 
-echo $output->header();
-echo $lessonhtml;
+$headerhtml = $output->header();
+$heading = lesson_header::apply(
+    $headerhtml,
+    $output->context_header(),
+    $templatecontext['lessontitlehtml'],
+    $templatecontext['lessonheadingid'],
+);
+$templatecontext['showlessonheading'] = $heading['showlessonheading'];
+$templatecontext['corelessonheading'] = $heading['corelessonheading'];
+
+echo $heading['headerhtml'];
+echo $output->render_from_template('mod_smoothlingua/lesson', $templatecontext);
 echo $output->footer();

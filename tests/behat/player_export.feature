@@ -70,7 +70,8 @@ Feature: Download readable SmoothLingua answers as the current learner
     When I enter "red" in input "1" of SmoothLingua node "colour"
     And I activate "Done" in SmoothLingua work "work"
     And SmoothLingua work "work" should be completed
-    And I set the field "Hide completed" to "1"
+    And I open the SmoothLingua settings drawer
+    And I toggle the SmoothLingua lesson setting "hidecompleted"
     Then SmoothLingua node "work" should be hidden
     When I activate the SmoothLingua "lesson" export of "solo" with "Enter"
     Then the SmoothLingua export should download exactly these UTF-8 bytes:
@@ -171,7 +172,9 @@ Feature: Download readable SmoothLingua answers as the current learner
       | field | gaps     | all    | inline         | Кириллица _____{ONE_KEY} + _____{TWO_KEY} + _____{THREE_KEY} |                                           |
       | field | note     | all    | textarea       | Notes                           | PREFILL_MARKER                            |
       | field | solution | all    | answerKey      | SOLUTION_MARKER                 |                                           |
-    And I am on the "WIDGETEXPORT" "activity" page logged in as "robin"
+    And I log in as "robin"
+    And I choose the Moodle answer editor "Plain text area"
+    And I am on the "WIDGETEXPORT" "activity" page
     And I observe SmoothLingua answer exports as "robin"
     And I open SmoothLingua work "all"
     And I enter "0" in input "1" of SmoothLingua node "prompt"
@@ -307,7 +310,9 @@ Feature: Download readable SmoothLingua answers as the current learner
       | field | stage2  | staged | step        | Last stage title        |            |
       | field | detail  | stage2 | instruction | Record the observation. |            |
       | field | last    | stage2 | textarea    | Observation             | PREFILL    |
-    And I am on the "Export-steps" "activity" page logged in as "robin"
+    And I log in as "robin"
+    And I choose the Moodle answer editor "Plain text area"
+    And I am on the "Export-steps" "activity" page
     And I observe SmoothLingua answer exports as "robin"
     And I open SmoothLingua work "staged"
     When I activate the SmoothLingua "task" export of "staged" with "Enter"
@@ -608,7 +613,7 @@ Feature: Download readable SmoothLingua answers as the current learner
     When I open the same SmoothLingua activity in a separate Moodle session for "wren"
     And I open the SmoothLingua export page "field" of "Managed export"
     And I choose the SmoothLingua composition "Pair A"
-    And I submit "blue" in SmoothLingua branch work "1"
+    And I submit "blue" for export in SmoothLingua branch work "1" owned by "south-owner" using node "south-q"
     And I return to the "first" SmoothLingua learner session
     And I choose the SmoothLingua composition "Pair A"
     And I confirm SmoothLingua swap for "Pair A" with "pointer"
@@ -625,7 +630,7 @@ Feature: Download readable SmoothLingua answers as the current learner
       Course Cedar → Managed notes → Field → South exercise
       South answer:
       """
-    When I submit "blue" in SmoothLingua branch work "1"
+    When I submit "blue" for export in SmoothLingua branch work "1" owned by "south-owner" using node "south-q"
     And I activate the SmoothLingua "task" export of "south-owner" with "pointer"
     Then the SmoothLingua export should download exactly these UTF-8 bytes:
       """
@@ -802,3 +807,155 @@ Feature: Download readable SmoothLingua answers as the current learner
       Course Cedar → Recovery notebook → Field → My recovery
       Field note:
       """
+
+  @sl_f01
+  Scenario Outline: The real task and lesson downloads preserve the accepted editor answer as exact UTF-8
+    Given the following config values are set as admin:
+      | texteditors | tiny,textarea |
+    And the following "users" exist:
+      | username | firstname | lastname | lang     |
+      | editor   | Alex      | Reader   | <locale> |
+    And the following "course enrolments" exist:
+      | user   | course | role    |
+      | editor | EXPORT | student |
+    And I publish the SmoothLingua export lesson "Export journal" as "Editor-export" with these pages:
+      | page  | id          | parent       | type     | label         | value       |
+      | field | journal     |              | task     | Journal       |             |
+      | field | entry       | journal      | textarea | Entry         | Author seed |
+      | field | topic       | journal      | question | Topic         |             |
+      | notes | second      |              | task     | Map notebook  |             |
+      | notes | colour      | second       | question | Map colour    |             |
+    And I log in as "wren"
+    And I choose the Moodle answer editor "Plain text area"
+    And I am on the "Editor-export" "activity" page
+    And I open SmoothLingua work "journal"
+    And I enter "Someone else's answer" in input "1" of SmoothLingua node "topic"
+    And I activate "Done" in SmoothLingua work "journal"
+    And "Redo" should be available in SmoothLingua work "journal"
+    And I log out
+    And I log in as "editor"
+    And I choose the Moodle answer editor "<editor>"
+    And I am on the "Editor-export" "activity" page
+    And "html[lang='<locale>']" "css_element" should exist
+    And I observe SmoothLingua answer exports as "editor"
+    And I open SmoothLingua work "journal"
+    When I enter "0" in input "1" of SmoothLingua node "topic"
+    And I write the "<editor>" SmoothLingua answer in node "entry"
+    And I submit the SmoothLingua editor work "journal" using "submit"
+    Then SmoothLingua node "entry" should render the accepted "<editor>" answer
+    When I activate the SmoothLingua "task" export of "journal" with "Enter"
+    Then the SmoothLingua export should download exactly these UTF-8 bytes:
+      """
+      Course Cedar → Export journal → Field → Journal
+      Entry: <bytes>
+      Topic: 0
+      """
+    When I submit the SmoothLingua editor work "journal" using "redo"
+    And I replace the SmoothLingua answer in node "entry" with:
+      """
+      Unsaved field note
+      """
+    And I activate the SmoothLingua "lesson" export of "journal" with "pointer"
+    Then the SmoothLingua export should download exactly these UTF-8 bytes:
+      """
+      Course Cedar → Export journal → Field → Journal
+      Entry: <bytes>
+      Topic: 0
+
+      Course Cedar → Export journal → Notes → Map notebook
+      Map colour:
+      """
+    When I reload the page
+    And I open the latest SmoothLingua answer history for "journal"
+    Then the SmoothLingua history should render the "<editor>" answer
+    When I am on the "Editor-export" "activity" page
+    And I activate the SmoothLingua "task" export of "journal" with "pointer"
+    Then the SmoothLingua export should download exactly these UTF-8 bytes:
+      """
+      Course Cedar → Export journal → Field → Journal
+      Entry: <bytes>
+      Topic: 0
+      """
+    When I activate the SmoothLingua "lesson" export of "journal" with "Enter"
+    Then the SmoothLingua export should download exactly these UTF-8 bytes:
+      """
+      Course Cedar → Export journal → Field → Journal
+      Entry: <bytes>
+      Topic: 0
+
+      Course Cedar → Export journal → Notes → Map notebook
+      Map colour:
+      """
+
+    Examples:
+      | editor          | locale | bytes                                                                                     |
+      | TinyMCE         | ru     | Первая строка <_& "цитата"~LF~~LF~Second paragraph~LF~~LF~~TAB~* List item |
+      | Plain text area | en     | Первая строка <_& "цитата"~LF~~LF~Second paragraph~LF~List item          |
+
+  @sl_f02
+  Scenario: Export after a new attempt uses the selected branch and rejects foreign or revoked links
+    Given the following config values are set as admin:
+      | texteditors | tiny,textarea |
+    And I publish the SmoothLingua export lesson "Branch journal" as "Branch-export" with these pages:
+      | page  | id            | parent       | type      | label              | value       |
+      | field | owner         |              | task      | Route notes        |             |
+      | field | trails        | owner         | variants  | Trails             |             |
+      | field | east          | trails        | variant   | East trail         |             |
+      | field | east-entry    | east          | textarea  | East entry         | East seed   |
+      | field | west          | trails        | variant   | West trail         |             |
+      | field | west-entry    | west          | textarea  | West entry         | West seed   |
+      | field | closed        | owner         | answerKey | Closed note        |             |
+      | field | private-owner | closed        | task      | Private answer card|             |
+      | field | private-q     | private-owner | question  | PRIVATE_RESPONSE   |             |
+    And I publish the SmoothLingua export lesson "Other export module" as "Other-export" with these pages:
+      | page  | id    | parent | type     | label           | value  |
+      | field | owner |        | task     | Other owner     |        |
+      | field | q     | owner  | question | Other prompt    |        |
+    And I log in as "robin"
+    And I choose the Moodle answer editor "TinyMCE"
+    And I am on the "Branch-export" "activity" page
+    And I observe SmoothLingua answer exports as "robin"
+    And I open SmoothLingua work "owner"
+    And I press "East trail"
+    And I write a formatted SmoothLingua answer in node "east-entry"
+    And I activate "Done" in SmoothLingua work "owner"
+    And "Redo" should be available in SmoothLingua work "owner"
+    When I activate the SmoothLingua "task" export of "owner" with "Enter"
+    Then the SmoothLingua export should download exactly these UTF-8 bytes:
+      """
+      Course Cedar → Branch journal → Field → Route notes
+      East entry: Первая строка <_& "цитата"
+
+      Second paragraph
+
+      ~TAB~* List item
+      """
+    When I choose the Moodle answer editor "Plain text area"
+    And I am on the "Branch-export" "activity" page
+    And I open SmoothLingua work "owner"
+    And I activate "Redo" in SmoothLingua work "owner"
+    And I press "West trail"
+    And I replace the SmoothLingua answer in node "west-entry" with:
+      """
+      Новый запад <_&
+      Second west line
+      """
+    And I activate "Done" in SmoothLingua work "owner"
+    And "Redo" should be available in SmoothLingua work "owner"
+    And I copy the SmoothLingua "task" export of "owner" as "own"
+    And I activate the SmoothLingua "task" export of "owner" with "pointer"
+    Then the SmoothLingua export should download exactly these UTF-8 bytes:
+      """
+      Course Cedar → Branch journal → Field → Route notes
+      West entry: Новый запад <_&
+      Second west line
+      """
+    When I open copied SmoothLingua export "own" with change "ownerid=hidden-owner" and verify "denied" with "unavailable"
+    And I open copied SmoothLingua export "own" with change "id=alternate-module" and verify "stale" with "Open the lesson again"
+    And I open the same SmoothLingua activity in a separate Moodle session for "wren"
+    And I observe SmoothLingua answer exports as "wren"
+    And I open copied SmoothLingua export "own" and verify "stale" with "Open the lesson again"
+    And I return to the "first" SmoothLingua learner session
+    And I observe SmoothLingua answer exports as "robin"
+    And the SmoothLingua export learner "robin" loses submit access
+    And I open copied SmoothLingua export "own" and verify "denied" with "unavailable"

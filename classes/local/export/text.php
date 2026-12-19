@@ -18,7 +18,9 @@ declare(strict_types=1);
 
 namespace mod_smoothlingua\local\export;
 
+use context_module;
 use mod_smoothlingua\local\player\widget_input;
+use mod_smoothlingua\local\player\written_response;
 
 /**
  * Собирает читаемый текст из допущенных карточек и их принятых значений.
@@ -26,7 +28,7 @@ use mod_smoothlingua\local\player\widget_input;
  * @package mod_smoothlingua
  * @copyright 2026 SmoothLingua
  * @license http://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
- * @phpstan-type AcceptedValue array{sortindex:int,inputindex:int,choiceindex:?int,placeindex:?int,textvalue:?string,
+ * @phpstan-type AcceptedValue array{sortindex:int,inputindex:int,choiceindex:?int,placeindex:?int,textvalue:?string,textformat?:?int,
  *     itemlabel:?string,choicelabel:?string}
  * @phpstan-type Segment array{text:string}|array{inputindex:int}
  * @phpstan-type Field array{type:'question'|'singleChoice'|'multipleChoice'|'matching'|'ordering'|'inline'|'textarea',
@@ -43,9 +45,15 @@ final class text {
      * @param string $coursetitle Готовое читаемое название курса.
      * @param string $lessontitle Готовое читаемое название урока.
      * @param list<Card> $cards Допущенные поля и значения последней итоговой сдачи.
+     * @param context_module|null $context Контекст форматирования принятых многострочных ответов.
      * @return string Файл с переносами LF в UTF-8.
      */
-    public static function render(string $coursetitle, string $lessontitle, array $cards): string {
+    public static function render(
+        string $coursetitle,
+        string $lessontitle,
+        array $cards,
+        ?context_module $context = null,
+    ): string {
         $text = '';
         foreach ($cards as $card) {
             $titles = [$coursetitle, $lessontitle, $card['pagetitle'], $card['tasktitle']];
@@ -53,7 +61,7 @@ final class text {
             if ($text !== '') {
                 $text .= "\n";
             }
-            $text .= self::block($path, $card['instructions'], $card['fields']);
+            $text .= self::block($path, $card['instructions'], $card['fields'], $context);
             $text .= "\n";
         }
         return $text;
@@ -76,16 +84,17 @@ final class text {
      * @param string $path Готовый путь.
      * @param list<string> $instructions Собственные публичные инструкции.
      * @param list<Field> $fields Виджеты карточки в авторском порядке.
+     * @param context_module|null $context Контекст форматирования ответа.
      * @return string Блок без добавленного конечного переноса строки.
      */
-    private static function block(string $path, array $instructions, array $fields): string {
+    private static function block(string $path, array $instructions, array $fields, ?context_module $context): string {
         $lines = [$path];
         if ($instructions !== []) {
             array_push($lines, ...array_map(widget_input::normalize_lines(...), $instructions));
             $lines[] = '';
         }
         foreach ($fields as $index => $field) {
-            array_push($lines, ...self::field_lines($field, $index + 1));
+            array_push($lines, ...self::field_lines($field, $index + 1, $context));
         }
         return implode("\n", $lines);
     }
@@ -95,9 +104,10 @@ final class text {
      *
      * @param Field $field Допущенный виджет.
      * @param int $number Номер виджета в карточке.
+     * @param context_module|null $context Контекст форматирования ответа.
      * @return list<string> Строки или многострочные значения виджета.
      */
-    private static function field_lines(array $field, int $number): array {
+    private static function field_lines(array $field, int $number, ?context_module $context): array {
         $values = $field['values'];
         if ($field['type'] === 'ordering') {
             return self::ordering($field['positions'], $values);
@@ -109,7 +119,8 @@ final class text {
         $rows = $byinput[1] ?? [];
         $key = $field['key'];
         return match ($field['type']) {
-            'question', 'textarea' => [self::line($key, $number, self::text_value($rows))],
+            'question' => [self::line($key, $number, self::text_value($rows))],
+            'textarea' => [self::line($key, $number, self::written_value($rows, $context))],
             'singleChoice' => [self::line($key, $number, self::choice_values($rows))],
             'multipleChoice' => [self::line($key, $number, self::choice_values($rows, multiple: true))],
             'matching' => self::matching($field['items'], $byinput),
@@ -141,6 +152,18 @@ final class text {
             return '';
         }
         return $rows[0]['textvalue'] ?? '';
+    }
+
+    /** Читает только полную принятую пару многострочного поля. */
+    private static function written_value(array $rows, ?context_module $context): string {
+        if (count($rows) !== 1 || $rows[0]['choiceindex'] !== null || $rows[0]['placeindex'] !== null
+                || !isset($rows[0]['textvalue'], $rows[0]['textformat'])) {
+            return '';
+        }
+        if ($context === null) {
+            throw new \coding_exception('Missing context for a formatted answer export.');
+        }
+        return written_response::plain($rows[0]['textvalue'], $rows[0]['textformat'], $context);
     }
 
     /**

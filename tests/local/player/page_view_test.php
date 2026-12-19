@@ -25,6 +25,7 @@ use core\exception\require_login_exception;
 use core\exception\required_capability_exception;
 use mod_smoothlingua\local\assignment\assignment_fixture;
 use mod_smoothlingua\local\content\identity;
+use mod_smoothlingua\local\content\multifill_preparation;
 use mod_smoothlingua\local\content\reader;
 use mod_smoothlingua\local\content\staging;
 use mod_smoothlingua\local\import\deadline;
@@ -207,14 +208,16 @@ final class page_view_test extends \advanced_testcase {
     }
 
     /** Проверяет JSON штатным валидатором, пропускает настоящие записи через staging и публикует нативный CM. */
-    private function publish(int $version): int {
+    private function publish(int $version, string|array|null $fixture = null): int {
         global $DB;
         $this->setAdminUser();
         $plan = $this->plan($version);
         $document = [
             'formatVersion' => '1.0', 'document' => [
                 'id' => 'Lesson', 'version' => $version, 'title' => $plan['title'], 'subtitle' => null,
-                'lineCount' => 1, 'createdAt' => self::CREATED, 'pages' => fixture_data::json("phpunit/player/pages-v$version.json", false),
+                'lineCount' => 1, 'createdAt' => self::CREATED,
+                'pages' => is_array($fixture)
+                    ? $fixture : fixture_data::json('phpunit/player/' . ($fixture ?? "pages-v$version.json"), false),
             ],
         ];
         $root = make_request_directory() . '/1';
@@ -241,6 +244,7 @@ final class page_view_test extends \advanced_testcase {
             $cursor = $reader->read_records($path, $cursor, ++$piece, PHP_INT_MAX);
             staging::append($plan['id'], $contentid, $cursor['records'], $cursor['position']);
         } while (!$cursor['done']);
+        $this->prepare_multifill_for_publication($plan['id'], $contentid, $profile);
         staging::mark_ready($contentid);
         $DB->update_record('smoothlingua_imp_lesson', ['id' => $plan['id'], 'timeprepared' => 1, 'status' => 'ready']);
         $transaction = $DB->start_delegated_transaction();
@@ -252,6 +256,19 @@ final class page_view_test extends \advanced_testcase {
         $this->ids = array_map('intval', $records);
         $this->setUser($this->student);
         return $contentid;
+    }
+
+    /** Выполняет штатную нормализацию multifill между обходом исходника и готовностью публикации. */
+    private function prepare_multifill_for_publication(int $planid, int $contentid, array $profile): void {
+        global $DB;
+        $checkpoint = ['cursorstate' => null, 'nodecontentid' => null, 'dataid' => null, 'inputoffset' => 0, 'outputoffset' => 0];
+        do {
+            $transaction = $DB->start_delegated_transaction();
+            $result = multifill_preparation::advance($planid, $contentid, $checkpoint, $profile, PHP_INT_MAX);
+            $transaction->allow_commit();
+            self::assertContains($result['status'], ['done', 'advanced']);
+            $checkpoint = array_intersect_key($result, $checkpoint);
+        } while ($result['status'] === 'advanced');
     }
 
     /** Доказательство валидной и независимо читаемой публикации для изолированных прогонов QA. */
@@ -268,8 +285,8 @@ final class page_view_test extends \advanced_testcase {
         self::assertTrue(has_capability('mod/smoothlingua:view', module::instance($this->cmid)));
     }
 
-    /** Сохраняет выбранные составы через форму штатной настройки Moodle. */
-    private function assign_branches(array $branches = ['alpha', 'beta'], bool $swaproles = false): void {
+    /** @return array<string,int> Подтверждённые составы по исходным ID ветвей. */
+    private function assign_branches(array $branches = ['alpha', 'beta'], bool $swaproles = false): array {
         $this->setUser($this->teacherid);
         if (!isset($this->groups)) {
             $this->groups = [];
@@ -282,10 +299,13 @@ final class page_view_test extends \advanced_testcase {
         $result = $this->apply_assignment($command);
         self::assertSame('saved', $result['status']);
         $bindings = array_column($result['bindings'], 'assignmentid', 'groupid');
+        $assignments = [];
         foreach ($groups as $branch => $group) {
-            $this->choose_pair_role($bindings[$group], $this->ids[$branch]);
+            $assignments[$branch] = $bindings[$group];
+            $this->choose_pair_role($assignments[$branch], $this->ids[$branch]);
         }
         $this->setUser($this->student);
+        return $assignments;
     }
 
     /** Привязывает ученика к нужной ветви, сохраняя двух участников и авторские позиции. */
@@ -459,8 +479,11 @@ final class page_view_test extends \advanced_testcase {
         $rows = $this->learning_rows();
         $after = $this->prepare($this->route('beta'), $pick);
         self::assertTrue($after['pages'][1]['completed']);
-        self::assertTrue($after['managed']['navchanged']);
-        self::assertNotSame($afterrole['navkey'], $after['managed']['navkey']);
+        self::assertFalse($after['managed']['navchanged']);
+        self::assertSame($afterrole['navkey'], $after['managed']['navkey']);
+        self::assertSame(1, $after['statistics']['completedwork']);
+        self::assertSame(1, $after['statistics']['completedpages']);
+        self::assertSame(21, $after['statistics']['lastsubmitted']);
         self::assertSame($afterrole['keepkeys'], $after['managed']['keepkeys']);
         self::assertSame($afterrole['branchkey'], $after['managed']['branchkey']);
         self::assertEquals($rows, $this->learning_rows());
@@ -634,36 +657,246 @@ final class page_view_test extends \advanced_testcase {
         }
     }
 
+    /** @return \Generator<string,array{string,array,mixed,string}> Независимые координаты GET и испорченный режим адреса. */
+    public static function profile_navigation_routes(): \Generator {
+        foreach (['contents', 'panel'] as $mode) {
+            $opposite = $mode === 'contents' ? 'panel' : 'contents';
+            yield "$mode по умолчанию" => [$mode, [], $opposite, self::PAGEID];
+            yield "$mode исходный ID" => [$mode, ['pageid' => ''], ['contents', 'panel'], ''];
+            yield "$mode канонический адрес" => [$mode, ['page' => hash('sha256', '')], 'pan!el', ''];
+        }
+    }
+
+    /** Настоящий GET выбирает лист по адресу и режим по профилю независимо друг от друга. */
+    #[DataProvider('profile_navigation_routes')]
+    public function test_lesson_get_ignores_navigation_query(string $mode, array $route, mixed $forged, string $pageid): void {
+        global $CFG, $DB, $OUTPUT, $PAGE, $USER;
+
+        $this->create_course_fixture();
+        $this->publish(1);
+        set_config('theme', 'boost');
+        $profile = \mod_smoothlingua\local\preference\profile::class;
+        $flags = ['hidecompleted' => true, 'autoexpand' => false, 'expandmedia' => true, 'subtitles' => false];
+        $profile::set_player((int) $this->student->id, $flags + ['navigation' => $mode]);
+        $initial = $mode === 'contents' && $route === [];
+        if ($initial) {
+            unset_user_preference('smoothlingua_navigationmode');
+        }
+        $blockcount = $DB->count_records('block_instances');
+        $positioncount = $DB->count_records('block_positions');
+        $old = [$_GET, $_POST, $_SERVER, $PAGE, $OUTPUT];
+        $PAGE = new class extends \moodle_page {
+            /** Для проверки HTML выбирает обычный рендерер темы вместо консольного. */
+            public function get_renderer($component, $subtype = null, $target = null) {
+                return parent::get_renderer($component, $subtype, $target ?? RENDERER_TARGET_GENERAL);
+            }
+        };
+        $OUTPUT = new \core\output\bootstrap_renderer();
+        $_GET = ['id' => (string) $this->cmid, 'navigationmode' => $forged] + $route;
+        $_POST = [];
+        $_SERVER['REQUEST_METHOD'] = 'GET';
+        ob_start();
+        try {
+            require($CFG->dirroot . '/mod/smoothlingua/view.php');
+            $dom = $this->profile_navigation_dom((string) ob_get_contents());
+            $locator = hash('sha256', $pageid);
+            self::assertSame($locator, $PAGE->url->get_param('page'));
+            self::assertNull($PAGE->url->get_param('navigationmode'));
+            $this->assert_profile_navigation_shell($dom, $mode, $locator, $flags);
+            $this->assert_boost_sidebar($dom, $mode);
+            self::assertFalse($PAGE->should_show_navigation_footer());
+        } finally {
+            ob_end_clean();
+            [$_GET, $_POST, $_SERVER, $PAGE, $OUTPUT] = $old;
+        }
+        self::assertSame($initial ? null : $mode, get_user_preferences('smoothlingua_navigationmode'));
+        self::assertSame($blockcount, $DB->count_records('block_instances'));
+        self::assertSame($positioncount, $DB->count_records('block_positions'));
+        self::assertFalse($DB->record_exists('smoothlingua_player_pref', ['userid' => $this->student->id]));
+    }
+
+    /** Проверяет один слот и ровно четыре нативных переключателя с их точными значениями. */
+    private function assert_profile_navigation_shell(\DOMXPath $dom, string $mode, string $locator, array $flags): void {
+        $root = '//*[@data-sl-lesson]';
+        self::assertCount(1, $dom->query($root));
+        self::assertSame($mode, $dom->evaluate("string($root/@data-sl-navigation-mode)"));
+        self::assertSame($locator, $dom->evaluate("string($root/@data-sl-locator)"));
+        $actual = json_decode($dom->evaluate("string($root/@data-sl-player-preferences)"), true, flags: JSON_THROW_ON_ERROR);
+        ksort($actual);
+        ksort($flags);
+        self::assertSame($flags, $actual);
+        $cm = "@data-sl-cmid='{$this->cmid}'";
+        self::assertCount($mode === 'contents' ? 1 : 0, $dom->query("//*[@data-sl-nav and $cm]"));
+        self::assertCount($mode === 'panel' ? 1 : 0, $dom->query("//*[@data-sl-page-select and $cm]//select[@name='jump']"));
+        self::assertCount(0, $dom->query('//*[@name="navigationmode"]'));
+        $settings = "//*[@data-sl-settings and $cm]";
+        self::assertCount(1, $dom->query($settings));
+        self::assertCount(4, $dom->query("$settings//input[@type='checkbox']"));
+        self::assertCount(4, $dom->query('//*[@data-sl-preference]'));
+        foreach ($flags as $flag => $checked) {
+            $input = "$settings//input[@type='checkbox' and @data-sl-preference='$flag']";
+            self::assertCount(1, $dom->query($input));
+            self::assertSame($checked, $dom->evaluate("boolean($input/@checked)"));
+            $id = $dom->evaluate("string($input/@id)");
+            self::assertNotSame('', $id);
+            self::assertCount(1, $dom->query("$settings//label[@for='$id']"));
+        }
+    }
+
+    /** Проверяет порядок штатных блоков Boost и отсутствие дубликатов. */
+    private function assert_boost_sidebar(\DOMXPath $dom, string $mode): void {
+        $expected = [
+            'toc' => 'playernavigationcontents', 'statistics' => 'lessonstatistics', 'settings' => 'lessonsettings',
+        ];
+        if ($mode === 'panel') {
+            unset($expected['toc']);
+        }
+        $selector = '//*[contains(@class, "block_smoothlingua_")]';
+        $blocks = $dom->query($selector);
+        self::assertCount(count($expected), $blocks);
+        self::assertCount(count($expected), $dom->query('//*[@id="theme_boost-drawers-blocks"]' . $selector));
+        $index = 0;
+        foreach ($expected as $block => $title) {
+            $element = $blocks->item($index++);
+            self::assertInstanceOf(\DOMElement::class, $element);
+            self::assertContains('block_smoothlingua_' . $block, explode(' ', $element->getAttribute('class')));
+            self::assertSame(get_string($title, 'mod_smoothlingua'), $dom->evaluate('normalize-space(.//h3)', $element));
+        }
+        $root = '//*[@data-sl-lesson]';
+        self::assertCount(1, $dom->query('//*[@data-sl-statistics and @data-sl-cmid="' . $this->cmid . '"]'));
+        self::assertCount(0, $dom->query("$root//*[@data-sl-statistics or @data-sl-settings or @data-sl-nav]"));
+        self::assertCount(1, $dom->query("$root//*[@data-sl-footer-navigation and @data-sl-cmid='{$this->cmid}']"));
+        self::assertCount(0, $dom->query('//a[normalize-space(.)="Go to contents" or normalize-space(.)="К содержанию"]'));
+        self::assertCount(0, $dom->query('//*[@data-sl-nav or @data-sl-page-select]//*[contains(., "practice pages completed")]'));
+    }
+
+    /** POST со штатным sesskey и двумя значениями режима не является способом записи с урока. */
+    public function test_lesson_does_not_accept_navigation_post(): void {
+        global $CFG, $PAGE, $USER;
+
+        $this->create_course_fixture();
+        $this->publish(1);
+        set_user_preference('smoothlingua_navigationmode', 'contents');
+        $old = [$_GET, $_POST, $_SERVER];
+        $_GET = ['id' => (string) $this->cmid];
+        $_POST = ['id' => (string) $this->cmid, 'sesskey' => sesskey(), 'navigationmode' => ['contents', 'panel']];
+        $_SERVER['REQUEST_METHOD'] = 'POST';
+        try {
+            require($CFG->dirroot . '/mod/smoothlingua/view.php');
+            self::fail('Страница урока приняла POST.');
+        } catch (moodle_exception $exception) {
+            self::assertSame('invalidrequest', $exception->errorcode);
+            self::assertSame('contents', get_user_preferences('smoothlingua_navigationmode'));
+        } finally {
+            [$_GET, $_POST, $_SERVER] = $old;
+        }
+    }
+
+    /** Старый документ сохраняет свой способ навигации после смены профиля в другой вкладке. */
+    public function test_native_navigation_fragment_uses_document_mode_after_profile_change(): void {
+        global $CFG;
+
+        require_once($CFG->dirroot . '/lib/external/externallib.php');
+        $this->create_course_fixture();
+        $this->publish(1);
+        $this->assign_branches();
+        set_user_preference('smoothlingua_navigationmode', 'contents');
+        $route = $this->route('beta');
+        $page = $this->prepare($route)['page'];
+        set_user_preference('smoothlingua_navigationmode', 'panel');
+        $args = $this->fragment_args($this->pick($page, 'beta'), 'contents');
+        $args['navkey'] = str_repeat('0', 64);
+        $arguments = [];
+        foreach ($args as $name => $value) {
+            $arguments[] = ['name' => $name, 'value' => $value];
+        }
+        $result = \core_external::get_fragment('mod_smoothlingua', 'managed_variant', module::instance($this->cmid)->id, $arguments);
+        $dom = $this->profile_navigation_dom($result['html']);
+        $current = $dom->query('//*[@data-sl-fragment-nav]//a[@aria-current="page"]');
+        self::assertCount(1, $current);
+        $link = $current->item(0);
+        self::assertInstanceOf(\DOMElement::class, $link);
+        $url = new \moodle_url($link->getAttribute('href'));
+        self::assertSame((string) $this->cmid, (string) $url->get_param('id'));
+        self::assertSame($route['page'], $url->get_param('page'));
+        self::assertSame($route['variant'], $url->get_param('variant'));
+        self::assertCount(0, $dom->query('//*[@data-sl-fragment-select] | //select[@name="jump"]'));
+        self::assertStringContainsString('Body beta v1', $result['html']);
+        self::assertStringNotContainsString('Body alpha v1', $result['html']);
+        self::assertSame('panel', get_user_preferences('smoothlingua_navigationmode'));
+    }
+
+    /** Ошибочные режимы фрагмента не раскрывают выдачу и не меняют пользовательские данные. */
+    public function test_navigation_fragment_rejects_raw_mode_before_export(): void {
+        global $CFG;
+
+        require_once($CFG->dirroot . '/mod/smoothlingua/lib.php');
+        $this->create_course_fixture();
+        $this->publish(1);
+        $this->assign_branches();
+        set_user_preference('smoothlingua_navigationmode', 'panel');
+        $page = $this->prepare($this->route('beta'))['page'];
+        $args = ['context' => module::instance($this->cmid)] + $this->fragment_args($this->pick($page, 'beta'));
+        unset($args['navigationmode']);
+        $rows = $this->learning_rows();
+        $this->expectOutputString('');
+        foreach ([null, '', 'Panel', 'pan!el', "contents\n", ['panel'], ['contents', 'panel']] as $mode) {
+            $input = $mode === null ? $args : $args + ['navigationmode' => $mode];
+            try {
+                \mod_smoothlingua_output_fragment_managed_variant($input);
+                self::fail('Фрагмент принял некорректный способ навигации.');
+            } catch (moodle_exception $exception) {
+                self::assertStringNotContainsString('Body beta v1', $exception->getMessage());
+                self::assertSame('panel', get_user_preferences('smoothlingua_navigationmode'));
+            }
+        }
+        self::assertEquals($rows, $this->learning_rows());
+    }
+
+    /** Разбирает настоящую разметку полной страницы либо ответа Fragment API. */
+    private function profile_navigation_dom(string $html): \DOMXPath {
+        $document = new \DOMDocument();
+        self::assertTrue($document->loadHTML($html, LIBXML_NOERROR | LIBXML_NOWARNING));
+        return new \DOMXPath($document);
+    }
+
     /** Собирает аргументы в тех же строковых типах, которые передаёт Moodle Fragment API. */
-    private function fragment_args(array $pick): array {
+    private function fragment_args(array $pick, string $mode = 'contents'): array {
         return $this->route('beta') + [
             'block' => (string) $pick['block'], 'branch' => (string) $pick['branch'],
-            'keepkey' => $pick['keepkey'], 'navkey' => $pick['navkey'],
+            'keepkey' => $pick['keepkey'], 'navkey' => $pick['navkey'], 'navigationmode' => $mode,
         ];
     }
 
-    /** @return array<string,array{string}> Достижимые ответы нативного чтения. */
-    public static function fragment_outcomes(): array {
-        return [['selected'], ['navigation'], ['denied'], ['refresh']];
+    /** @return \Generator<string,array{string,string}> Режим документа и достижимый ответ нативного чтения. */
+    public static function fragment_outcomes(): \Generator {
+        foreach (['contents', 'panel'] as $mode) {
+            foreach (['selected', 'statistics', 'navigation', 'denied', 'refresh'] as $outcome) {
+                yield "$mode $outcome" => [$mode, $outcome];
+            }
+        }
     }
 
     /** Чтение через настоящий core_get_fragment не экспортирует устаревшие панели и серверные назначения. */
     #[DataProvider('fragment_outcomes')]
-    public function test_native_fragment_exports_only_fresh_authorised_range(string $outcome): void {
+    public function test_native_fragment_exports_only_fresh_authorised_range(string $mode, string $outcome): void {
         global $CFG;
         require_once($CFG->dirroot . '/lib/external/externallib.php');
         $this->create_course_fixture();
         $this->publish(1);
         $this->assign_branches();
         $previous = $this->prepare($this->route('beta'))['page'];
-        $args = $this->fragment_args($this->pick($previous, 'beta'));
+        $args = $this->fragment_args($this->pick($previous, 'beta'), $mode);
         $args += ['userid' => (string) get_admin()->id, 'role' => 'manager', 'cmid' => '1'];
+        $allowedassignment = null;
         if ($outcome === 'denied') {
-            $this->assign_branches(['alpha']);
+            $allowedassignment = $this->assign_branches(['alpha'])['alpha'];
         } else if ($outcome === 'refresh') {
             $args['keepkey'] = str_repeat('0', 64);
         } else if ($outcome === 'navigation') {
             $args['navkey'] = str_repeat('0', 64);
+        } else if ($outcome === 'statistics') {
+            $this->submit_question('practice', 1, 'Recorded on another page');
         }
         $arguments = [];
         foreach ($args as $name => $value) {
@@ -680,23 +913,270 @@ final class page_view_test extends \advanced_testcase {
         foreach (['Shared v1', 'Body alpha v1'] as $hidden) {
             self::assertStringNotContainsString($hidden, $response);
         }
-        if ($outcome === 'selected' || $outcome === 'navigation') {
+        if (in_array($outcome, ['selected', 'statistics', 'navigation'], true)) {
             self::assertStringContainsString('Body beta v1', $html);
             self::assertStringContainsString('Label beta', $html);
         } else {
             self::assertStringNotContainsString('Body beta v1', $response);
             self::assertStringNotContainsString('Label beta', $response);
         }
-        if ($outcome === 'navigation') {
-            self::assertStringContainsString('<select', $html);
-            self::assertStringContainsString('aria-current="page"', $html);
-            self::assertStringContainsString('Navigation v1', $html);
-        } else {
-            self::assertStringNotContainsString('Navigation v1', $html);
+        $dom = $this->profile_navigation_dom($html);
+        $this->assert_native_fragment_slots($dom, $mode, $outcome, $previous['navkey']);
+        if ($outcome === 'denied') {
+            self::assertIsInt($allowedassignment);
+            $this->assert_denied_branch_shell($dom, $allowedassignment);
         }
         self::assertEquals($rows, $this->learning_rows());
         foreach ($events->get_events() as $event) {
             self::assertNotInstanceOf(\mod_smoothlingua\event\course_module_viewed::class, $event);
+        }
+    }
+
+    /** После отзыва выдаются только разрешённый состав и пустая скрытая оболочка его ветви. */
+    private function assert_denied_branch_shell(\DOMXPath $dom, int $assignment): void {
+        $fragment = '//*[@data-sl-fragment and @data-sl-outcome="denied"'
+            . ' and @data-sl-branch="" and @data-sl-branch-key="" and @data-sl-assignment-id=""]';
+        $target = "$fragment//*[@data-sl-fragment-target]";
+        self::assertCount(1, $dom->query($fragment));
+        self::assertCount(1, $dom->query($target));
+        $route = $this->route('alpha');
+        $recovery = new \moodle_url('/mod/smoothlingua/view.php', ['id' => $this->cmid, 'page' => $route['page']]);
+        $actual = new \moodle_url($dom->evaluate("string($fragment/@data-sl-canonical-url)"));
+        self::assertTrue($recovery->compare($actual, URL_MATCH_EXACT), $actual->out(false));
+        self::assertCount(0, $dom->query("$target//*[@data-sl-branch='{$this->ids['beta']}' or @data-sl-tab]"));
+        $panelid = $this->assert_denied_assignment_link($dom, $target, $assignment);
+        $panel = "$target//*[@data-sl-variant-panel]";
+        $branch = $this->ids['alpha'];
+        self::assertCount(1, $dom->query($panel));
+        self::assertCount(1, $dom->query("{$panel}[@id='$panelid' and @data-sl-branch='$branch' and @hidden and not(*)]"));
+        self::assertSame('', $dom->evaluate("normalize-space($panel)"));
+    }
+
+    /** Сверяет ссылку состава с результатом команды назначения и возвращает связанную ARIA-цель. */
+    private function assert_denied_assignment_link(\DOMXPath $dom, string $target, int $assignment): string {
+        $branch = $this->ids['alpha'];
+        $row = "$target//*[@data-sl-assignment-row]";
+        self::assertCount(1, $dom->query($row));
+        $link = "$row//a[@data-sl-assignment-link and @data-sl-branch='$branch'"
+            . " and @data-sl-assignment-id='$assignment' and @data-sl-pass-no='1' and not(@aria-current)]";
+        self::assertCount(1, $dom->query("$target//*[@data-sl-assignment-link]"));
+        self::assertCount(1, $dom->query($link));
+        $expected = new \moodle_url('/mod/smoothlingua/view.php', [
+            'id' => $this->cmid, 'assignment' => $this->ids['scope'] . '.' . $assignment,
+        ] + $this->route('alpha'));
+        $linkid = $dom->evaluate("string($link/@id)");
+        self::assertNotSame('', $linkid);
+        $expected->set_anchor($linkid);
+        $actual = new \moodle_url($dom->evaluate("string($link/@href)"));
+        self::assertNull($actual->get_param('sesskey'));
+        self::assertTrue($expected->compare($actual, URL_MATCH_EXACT), $actual->out(false));
+        $panelid = $dom->evaluate("string($link/@aria-controls)");
+        self::assertNotSame('', $panelid);
+        return $panelid;
+    }
+
+    /** Проверяет область фрагмента независимо от того, менялся ли список страниц. */
+    private function assert_native_fragment_slots(\DOMXPath $dom, string $mode, string $outcome, string $navkey): void {
+        $navigation = $outcome === 'navigation';
+        $accepted = in_array($outcome, ['selected', 'statistics', 'navigation'], true);
+        self::assertCount((int) ($navigation && $mode === 'contents'), $dom->query('//*[@data-sl-fragment-nav]'));
+        self::assertCount((int) ($navigation && $mode === 'panel'), $dom->query('//*[@data-sl-fragment-select]'));
+        $footer = '//*[@data-sl-fragment-footer]';
+        self::assertCount((int) $navigation, $dom->query($footer));
+        $stats = '//*[@data-sl-fragment-statistics]';
+        self::assertCount((int) $accepted, $dom->query($stats));
+        if ($navigation) {
+            $next = $dom->evaluate("string($footer//a/@href)");
+            $expected = new \moodle_url('/mod/smoothlingua/view.php', ['id' => $this->cmid, 'page' => hash('sha256', '')]);
+            self::assertTrue($expected->compare(new \moodle_url($next), URL_MATCH_EXACT));
+        }
+        if ($outcome === 'statistics') {
+            self::assertSame($navkey, $dom->evaluate('string(//*[@data-sl-fragment]/@data-sl-nav-key)'));
+            self::assertMatchesRegularExpression('/(?:^|\s)50(?:[.,]00)?\s*%/', trim($dom->evaluate("string($stats)")));
+            self::assertGreaterThan(0, $dom->query("$stats//time[@datetime]")->length);
+        }
+    }
+
+    /** Принятая реальная сдача меняет допуск ключа, а сохранённые флажки управляют только раскрытием. */
+    public function test_disclosure_policy_respects_answer_admission_and_persisted_flags(): void {
+        global $CFG;
+        require_once($CFG->dirroot . '/lib/external/externallib.php');
+        $this->create_course_fixture();
+        $revision = $this->publish(1, $this->disclosure_pages());
+        $cm = get_fast_modinfo($this->course)->get_cm($this->cmid);
+        $userid = (int) $this->student->id;
+        self::assertTrue(preferences::save($cm, $userid, 'autoexpand', true));
+        $dom = $this->disclosure_lesson_get();
+        $root = '//*[@data-sl-lesson]';
+        $args = [
+            'page' => hash('sha256', 'disclosure'), 'contentid' => (string) $revision, 'ownerid' => (string) $this->ids['owner'],
+            'viewnonce' => $dom->evaluate("string($root/@data-sl-view-nonce)"), 'managedchoices' => '[]', 'freechoices' => '[]',
+        ];
+        self::assertMatchesRegularExpression('/\A[0-9a-f]{32}\z/', $args['viewnonce']);
+        $this->assert_locked_key_disclosure($dom, $root);
+        $before = $this->native_player_fragment('work_variant', $args);
+        $this->assert_locked_key_disclosure($this->profile_navigation_dom($before['html']), '//*[@data-sl-work-response]');
+        self::assertStringNotContainsString('Protected explanation', $before['javascript']);
+
+        $accepted = $this->accept_disclosure_work($cm, $args, $revision, $userid);
+        $this->assert_accepted_disclosures($accepted, '//*[@data-sl-work-response]', true);
+        self::assertTrue(preferences::save($cm, $userid, 'expandmedia', true));
+        foreach ([false, true] as $expanded) {
+            self::assertSame($expanded, preferences::save($cm, $userid, 'autoexpand', $expanded));
+            $updated = $this->native_player_fragment('work_variant', $args);
+            $fragment = $this->profile_navigation_dom($updated['html']);
+            $this->assert_accepted_disclosures($fragment, '//*[@data-sl-work-response]', $expanded);
+            $this->assert_accepted_disclosures($this->disclosure_lesson_get(), $root, $expanded);
+        }
+    }
+
+    /** @return array Авторский урок для реального прохождения через публикацию и сдачу. */
+    private function disclosure_pages(): array {
+        $nodes = [];
+        foreach (['script' => 'Disclosure transcript', 'note' => 'Disclosure note', 'answerKey' => 'Protected explanation',
+            'question' => 'Check the tree'] as $type => $text) {
+            $question = $type === 'question';
+            $nodes[] = [
+                'id' => $type, 'type' => $type, 'flags' => $question ? ['checkable' => true] : (object) [],
+                'data' => [['type' => 'text', 'role' => 'body', 'value' => $text, 'hint' => '', 'answers' => $question ? ['cedar'] : []]],
+                'nodes' => [],
+            ];
+        }
+        return [['id' => 'disclosure', 'title' => 'Disclosure', 'nodes' => [[
+            'id' => 'owner', 'type' => 'task', 'flags' => ['stepped' => false], 'data' => [], 'nodes' => $nodes,
+        ]]]];
+    }
+
+    /** Открывает настоящий GET каждый раз с независимым Moodle PAGE. */
+    private function disclosure_lesson_get(): \DOMXPath {
+        global $CFG, $DB, $OUTPUT, $PAGE, $USER;
+        $old = [$_GET, $_POST, $_SERVER, $PAGE, $OUTPUT];
+        $PAGE = new \moodle_page();
+        $OUTPUT = new \core\output\bootstrap_renderer();
+        $_GET = ['id' => (string) $this->cmid, 'page' => hash('sha256', 'disclosure')];
+        $_POST = [];
+        $_SERVER['REQUEST_METHOD'] = 'GET';
+        ob_start();
+        try {
+            require($CFG->dirroot . '/mod/smoothlingua/view.php');
+            return $this->profile_navigation_dom((string) ob_get_contents());
+        } finally {
+            ob_end_clean();
+            [$_GET, $_POST, $_SERVER, $PAGE, $OUTPUT] = $old;
+        }
+    }
+
+    /** Сдаёт работу через серверную команду и рендерит её подтверждённую AJAX-карточку. */
+    private function accept_disclosure_work(\cm_info $cm, array $args, int $revision, int $userid): \DOMXPath {
+        global $PAGE, $OUTPUT;
+        $old = [$PAGE, $OUTPUT];
+        $PAGE = new \moodle_page();
+        $PAGE->set_context($cm->context);
+        $PAGE->set_url('/mod/smoothlingua/check.php', ['id' => $this->cmid]);
+        $OUTPUT = new \core\output\bootstrap_renderer();
+        try {
+            $snapshot = snapshot::read($cm, $cm->context, $userid, true);
+            $request = [
+                'operation' => 'submit', 'page' => $args['page'], 'contentid' => $revision, 'ownerid' => $this->ids['owner'],
+                'managedchoices' => [], 'freechoices' => [], 'viewnonce' => $args['viewnonce'], 'workversion' => 0,
+                'requestid' => bin2hex(random_bytes(16)),
+                'input' => [['nodeid' => 'question', 'values' => [['inputindex' => 1, 'textvalue' => 'cedar']]]],
+            ];
+            $response = submission::execute($snapshot, $request);
+            self::assertSame('accepted', $response['state']);
+            self::assertSame(1, $response['outcome']['correctunits']);
+            $ajax = page_view::action_response($snapshot->reload(), $request, $response, 'contents');
+            self::assertIsString($ajax['cardhtml']);
+            return $this->profile_navigation_dom($ajax['cardhtml']);
+        } finally {
+            [$PAGE, $OUTPUT] = $old;
+        }
+    }
+
+    /** Проверяет допущённую карточку и отсутствие закрытого ключа, включая его кнопку и панель. */
+    private function assert_locked_key_disclosure(\DOMXPath $dom, string $root): void {
+        self::assertCount(1, $dom->query($root));
+        $key = "smoothlingua-node-{$this->cmid}-{$this->ids['answerKey']}";
+        self::assertCount(0, $dom->query("//*[@id='$key' or @id='$key-panel' or @aria-controls='$key-panel']"));
+        self::assertStringNotContainsString('Protected explanation', $dom->evaluate('string(//body)'));
+        $this->assert_disclosure_buttons($dom, $root, ['script' => true, 'note' => true]);
+    }
+
+    /** Допущённый ключ раскрывается вместе со скриптом и возвращается в исходное состояние. */
+    private function assert_accepted_disclosures(\DOMXPath $dom, string $root, bool $expanded): void {
+        self::assertCount(1, $dom->query($root));
+        $flags = json_decode($dom->evaluate("string($root/@data-sl-player-preferences)"), true, flags: JSON_THROW_ON_ERROR);
+        self::assertSame($expanded, $flags['autoexpand']);
+        self::assertStringContainsString('Protected explanation', $dom->evaluate('string(//body)'));
+        $this->assert_disclosure_buttons($dom, $root, ['script' => $expanded, 'note' => true, 'answerKey' => $expanded]);
+    }
+
+    /** Сверяет нативное ARIA-состояние и соответствующий hidden для каждого допущённого типа. */
+    private function assert_disclosure_buttons(\DOMXPath $dom, string $root, array $states): void {
+        foreach ($states as $source => $expanded) {
+            $id = "smoothlingua-node-{$this->cmid}-{$this->ids[$source]}";
+            $button = "$root//*[@id='$id']//button[@data-sl-disclosure and @aria-controls='$id-panel']";
+            self::assertCount(1, $dom->query($button));
+            self::assertSame($expanded ? 'true' : 'false', $dom->evaluate("string($button/@aria-expanded)"));
+            $panel = "$root//*[@id='$id-panel']";
+            self::assertCount(1, $dom->query($panel));
+            self::assertSame(!$expanded, $dom->evaluate("boolean($panel/@hidden)"));
+        }
+    }
+
+    /** Callback редактора отклоняет запрос с прежней ревизией того же владельца и страницы. */
+    public function test_answer_editor_fragment_does_not_mount_stale_publication(): void {
+        global $CFG;
+        require_once($CFG->dirroot . '/lib/external/externallib.php');
+        $this->create_course_fixture();
+        $first = $this->publish(1, 'editor-page.json');
+        set_user_preference('htmleditor', 'tiny');
+        $locator = hash('sha256', 'draft');
+        $cm = get_fast_modinfo($this->course)->get_cm($this->cmid);
+        $context = module::instance($this->cmid);
+        $view = snapshot::read($cm, $context, (int) $this->student->id)->open_view($locator);
+        self::assertIsString($view);
+        $mount = str_repeat('a5', 16);
+        $args = [
+            'page' => $locator, 'contentid' => (string) $first, 'viewnonce' => $view,
+            'fields' => json_encode([[
+                'ownerid' => (string) $this->ids['journal'],
+                'nodeid' => (string) $this->ids['journal-input'],
+                'stepid' => null, 'workversion' => 0, 'mount' => $mount, 'managedchoices' => [], 'freechoices' => [],
+            ]], JSON_THROW_ON_ERROR),
+        ];
+        $result = $this->native_player_fragment('answer_editors', $args);
+        $accepted = $this->profile_navigation_dom($result['html']);
+        self::assertCount(1, $accepted->query("//*[@data-sl-answer-editors and @data-sl-page='$locator']"
+            . "//*[@data-sl-editor-mount='$mount']"));
+        self::assertStringContainsString($mount, $result['javascript']);
+        self::assertStringContainsString('editor_tiny/', $result['javascript']);
+        self::assertNotSame($first, $this->publish(2, 'editor-page.json'));
+        $rows = $this->learning_rows();
+        try {
+            $result = $this->native_player_fragment('answer_editors', $args);
+            self::assertStringNotContainsString($mount, $result['html'] . $result['javascript']);
+            self::assertStringNotContainsString('editor_tiny/', $result['javascript']);
+        } catch (moodle_exception $exception) {
+            self::assertContains($exception->errorcode, ['lessonchanged', 'viewexpired']);
+        }
+        self::assertEquals($rows, $this->learning_rows());
+    }
+
+    /** Читает HTML и требования фрагмента Moodle с новым состоянием страницы на каждый запрос. */
+    private function native_player_fragment(string $callback, array $args): array {
+        global $PAGE, $OUTPUT;
+        $arguments = [];
+        foreach ($args as $name => $value) {
+            $arguments[] = ['name' => $name, 'value' => $value];
+        }
+        $old = [$PAGE, $OUTPUT];
+        $PAGE = new \moodle_page();
+        $OUTPUT = new \core\output\bootstrap_renderer();
+        try {
+            return \core_external::get_fragment('mod_smoothlingua', $callback, module::instance($this->cmid)->id, $arguments);
+        } finally {
+            [$PAGE, $OUTPUT] = $old;
         }
     }
 

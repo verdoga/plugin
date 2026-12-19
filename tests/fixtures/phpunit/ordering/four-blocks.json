@@ -1,0 +1,207 @@
+{
+  "formatVersion": "1.0",
+  "document": {
+    "id": "OrderingFourBlocks",
+    "version": 1,
+    "title": "Four ordering blocks",
+    "subtitle": null,
+    "lineCount": 25,
+    "createdAt": "2026-01-03T00:00:00Z",
+    "pages": [
+      {
+        "id": "ordering-page",
+        "title": "Ordering",
+        "nodes": [
+          {
+            "id": "ordering-owner",
+            "type": "task",
+            "flags": {
+              "stepped": false
+            },
+            "data": [
+              {"type": "text", "role": "title", "value": "Four blocks", "hint": "", "answers": []}
+            ],
+            "nodes": [
+              {
+                "id": "numbered-first",
+                "type": "ordering",
+                "flags": {
+                  "checkable": true
+                },
+                "data": [
+                  {
+                    "type": "collection",
+                    "role": "items",
+                    "value": [
+                      {"type": "text", "role": "item", "value": "Cedar", "hint": "", "answers": ["1"]},
+                      {"type": "text", "role": "item", "value": "Birch", "hint": "", "answers": ["2"]},
+                      {"type": "text", "role": "item", "value": "Willow", "hint": "", "answers": ["3"]},
+                      {"type": "text", "role": "item", "value": "Ash", "hint": "", "answers": ["4"]},
+                      {"type": "text", "role": "item", "value": "Alder", "hint": "", "answers": ["5"]}
+                    ],
+                    "hint": "",
+                    "answers": []
+                  }
+                ],
+                "nodes": []
+              },
+              {
+                "id": "grouped-second",
+                "type": "ordering",
+                "flags": {
+                  "checkable": true
+                },
+                "data": [
+                  {"type": "text", "role": "title", "value": "Sort <em>&#65;</em> &amp; {$a->result}", "hint": "Keep the title hint here.", "answers": []},
+                  {
+                    "type": "collection",
+                    "role": "items",
+                    "value": [
+                      {"type": "text", "role": "item", "value": "Seed", "hint": "", "answers": ["Grove"]},
+                      {"type": "text", "role": "item", "value": "Seed", "hint": "", "answers": ["Grove"]},
+                      {"type": "text", "role": "item", "value": "Cone", "hint": "", "answers": ["Grove"]},
+                      {"type": "text", "role": "item", "value": "Reed", "hint": "", "answers": ["Brook"]},
+                      {"type": "text", "role": "item", "value": "Rush", "hint": "", "answers": ["Brook"]}
+                    ],
+                    "hint": "",
+                    "answers": []
+                  },
+                  {
+                    "type": "collection",
+                    "role": "positions",
+                    "value": [
+                      {"type": "text", "role": "position", "value": "Grove", "hint": "", "answers": []},
+                      {"type": "text", "role": "position", "value": "Brook", "hint": "", "answers": []}
+                    ],
+                    "hint": "",
+                    "answers": []
+                  }
+                ],
+                "nodes": []
+              },
+              {
+                "id": "ordering-interlude",
+                "type": "instruction",
+                "flags": {},
+                "data": [
+                  {"type": "text", "role": "body", "value": "Continue with the next block.", "hint": "", "answers": []}
+                ],
+                "nodes": []
+              },
+              {
+                "id": "numbered-third",
+                "type": "ordering",
+                "flags": {
+                  "checkable": true
+                },
+                "data": [
+                  {"type": "text", "role": "title", "value": "Weather sequence", "hint": "", "answers": []},
+                  {
+                    "type": "collection",
+                    "role": "items",
+                    "value": [
+                      {"type": "text", "role": "item", "value": "Sun", "hint": "", "answers": ["1"]},
+                      {"type": "text", "role": "item", "value": "Cloud", "hint": "", "answers": ["2"]},
+                      {"type": "text", "role": "item", "value": "Rain", "hint": "", "answers": ["3"]},
+                      {"type": "text", "role": "item", "value": "Snow", "hint": "", "answers": ["4"]},
+                      {"type": "text", "role": "item", "value": "Wind", "hint": "", "answers": ["5"]}
+                    ],
+                    "hint": "",
+                    "answers": []
+                  }
+                ],
+                "nodes": []
+              },
+              {
+                "id": "grouped-fourth",
+                "type": "ordering",
+                "flags": {
+                  "checkable": true
+                },
+                "data": [
+                  {
+                    "type": "collection",
+                    "role": "items",
+                    "value": [
+                      {"type": "text", "role": "item", "value": "Spruce", "hint": "", "answers": ["Grove"]},
+                      {"type": "text", "role": "item", "value": "Pine", "hint": "", "answers": ["Grove"]},
+                      {"type": "text", "role": "item", "value": "Fir", "hint": "", "answers": ["Grove"]},
+                      {"type": "text", "role": "item", "value": "Sedge", "hint": "", "answers": ["Brook"]},
+                      {"type": "text", "role": "item", "value": "Iris", "hint": "", "answers": ["Brook"]}
+                    ],
+                    "hint": "",
+                    "answers": []
+                  },
+                  {
+                    "type": "collection",
+                    "role": "positions",
+                    "value": [
+                      {"type": "text", "role": "position", "value": "Grove", "hint": "", "answers": []},
+                      {"type": "text", "role": "position", "value": "Brook", "hint": "", "answers": []}
+                    ],
+                    "hint": "",
+                    "answers": []
+                  }
+                ],
+                "nodes": []
+              }
+            ]
+          },
+          {
+            "id": "ordering-neighbor",
+            "type": "task",
+            "flags": {
+              "stepped": false
+            },
+            "data": [
+              {"type": "text", "role": "title", "value": "Neighbor", "hint": "", "answers": []}
+            ],
+            "nodes": [
+              {
+                "id": "neighbor-ordering",
+                "type": "ordering",
+                "flags": {
+                  "checkable": false
+                },
+                "data": [
+                  {
+                    "type": "collection",
+                    "role": "items",
+                    "value": [
+                      {"type": "text", "role": "item", "value": "North", "hint": "", "answers": []},
+                      {"type": "text", "role": "item", "value": "South", "hint": "", "answers": []}
+                    ],
+                    "hint": "",
+                    "answers": []
+                  }
+                ],
+                "nodes": []
+              }
+            ]
+          },
+          {
+            "id": "ordering-standalone",
+            "type": "ordering",
+            "flags": {
+              "checkable": true
+            },
+            "data": [
+              {"type": "text", "role": "title", "value": "Standalone sequence", "hint": "", "answers": []},
+              {
+                "type": "collection",
+                "role": "items",
+                "value": [
+                  {"type": "text", "role": "item", "value": "Start", "hint": "", "answers": ["1"]},
+                  {"type": "text", "role": "item", "value": "Finish", "hint": "", "answers": ["2"]}
+                ],
+                "hint": "",
+                "answers": []
+              }
+            ],
+            "nodes": []
+          }
+        ]
+      }
+    ]
+  }
+}

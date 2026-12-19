@@ -391,7 +391,8 @@ final class behat_mod_smoothlingua_assignment_player extends behat_base {
     public function work_stage(string $number, string $title): void {
         $owner = $this->open_branch_work($number);
         $this->spin(
-            fn(): bool => $this->current_work_step($owner)->find('css', '[data-sl-title]')?->getText() === $title,
+            fn(): bool => $this->current_work_step($owner)
+                ->find('css', '[data-sl-title] [data-sl-card-title-text]')?->getText() === $title,
             exception: new RuntimeException("Expected $title in the current composition's work $number."),
         );
     }
@@ -464,8 +465,12 @@ final class behat_mod_smoothlingua_assignment_player extends behat_base {
             self::check(!str_contains($this->getSession()->getPage()->getText(), "$other discussion"),
                 "The learner received the unassigned $other discussion.");
         }
-        self::check(str_contains($panel->getText(), $first) && str_contains($panel->getText(), $second),
-            'Speaking did not inherit both partners from its block composition.');
+        $links = $panel->findAll('css', 'a[href*="/mod/smoothlingua/speaking.php?"]');
+        $labels = ["Show in chat: $first, $second", "Show in chat: $second, $first"];
+        self::check(
+            count($links) === 1 && $links[0]->isVisible() && in_array($links[0]->getText(), $labels, true),
+            'Speaking did not show exactly the two partners inherited from its block composition.',
+        );
         $role = $composition['role'];
         self::check($panel->find('xpath', ".//span[normalize-space(.)='$role']") !== null,
             'Speaking did not inherit the current role of its variants block.');
@@ -955,6 +960,27 @@ final class behat_mod_smoothlingua_assignment_player extends behat_base {
     }
 
     /**
+     * Выполняет первый обмен ролями штатными формами для всех указанных учащихся.
+     *
+     * @param string $activity Имя опубликованного урока.
+     * @param string $group Название состава Moodle.
+     * @param string $participants Имена учащихся в порядке сдачи и подтверждения.
+     * @When /^the learners "([a-z,]+)" submit and rotate SmoothLingua pass 1 in "([^"]+)" for "([^"]+)"$/
+     */
+    public function rotate_first_pass(string $participants, string $activity, string $group): void {
+        $names = explode(',', $participants);
+        $answers = [['learner', 'answer']];
+        $confirmations = [['learner']];
+        foreach ($names as $name) {
+            $answers[] = [$name, 'red'];
+            $confirmations[] = [$name];
+        }
+        $this->complete_pass('1', $activity, $group, new TableNode($answers));
+        $this->initial_roles($participants);
+        $this->confirm_pass('1', $activity, $group, new TableNode($confirmations));
+    }
+
+    /**
      * @Then /^the initial SmoothLingua roles should be distinct across "([^"]+)"$/
      * @param string $users Имена пользователей с первого прохода.
      */
@@ -1160,6 +1186,25 @@ final class behat_mod_smoothlingua_assignment_player extends behat_base {
     }
 
     /**
+     * @Then /^the SmoothLingua protected view should recover correctly after "(revoked access|a revised owner)"$/
+     */
+    public function recover_cedar_view(string $reason): void {
+        if ($reason === 'revoked access') {
+            $this->execute('behat_mod_smoothlingua::content_unavailable');
+            // Закладки принадлежат тому же контексту, который выполняет шаг текущего сценария.
+            $this->check_resources('lesson and ', 'denied');
+            $this->find('css', '[data-sl-exit] a[href*="/mod/smoothlingua/view.php"]')->click();
+            self::check($this->getSession()->getPage()->find('css', '[data-sl-lesson]') === null,
+                'Direct GET returned a protected lesson after capability revocation.');
+            return;
+        }
+        $this->execute('behat_mod_smoothlingua_assignment_player::revised_document');
+        $this->execute('behat_mod_smoothlingua::primary_heading', ['Cedar fieldwork']);
+        $this->execute('behat_mod_smoothlingua_submission::open_work', ['newshared']);
+        $this->execute('behat_mod_smoothlingua_submission::input_value', ['1', 'sharedq', 'editable', '']);
+    }
+
+    /**
      * Наблюдает подлинное чтение Moodle Fragment и при необходимости задерживает доставку первого ответа.
      *
      * @param string|null $url Ссылка на состав, подлинный ответ которого нужно задержать.
@@ -1270,7 +1315,7 @@ final class behat_mod_smoothlingua_assignment_player extends behat_base {
         self::check(preg_match('/\bRole (\d+)\b/', $text, $role) === 1
             && preg_match('/\bPass (\d+) of \d+\b/', $text, $pass) === 1,
             'The composition row did not name its role and pass.');
-        $branch = $row->find('xpath', './div[1]/span[1]')?->getText() ?? '';
+        $branch = $row->find('xpath', './div[1]/span[1]/*[@data-sl-card-title-text]')?->getText() ?? '';
         return [
             'id' => $row->getAttribute('data-assignment-id'), 'branch' => $branch, 'role' => (int) $role[1], 'pass' => (int) $pass[1],
         ];

@@ -32,7 +32,7 @@ use moodle_exception;
 use stdClass;
 
 /**
- * Очищает артефакты импорта и применяет подтверждённую видимость нового курса.
+ * Очищает артефакты импорта и применяет подтверждённую видимость целевого курса.
  *
  * @package mod_smoothlingua
  * @copyright 2026 SmoothLingua
@@ -145,16 +145,17 @@ final class finalization {
             'id' => $this->piece->importlessonid,
             'importid' => $this->job->id,
         ], '*', MUST_EXIST);
+        $lesson = $this->owned_lesson($plan);
 
         $rowlimit = min($this->profile['maxslicerecords'], intdiv($this->profile['maxslicefileops'], 2));
         return match ($this->piece->phase) {
-            'cleantree' => $this->clean_tree($plan, $rowlimit)
+            'cleantree' => $this->clean_tree($plan, $lesson, $rowlimit)
                 ? $this->next_lesson((int) $plan->id)
                 : $this->continue_lesson($plan),
             'cleanreserve' => cleanup::discard_reservation((int) $plan->id, $rowlimit)
                 ? $this->next_lesson((int) $plan->id)
                 : $this->continue_lesson($plan),
-            'cleanasset' => $this->clean_asset($plan),
+            'cleanasset' => $this->clean_asset($plan, $lesson),
         };
     }
 
@@ -214,10 +215,11 @@ final class finalization {
      * Удаляет собственное неопубликованное дерево или подтверждённо вытесненную ревизию.
      *
      * @param stdClass $plan План урока под его блокировкой.
+     * @param stdClass|false $lesson Проверенный урок либо отсутствие записи.
      * @param int $rowlimit Верхняя граница числа удаляемых строк.
      * @return bool Дерево отсутствует или удалено целиком.
      */
-    private function clean_tree(stdClass $plan, int $rowlimit): bool {
+    private function clean_tree(stdClass $plan, stdClass|false $lesson, int $rowlimit): bool {
         global $DB;
 
         $published = $plan->timepublished !== null;
@@ -230,12 +232,22 @@ final class finalization {
             return true;
         }
 
-        $lesson = $this->owned_lesson($plan);
-        if ($plan->lessonid === null || (int) $content->lessonid !== (int) $plan->lessonid
-                || ($lesson !== false && (int) $lesson->currentcontentid === (int) $content->id)
+        if ($lesson === false || (int) $content->lessonid !== (int) $lesson->id
+                || (int) $lesson->currentcontentid === (int) $content->id
                 || ($published && ((int) $content->version !== (int) $plan->expectedversion || $content->status !== 'published'))
-                || (!$published && !in_array($content->status, ['building', 'ready'], true))) {
+                || (!$published && ((int) $content->version !== (int) $plan->version
+                    || !in_array($content->status, ['building', 'ready'], true)))) {
             $this->reject('invalidcontentlink', 'treeowner', (int) $content->id);
+        }
+        if ($published) {
+            if ($this->job->terminaltarget === 'purged') {
+                return true;
+            }
+            if ($DB->record_exists_select('smoothlingua_imp_lesson', 'previouscontentid = :contentid AND id <> :planid', [
+                'contentid' => $content->id, 'planid' => $plan->id,
+            ])) {
+                $this->reject('invalidcontentlink', 'treeowner', (int) $content->id);
+            }
         }
         return cleanup::discard_content((int) $content->id, $rowlimit);
     }
@@ -252,13 +264,47 @@ final class finalization {
         if ($plan->lessonid === null) {
             return false;
         }
-        $lesson = $DB->get_record('smoothlingua_lesson', ['id' => $plan->lessonid],
-            'id,courseid,sourceid,sourcekey,currentcontentid');
-        if ($lesson !== false && ($lesson->sourcekey !== $plan->sourcekey
-                || ($this->job->courseid !== null && (int) $lesson->courseid !== (int) $this->job->courseid))) {
+        $courseid = (int) $this->job->courseid;
+        if ($courseid <= 0 || $courseid === SITEID) {
             $this->reject('lessontargetchanged', 'lessonowner', (int) $plan->id);
         }
+        $DB->mark_tables_for_primary('course', 'smoothlingua_lesson');
+        $lesson = $DB->get_record('smoothlingua_lesson', ['id' => $plan->lessonid],
+            'id,courseid,sourceid,sourcekey,currentcontentid');
+        if ($lesson === false) {
+            return false;
+        }
+        $sourceid = text_storage::decode($plan->sourceid);
+        $lessonsourceid = text_storage::decode($lesson->sourceid);
+        if ((int) $lesson->courseid !== $courseid || $lesson->sourcekey !== $plan->sourcekey
+                || $sourceid === null || $lessonsourceid === null || identity::lesson_key($sourceid) !== $lesson->sourcekey
+                || identity::fold_lesson_id($sourceid) !== identity::fold_lesson_id($lessonsourceid)) {
+            $this->reject('lessontargetchanged', 'lessonowner', (int) $plan->id);
+        }
+        $course = $DB->get_record('course', ['id' => $courseid], 'id,deletioninprogress');
+        if ($course !== false && (int) $course->deletioninprogress !== 0) {
+            $this->reject('importdefer_nativedelete', 'lessoncourse', $courseid);
+        }
+        if ($course === false && $this->has_live_lesson_carrier($plan, (int) $lesson->id)) {
+            $this->reject('importdefer_nativedelete', 'lessoncourse', $courseid);
+        }
         return $lesson;
+    }
+
+    /**
+     * Проверяет носитель урока после исчезновения самого курса.
+     *
+     * @param stdClass $plan Подтверждённый план урока.
+     * @param int $lessonid Проверенный ID урока в исчезнувшем курсе.
+     * @return bool Носитель либо его нативная связь ещё существует.
+     */
+    private function has_live_lesson_carrier(stdClass $plan, int $lessonid): bool {
+        global $DB;
+
+        $DB->mark_tables_for_primary('smoothlingua', 'course_modules', 'context');
+        return $DB->record_exists('smoothlingua', ['lessonid' => $lessonid])
+            || ($plan->cmid !== null && ($DB->record_exists('course_modules', ['id' => $plan->cmid])
+                || $DB->record_exists('context', ['contextlevel' => module::LEVEL, 'instanceid' => $plan->cmid])));
     }
 
     /**
@@ -295,7 +341,7 @@ final class finalization {
         $cmid = $this->stage_module_id($plan, $instance, $waiting);
         $cm = $cmid === null ? false : $DB->get_record('course_modules', ['id' => $cmid], 'id,course,module,instance,visible,deletioninprogress');
         if ($cm === false) {
-            $this->finish_stage_module($courseid, $cmid, $instance);
+            $this->finish_stage_module($cmid, $instance);
             return $this->advanced(['inputoffset' => (int) $plan->id]);
         }
         $this->require_live_stage_module($plan, $cm, $instance, $courseid);
@@ -318,19 +364,13 @@ final class finalization {
     private function stage_module_instance(stdClass $plan, int $courseid): stdClass|false {
         global $DB;
 
-        $sourceid = text_storage::decode($plan->sourceid);
-        if ($sourceid === null || identity::lesson_key($sourceid) !== $plan->sourcekey) {
-            $this->reject('lessontargetchanged', 'stagecmowner', (int) $plan->id);
-        }
         $lesson = $this->owned_lesson($plan);
         if ($plan->lessonid === null) {
             return false;
         }
         $instance = $DB->get_record('smoothlingua', ['lessonid' => $plan->lessonid], 'id,course,deletioncmid');
-        $lessonsourceid = $lesson === false ? null : text_storage::decode($lesson->sourceid);
         if (($lesson === false && $instance !== false)
-                || ($lesson !== false && ($lesson->currentcontentid !== null || $lessonsourceid === null
-                    || identity::fold_lesson_id($lessonsourceid) !== identity::fold_lesson_id($sourceid)))
+                || ($lesson !== false && $lesson->currentcontentid !== null)
                 || ($instance !== false && (int) $instance->course !== $courseid) || $this->has_other_lesson_data($plan)) {
             $this->reject('lessontargetchanged', 'stagecmowner', (int) $plan->id);
         }
@@ -417,13 +457,12 @@ final class finalization {
     }
 
     /**
-     * Подтверждает исчезновение нативного контекста и снимает оставшийся экземпляр.
+     * Подтверждает, что нативное удаление и очистка носителя уже зафиксированы.
      *
-     * @param int $courseid Управляемый курс.
      * @param int|null $cmid Идентификатор отсутствующего нативного CM.
      * @param stdClass|false $instance Собственный экземпляр, если он ещё существует.
      */
-    private function finish_stage_module(int $courseid, ?int $cmid, stdClass|false $instance): void {
+    private function finish_stage_module(?int $cmid, stdClass|false $instance): void {
         global $DB;
 
         if ($cmid !== null && $DB->record_exists('context', ['contextlevel' => module::LEVEL, 'instanceid' => $cmid])) {
@@ -432,13 +471,11 @@ final class finalization {
         if ($instance === false) {
             return;
         }
-        $instanceid = (int) $instance->id;
-        if ($cmid === null) {
-            throw new coding_exception('Missing original course module ID for staged instance');
+        if ($cmid === null || (int) $instance->deletioncmid !== $cmid) {
+            $this->reject('lessontargetchanged', 'stagecmowner', (int) $instance->id);
         }
-        if (!cleanup::finish_deleted_module($courseid, $cmid, $instanceid)) {
-            $this->reject('importdefer_nativedelete', 'stagecmdelete', $cmid);
-        }
+        // Наблюдатель или recovery снимает этот маркер собственной транзакцией под блокировками курса и урока.
+        $this->reject('importdefer_nativedelete', 'stagecmdelete', $cmid);
     }
 
     /**
@@ -462,9 +499,10 @@ final class finalization {
      * Подтверждает или удаляет очередную системную копию опубликованного вложения.
      *
      * @param stdClass $plan Опубликованный план текущего задания под блокировкой урока.
+     * @param stdClass|false $lesson Проверенный урок либо отсутствие записи.
      * @return Result Продолжение по вложениям или следующему уроку.
      */
-    private function clean_asset(stdClass $plan): array {
+    private function clean_asset(stdClass $plan, stdClass|false $lesson): array {
         global $DB;
 
         // Устаревшая запись постоянной области не подтверждает наличие независимой копии.
@@ -483,6 +521,13 @@ final class finalization {
             'files',
             'files_reference',
         );
+        if ($DB->record_exists_select('smoothlingua_content',
+                'importlessonid = :planid AND (lessonid <> :lessonid OR version <> :version OR status <> :published)', [
+                    'planid' => $plan->id, 'lessonid' => $lesson === false ? 0 : $lesson->id,
+                    'version' => $plan->version, 'published' => 'published',
+                ])) {
+            $this->reject('invalidcontentlink', 'assetowner', (int) $plan->id);
+        }
         $afterid = (int) $this->piece->outputoffset;
         $assetid = $this->next_asset_id($plan, $afterid);
         if ($assetid !== null && (int) $this->piece->assetid === $assetid) {
@@ -544,22 +589,66 @@ final class finalization {
     }
 
     /**
-     * Удаляет системный ZIP по области и ID задания.
+     * Удаляет системный ZIP и снимок описания по точному ID задания.
      *
      * @return Result Переход к отдельному подтверждению итога.
      */
     private function clean_zip(): array {
         global $DB;
 
-        $storage = get_file_storage();
-        $contextid = system::instance()->id;
         $importid = (int) $this->job->id;
         $DB->mark_tables_for_primary('files', 'files_reference');
-        $storage->delete_area_files($contextid, 'mod_smoothlingua', 'importzip', $importid);
-        if ($storage->get_area_files($contextid, 'mod_smoothlingua', 'importzip', $importid, '', true, 0, 0, 1) !== []) {
+        foreach (['importzip', 'importsummary'] as $area) {
+            if (!$this->clean_job_file_area($importid, $area)) {
+                return $this->advanced(['outputoffset' => (int) $this->piece->outputoffset + 1]);
+            }
+        }
+        $DB->update_record('smoothlingua_import', [
+            'id' => $importid,
+            'newsummary' => null,
+            'newsummaryformat' => null,
+        ]);
+        return $this->done();
+    }
+
+    /**
+     * Подтверждает отсутствие одной рабочей области либо убирает её очередную группу.
+     *
+     * @param int $importid ID текущего задания и файловой области.
+     * @param string $area Проверенная рабочая область из списка clean_zip().
+     * @return bool Нет рабочих файлов и записей каталогов.
+     */
+    private function clean_job_file_area(int $importid, string $area): bool {
+        $storage = get_file_storage();
+        $contextid = system::instance()->id;
+        $limit = intdiv($this->profile['maxslicefileops'], 2);
+        $files = $storage->get_area_files(
+            $contextid, 'mod_smoothlingua', $area, $importid, 'f.filepath DESC, f.filename DESC, f.id DESC', true, 0, 0, $limit + 1,
+        );
+        if ($files === []) {
+            return true;
+        }
+        $batch = array_slice($files, 0, $limit);
+        foreach ($batch as $file) {
+            if (!$file->is_directory() && $storage->get_references_count_by_storedfile($file) !== 0) {
+                $this->reject('importio', 'cleanupfilereferenced', $importid);
+            }
+        }
+        if (count($files) > $limit) {
+            foreach ($batch as $file) {
+                $file->delete();
+            }
+            return false;
+        }
+        if ($area === 'importsummary') {
+            course_summary::clear($importid);
+        } else {
+            $storage->delete_area_files($contextid, 'mod_smoothlingua', $area, $importid);
+        }
+        if ($storage->get_area_files($contextid, 'mod_smoothlingua', $area, $importid, '', true, 0, 0, 1) !== []) {
             $this->reject('importio', 'zipdelete', $importid);
         }
-        return $this->done();
+        return true;
     }
 
     /**
@@ -588,47 +677,72 @@ final class finalization {
                 'importid = :importid AND (status <> :ordered OR sectionid IS NULL)', $params + ['ordered' => 'ordered'])) {
             $this->reject('placementchanged', 'orderunconfirmed', (int) $this->job->id);
         }
-        if ((int) $this->job->createdcourse === 1) {
-            $this->finish_course();
-        }
+        $this->apply_course_visibility();
         return $this->done();
     }
 
     /**
-     * Проверяет нынешние свойства курса, выбранной категории и право автора на показ.
+     * Применяет явное решение после проверок публикации в одной транзакции со статусом done.
      */
-    private function finish_course(): void {
+    private function apply_course_visibility(): void {
         global $DB, $CFG;
 
+        $created = (int) $this->job->createdcourse === 1;
+        if (!$created && $this->job->coursevisible === null) {
+            return;
+        }
         $courseid = (int) $this->job->courseid;
-        $course = $DB->get_record('course', ['id' => $courseid]);
-        $categoryid = (int) $this->job->newcategoryid;
-        $category = $DB->get_record('course_categories', ['id' => $categoryid], 'id,visible');
-        if ($courseid <= 0 || $courseid === SITEID || $course === false || $course->format !== 'topics'
-                || !empty($course->deletioninprogress) || $category === false || (int) $course->category !== $categoryid
-                || coursecat::instance($categoryid, IGNORE_MISSING) === false
+        $fields = 'id,category,visible,visibleold,deletioninprogress';
+        $course = $DB->get_record('course', ['id' => $courseid], $fields);
+        if ($courseid <= 0 || $courseid === SITEID || $course === false || !empty($course->deletioninprogress)
                 || !in_array($this->job->coursevisible, [0, 1, '0', '1'], true)) {
             $this->reject('coursetargetchanged', 'coursevisibilitytarget', $courseid);
         }
-        $userid = (int) $this->job->userid;
-        if (!core_course_category::can_view_category($category, $userid)) {
-            $this->reject('importpermissiondenied', 'coursecategoryaccess', $categoryid);
+        $desired = (int) $this->job->coursevisible;
+        if ($created) {
+            $this->check_created_course_visibility($course, $desired);
+            if ($desired === 0) {
+                return;
+            }
         }
 
-        // Изменение из нашей порции и терминальный итог фиксируются общим коммитом.
-        if ((int) $course->visible !== 0) {
-            $this->reject('coursevisibilitychanged', 'coursealreadyvisible', $courseid);
-        }
-        if ((int) $this->job->coursevisible === 0) {
+        require_capability('moodle/course:visibility', course_context::instance($courseid), (int) $this->job->userid);
+        if ((int) $course->visible === $desired && (int) $course->visibleold === $desired) {
             return;
         }
-        if ((int) $category->visible !== 1) {
-            $this->reject('coursevisibilitychanged', 'coursecategoryhidden', $categoryid);
-        }
-        require_capability('moodle/course:visibility', course_context::instance($courseid), $userid);
         require_once($CFG->dirroot . '/course/lib.php');
-        if (!course_change_visibility($courseid, true) || (int) $DB->get_field('course', 'visible', ['id' => $courseid]) !== 1) {
+        if (!course_change_visibility($courseid, $desired === 1)) {
             $this->reject('coursevisibilitychanged', 'coursevisibilityrejected', $courseid);
+        }
+        $updated = $DB->get_record('course', ['id' => $courseid], 'id,visible,visibleold');
+        if ($updated === false || (int) $updated->visible !== $desired || (int) $updated->visibleold !== $desired) {
+            $this->reject('coursevisibilitychanged', 'coursevisibilityrejected', $courseid);
+        }
+    }
+
+    /**
+     * Проверяет сохранность скрытого нового курса до применения решения.
+     *
+     * @param stdClass $course Запись связанного курса с видимостью и категорией.
+     * @param int $desired Подтверждённая итоговая видимость.
+     */
+    private function check_created_course_visibility(stdClass $course, int $desired): void {
+        global $DB;
+
+        $categoryid = (int) $this->job->newcategoryid;
+        $category = $DB->get_record('course_categories', ['id' => $categoryid], 'id,visible');
+        if ($category === false || (int) $course->category !== $categoryid
+                || coursecat::instance($categoryid, IGNORE_MISSING) === false) {
+            $this->reject('coursetargetchanged', 'coursevisibilitytarget', (int) $course->id);
+        }
+        if (!core_course_category::can_view_category($category, (int) $this->job->userid)) {
+            $this->reject('importpermissiondenied', 'coursecategoryaccess', $categoryid);
+        }
+        if ((int) $course->visible !== 0 || (int) $course->visibleold !== 0) {
+            $this->reject('coursevisibilitychanged', 'coursealreadyvisible', (int) $course->id);
+        }
+        if ($desired === 1 && (int) $category->visible !== 1) {
+            $this->reject('coursevisibilitychanged', 'coursecategoryhidden', $categoryid);
         }
     }
 

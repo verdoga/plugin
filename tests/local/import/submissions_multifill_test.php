@@ -64,9 +64,9 @@ final class submissions_multifill_test extends \advanced_testcase {
         return $archive;
     }
 
-    /** Использует ту же форму загрузки, которая открывается в журнале импорта. */
+    /** Использует форму загрузки со страницы нового импорта. */
     private function upload_form(): upload_form {
-        return new upload_form(new \moodle_url('/mod/smoothlingua/imports.php', ['action' => 'upload']));
+        return new upload_form(new \moodle_url('/mod/smoothlingua/import.php', ['action' => 'upload']));
     }
 
     /** Строковый предел Moodle допускает точное совпадение и отклоняет файл на байт больше. */
@@ -114,6 +114,18 @@ final class submissions_multifill_test extends \advanced_testcase {
         $draft = $this->draft((int) $USER->id);
         upload_form::mock_submit(['zipfile' => (string) $draft->get_itemid()]);
         self::assertNotNull($this->upload_form()->get_data());
+    }
+
+    /** GET с данными загрузки и действительным sesskey не считается отправкой формы. */
+    public function test_upload_form_does_not_submit_on_get(): void {
+        global $USER;
+
+        $draft = $this->draft((int) $USER->id);
+        upload_form::mock_submit(['zipfile' => (string) $draft->get_itemid()], [], 'get');
+        $form = $this->upload_form();
+        self::assertFalse($form->is_submitted());
+        self::assertNull($form->get_data());
+        $this->assert_no_submission();
     }
 
     /** Форма отклоняет неподходящие черновики до экспорта файлового поля. */
@@ -195,9 +207,13 @@ final class submissions_multifill_test extends \advanced_testcase {
     public function test_new_draft_stamps_first_copy_and_authorises_one_task(): void {
         global $DB, $USER;
         $userid = (int) $USER->id;
+        $courses = $DB->count_records('course');
         $draft = $this->draft($userid);
         $draftid = (int) $draft->get_itemid();
-        $importid = submissions::accept($userid, $draftid);
+        upload_form::mock_submit(['zipfile' => (string) $draftid]);
+        $data = $this->upload_form()->get_data();
+        self::assertNotNull($data);
+        $importid = submissions::accept($userid, (int) $data->zipfile);
         $job = $DB->get_record('smoothlingua_import', ['id' => $importid], '*', MUST_EXIST);
         $this->assertSame($userid, (int) $job->userid);
         $this->assertSame($draftid, (int) $job->draftitemid);
@@ -206,6 +222,9 @@ final class submissions_multifill_test extends \advanced_testcase {
         $this->assertSame('checking', $job->phase);
         $this->assertSame('queued', $job->status);
         $this->assertNull($job->courseid);
+        self::assertSame($courses, $DB->count_records('course'));
+        self::assertSame(0, $DB->count_records('smoothlingua_lesson'));
+        self::assertSame(0, $DB->count_records('smoothlingua_attempt'));
         $this->assertFalse($DB->record_exists('smoothlingua_imp_scope', ['importid' => $importid]));
         $this->assertFalse($DB->record_exists('smoothlingua_imp_lesson', ['importid' => $importid]));
 
@@ -225,6 +244,32 @@ final class submissions_multifill_test extends \advanced_testcase {
         $this->assertInstanceOf(stored_file::class, $copy);
         $this->assertSame($userid, (int) $copy->get_userid());
         $this->assertSame($draft->get_contenthash(), $copy->get_contenthash());
+    }
+
+    /** Повторное чтение отчёта и повтор отправки сохраняют задание и единственную порцию. */
+    public function test_upload_retry_and_report_reads_do_not_advance_the_job(): void {
+        global $DB, $USER;
+
+        $userid = (int) $USER->id;
+        $draft = $this->draft($userid);
+        $draftid = (int) $draft->get_itemid();
+        upload_form::mock_submit(['zipfile' => (string) $draftid]);
+        $data = $this->upload_form()->get_data();
+        self::assertNotNull($data);
+        $id = submissions::accept($userid, (int) $data->zipfile);
+        $report = status_page::get($id, $userid);
+        self::assertSame($id, $report['summary']['id']);
+        self::assertSame('queued', $report['summary']['status']);
+        self::assertSame(['planned' => 0, 'prepared' => 0, 'published' => 0], $report['lessons']);
+
+        upload_form::mock_submit(['zipfile' => (string) $draftid]);
+        $repeated = $this->upload_form()->get_data();
+        self::assertNotNull($repeated);
+        self::assertSame($id, submissions::accept($userid, (int) $repeated->zipfile));
+        self::assertSame($report, status_page::get($id, $userid));
+        self::assertSame(1, $DB->count_records('smoothlingua_import'));
+        $piece = $DB->get_record('smoothlingua_imp_piece', ['importid' => $id], '*', MUST_EXIST);
+        $this->assert_queued_piece((int) $piece->id, (int) $piece->taskid);
     }
 
     /** Повтор на уровне сервиса после удаления черновика сохраняет задание, копию и исходную задачу. */

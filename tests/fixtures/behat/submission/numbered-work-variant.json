@@ -1,0 +1,517 @@
+{
+  "id": "SLF2",
+  "subtitle": null,
+  "pages": [
+    {
+      "id": "main",
+      "title": "Numbered work variant",
+      "nodes": [
+        {
+          "id": "neighbour-owner",
+          "type": "task",
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Neighbour",
+              "hint": "",
+              "answers": []
+            }
+          ],
+          "nodes": [
+            {
+              "id": "neighbour-input",
+              "type": "question",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "Independent observation",
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "nodes": [],
+              "flags": {
+                "checkable": false
+              }
+            }
+          ],
+          "flags": {
+            "stepped": false
+          }
+        },
+        {
+          "id": "route-owner",
+          "type": "task",
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Route",
+              "hint": "",
+              "answers": []
+            }
+          ],
+          "nodes": [
+            {
+              "id": "ordering-before",
+              "type": "ordering",
+              "data": [
+                {
+                  "type": "collection",
+                  "role": "items",
+                  "value": [
+                    {
+                      "type": "text",
+                      "role": "item",
+                      "value": "Seed 1",
+                      "answers": [
+                        "1"
+                      ],
+                      "hint": ""
+                    },
+                    {
+                      "type": "text",
+                      "role": "item",
+                      "value": "Seed 2",
+                      "answers": [
+                        "2"
+                      ],
+                      "hint": ""
+                    },
+                    {
+                      "type": "text",
+                      "role": "item",
+                      "value": "Seed 3",
+                      "answers": [
+                        "3"
+                      ],
+                      "hint": ""
+                    },
+                    {
+                      "type": "text",
+                      "role": "item",
+                      "value": "Seed 4",
+                      "answers": [
+                        "4"
+                      ],
+                      "hint": ""
+                    },
+                    {
+                      "type": "text",
+                      "role": "item",
+                      "value": "Seed 5",
+                      "answers": [
+                        "5"
+                      ],
+                      "hint": ""
+                    }
+                  ],
+                  "answers": [],
+                  "hint": ""
+                }
+              ],
+              "flags": {
+                "checkable": false
+              },
+              "nodes": []
+            },
+            {
+              "id": "multifill-before",
+              "type": "multifill",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "A written response",
+                  "answers": [],
+                  "hint": ""
+                }
+              ],
+              "flags": {},
+              "nodes": []
+            },
+            {
+              "id": "paths",
+              "type": "variants",
+              "data": [],
+              "nodes": [
+                {
+                  "id": "ridge",
+                  "type": "variant",
+                  "data": [
+                    {
+                      "type": "text",
+                      "role": "title",
+                      "value": "Ridge route",
+                      "hint": "",
+                      "answers": []
+                    }
+                  ],
+                  "nodes": [
+                    {
+                      "id": "ridge-step",
+                      "type": "step",
+                      "data": [
+                        {
+                          "type": "text",
+                          "role": "title",
+                          "value": "Ridge step",
+                          "hint": "",
+                          "answers": []
+                        }
+                      ],
+                      "nodes": [
+                        {
+                          "id": "ridge-input",
+                          "type": "question",
+                          "data": [
+                            {
+                              "type": "text",
+                              "role": "body",
+                              "value": "Ridge input",
+                              "hint": "",
+                              "answers": [
+                                "cedar"
+                              ]
+                            }
+                          ],
+                          "nodes": [],
+                          "flags": {
+                            "checkable": true
+                          }
+                        },
+                        {
+                          "id": "ridge-key",
+                          "type": "answerKey",
+                          "data": [
+                            {
+                              "type": "text",
+                              "role": "body",
+                              "value": "Ridge author explanation",
+                              "hint": "",
+                              "answers": []
+                            }
+                          ],
+                          "nodes": [],
+                          "flags": {}
+                        },
+                        {
+                          "id": "ordering-ridge",
+                          "type": "ordering",
+                          "data": [
+                            {
+                              "type": "collection",
+                              "role": "items",
+                              "value": [
+                                {
+                                  "type": "text",
+                                  "role": "item",
+                                  "value": "Seed 1",
+                                  "answers": [
+                                    "1"
+                                  ],
+                                  "hint": ""
+                                },
+                                {
+                                  "type": "text",
+                                  "role": "item",
+                                  "value": "Seed 2",
+                                  "answers": [
+                                    "2"
+                                  ],
+                                  "hint": ""
+                                },
+                                {
+                                  "type": "text",
+                                  "role": "item",
+                                  "value": "Seed 3",
+                                  "answers": [
+                                    "3"
+                                  ],
+                                  "hint": ""
+                                },
+                                {
+                                  "type": "text",
+                                  "role": "item",
+                                  "value": "Seed 4",
+                                  "answers": [
+                                    "4"
+                                  ],
+                                  "hint": ""
+                                },
+                                {
+                                  "type": "text",
+                                  "role": "item",
+                                  "value": "Seed 5",
+                                  "answers": [
+                                    "5"
+                                  ],
+                                  "hint": ""
+                                }
+                              ],
+                              "answers": [],
+                              "hint": ""
+                            }
+                          ],
+                          "flags": {
+                            "checkable": false
+                          },
+                          "nodes": []
+                        },
+                        {
+                          "id": "multifill-ridge",
+                          "type": "multifill",
+                          "data": [
+                            {
+                              "type": "text",
+                              "role": "body",
+                              "value": "A written response",
+                              "answers": [],
+                              "hint": ""
+                            }
+                          ],
+                          "flags": {},
+                          "nodes": []
+                        }
+                      ],
+                      "flags": {}
+                    }
+                  ],
+                  "flags": {}
+                },
+                {
+                  "id": "marsh",
+                  "type": "variant",
+                  "data": [
+                    {
+                      "type": "text",
+                      "role": "title",
+                      "value": "Marsh route",
+                      "hint": "",
+                      "answers": []
+                    }
+                  ],
+                  "nodes": [
+                    {
+                      "id": "marsh-step",
+                      "type": "step",
+                      "data": [
+                        {
+                          "type": "text",
+                          "role": "title",
+                          "value": "Marsh step",
+                          "hint": "",
+                          "answers": []
+                        }
+                      ],
+                      "nodes": [
+                        {
+                          "id": "marsh-input",
+                          "type": "question",
+                          "data": [
+                            {
+                              "type": "text",
+                              "role": "body",
+                              "value": "Marsh input",
+                              "hint": "",
+                              "answers": [
+                                "cedar"
+                              ]
+                            }
+                          ],
+                          "nodes": [],
+                          "flags": {
+                            "checkable": true
+                          }
+                        },
+                        {
+                          "id": "marsh-key",
+                          "type": "answerKey",
+                          "data": [
+                            {
+                              "type": "text",
+                              "role": "body",
+                              "value": "Marsh author explanation",
+                              "hint": "",
+                              "answers": []
+                            }
+                          ],
+                          "nodes": [],
+                          "flags": {}
+                        },
+                        {
+                          "id": "ordering-marsh",
+                          "type": "ordering",
+                          "data": [
+                            {
+                              "type": "collection",
+                              "role": "items",
+                              "value": [
+                                {
+                                  "type": "text",
+                                  "role": "item",
+                                  "value": "Seed 1",
+                                  "answers": [
+                                    "1"
+                                  ],
+                                  "hint": ""
+                                },
+                                {
+                                  "type": "text",
+                                  "role": "item",
+                                  "value": "Seed 2",
+                                  "answers": [
+                                    "2"
+                                  ],
+                                  "hint": ""
+                                },
+                                {
+                                  "type": "text",
+                                  "role": "item",
+                                  "value": "Seed 3",
+                                  "answers": [
+                                    "3"
+                                  ],
+                                  "hint": ""
+                                },
+                                {
+                                  "type": "text",
+                                  "role": "item",
+                                  "value": "Seed 4",
+                                  "answers": [
+                                    "4"
+                                  ],
+                                  "hint": ""
+                                },
+                                {
+                                  "type": "text",
+                                  "role": "item",
+                                  "value": "Seed 5",
+                                  "answers": [
+                                    "5"
+                                  ],
+                                  "hint": ""
+                                }
+                              ],
+                              "answers": [],
+                              "hint": ""
+                            }
+                          ],
+                          "flags": {
+                            "checkable": false
+                          },
+                          "nodes": []
+                        },
+                        {
+                          "id": "multifill-marsh",
+                          "type": "multifill",
+                          "data": [
+                            {
+                              "type": "text",
+                              "role": "body",
+                              "value": "A written response",
+                              "answers": [],
+                              "hint": ""
+                            }
+                          ],
+                          "flags": {},
+                          "nodes": []
+                        }
+                      ],
+                      "flags": {}
+                    }
+                  ],
+                  "flags": {}
+                }
+              ],
+              "flags": {}
+            },
+            {
+              "id": "ordering-after",
+              "type": "ordering",
+              "data": [
+                {
+                  "type": "collection",
+                  "role": "items",
+                  "value": [
+                    {
+                      "type": "text",
+                      "role": "item",
+                      "value": "Seed 1",
+                      "answers": [
+                        "1"
+                      ],
+                      "hint": ""
+                    },
+                    {
+                      "type": "text",
+                      "role": "item",
+                      "value": "Seed 2",
+                      "answers": [
+                        "2"
+                      ],
+                      "hint": ""
+                    },
+                    {
+                      "type": "text",
+                      "role": "item",
+                      "value": "Seed 3",
+                      "answers": [
+                        "3"
+                      ],
+                      "hint": ""
+                    },
+                    {
+                      "type": "text",
+                      "role": "item",
+                      "value": "Seed 4",
+                      "answers": [
+                        "4"
+                      ],
+                      "hint": ""
+                    },
+                    {
+                      "type": "text",
+                      "role": "item",
+                      "value": "Seed 5",
+                      "answers": [
+                        "5"
+                      ],
+                      "hint": ""
+                    }
+                  ],
+                  "answers": [],
+                  "hint": ""
+                }
+              ],
+              "flags": {
+                "checkable": false
+              },
+              "nodes": []
+            },
+            {
+              "id": "multifill-after",
+              "type": "multifill",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "A written response",
+                  "answers": [],
+                  "hint": ""
+                }
+              ],
+              "flags": {},
+              "nodes": []
+            }
+          ],
+          "flags": {
+            "stepped": true
+          }
+        }
+      ]
+    }
+  ]
+}

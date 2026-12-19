@@ -48,10 +48,10 @@ final class worker_multifill_test extends \advanced_testcase {
         $this->resetAfterTest();
         $this->preventResetByRollback();
         $this->setAdminUser();
-        $course = $this->getDataGenerator()->create_course(['format' => 'topics']);
+        $courseid = (int) $this->getDataGenerator()->create_course(['format' => 'topics'])->id;
         $importid = (int) $DB->insert_record('smoothlingua_import', [
             'userid' => $USER->id, 'draftitemid' => file_get_unused_draft_itemid(),
-            'courseid' => $course->id, 'zipname' => 'unit.zip', 'zipbytes' => 100,
+            'courseid' => $courseid, 'zipname' => 'unit.zip', 'zipbytes' => 100,
             'phase' => 'preparing', 'status' => 'queued', 'mode' => 'add',
             'timecreated' => time(), 'timemodified' => time(),
         ]);
@@ -65,6 +65,7 @@ final class worker_multifill_test extends \advanced_testcase {
             'sortindex' => 0, 'status' => 'planned',
         ];
         $plan->id = (int) $DB->insert_record('smoothlingua_imp_lesson', $plan);
+        $plan->courseid = $courseid;
         $DB->insert_record('smoothlingua_imp_piece', [
             'importid' => $importid, 'phase' => 'copyzip', 'sortindex' => 1, 'status' => 'done',
             'cursorstate' => 'multifill-v1', 'timemodified' => time(),
@@ -255,7 +256,9 @@ final class worker_multifill_test extends \advanced_testcase {
 
         $plan = $this->create_plan();
         $piece = $this->queued_reservation_cleanup($plan);
-        $lesson = $DB->get_record('smoothlingua_lesson', ['sourcekey' => $plan->sourcekey], '*', MUST_EXIST);
+        $lesson = $DB->get_record('smoothlingua_lesson', [
+            'courseid' => $plan->courseid, 'sourcekey' => $plan->sourcekey,
+        ], '*', MUST_EXIST);
         $owner = $DB->get_record('smoothlingua_imp_lesson', ['id' => $plan->id], '*', MUST_EXIST);
         $pieces = ['importid' => $plan->importid];
         $tasks = manager::get_adhoc_tasks(process_import_piece::class);
@@ -275,7 +278,9 @@ final class worker_multifill_test extends \advanced_testcase {
         $this->assertSame(2, $DB->count_records('smoothlingua_imp_piece', $pieces));
 
         worker::run((int) $piece->id, (int) $piece->taskid, hrtime(true) + 4_000_000_000);
-        $this->assertFalse($DB->record_exists('smoothlingua_lesson', ['sourcekey' => $plan->sourcekey]));
+        $this->assertFalse($DB->record_exists('smoothlingua_lesson', [
+            'courseid' => $plan->courseid, 'sourcekey' => $plan->sourcekey,
+        ]));
         $this->assertNull($DB->get_field('smoothlingua_imp_lesson', 'lessonid', ['id' => $plan->id], MUST_EXIST));
         $next = $DB->get_record('smoothlingua_imp_piece', $pieces + ['phase' => 'cleanasset'], '*', MUST_EXIST);
         $job = $DB->get_record('smoothlingua_import', ['id' => $plan->importid], '*', MUST_EXIST);
@@ -342,6 +347,10 @@ final class worker_multifill_test extends \advanced_testcase {
 
         $plan = $this->create_plan();
         $piece = $this->queued_reservation_cleanup($plan);
+        $other = $this->create_plan();
+        $otherpiece = $this->queued_reservation_cleanup($other);
+        self::assertSame($plan->sourcekey, $other->sourcekey);
+        self::assertNotSame($plan->courseid, $other->courseid);
         $config = $DB->export_dbconfig();
         $connection = \moodle_database::get_driver_instance($config->dbtype, $config->dblibrary);
         $this->assertNotNull($connection);
@@ -362,10 +371,14 @@ final class worker_multifill_test extends \advanced_testcase {
             } finally {
                 $DB = $original;
             }
-            $lock = $factory->get_lock('lesson:' . $plan->sourcekey, 0, 60);
+            $lock = $factory->get_lock(identity::lesson_lock_key($plan->courseid, $plan->sourcekey), 0, 60);
             $this->assertNotFalse($lock);
             try {
                 worker::run((int) $piece->id, (int) $piece->taskid, hrtime(true) + 4_000_000_000);
+                worker::run((int) $otherpiece->id, (int) $otherpiece->taskid, hrtime(true) + 4_000_000_000);
+                self::assertFalse($DB->record_exists('smoothlingua_lesson', [
+                    'courseid' => $other->courseid, 'sourcekey' => $plan->sourcekey,
+                ]));
             } finally {
                 $lock->release();
             }
@@ -377,9 +390,13 @@ final class worker_multifill_test extends \advanced_testcase {
         $this->assertNotEquals($piece->taskid, $deferred->taskid);
         $this->assertEquals($plan->id, $deferred->importlessonid);
         $this->assertEquals(0, $deferred->attempts);
-        $this->assertTrue($DB->record_exists('smoothlingua_lesson', ['sourcekey' => $plan->sourcekey]));
+        $this->assertTrue($DB->record_exists('smoothlingua_lesson', [
+            'courseid' => $plan->courseid, 'sourcekey' => $plan->sourcekey,
+        ]));
         worker::run((int) $piece->id, (int) $deferred->taskid, hrtime(true) + 4_000_000_000);
-        $this->assertFalse($DB->record_exists('smoothlingua_lesson', ['sourcekey' => $plan->sourcekey]));
+        $this->assertFalse($DB->record_exists('smoothlingua_lesson', [
+            'courseid' => $plan->courseid, 'sourcekey' => $plan->sourcekey,
+        ]));
         $continuation = ['importid' => $plan->importid, 'phase' => 'cleanasset'];
         $this->assertSame(1, $DB->count_records('smoothlingua_imp_piece', $continuation));
     }

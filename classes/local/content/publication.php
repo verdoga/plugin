@@ -151,6 +151,11 @@ final class publication {
     private static function load_plan(int $importlessonid): stdClass {
         global $DB;
 
+        $DB->mark_tables_for_primary(
+            'smoothlingua_imp_lesson', 'smoothlingua_import', 'smoothlingua_imp_scope',
+            'course', 'smoothlingua_lesson', 'smoothlingua_content',
+        );
+
         $sql = "SELECT p.id, p.importid, p.planscopeid, p.lessonid, p.sourceid, p.sourcekey, p.cmid, p.createdcm,
                        p.expectedversion, p.version, p.ordertext, p.status, p.timeprepared, p.previouscontentid,
                        i.mode AS importmode, i.phase AS importphase, i.courseid, c.id AS contentid, c.status AS contentstatus,
@@ -185,6 +190,8 @@ final class publication {
      */
     private static function resolve_module(stdClass $plan, int $cmid): array {
         global $DB;
+
+        $DB->mark_tables_for_primary('course_modules', 'modules', 'context', 'smoothlingua', 'course_sections');
 
         $courseid = (int) $plan->courseid;
         $createdcm = (int) ($plan->importmode === 'add');

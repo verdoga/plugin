@@ -814,14 +814,16 @@ final class behat_mod_smoothlingua_speaking extends behat_base {
      */
     private function isolated_session(Session $current): Session {
         $driver = $current->getDriver();
+        // Moodle регистрирует именованные селекторы на исходном сеансе при открытии набора.
+        $selectors = clone $current->getSelectorsHandler();
         if ($driver instanceof BrowserKitDriver) {
             $client = new HttpBrowser(HttpClient::create());
-            return new Session(new BrowserKitDriver($client, $this->getMinkParameter('base_url')));
+            return new Session(new BrowserKitDriver($client, $this->getMinkParameter('base_url')), $selectors);
         }
         $this->check($driver instanceof WebDriver, 'Speaking live checks need Moodle WebDriver.');
         $capabilities = $driver->getDesiredCapabilities();
         $host = $driver->getWebDriver()->getCommandExecutor()->getAddressOfRemoteServer();
-        return new Session(new WebDriver($capabilities->getBrowserName(), $capabilities->toArray(), $host));
+        return new Session(new WebDriver($capabilities->getBrowserName(), $capabilities->toArray(), $host), $selectors);
     }
 
     /**
@@ -1201,9 +1203,21 @@ final class behat_mod_smoothlingua_speaking extends behat_base {
      * @param string $text Контрольная подпись прохода.
      */
     public function system_count(string $count, string $text): void {
-        $this->spin(function () use ($count, $text): bool {
-            $messages = array_filter($this->matching_messages($text), static fn(NodeElement $message): bool =>
-                str_starts_with($message->find('css', 'h3')?->getText() ?? '', 'SmoothLingua'));
+        $this->one(self::HISTORY);
+        $language = $this->getSession()->getPage()->find('css', 'html[lang]')?->getAttribute('lang');
+        $this->check(is_string($language) && $language !== '', 'The current Moodle page has no language.');
+        $author = get_string_manager()->get_string('pluginname', 'mod_smoothlingua', null, $language);
+        $this->spin(function () use ($count, $text, $author): bool {
+            $messages = array_filter($this->messages(), function (NodeElement $message) use ($text, $author): bool {
+                $pass = $message->find('xpath', './p[1]');
+                if ($pass === null || $pass->getText() !== $text) {
+                    return false;
+                }
+                $heading = $message->find('xpath', './h3');
+                $time = $heading?->find('xpath', './time[@datetime]');
+                return $time !== null && count($this->visible([$pass, $time])) === 2
+                    && $heading->getText() === $author . ' · ' . $time->getText();
+            });
             return count($messages) === (int) $count;
         }, timeout: 12, exception: new RuntimeException("Expected $count role messages for '$text'."));
     }

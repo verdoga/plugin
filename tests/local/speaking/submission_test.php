@@ -58,6 +58,174 @@ final class submission_test extends \advanced_testcase {
         $this->check_repeat($student, $partner, $nodeid, $assignmentid, $chatid, $firstform, $accepted, $own['recordid']);
     }
 
+    /** Пакет возвращает ограниченный объём фактов и сохраняет отдельную идентичность каждой личной работы. */
+    public function test_read_accepted_batches_personal_keys(): void {
+        global $DB;
+        $this->resetAfterTest();
+        $this->preventResetByRollback();
+        $this->create_assignment_activity();
+        [$student] = $this->assignment_users(1);
+        $tree = [];
+        for ($index = 1; $index <= 12; $index++) {
+            $tree[] = ['speech-' . $index, 'task', null, true];
+        }
+        $keys = [];
+        $expected = [];
+        foreach ($this->publish_assignment_revision($tree) as $nodeid) {
+            $timestamp = 100 + count($keys);
+            $attemptid = $this->accept_personal_text($student, $nodeid, $timestamp);
+            $keys[] = $this->speaking_key($student, $nodeid);
+            $expected[$nodeid] = [$attemptid, $timestamp, $timestamp];
+        }
+
+        submission::read_accepted([$keys[0]]);
+        $before = $DB->perf_get_reads();
+        $single = submission::read_accepted([$keys[0]]);
+        $singlecost = $DB->perf_get_reads() - $before;
+        $before = $DB->perf_get_reads();
+        $many = submission::read_accepted([...$keys, $keys[0]]);
+        $batchcost = $DB->perf_get_reads() - $before;
+
+        self::assertCount(1, $single);
+        self::assertCount(count($expected), $many);
+        self::assertLessThanOrEqual($singlecost + 1, $batchcost);
+        foreach ($many as $fact) {
+            self::assertTrue($fact['submitted']);
+            self::assertSame($expected[$fact['nodeid']], [$fact['attemptid'], $fact['firstsubmitted'], $fact['lastsubmitted']]);
+        }
+    }
+
+    /** Две публикации с одинаковым исходным идентификатором сохраняют независимые календарные факты. */
+    public function test_read_accepted_separates_course_module_and_author(): void {
+        $this->resetAfterTest();
+        $this->preventResetByRollback();
+        $this->create_assignment_activity();
+        [$author, $other] = $this->assignment_users(2);
+        $node = $this->publish_assignment_revision([['speech', 'task', null, true]])['speech'];
+        $authorized = $this->speaking_key($author, $node);
+        $attempt = $this->accept_personal_text($author, $node, 100);
+        $this->accept_personal_text($other, $node, 10);
+
+        $this->create_assignment_activity();
+        $this->getDataGenerator()->enrol_user($author, $this->courseid, 'student');
+        $secondnode = $this->publish_assignment_revision([['speech', 'task', null, true]])['speech'];
+        $second = $this->speaking_key($author, $secondnode);
+        $otherattempt = $this->accept_personal_text($author, $secondnode, 900);
+        $facts = array_column(submission::read_accepted([$authorized, $second]), null, 'cmid');
+        self::assertCount(2, $facts);
+        $this->assert_range($facts[$authorized['cmid']], $attempt, 100, 100);
+        $this->assert_range($facts[$second['cmid']], $otherattempt, 900, 900);
+
+        $crossed = array_replace($authorized, ['nodeid' => $secondnode, 'targetnodeid' => $secondnode]);
+        self::assertNotContains(true, array_column(submission::read_accepted([$crossed]), 'submitted'));
+    }
+
+    /** Привязывает известный момент к личной сдаче, принятой отдельными командами send и done. */
+    private function accept_personal_text(int $student, int $nodeid, int $timestamp): int {
+        global $DB;
+        $sent = $this->send($student, $nodeid, 'Personal proof.');
+        $done = $this->act($student, $nodeid, $this->done_command(), null, (int) $sent['scope']['chat']->id);
+        self::assertSame('applied', $done['status']);
+        $attemptid = $done['recordid'];
+        $DB->set_field('smoothlingua_attempt', 'timesubmitted', $timestamp, ['id' => $attemptid]);
+        return $attemptid;
+    }
+
+    /** В MIN/MAX входят только действительные голосовые и текстовые доказательства точного прохода. */
+    public function test_read_accepted_excludes_invalid_evidence_before_aggregating_joint_history(): void {
+        global $DB;
+        $this->resetAfterTest();
+        $this->preventResetByRollback();
+        $this->create_assignment_activity();
+        [$student, $partner] = $this->assignment_users(2);
+        $nodeid = $this->publish_assignment_revision([['speech', 'task', null, true]])['speech'];
+        $assignment = $this->make_assignment($nodeid, [$student, $partner]);
+        $other = $this->send($partner, $nodeid, 'Partner proof.', $assignment, 1);
+        $sent = $this->send($student, $nodeid, 'First proof.', $assignment, 1);
+        $chatid = (int) $sent['scope']['chat']->id;
+        $first = $this->act($student, $nodeid, $this->done_command(1), $assignment, $chatid);
+        self::assertSame('applied', $first['status']);
+        $DB->set_field('smoothlingua_attempt', 'timesubmitted', 100, ['id' => $first['recordid']]);
+        $this->record_voice_proof($sent['recordid']);
+
+        $later = $this->accept_joint_repeat($student, $nodeid, $assignment, $chatid, $first['recordid']);
+        $DB->set_field('smoothlingua_attempt', 'timesubmitted', 120, ['id' => $later]);
+        $tie = $this->accept_joint_repeat($student, $nodeid, $assignment, $chatid, $later);
+        $DB->set_field('smoothlingua_attempt', 'timesubmitted', 120, ['id' => $tie]);
+        self::assertGreaterThan($later, $tie);
+
+        $this->insert_invalid_joint_proofs($first['recordid'], $other['recordid'], $sent['recordid']);
+        $key = $this->speaking_key($student, $nodeid, $assignment);
+        $this->assert_accepted_range($key, $tie, 100, 120);
+
+        $DB->delete_records('smoothlingua_spvoice', ['messageid' => $sent['recordid']]);
+        $this->assert_accepted_range($key, $tie, 120, 120);
+    }
+
+    /** Связывает фиксированную строку голосового доказательства с личным сообщением. */
+    private function record_voice_proof(int $messageid): void {
+        global $DB;
+        $payload = 'Recorded voice evidence';
+        $DB->set_field('smoothlingua_spmsg', 'kind', 'voice', ['id' => $messageid]);
+        $DB->insert_record('smoothlingua_spvoice', [
+            'messageid' => $messageid, 'payload' => $payload, 'mimetype' => 'audio/ogg', 'codec' => 'opus',
+            'sizebytes' => strlen($payload), 'contenthash' => hash('sha256', $payload),
+        ]);
+    }
+
+    /** Закрывает очередной черновик новой собственной репликой через команды разговора. */
+    private function accept_joint_repeat(int $student, int $nodeid, int $assignment, int $chatid, int $prior): int {
+        $redo = $this->act($student, $nodeid, $this->redo_command($prior, 1), $assignment, $chatid);
+        self::assertSame('applied', $redo['status']);
+        $this->send($student, $nodeid, 'New proof.', $assignment, 1);
+        $done = $this->act($student, $nodeid, $this->done_command(1, $redo['recordid']), $assignment, $chatid);
+        self::assertSame('applied', $done['status']);
+        return $done['recordid'];
+    }
+
+    /** Подмешивает ранние и поздние строки с чужим доказательством или нарушенной границей. */
+    private function insert_invalid_joint_proofs(int $seed, int $foreign, int $own): void {
+        global $DB;
+        $attempt = (array) $DB->get_record('smoothlingua_attempt', ['id' => $seed], '*', MUST_EXIST);
+        $work = (array) $DB->get_record('smoothlingua_spwork', ['attemptid' => $seed], '*', MUST_EXIST);
+        $group = (array) $DB->get_record('smoothlingua_grpwork', ['attemptid' => $seed], '*', MUST_EXIST);
+        unset($attempt['id'], $work['id'], $group['id']);
+        foreach ([
+            [10, ['proofmessageid' => $foreign]],
+            [900, ['throughmessageid' => $foreign]],
+            [910, ['aftermessageid' => $own]],
+        ] as $index => [$timestamp, $change]) {
+            $id = $DB->insert_record('smoothlingua_attempt', array_replace($attempt, [
+                'attemptno' => 100 + $index, 'timesubmitted' => $timestamp,
+            ]));
+            $DB->insert_record('smoothlingua_grpwork', array_replace($group, ['attemptid' => $id]));
+            $DB->insert_record('smoothlingua_spwork', array_replace($work, ['attemptid' => $id] + $change));
+        }
+    }
+
+    /** Проверяет диапазон принятых сдач и последнюю попытку в однозначном ключе. */
+    private function assert_accepted_range(array $key, int $attemptid, int $first, int $last): void {
+        $facts = array_values(submission::read_accepted([$key]));
+        self::assertCount(1, $facts);
+        $this->assert_range($facts[0], $attemptid, $first, $last);
+    }
+
+    /** Сверяет даты и идентификатор одной строки пакета. */
+    private function assert_range(array $fact, int $attemptid, int $first, int $last): void {
+        self::assertSame([true, $attemptid, $first, $last], [
+            $fact['submitted'], $fact['attemptid'], $fact['firstsubmitted'], $fact['lastsubmitted'],
+        ]);
+    }
+
+    /** Формирует ожидаемый ключ самостоятельной речевой ноды без маршрута варианта. */
+    private function speaking_key(int $student, int $nodeid, ?int $assignment = null): array {
+        return [
+            'courseid' => $this->courseid, 'cmid' => $this->cmid, 'lessonid' => $this->lessonid, 'userid' => $student,
+            'nodeid' => $nodeid, 'targetnodeid' => $nodeid, 'branchnodeid' => null, 'ownerpath' => [],
+            'assignmentid' => $assignment, 'passno' => $assignment === null ? null : 1,
+        ];
+    }
+
     /** Проверяет открытие единственного черновика и отказ повторного использования старой формы. */
     private function check_repeat(
         int $student,

@@ -105,11 +105,18 @@ final class work_test extends \advanced_testcase {
     }
 
     /** Сохраняет ответ даже при отсутствии значений и счётчиков. */
-    private function response(int $attempt, int $node, string $kind, ?int $correct = null, ?int $total = null): int {
+    private function response(
+        int $attempt,
+        int $node,
+        string $kind,
+        ?int $correct = null,
+        ?int $total = null,
+        ?int $checked = null,
+    ): int {
         global $DB;
         return (int) $DB->insert_record('smoothlingua_response', [
             'attemptid' => $attempt, 'nodeid' => $node, 'inputkind' => $kind, 'correctunits' => $correct,
-            'totalunits' => $total, 'timecreated' => 1, 'timemodified' => 1,
+            'totalunits' => $total, 'timechecked' => $checked, 'timecreated' => 1, 'timemodified' => 1,
         ]);
     }
 
@@ -266,14 +273,15 @@ final class work_test extends \advanced_testcase {
         $former = $this->node('former');
         $current = $this->node('current');
         $child = $this->node('stable-widget');
-        $attempt = $this->attempt($former, 20, 1, ['iscomplete' => 1]);
-        $this->value($this->response($attempt, $child, 'multifill', 1, 2), 5, 3, ['textvalue' => 'previous owner']);
+        $attempt = $this->attempt($former, 20, 1, ['iscomplete' => 1, 'contentversion' => 1]);
+        $response = $this->response($attempt, $child, 'multifill', 1, 2, checked: 20);
+        $this->value($response, 1, 1, ['textvalue' => 'previous owner', 'iscorrect' => true]);
         $nodes = [$child => $this->widget($current, 'question')];
         $owners = [$former, $current];
         $read = fn(array $admitted): array => work::read($this->cm, $this->lessonid, $this->userid, $admitted, $nodes, []);
         $visible = $read($owners);
         $history = $visible['work'][$child];
-        $this->assert_fields(['historical' => true, 'inputkind' => 'multifill'], $history);
+        $this->assert_fields(['historical' => true, 'inputkind' => 'multifill', 'multifillmode' => 'inline'], $history);
         $this->assert_fields(['timesubmitted' => 20], $history['historicalwork']);
         self::assertIsString($history['historicalwork']['ownerlabel']);
         self::assertNotSame('', trim($history['historicalwork']['ownerlabel']));
@@ -322,14 +330,15 @@ final class work_test extends \advanced_testcase {
         $invalid = $this->node('invalid-total');
         $unknown = $this->node('unknown-total');
         $missing = $this->node('missing-response');
-        $id = $this->attempt($owner, 12, 1, ['iscomplete' => 1]);
+        $id = $this->attempt($owner, 12, 1, ['iscomplete' => 1, 'contentversion' => 1]);
         $response = $this->response($id, $ordering, 'ordering', 0, 3);
-        $source = fixture_data::cases('phpunit/player/sparse-work.json', ['last', 'first', 'middle', 'text']);
+        $source = fixture_data::cases('phpunit/player/sparse-work.json', ['last', 'first', 'middle']);
         $last = $this->value($response, ...$source['last']);
         $first = $this->value($response, ...$source['first']);
         $middle = $this->value($response, ...$source['middle']);
-        $oldmode = $this->response($id, $plain, 'multifill', 0, 0);
-        $text = $this->value($oldmode, ...$source['text']);
+        $written = $this->response($id, $plain, 'multifill');
+        $pair = fixture_data::cases('phpunit/written_response/roundtrip.json', ['plain'])['plain']['pair'];
+        $text = $this->value($written, 1, 1, $pair);
         $this->response($id, $invalid, 'question', 2, 1);
         $this->response($id, $unknown, 'question', null, 2);
 
@@ -348,7 +357,6 @@ final class work_test extends \advanced_testcase {
         }
         $this->assert_fields(['correctunits' => 0, 'totalunits' => 3], $saved['result']);
         self::assertSame([], $saved['marks'] ?? []);
-        $this->assert_fields(['correctunits' => 0, 'totalunits' => 0], $page['work'][$plain]['result']);
         self::assertTrue($page['completed'][$owner]);
         foreach ([$invalid, $unknown, $missing, $owner, $step] as $incomplete) {
             self::assertNull($page['work'][$incomplete]['result'] ?? null);
@@ -358,7 +366,8 @@ final class work_test extends \advanced_testcase {
         foreach ([$page, $read($nodes)] as $mode) {
             $multifill = $mode['work'][$plain];
             self::assertSame('multifill', $multifill['inputkind']);
-            self::assertNull($multifill['multifillmode'] ?? null);
+            self::assertSame('textarea', $multifill['multifillmode']);
+            self::assertNull($multifill['result']);
             self::assertCount(1, $multifill['values']);
             $this->assert_fields($text, $multifill['values'][0]);
         }

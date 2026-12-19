@@ -120,7 +120,18 @@ final class review_erasure {
         string $reason,
     ): void {
         global $DB;
+        if ($userids === []) {
+            return;
+        }
         $works = self::module_works($courseid, $cmid, $lessonid);
+        $noticewhere = 'courseid = :courseid AND lessonid = :lessonid';
+        $noticeparams = compact('courseid', 'lessonid');
+        if ($userids !== null) {
+            [$recipients, $params] = $DB->get_in_or_equal($userids, SQL_PARAMS_NAMED, 'noticeuser');
+            $noticewhere .= " AND recipientid $recipients";
+            $noticeparams += $params;
+        }
+        $DB->delete_records_select(notice::TABLE, $noticewhere, $noticeparams);
         if ($userids === null) {
             self::remove_all_works(array_keys($works), $context, $reason);
             self::remove_snapshots($lessonid, $context, null);
@@ -234,6 +245,7 @@ final class review_erasure {
      */
     private static function remove_work(int $id, context|false $context, string $reason): void {
         global $DB;
+        notice::detach($id, time());
         $DB->delete_records('smoothlingua_reviewdecision', ['workid' => $id]);
         $DB->delete_records('smoothlingua_reviewattempt', ['workid' => $id]);
         $DB->delete_records('smoothlingua_reviewwork', ['id' => $id]);
@@ -256,6 +268,9 @@ final class review_erasure {
      */
     public static function orphaned_course_fenced(int $courseid, int $limit): bool {
         global $DB;
+        if ($DB->record_exists('course', ['id' => $courseid])) {
+            throw new \moodle_exception('invalidcontentlink', 'mod_smoothlingua');
+        }
         $works = $DB->get_records('smoothlingua_reviewwork', ['courseid' => $courseid], 'id', 'id,cmid,nodeid,assignmentid', 0, $limit);
         foreach ($works as $work) {
             self::require_orphan($work, $courseid);
@@ -279,7 +294,12 @@ final class review_erasure {
                 }
             }
         }
-        return count($works) < $limit || !$DB->record_exists('smoothlingua_reviewwork', ['courseid' => $courseid]);
+        $notices = $DB->get_records(notice::TABLE, ['courseid' => $courseid], 'id', 'id', 0, $limit);
+        if ($notices !== []) {
+            $DB->delete_records_list(notice::TABLE, 'id', array_keys($notices));
+        }
+        return (count($works) < $limit || !$DB->record_exists('smoothlingua_reviewwork', ['courseid' => $courseid]))
+            && (count($notices) < $limit || !$DB->record_exists(notice::TABLE, ['courseid' => $courseid]));
     }
 
     /**

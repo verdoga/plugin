@@ -131,6 +131,25 @@ final class local_time_test extends \basic_testcase {
         self::assertSame('99991231T235900Z', gmdate('Ymd\THis\Z', $valid['interval']['timestart'] + 60));
     }
 
+    /** Предел личного профиля шире допустимого остатка календаря для конкретной встречи. */
+    public function test_duration_limit_is_independent_of_the_meeting_date(): void {
+        $limit = 5258964959; // Целые минуты от 0001-01-01 00:00:00 до 9999-12-31 23:59:59 UTC.
+        self::assertFalse(local_time::valid_duration(-1));
+        self::assertFalse(local_time::valid_duration(0));
+        self::assertTrue(local_time::valid_duration(1));
+        self::assertTrue(local_time::valid_duration($limit));
+        self::assertFalse(local_time::valid_duration($limit + 1));
+        self::assertFalse(local_time::valid_duration(PHP_INT_MAX));
+
+        $resolved = local_time::resolve(
+            ['durationmins' => $limit] + self::wall(2030, 1, 16, 10, 20),
+            new DateTimeZone('UTC'),
+            0,
+        );
+        self::assertSame(['durationmins' => 'calendar_limit'], $resolved['errors']);
+        self::assertNull($resolved['interval']);
+    }
+
     /** @return array<string, array{array<string, mixed>}> Ошибки полей и вычисления конца. */
     public static function malformed_fields(): array {
         return [

@@ -1,0 +1,313 @@
+{
+  "id": "SLDP1",
+  "subtitle": null,
+  "pages": [
+    {
+      "id": "main",
+      "title": "Field disclosures",
+      "nodes": [
+        {
+          "id": "policy-note",
+          "type": "note",
+          "flags": {},
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Field note",
+              "answers": [],
+              "hint": ""
+            },
+            {
+              "type": "text",
+              "role": "body",
+              "value": "Observe the colour of the marker.",
+              "answers": [],
+              "hint": ""
+            }
+          ],
+          "nodes": []
+        },
+        {
+          "id": "policy-script",
+          "type": "script",
+          "flags": {},
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Field script",
+              "answers": [],
+              "hint": ""
+            },
+            {
+              "type": "text",
+              "role": "body",
+              "value": "The guide introduces the field marker.",
+              "answers": [],
+              "hint": ""
+            }
+          ],
+          "nodes": []
+        },
+        {
+          "id": "policy-media",
+          "type": "media",
+          "flags": {},
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Field recording",
+              "answers": [],
+              "hint": ""
+            },
+            {
+              "type": "media",
+              "role": "body",
+              "value": {
+                "source": "pcm",
+                "mimeType": "audio/wav",
+                "fileName": "field-marker.wav"
+              },
+              "answers": [],
+              "hint": ""
+            }
+          ],
+          "nodes": []
+        },
+        {
+          "id": "policy-owner",
+          "type": "task",
+          "flags": {
+            "stepped": false
+          },
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Field marker practice",
+              "answers": [],
+              "hint": ""
+            }
+          ],
+          "nodes": [
+            {
+              "id": "policy-question",
+              "type": "question",
+              "flags": {
+                "checkable": true
+              },
+              "data": [
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "What colour is the field marker?",
+                  "answers": [
+                    "cedar"
+                  ],
+                  "hint": ""
+                }
+              ],
+              "nodes": []
+            },
+            {
+              "id": "policy-key",
+              "type": "answerKey",
+              "flags": {},
+              "data": [
+                {
+                  "type": "text",
+                  "role": "title",
+                  "value": "Field answer",
+                  "answers": [],
+                  "hint": ""
+                },
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "Field marker solution revealed after the accepted submission.",
+                  "answers": [],
+                  "hint": ""
+                }
+              ],
+              "nodes": []
+            }
+          ]
+        },
+        {
+          "id": "policy-routes",
+          "type": "task",
+          "flags": {
+            "stepped": true
+          },
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Field routes",
+              "answers": [],
+              "hint": ""
+            }
+          ],
+          "nodes": [
+            {
+              "id": "policy-variants",
+              "type": "variants",
+              "flags": {},
+              "data": [],
+              "nodes": [
+                {
+                  "id": "policy-ridge",
+                  "type": "variant",
+                  "flags": {},
+                  "data": [
+                    {
+                      "type": "text",
+                      "role": "title",
+                      "value": "Ridge path",
+                      "answers": [],
+                      "hint": ""
+                    }
+                  ],
+                  "nodes": [
+                    {
+                      "id": "policy-ridge-step",
+                      "type": "step",
+                      "flags": {},
+                      "data": [
+                        {
+                          "type": "text",
+                          "role": "title",
+                          "value": "Ridge observation",
+                          "answers": [],
+                          "hint": ""
+                        }
+                      ],
+                      "nodes": [
+                        {
+                          "id": "policy-ridge-script",
+                          "type": "script",
+                          "flags": {},
+                          "data": [
+                            {
+                              "type": "text",
+                              "role": "title",
+                              "value": "Ridge script",
+                              "answers": [],
+                              "hint": ""
+                            },
+                            {
+                              "type": "text",
+                              "role": "body",
+                              "value": "Ridge transcript for the selected path.",
+                              "answers": [],
+                              "hint": ""
+                            }
+                          ],
+                          "nodes": []
+                        },
+                        {
+                          "id": "policy-ridge-input",
+                          "type": "question",
+                          "flags": {
+                            "checkable": true
+                          },
+                          "data": [
+                            {
+                              "type": "text",
+                              "role": "body",
+                              "value": "Ridge marker colour?",
+                              "answers": [
+                                "cedar"
+                              ],
+                              "hint": ""
+                            }
+                          ],
+                          "nodes": []
+                        }
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "id": "policy-marsh",
+                  "type": "variant",
+                  "flags": {},
+                  "data": [
+                    {
+                      "type": "text",
+                      "role": "title",
+                      "value": "Marsh path",
+                      "answers": [],
+                      "hint": ""
+                    }
+                  ],
+                  "nodes": [
+                    {
+                      "id": "policy-marsh-step",
+                      "type": "step",
+                      "flags": {},
+                      "data": [
+                        {
+                          "type": "text",
+                          "role": "title",
+                          "value": "Marsh observation",
+                          "answers": [],
+                          "hint": ""
+                        }
+                      ],
+                      "nodes": [
+                        {
+                          "id": "policy-marsh-script",
+                          "type": "script",
+                          "flags": {},
+                          "data": [
+                            {
+                              "type": "text",
+                              "role": "title",
+                              "value": "Marsh script",
+                              "answers": [],
+                              "hint": ""
+                            },
+                            {
+                              "type": "text",
+                              "role": "body",
+                              "value": "Marsh transcript for the selected path.",
+                              "answers": [],
+                              "hint": ""
+                            }
+                          ],
+                          "nodes": []
+                        },
+                        {
+                          "id": "policy-marsh-input",
+                          "type": "question",
+                          "flags": {
+                            "checkable": true
+                          },
+                          "data": [
+                            {
+                              "type": "text",
+                              "role": "body",
+                              "value": "Marsh marker colour?",
+                              "answers": [
+                                "cedar"
+                              ],
+                              "hint": ""
+                            }
+                          ],
+                          "nodes": []
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

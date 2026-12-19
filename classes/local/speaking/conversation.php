@@ -18,6 +18,7 @@ declare(strict_types=1);
 
 namespace mod_smoothlingua\local\speaking;
 
+use mod_smoothlingua\local\content\identity;
 use cm_info;
 use core\exception\moodle_exception;
 use core\lock\lock_config;
@@ -156,9 +157,11 @@ final class conversation {
         try {
             $sourcekey = self::read_primary(static function () use ($DB, $cm, $nodeid, $userid, $assignmentid, $chatid): string {
                 [$scope] = access::for_action($cm, $nodeid, $userid, $assignmentid, $chatid);
-                return $DB->get_field('smoothlingua_lesson', 'sourcekey', ['id' => $scope['lessonid']], MUST_EXIST);
+                return $DB->get_field('smoothlingua_lesson', 'sourcekey', [
+                    'id' => $scope['lessonid'], 'courseid' => $cm->course,
+                ], MUST_EXIST);
             });
-            $lesson = lock_config::get_lock_factory('mod_smoothlingua_import')->get_lock('lesson:' . $sourcekey, 3, 30);
+            $lesson = lock_config::get_lock_factory('mod_smoothlingua_import')->get_lock(identity::lesson_lock_key((int) $cm->course, $sourcekey), 3, 30);
             if ($lesson === false) {
                 self::busy();
             }

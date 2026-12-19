@@ -1,0 +1,607 @@
+{
+  "id": "EDITOR",
+  "subtitle": null,
+  "pages": [
+    {
+      "id": "field",
+      "title": "Field",
+      "nodes": [
+        {
+          "id": "editor-owner",
+          "type": "task",
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Journal",
+              "hint": "",
+              "answers": []
+            }
+          ],
+          "nodes": [
+            {
+              "id": "editor-note",
+              "type": "multifill",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "title",
+                  "value": "Field entry",
+                  "hint": "",
+                  "answers": []
+                },
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "\nAuthor <tag> & \"0\" _\n",
+                  "hint": "",
+                  "answers": []
+                },
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "Line two &#60;\n",
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "nodes": [],
+              "flags": {}
+            },
+            {
+              "id": "editor-empty",
+              "type": "multifill",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "title",
+                  "value": "Empty seed",
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "nodes": [],
+              "flags": {}
+            },
+            {
+              "id": "editor-question",
+              "type": "question",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "Topic",
+                  "hint": "",
+                  "answers": [
+                    "cedar"
+                  ]
+                }
+              ],
+              "nodes": [],
+              "flags": {
+                "checkable": true
+              }
+            },
+            {
+              "id": "editor-inline",
+              "type": "multifill",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "First _____{one}, second _____{two}.",
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "nodes": [],
+              "flags": {}
+            }
+          ],
+          "flags": {
+            "stepped": false
+          }
+        },
+        {
+          "id": "editor-free",
+          "type": "variants",
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Routes",
+              "hint": "",
+              "answers": []
+            }
+          ],
+          "nodes": [
+            {
+              "id": "editor-north",
+              "type": "variant",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "title",
+                  "value": "North trail",
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "nodes": [
+                {
+                  "id": "north-work",
+                  "type": "task",
+                  "data": [
+                    {
+                      "type": "text",
+                      "role": "title",
+                      "value": "North notebook",
+                      "hint": "",
+                      "answers": []
+                    }
+                  ],
+                  "nodes": [
+                    {
+                      "id": "north-note",
+                      "type": "multifill",
+                      "data": [
+                        {
+                          "type": "text",
+                          "role": "title",
+                          "value": "North entry",
+                          "hint": "",
+                          "answers": []
+                        },
+                        {
+                          "type": "text",
+                          "role": "body",
+                          "value": "North seed",
+                          "hint": "",
+                          "answers": []
+                        }
+                      ],
+                      "nodes": [],
+                      "flags": {}
+                    }
+                  ],
+                  "flags": {
+                    "stepped": false
+                  }
+                }
+              ],
+              "flags": {}
+            },
+            {
+              "id": "editor-south",
+              "type": "variant",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "title",
+                  "value": "South trail",
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "nodes": [
+                {
+                  "id": "south-work",
+                  "type": "task",
+                  "data": [
+                    {
+                      "type": "text",
+                      "role": "title",
+                      "value": "South notebook",
+                      "hint": "",
+                      "answers": []
+                    }
+                  ],
+                  "nodes": [
+                    {
+                      "id": "south-note",
+                      "type": "multifill",
+                      "data": [
+                        {
+                          "type": "text",
+                          "role": "title",
+                          "value": "South entry",
+                          "hint": "",
+                          "answers": []
+                        },
+                        {
+                          "type": "text",
+                          "role": "body",
+                          "value": "South seed",
+                          "hint": "",
+                          "answers": []
+                        }
+                      ],
+                      "nodes": [],
+                      "flags": {}
+                    }
+                  ],
+                  "flags": {
+                    "stepped": false
+                  }
+                }
+              ],
+              "flags": {}
+            }
+          ],
+          "flags": {}
+        },
+        {
+          "id": "editor-staged",
+          "type": "task",
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Route exercise",
+              "hint": "",
+              "answers": []
+            }
+          ],
+          "nodes": [
+            {
+              "id": "editor-paths",
+              "type": "variants",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "title",
+                  "value": "Work routes",
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "nodes": [
+                {
+                  "id": "editor-ridge",
+                  "type": "variant",
+                  "data": [
+                    {
+                      "type": "text",
+                      "role": "title",
+                      "value": "Ridge route",
+                      "hint": "",
+                      "answers": []
+                    }
+                  ],
+                  "nodes": [
+                    {
+                      "id": "editor-ridge-step",
+                      "type": "step",
+                      "data": [
+                        {
+                          "type": "text",
+                          "role": "title",
+                          "value": "Ridge checkpoint",
+                          "hint": "",
+                          "answers": []
+                        }
+                      ],
+                      "nodes": [
+                        {
+                          "id": "ridge-note",
+                          "type": "multifill",
+                          "data": [
+                            {
+                              "type": "text",
+                              "role": "title",
+                              "value": "Ridge entry",
+                              "hint": "",
+                              "answers": []
+                            },
+                            {
+                              "type": "text",
+                              "role": "body",
+                              "value": "Ridge seed",
+                              "hint": "",
+                              "answers": []
+                            }
+                          ],
+                          "nodes": [],
+                          "flags": {}
+                        },
+                        {
+                          "id": "editor-ridge-key",
+                          "type": "answerKey",
+                          "data": [
+                            {
+                              "type": "text",
+                              "role": "body",
+                              "value": "A ridge observation can name a feature and explain its location.",
+                              "hint": "",
+                              "answers": []
+                            }
+                          ],
+                          "nodes": [],
+                          "flags": {}
+                        }
+                      ],
+                      "flags": {}
+                    },
+                    {
+                      "id": "editor-ridge-final",
+                      "type": "step",
+                      "data": [
+                        {
+                          "type": "text",
+                          "role": "title",
+                          "value": "Ridge finish",
+                          "hint": "",
+                          "answers": []
+                        }
+                      ],
+                      "nodes": [
+                        {
+                          "id": "ridge-final-note",
+                          "type": "multifill",
+                          "data": [
+                            {
+                              "type": "text",
+                              "role": "title",
+                              "value": "Ridge final entry",
+                              "hint": "",
+                              "answers": []
+                            },
+                            {
+                              "type": "text",
+                              "role": "body",
+                              "value": "Ridge final seed",
+                              "hint": "",
+                              "answers": []
+                            }
+                          ],
+                          "nodes": [],
+                          "flags": {}
+                        }
+                      ],
+                      "flags": {}
+                    }
+                  ],
+                  "flags": {}
+                },
+                {
+                  "id": "editor-marsh",
+                  "type": "variant",
+                  "data": [
+                    {
+                      "type": "text",
+                      "role": "title",
+                      "value": "Marsh route",
+                      "hint": "",
+                      "answers": []
+                    }
+                  ],
+                  "nodes": [
+                    {
+                      "id": "editor-marsh-step",
+                      "type": "step",
+                      "data": [
+                        {
+                          "type": "text",
+                          "role": "title",
+                          "value": "Marsh checkpoint",
+                          "hint": "",
+                          "answers": []
+                        }
+                      ],
+                      "nodes": [
+                        {
+                          "id": "marsh-note",
+                          "type": "multifill",
+                          "data": [
+                            {
+                              "type": "text",
+                              "role": "title",
+                              "value": "Marsh entry",
+                              "hint": "",
+                              "answers": []
+                            },
+                            {
+                              "type": "text",
+                              "role": "body",
+                              "value": "\nAuthor <tag> & \"0\" _\n",
+                              "hint": "",
+                              "answers": []
+                            },
+                            {
+                              "type": "text",
+                              "role": "body",
+                              "value": "Line two &#60;\n",
+                              "hint": "",
+                              "answers": []
+                            }
+                          ],
+                          "nodes": [],
+                          "flags": {}
+                        }
+                      ],
+                      "flags": {}
+                    }
+                  ],
+                  "flags": {}
+                }
+              ],
+              "flags": {}
+            }
+          ],
+          "flags": {
+            "stepped": true
+          }
+        },
+        {
+          "id": "managed-editor-free",
+          "type": "variants",
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Managed notebooks",
+              "hint": "",
+              "answers": []
+            }
+          ],
+          "nodes": [
+            {
+              "id": "managed-editor-north",
+              "type": "variant",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "title",
+                  "value": "Managed north",
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "nodes": [
+                {
+                  "id": "managed-north-work",
+                  "type": "task",
+                  "data": [
+                    {
+                      "type": "text",
+                      "role": "title",
+                      "value": "North notebook",
+                      "hint": "",
+                      "answers": []
+                    }
+                  ],
+                  "nodes": [
+                    {
+                      "id": "managed-north-note",
+                      "type": "multifill",
+                      "data": [
+                        {
+                          "type": "text",
+                          "role": "title",
+                          "value": "North entry",
+                          "hint": "",
+                          "answers": []
+                        },
+                        {
+                          "type": "text",
+                          "role": "body",
+                          "value": "North seed",
+                          "hint": "",
+                          "answers": []
+                        }
+                      ],
+                      "nodes": [],
+                      "flags": {}
+                    }
+                  ],
+                  "flags": {
+                    "stepped": false
+                  }
+                }
+              ],
+              "flags": {}
+            },
+            {
+              "id": "managed-editor-south",
+              "type": "variant",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "title",
+                  "value": "Managed south",
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "nodes": [
+                {
+                  "id": "managed-south-work",
+                  "type": "task",
+                  "data": [
+                    {
+                      "type": "text",
+                      "role": "title",
+                      "value": "South notebook",
+                      "hint": "",
+                      "answers": []
+                    }
+                  ],
+                  "nodes": [
+                    {
+                      "id": "managed-south-note",
+                      "type": "multifill",
+                      "data": [
+                        {
+                          "type": "text",
+                          "role": "title",
+                          "value": "South entry",
+                          "hint": "",
+                          "answers": []
+                        },
+                        {
+                          "type": "text",
+                          "role": "body",
+                          "value": "South seed",
+                          "hint": "",
+                          "answers": []
+                        }
+                      ],
+                      "nodes": [],
+                      "flags": {}
+                    }
+                  ],
+                  "flags": {
+                    "stepped": false
+                  }
+                }
+              ],
+              "flags": {}
+            }
+          ],
+          "flags": {}
+        }
+      ]
+    },
+    {
+      "id": "notes",
+      "title": "Notes",
+      "nodes": [
+        {
+          "id": "editor-second",
+          "type": "task",
+          "data": [
+            {
+              "type": "text",
+              "role": "title",
+              "value": "Follow-up",
+              "hint": "",
+              "answers": []
+            }
+          ],
+          "nodes": [
+            {
+              "id": "editor-followup",
+              "type": "question",
+              "data": [
+                {
+                  "type": "text",
+                  "role": "body",
+                  "value": "Map label",
+                  "hint": "",
+                  "answers": []
+                }
+              ],
+              "nodes": [],
+              "flags": {
+                "checkable": false
+              }
+            }
+          ],
+          "flags": {
+            "stepped": false
+          }
+        }
+      ]
+    }
+  ]
+}

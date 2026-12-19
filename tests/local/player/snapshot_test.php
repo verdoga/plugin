@@ -263,6 +263,150 @@ final class snapshot_test extends \advanced_testcase {
         $read->assert_current();
     }
 
+    /** Страницы с одним и тремя владельцами дают вес 1/4, а теоретическая страница остаётся в меню. */
+    public function test_statistics_weight_work_and_ignore_theory_steps_and_unsubmitted_rows(): void {
+        $first = $this->page('one', 0);
+        $task = $this->node($first, 'stepped', 'task', 0, flags: ['stepped' => 1]);
+        $step = $this->node($first, 'step-one', 'step', 1, $task);
+        $this->node($first, 'field-one', 'question', 2, $step);
+        $this->node($first, 'field-two', 'multifill', 3, $step);
+        $step = $this->node($first, 'step-two', 'step', 4, $task);
+        $this->node($first, 'field-three', 'question', 5, $step);
+        $key = $this->node($first, 'private', 'answerKey', 6, $task);
+        $this->node($first, 'private-task', 'task', 7, $key);
+
+        $second = $this->page('three', 1);
+        $widget = $this->node($second, 'ordering', 'ordering', 0);
+        $this->node($second, 'ordinary', 'task', 1);
+        $this->node($second, 'standalone', 'question', 2);
+        $theory = $this->page('theory', 2);
+        $this->node($theory, 'explanation', 'note', 0);
+        $other = $this->enrolled('student');
+        $this->attempt($widget, $other, 1, 50, true);
+        $this->attempt($task, $this->student, 1, null, true);
+        $this->attempt($task, $this->student, 2, 0, true);
+        $this->assert_statistics([4, 0, 2, 0], [null, null, null]);
+
+        $this->attempt($task, $this->student, 3, 100, true);
+        $this->assert_statistics([4, 1, 2, 1], [100, 100, null]);
+
+        $this->attempt($widget, $this->student, 1, 200, false);
+        $this->assert_statistics([4, 1, 2, 1], [100, 200, null]);
+        $pages = $this->read()->pages();
+        self::assertCount(3, $pages);
+        $required = array_filter($pages, static fn(array $page): bool => $page['required']);
+        self::assertSame([true, false], array_column($required, 'completed'));
+    }
+
+    /** Обычные сдачи для многих ключей выбираются пакетно в пределах одной публикации. */
+    public function test_statistics_batch_ordinary_work_across_pages(): void {
+        global $DB;
+        $firstpage = $this->page('first', 0);
+        $this->node($firstpage, 'first-owner', 'task', 0);
+        $this->read()->statistics();
+        $before = $DB->perf_get_reads();
+        $one = $this->read()->statistics();
+        $singlecost = $DB->perf_get_reads() - $before;
+        self::assertSame(1, $one['requiredwork']);
+
+        for ($index = 1; $index <= 24; $index++) {
+            $page = $this->page('more-' . $index, $index);
+            $owner = $this->node($page, 'owner-' . $index, 'task', 0);
+            $this->attempt($owner, $this->student, 1, 100 + $index, true);
+        }
+        $before = $DB->perf_get_reads();
+        $many = $this->read()->statistics();
+        $batchcost = $DB->perf_get_reads() - $before;
+        self::assertSame([25, 24, 25, 24], [
+            $many['requiredwork'], $many['completedwork'], $many['requiredpages'], $many['completedpages'],
+        ]);
+        self::assertSame([101, 124, null], [$many['firstsubmitted'], $many['lastsubmitted'], $many['finishedsubmitted']]);
+        self::assertLessThanOrEqual($singlecost + 4, $batchcost);
+    }
+
+    /** Перепубликация сохраняет факт стабильного владельца и исключает снятое упражнение. */
+    public function test_statistics_follow_published_paths_without_copying_old_obligations(): void {
+        $page = $this->page('one', 0);
+        $removed = $this->node($page, 'removed', 'task', 0);
+        $retained = $this->node($page, 'retained', 'task', 1);
+        $this->attempt($removed, $this->student, 1, 100, true);
+        $this->attempt($retained, $this->student, 1, 200, true);
+        $this->attempt($removed, $this->student, 2, 300, false);
+        $this->assert_statistics([2, 1, 1, 0], [100, 300, null]);
+
+        $this->contentid = $this->revision(2);
+        $page = $this->page('one', 0);
+        $retainedagain = $this->node($page, 'retained', 'task', 0);
+        self::assertSame($retained->id, $retainedagain->id);
+        $this->publish($this->contentid);
+        $this->assert_statistics([1, 1, 1, 1], [200, 200, 200]);
+    }
+
+    /** Новый успешный повтор сохраняет начало 100%, а действительная потеря готовности сбрасывает его. */
+    public function test_statistics_finish_tracks_continuous_completion_in_submission_order(): void {
+        $owner = $this->node($this->page('one', 0), 'owner', 'task', 0);
+        $this->attempt($owner, $this->student, 1, 100, false);
+        $this->assert_statistics([1, 0, 1, 0], [100, 100, null]);
+        $this->attempt($owner, $this->student, 2, 110, true);
+        $this->assert_statistics([1, 1, 1, 1], [100, 110, 110]);
+        $this->attempt($owner, $this->student, 3, 120, true);
+        $this->assert_statistics([1, 1, 1, 1], [100, 120, 110]);
+
+        $this->attempt($owner, $this->student, 4, 120, false);
+        $this->assert_statistics([1, 0, 1, 0], [100, 120, null]);
+        $this->attempt($owner, $this->student, 5, null, true);
+        $this->assert_statistics([1, 0, 1, 0], [100, 120, null]);
+        $this->attempt($owner, $this->student, 6, 130, true);
+        $this->assert_statistics([1, 1, 1, 1], [100, 130, 130]);
+    }
+
+    /** Общая работа учитывается один раз, а готовность двух ветвей образует непрерывный интервал OR. */
+    public function test_statistics_choose_whole_free_path_and_preserve_overlapping_readiness(): void {
+        $page = $this->page('exercise', 0);
+        $common = $this->node($page, 'common-task', 'task', 0);
+        $variants = $this->node($page, 'options', 'variants', 1);
+        $this->node($page, 'empty', 'variant', 2, $variants);
+        $left = $this->node($page, 'left', 'variant', 3, $variants);
+        $leftfirst = $this->node($page, 'a1', 'task', 4, $left);
+        $leftsecond = $this->node($page, 'a2', 'task', 5, $left);
+        $right = $this->node($page, 'right', 'variant', 6, $variants);
+        $rightfirst = $this->node($page, 'b1', 'task', 7, $right);
+        $rightsecond = $this->node($page, 'b2', 'task', 8, $right);
+        $rightthird = $this->node($page, 'b3', 'task', 9, $right);
+
+        $this->attempt($common, $this->student, 1, 100, true);
+        $this->assert_statistics([3, 1, 1, 0], [100, 100, null]);
+        $this->attempt($leftfirst, $this->student, 1, 110, true);
+        $this->attempt($rightfirst, $this->student, 1, 110, true);
+        $this->assert_statistics([4, 2, 1, 0], [100, 110, null]);
+        $this->attempt($leftsecond, $this->student, 1, 120, true);
+        $this->assert_statistics([3, 3, 1, 1], [100, 120, 120]);
+
+        $this->attempt($rightsecond, $this->student, 1, 130, true);
+        $this->attempt($rightthird, $this->student, 1, 140, true);
+        $this->assert_statistics([3, 3, 1, 1], [100, 140, 120]);
+        $this->attempt($leftfirst, $this->student, 2, 150, false);
+        $this->assert_statistics([4, 4, 1, 1], [100, 150, 120]);
+        $this->attempt($rightfirst, $this->student, 2, 160, false);
+        $this->assert_statistics([4, 3, 1, 0], [100, 160, null]);
+    }
+
+    /** Сопоставляет числители, знаменатели и календарные факты одного свежего снимка. */
+    private function assert_statistics(array $counts, array $dates): void {
+        global $DB;
+        $snapshot = $this->read();
+        $stats = $snapshot->statistics();
+        self::assertTrue($stats['known']);
+        self::assertSame($counts, [
+            $stats['requiredwork'], $stats['completedwork'], $stats['requiredpages'], $stats['completedpages'],
+        ]);
+        self::assertSame($dates, [$stats['firstsubmitted'], $stats['lastsubmitted'], $stats['finishedsubmitted']]);
+
+        $reads = $DB->perf_get_reads();
+        self::assertSame($stats, $snapshot->statistics());
+        self::assertSame($reads, $DB->perf_get_reads());
+    }
+
     /** Штатное ожидание закрывает материал совместной цели и сохраняет соседние свободные ветви. */
     public function test_free_branches_and_fresh_direct_reads_after_mode_change(): void {
         $source = fixture_data::cases('phpunit/player/snapshot-texts.json', [
@@ -371,6 +515,7 @@ final class snapshot_test extends \advanced_testcase {
         $this->assertSame($card->id, $this->read()->card('card')['node']['nodeid']);
         $this->assertSame($file, $this->read()->asset($file)['assetid']);
         $this->assertNull($this->read()->card('answers'));
+        $this->assert_empty_statistics();
         $studentrole = $DB->get_field('role', 'id', ['shortname' => 'student'], MUST_EXIST);
         $coursecontext = context_course::instance($this->courseid);
         role_switch($studentrole, $coursecontext);
@@ -379,6 +524,7 @@ final class snapshot_test extends \advanced_testcase {
             $this->assertFalse(has_capability('mod/smoothlingua:viewallvariants', context_module::instance($this->cmid)));
             $this->assertNull($this->read()->card('card'));
             $this->assertNull($this->read()->asset($file));
+            $this->assert_empty_statistics();
             $this->assertNotContains('card', $this->sources($this->read()->page('p')['nodes']));
         } finally {
             role_switch(0, $coursecontext);
@@ -418,7 +564,16 @@ final class snapshot_test extends \advanced_testcase {
             $this->setUser($this->student);
         }
         $this->expectException(moodle_exception::class);
-        snapshot::read($cm, $context, $userid)->page('owned');
+        snapshot::read($cm, $context, $userid)->statistics();
+    }
+
+    /** Проверяет отсутствие личной сдачи в просмотре и ожидающей роли. */
+    private function assert_empty_statistics(): void {
+        $stats = $this->read()->statistics();
+        self::assertSame(0, $stats['completedwork']);
+        self::assertNull($stats['firstsubmitted']);
+        self::assertNull($stats['lastsubmitted']);
+        self::assertNull($stats['finishedsubmitted']);
     }
 
     /** @return array<string,array{string}> Несогласованные нативные контексты чтения. */
@@ -580,8 +735,42 @@ final class snapshot_test extends \advanced_testcase {
         ]);
         $this->assertSame('applied', $done['status']);
         $this->assert_answers(true, $answers);
+        $t1 = 1700000100;
+        $t2 = 1700000200;
+        $DB->set_field('smoothlingua_attempt', 'timesubmitted', $t1, ['id' => $done['recordid']]);
+        $this->assert_statistics([1, 1, 1, 1], [$t1, $t1, $t1]);
+        $this->repeat_personal_speaking($cm, $task->id, $userid, (int) $sent['scope']['chat']->id, $done['recordid'], $t1, $t2);
         $this->setUser($peer);
         $this->assert_answers(false, $answers);
+        $this->assert_statistics([1, 0, 1, 0], [null, null, null]);
+    }
+
+    /** Черновик речи сохраняет первую сдачу, а принятый повтор увеличивает только последнюю дату. */
+    private function repeat_personal_speaking(
+        \cm_info $cm,
+        int $nodeid,
+        int $userid,
+        int $chatid,
+        int $accepted,
+        int $t1,
+        int $t2,
+    ): void {
+        global $DB;
+        $redo = conversation::act($cm, $nodeid, $userid, null, $chatid, [
+            'action' => 'redo', 'operation' => str_repeat('c', 32), 'passno' => null, 'acceptedid' => $accepted,
+        ]);
+        self::assertSame('applied', $redo['status']);
+        $this->assert_statistics([1, 1, 1, 1], [$t1, $t1, $t1]);
+        $sent = conversation::act($cm, $nodeid, $userid, null, $chatid, [
+            'action' => 'send', 'operation' => str_repeat('d', 32), 'passno' => null, 'text' => 'New proof.', 'voice' => null,
+        ]);
+        self::assertSame('applied', $sent['status']);
+        $done = conversation::act($cm, $nodeid, $userid, null, $chatid, [
+            'action' => 'done', 'operation' => str_repeat('e', 32), 'passno' => null, 'workid' => $redo['recordid'],
+        ]);
+        self::assertSame('applied', $done['status']);
+        $DB->set_field('smoothlingua_attempt', 'timesubmitted', $t2, ['id' => $done['recordid']]);
+        $this->assert_statistics([1, 1, 1, 1], [$t1, $t2, $t1]);
     }
 
     /** Описание принадлежит единственному соседнему изображению в исходном полном порядке. */

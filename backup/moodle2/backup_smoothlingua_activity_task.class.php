@@ -16,6 +16,7 @@
 
 declare(strict_types=1);
 
+use mod_smoothlingua\local\content\identity;
 use core\exception\moodle_exception;
 use core\lock\lock;
 use core\lock\lock_config;
@@ -160,6 +161,7 @@ class backup_smoothlingua_activity_task extends backup_activity_task {
     private function read_task_identity(int $courseid): ?array {
         global $DB;
 
+        $DB->mark_tables_for_primary('course', 'course_sections', 'context');
         $cmid = (int) $this->get_moduleid();
         $identity = deletion_fence::get_archive_identity($courseid, $cmid);
         if ($identity === null || $identity['instanceid'] !== (int) $this->get_activityid()
@@ -266,7 +268,7 @@ class backup_smoothlingua_activity_task extends backup_activity_task {
             throw new moodle_exception($errorcode, 'mod_smoothlingua');
         }
         $factory = lock_config::get_lock_factory('mod_smoothlingua_import');
-        $lessonlock = $factory->get_lock('lesson:' . $before['sourcekey'], self::LOCK_TIMEOUT, DAYSECS);
+        $lessonlock = $factory->get_lock(identity::lesson_lock_key($courseid, $before['sourcekey']), self::LOCK_TIMEOUT, DAYSECS);
         if ($lessonlock === false) {
             throw new moodle_exception('importdefer_lock', 'mod_smoothlingua');
         }

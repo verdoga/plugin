@@ -29,6 +29,7 @@ use mod_smoothlingua\event\role_pass_advanced;
 use mod_smoothlingua\event\role_swap_confirmed;
 use mod_smoothlingua\local\content\deletion_fence;
 use mod_smoothlingua\local\content\reader;
+use mod_smoothlingua\local\content\identity;
 use mod_smoothlingua\local\content\text_storage;
 use mod_smoothlingua\local\player\work;
 use mod_smoothlingua\local\player\review_source;
@@ -491,7 +492,7 @@ final class cycle {
                 return self::confirmation('stale', 'stale_settings');
             }
             $lessonlock = lock_config::get_lock_factory('mod_smoothlingua_import')
-                ->get_lock('lesson:' . $publication['sourcekey'], $locktimeout, 30);
+                ->get_lock(identity::lesson_lock_key((int) $courseid, $publication['sourcekey']), $locktimeout, 30);
             if ($lessonlock === false || ($assignmentlock = self::lock_assignment($assignmentid)) === false) {
                 return self::confirmation('technical_failure', 'technical_failure');
             }

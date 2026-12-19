@@ -20,15 +20,23 @@ namespace mod_smoothlingua;
 
 use core\event\course_module_deleted;
 use core\event\manager;
+use core\task\manager as task_manager;
+use core\user;
 use core_courseformat\formatactions;
+use mod_smoothlingua\local\assignment\assignment_fixture;
 use mod_smoothlingua\local\content\deletion_fence;
 use mod_smoothlingua\local\content\identity;
+use mod_smoothlingua\task\reconcile_assignments;
+use mod_smoothlingua\task\reconcile_meetings;
+use mod_smoothlingua\task\reconcile_reviews;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
 use stdClass;
 
+require_once(__DIR__ . '/local/assignment/assignment_fixture.php');
+
 /**
- * Проверки событий Moodle на границах удаления элемента, размещения и курса.
+ * Проверки событий Moodle при изменении доступа и удалении данных.
  *
  * @package    mod_smoothlingua
  * @copyright  2026 SmoothLingua
@@ -36,6 +44,8 @@ use stdClass;
  */
 #[CoversClass(observer::class)]
 final class observer_test extends \advanced_testcase {
+    use assignment_fixture;
+
     /** Отключает архивирование в тестах внешней транзакции, чтобы не выполнять DDL создания архива. */
     protected function setUp(): void {
         global $CFG;
@@ -47,6 +57,122 @@ final class observer_test extends \advanced_testcase {
         require_once($CFG->dirroot . '/course/lib.php');
         set_config('coursebinenable', 0, 'tool_recyclebin');
         set_config('categorybinenable', 0, 'tool_recyclebin');
+    }
+
+    /** @return array<string, array{bool, bool, bool}> Наличие назначения, работы и встречи. */
+    public static function capability_reconciliation_cases(): array {
+        return [
+            'clean installation' => [false, false, false],
+            'review only' => [false, true, false],
+            'meeting only' => [false, false, true],
+            'live assignment, review and meeting' => [true, true, true],
+        ];
+    }
+
+    /** Системное событие capability_assigned создаёт задачи только для сохранённых предметных областей. */
+    #[DataProvider('capability_reconciliation_cases')]
+    public function test_native_capability_assignment_queues_reconciliation_for_live_domains(
+        bool $hasassignment,
+        bool $hasreview,
+        bool $hasmeeting,
+    ): void {
+        global $DB, $USER;
+
+        if ($hasassignment || $hasreview || $hasmeeting) {
+            $this->prepare_capability_reconciliation_domains($hasassignment, $hasreview, $hasmeeting);
+        }
+        $this->assertSame($hasassignment, $DB->record_exists('smoothlingua_groupcfg', []));
+        $this->assertSame($hasreview, $DB->record_exists('smoothlingua_reviewwork', []));
+        $this->assertSame($hasmeeting, $DB->record_exists('smoothlingua_meet', []));
+        $this->assertNotFalse(get_config('mod_smoothlingua', 'version'));
+
+        $this->setAdminUser();
+        $roleid = $this->getDataGenerator()->create_role();
+        $context = \context_system::instance();
+        $capability = ['contextid' => $context->id, 'roleid' => $roleid, 'capability' => 'mod/smoothlingua:view'];
+        $this->assertFalse($DB->record_exists('role_capabilities', $capability));
+        $expected = $this->expected_capability_tasks($hasassignment, $hasreview, $hasmeeting, (int) $USER->id);
+        $before = [];
+        foreach (array_keys($expected) as $taskclass) {
+            $before[$taskclass] = task_manager::get_adhoc_tasks($taskclass);
+        }
+
+        $this->assertFalse($DB->is_transaction_started());
+        $this->assertTrue(assign_capability($capability['capability'], CAP_ALLOW, $roleid, $context->id));
+        $this->assertTrue($DB->record_exists('role_capabilities', $capability + ['permission' => CAP_ALLOW]));
+
+        foreach ($expected as $taskclass => $payload) {
+            $this->assert_capability_task($taskclass, $before[$taskclass], $payload);
+        }
+    }
+
+    /** Готовит опубликованный урок и данные трёх областей, реагирующих на права Moodle. */
+    private function prepare_capability_reconciliation_domains(bool $hasassignment, bool $hasreview, bool $hasmeeting): void {
+        global $DB;
+
+        $this->create_assignment_activity();
+        $nodeid = $this->publish_assignment_revision([['speak', 'task', null, true]])['speak'];
+        $groupid = $hasassignment || $hasmeeting ? $this->assignment_group($this->assignment_users(2)) : null;
+        if ($hasassignment) {
+            $saved = $this->apply_assignment($this->assignment_command($nodeid, 'pair', [$groupid]));
+            $this->assertSame('saved', $saved['status']);
+            $this->assertCount(1, $saved['bindings']);
+            $this->assertGreaterThan(0, $saved['bindings'][0]['assignmentid']);
+        }
+
+        $now = time();
+        if ($hasreview) {
+            $DB->insert_record('smoothlingua_reviewwork', [
+                'courseid' => $this->courseid, 'cmid' => $this->cmid, 'nodeid' => $nodeid,
+                'sourcekind' => 'attempt', 'sourcekey' => hash('sha256', 'native capability review'),
+                'scopekey' => hash('sha256', 'native capability review scope'), 'reviewepoch' => 1,
+                'state' => 'blocked', 'peerstate' => 'off', 'teacherstate' => 'off',
+                'timecreated' => $now, 'timemodified' => $now,
+            ]);
+        }
+        if ($hasmeeting) {
+            $DB->insert_record('smoothlingua_meet', [
+                'courseid' => $this->courseid, 'groupid' => $groupid, 'state' => 'awaiting_confirmation',
+                'timecreated' => $now, 'timemodified' => $now,
+            ]);
+        }
+    }
+
+    /** @return array<class-string, array<string, int|string|bool|null>|null> Области новых задач. */
+    private function expected_capability_tasks(bool $hasassignment, bool $hasreview, bool $hasmeeting, int $actorid): array {
+        return [
+            reconcile_reviews::class => $hasreview ? [
+                'courseid' => 0, 'cmid' => null, 'actorid' => $actorid, 'categoryid' => null, 'cursor' => 0,
+            ] : null,
+            reconcile_meetings::class => $hasmeeting ? [
+                'categoryid' => null, 'userid' => null, 'reason' => 'visibility_changed', 'cursor' => 0,
+            ] : null,
+            reconcile_assignments::class => $hasassignment ? [
+                'courseid' => 0, 'groupid' => 0, 'userid' => 0, 'categoryid' => 0, 'actorid' => $actorid,
+                'afterid' => 0, 'cmid' => 0, 'refresh' => false,
+            ] : null,
+        ];
+    }
+
+    /**
+     * Сравнивает только задачи, созданные проверяемым событием после подготовки данных.
+     *
+     * @param class-string $taskclass Тип задачи Moodle.
+     * @param array<int, \core\task\adhoc_task> $before Снимок задач этого типа.
+     * @param array<string, int|string|bool|null>|null $expected Ожидаемые данные задачи или отсутствие задачи.
+     */
+    private function assert_capability_task(string $taskclass, array $before, ?array $expected): void {
+        $added = array_values(array_diff_key(task_manager::get_adhoc_tasks($taskclass), $before));
+        $this->assertCount($expected === null ? 0 : 1, $added, $taskclass);
+        if ($expected === null) {
+            return;
+        }
+        $payload = (array) $added[0]->get_custom_data();
+        if ($taskclass === reconcile_meetings::class) {
+            $this->assertMatchesRegularExpression('/\A[0-9a-f]{32}\z/', $payload['operationkey'] ?? '');
+            unset($payload['operationkey']);
+        }
+        $this->assertSame($expected, $payload, $taskclass);
     }
 
     /** Проверяет фактические регистрации компонента после загрузки менеджером событий. */
@@ -399,7 +525,7 @@ final class observer_test extends \advanced_testcase {
         $this->assert_publication_survives($lesson);
     }
 
-    /** Чужой физический ID в привязке курса не разрешает трогать настоящий раздел и его действующие записи владельца. */
+    /** Ремонт снимает ошибочную привязку и сохраняет чужой раздел в плане для диагностики. */
     public function test_repair_rejects_foreign_section_but_preserves_its_owner(): void {
         global $DB;
 
@@ -414,11 +540,73 @@ final class observer_test extends \advanced_testcase {
 
         observer::repair_course_links((int) $course->id, 8);
         $this->assertFalse($DB->record_exists('smoothlingua_scope', ['id' => $wrong]));
-        $this->assert_plan_links($affected, null, null);
+        $this->assert_plan_links($affected, null, (int) $section->id);
         $this->assert_plan_links($untouched, $owner, (int) $section->id);
         $this->assertTrue($DB->record_exists('smoothlingua_scope', ['id' => $owner, 'courseid' => $other->id]));
         $this->assertTrue($DB->record_exists('course_sections', ['id' => $section->id, 'course' => $other->id]));
         $this->assertEquals($owner, $DB->get_field('smoothlingua_lesson', 'scopeid', ['id' => $lesson->lessonid], MUST_EXIST));
         $this->assert_publication_survives($lesson);
+    }
+
+    /** Подтверждённое удаление аккаунта очищает его локальные настройки во всех курсах. */
+    public function test_native_user_deletion_removes_only_that_users_lesson_preferences(): void {
+        global $DB;
+
+        $generator = $this->getDataGenerator();
+        $course = $generator->create_course();
+        $othercourse = $generator->create_course();
+        $first = $this->published($course, course_create_section($course), 'First lesson');
+        $second = $this->published($othercourse, course_create_section($othercourse), 'Second lesson');
+        $removed = $generator->create_user();
+        $kept = $generator->create_user();
+        $this->player_preference($first->lessonid, (int) $removed->id, 'subtitles', false);
+        $this->player_preference($second->lessonid, (int) $removed->id, 'autoexpand', true);
+        $keptid = $this->player_preference($first->lessonid, (int) $kept->id, 'subtitles', true);
+        set_user_preference('smoothlingua_subtitles', '1', $kept);
+
+        $transaction = $DB->start_delegated_transaction();
+        $this->assertTrue(user::delete_user($removed));
+        $this->assertEquals(2, $DB->count_records('smoothlingua_player_pref', ['userid' => $removed->id]));
+        $transaction->allow_commit();
+
+        $this->assertFalse($DB->record_exists('smoothlingua_player_pref', ['userid' => $removed->id]));
+        $this->assertTrue($DB->record_exists('smoothlingua_player_pref', ['id' => $keptid, 'value' => 1]));
+        $this->assertSame('1', (string) get_user_preferences('smoothlingua_subtitles', '0', $kept));
+        $this->assert_publication_survives($first);
+        $this->assert_publication_survives($second);
+    }
+
+    /** Удаление CM убирает только настройки его урока при одинаковом исходном ID в двух курсах. */
+    public function test_module_deletion_preserves_preferences_for_the_same_source_in_another_course(): void {
+        global $DB;
+
+        $generator = $this->getDataGenerator();
+        $course = $generator->create_course();
+        $othercourse = $generator->create_course();
+        $removed = $this->published($course, course_create_section($course), 'Shared source lesson');
+        $kept = $this->published($othercourse, course_create_section($othercourse), 'Shared source lesson');
+        $student = $generator->create_user();
+        $peer = $generator->create_user();
+        $this->player_preference($removed->lessonid, (int) $student->id, 'subtitles', true);
+        $this->player_preference($removed->lessonid, (int) $peer->id, 'hidecompleted', true);
+        $keptid = $this->player_preference($kept->lessonid, (int) $student->id, 'subtitles', false);
+        set_user_preference('smoothlingua_subtitles', '1', $student);
+
+        formatactions::cm($course)->delete($removed->cmid);
+
+        $this->assert_released($removed);
+        $this->assertFalse($DB->record_exists('smoothlingua_player_pref', ['lessonid' => $removed->lessonid]));
+        $this->assertTrue($DB->record_exists('smoothlingua_player_pref', ['id' => $keptid, 'value' => 0]));
+        $this->assertSame('1', (string) get_user_preferences('smoothlingua_subtitles', '0', $student));
+        $this->assert_publication_survives($kept);
+    }
+
+    /** Сохраняет локальные данные для проверки штатного удаления. */
+    private function player_preference(int $lessonid, int $userid, string $flag, bool $value): int {
+        global $DB;
+
+        return (int) $DB->insert_record('smoothlingua_player_pref', [
+            'lessonid' => $lessonid, 'userid' => $userid, 'flag' => $flag, 'value' => (int) $value,
+        ]);
     }
 }

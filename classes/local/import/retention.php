@@ -22,6 +22,7 @@ use core\context\system as context_system;
 use core\lock\lock_config;
 use core\lock\lock_factory;
 use mod_smoothlingua\local\content\deletion_fence;
+use moodle_exception;
 use stdClass;
 use Throwable;
 
@@ -100,11 +101,14 @@ final class retention {
      * @return string Исход removed, progress, deferred или blocked.
      */
     public static function purge_requested(stdClass $job, int $deadlinens): string {
+        if (hrtime(true) >= $deadlinens) {
+            return 'deferred';
+        }
         if ($job->courseid === null) {
             return self::purge_locked((int) $job->id, null, 'purging', null, self::JOB_GROUP_LIMIT, $deadlinens)[1];
         }
         $courseid = (int) $job->courseid;
-        if ($courseid <= 0) {
+        if ($courseid <= 0 || $courseid === SITEID) {
             return 'blocked';
         }
         $courselock = deletion_fence::lock_course($courseid, 0, self::LOCK_LIFETIME);
@@ -237,7 +241,7 @@ final class retention {
                 return self::purge_locked($importid, null, $status, $cutoff, $grouplimit, PHP_INT_MAX)[0];
             }
             $courseid = (int) $owner->courseid;
-            if ($courseid <= 0) {
+            if ($courseid <= 0 || $courseid === SITEID) {
                 mtrace(get_string('importlogpurgeskipped', 'mod_smoothlingua', $importid));
                 return 0;
             }
@@ -276,41 +280,52 @@ final class retention {
     ): array {
         global $DB;
 
+        if (hrtime(true) >= $deadlinens) {
+            return [0, 'deferred'];
+        }
         self::mark_guard_reads_for_primary();
         $job = $DB->get_record('smoothlingua_import', ['id' => $importid, 'courseid' => $courseid],
-            'id, status, phase, terminaltarget, courseid, activepieceid, pendingaction, choicescopeid, timefinished, timecleaned');
+            'id, status, phase, terminaltarget, courseid, activepieceid, pendingaction, choicescopeid, lastchoice,
+                timefinished, timecleaned, newsummary, newsummaryformat');
         if ($job === false || $job->status !== $status || $job->activepieceid !== null || $job->pendingaction !== null
-                || $job->choicescopeid !== null || (int) $job->timefinished <= 0 || (int) $job->timecleaned <= 0
+                || $job->choicescopeid !== null || $job->lastchoice !== null
+                || (int) $job->timefinished <= 0 || (int) $job->timecleaned <= 0
                 || ($cutoff !== null && ((int) $job->timefinished >= $cutoff || (int) $job->timecleaned >= $cutoff))
                 || ($cutoff === null && ($job->phase !== 'cleaning' || $job->terminaltarget !== 'purged'))) {
             return [0, 'blocked'];
         }
-        if (self::has_deleting_course($importid)
-                || ($cutoff === null && $courseid !== null && !$DB->record_exists('course', ['id' => $courseid]))) {
-            // Восстановитель независимо снимает подтверждённые ссылки на удалённый курс.
+        if (self::has_deleting_course($importid)) {
             return [0, 'deferred'];
         }
-        if (self::has_unsafe_links($job) || self::has_zip($importid)) {
+        if (self::has_unsafe_links($importid)) {
             mtrace(get_string('importlogpurgeskipped', 'mod_smoothlingua', $importid));
             return [0, 'blocked'];
         }
+        if ($courseid !== null && !$DB->record_exists('course', ['id' => $courseid])) {
+            // Восстановитель снимает только ссылки на подтверждённо исчезнувшие объекты.
+            return [0, 'deferred'];
+        }
+        $issue = self::workspace_issue($job, $deadlinens);
+        if ($issue !== null) {
+            return [0, $issue];
+        }
 
-        return self::purge_groups($importid, $grouplimit, $deadlinens, $cutoff === null);
+        return self::purge_groups($job, $grouplimit, $deadlinens, $cutoff === null);
     }
 
     /**
      * Удаляет ограниченное число групп и подтверждает продвижение рядом с записью.
      *
-     * @param int $importid Задание под блокировками.
+     * @param stdClass $job Задание под блокировками.
      * @param int $grouplimit Количество допустимых групп.
      * @param int $deadlinens Рабочий дедлайн.
      * @param bool $explicit Нужна отметка продвижения явно запрошенного удаления.
      * @return array{int,string} Число подтверждённых групп и исход шага.
      */
-    private static function purge_groups(int $importid, int $grouplimit, int $deadlinens, bool $explicit): array {
+    private static function purge_groups(stdClass $job, int $grouplimit, int $deadlinens, bool $explicit): array {
         $assetchecks = self::ASSET_CHECK_LIMIT;
         for ($groups = 0; $groups < $grouplimit && hrtime(true) < $deadlinens; $groups++) {
-            $finished = self::purge_group($importid, $groups === 0, $assetchecks, $explicit);
+            $finished = self::purge_group($job, $groups === 0, $assetchecks, $explicit, $deadlinens);
             if ($finished === true) {
                 return [$groups + 1, 'removed'];
             }
@@ -348,14 +363,12 @@ final class retention {
     /**
      * Ищет препятствия во всех оставшихся строках перед первой записью.
      *
-     * @param stdClass $job Актуальное задание под блокировками.
+     * @param int $importid Актуальное задание под блокировками.
      * @return bool Есть связь, которая защищает задание.
      */
-    private static function has_unsafe_links(stdClass $job): bool {
-        $importid = (int) $job->id;
+    private static function has_unsafe_links(int $importid): bool {
         if (self::has_unsafe_plan_links($importid)
-                || self::has_unsafe_scope_links($importid) || self::has_unsafe_asset_receipts($importid)
-                || ($job->courseid === null && self::has_live_piece_links($importid))) {
+                || self::has_unsafe_scope_links($importid) || self::has_unsafe_piece_links($importid)) {
             return true;
         }
         foreach (array_keys(self::CHILD_ORDER) as $table) {
@@ -393,7 +406,7 @@ final class retention {
         global $DB;
 
         $params = ['importid' => $importid, 'modname' => 'smoothlingua', 'contextlevel' => CONTEXT_MODULE,
-            'published' => 'published', 'currentpublished' => 'published'];
+            'published' => 'published', 'currentpublished' => 'published', 'priorpublished' => 'published'];
         $planfilter = '';
         if ($planids !== null) {
             [$in, $planparams] = $DB->get_in_or_equal($planids, SQL_PARAMS_NAMED, 'guardplan');
@@ -403,6 +416,7 @@ final class retention {
         $sourcechanged = $DB->sql_equal('l.sourcekey', 'p.sourcekey', true, true, true);
         $notpublished = $DB->sql_equal('c.status', ':published', true, true, true);
         $notcurrentpublished = $DB->sql_equal('currentrev.status', ':currentpublished', true, true, true);
+        $notpriorpublished = $DB->sql_equal('prior.status', ':priorpublished', true, true, true);
         $sql = "SELECT p.id
                   FROM {smoothlingua_imp_lesson} p
                   JOIN {smoothlingua_import} job ON job.id = p.importid
@@ -416,8 +430,11 @@ final class retention {
              LEFT JOIN {course_modules} ownercm ON ownercm.module = m.id AND ownercm.instance = instance.id
              LEFT JOIN {context} ctx ON ctx.contextlevel = :contextlevel AND ctx.instanceid = p.cmid
                  WHERE p.importid = :importid $planfilter
-                   AND (prior.id IS NOT NULL
-                        OR (c.id IS NOT NULL AND (l.id IS NULL OR c.lessonid <> l.id OR c.version <> p.version OR $notpublished))
+                   AND ((prior.id IS NOT NULL AND (p.timepublished IS NULL OR l.id IS NULL OR p.expectedversion IS NULL
+                            OR prior.lessonid <> l.id OR prior.version <> p.expectedversion OR $notpriorpublished
+                            OR prior.id = l.currentcontentid))
+                        OR (c.id IS NOT NULL AND (l.id IS NULL OR p.timepublished IS NULL
+                            OR c.lessonid <> l.id OR c.version <> p.version OR $notpublished))
                         OR (l.id IS NOT NULL AND (job.courseid IS NULL OR l.courseid <> job.courseid OR $sourcechanged
                             OR currentrev.id IS NULL OR currentrev.lessonid <> l.id OR $notcurrentpublished))
                         OR (instance.id IS NOT NULL AND (job.courseid IS NULL OR instance.course <> job.courseid
@@ -452,51 +469,47 @@ final class retention {
     }
 
     /**
-     * Для истории без курса ищет живые учебные данные по квитанциям порций.
-     *
-     * @param int $importid ID задания.
-     * @return bool Есть живой объект, для которого нужен владелец курса.
-     */
-    private static function has_live_piece_links(int $importid): bool {
-        global $DB;
-
-        $sql = "SELECT p.id
-                  FROM {smoothlingua_imp_piece} p
-             LEFT JOIN {smoothlingua_nodecontent} n ON n.id = p.nodecontentid
-             LEFT JOIN {smoothlingua_data} d ON d.id = p.dataid
-             LEFT JOIN {smoothlingua_asset} a ON a.id = p.assetid
-                 WHERE p.importid = :importid AND (n.id IS NOT NULL OR d.id IS NOT NULL OR a.id IS NOT NULL)";
-        return $DB->record_exists_sql($sql, ['importid' => $importid]);
-    }
-
-    /**
-     * Проверяет владельца живого вложения по цепочке до плана импорта.
+     * Проверяет владельца каждого живого учебного объекта из контрольной точки.
      *
      * @param int $importid ID владельца квитанций.
      * @param int[]|null $ids Квитанции текущей группы или все квитанции задания.
-     * @return bool Найдена чужая или повреждённая связь живого вложения.
+     * @return bool Найдена чужая или повреждённая связь живого объекта.
      */
-    private static function has_unsafe_asset_receipts(int $importid, ?array $ids = null): bool {
+    private static function has_unsafe_piece_links(int $importid, ?array $ids = null): bool {
         global $DB;
 
         $params = ['importid' => $importid];
         $groupfilter = '';
         if ($ids !== null) {
-            [$in, $groupparams] = $DB->get_in_or_equal($ids, SQL_PARAMS_NAMED, 'assetreceipt');
+            [$in, $groupparams] = $DB->get_in_or_equal($ids, SQL_PARAMS_NAMED, 'receipt');
             $groupfilter = "AND w.id $in";
             $params += $groupparams;
         }
-        // Без метаданных остаётся файловый локатор. Ревизия с NULL могла штатно потерять план.
-        $sql = "SELECT w.id
-                  FROM {smoothlingua_imp_piece} w
-                  JOIN {smoothlingua_asset} a ON a.id = w.assetid
+        $links = [
+            'JOIN {smoothlingua_nodecontent} n ON n.id = w.nodecontentid',
+            'JOIN {smoothlingua_data} d ON d.id = w.dataid
+             LEFT JOIN {smoothlingua_nodecontent} n ON n.id = d.nodecontentid',
+            'JOIN {smoothlingua_asset} a ON a.id = w.assetid
              LEFT JOIN {smoothlingua_data} d ON d.id = a.dataid
-             LEFT JOIN {smoothlingua_nodecontent} n ON n.id = d.nodecontentid
-             LEFT JOIN {smoothlingua_content} c ON c.id = n.contentid
-             LEFT JOIN {smoothlingua_imp_lesson} p ON p.id = c.importlessonid
-                 WHERE w.importid = :importid $groupfilter
-                   AND (c.id IS NULL OR (c.importlessonid IS NOT NULL AND (p.id IS NULL OR p.importid <> w.importid)))";
-        return $DB->record_exists_sql($sql, $params);
+             LEFT JOIN {smoothlingua_nodecontent} n ON n.id = d.nodecontentid',
+        ];
+        foreach ($links as $link) {
+            $sql = "SELECT w.id
+                      FROM {smoothlingua_imp_piece} w
+                      JOIN {smoothlingua_import} job ON job.id = w.importid
+                      $link
+                 LEFT JOIN {smoothlingua_content} c ON c.id = n.contentid
+                 LEFT JOIN {smoothlingua_lesson} l ON l.id = c.lessonid
+                 LEFT JOIN {smoothlingua_imp_lesson} p ON p.id = w.importlessonid AND p.importid = w.importid
+                     WHERE w.importid = :importid $groupfilter
+                       AND (c.id IS NULL OR l.id IS NULL OR job.courseid IS NULL OR l.courseid <> job.courseid
+                            OR p.id IS NULL OR p.lessonid IS NULL OR p.lessonid <> l.id
+                            OR (c.importlessonid IS NOT NULL AND c.importlessonid <> p.id))";
+            if ($DB->record_exists_sql($sql, $params)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -564,21 +577,48 @@ final class retention {
     }
 
     /**
-     * Проверяет точную файловую область ZIP, включая каталожные записи.
+     * Проверяет рабочий каталог, ZIP и снимок описания без изменений.
      *
-     * @param int $importid ID задания и itemid области.
-     * @return bool Область содержит хотя бы одну запись.
+     * @param stdClass $job Задание с подтверждённым владельцем снимка.
+     * @param int $deadlinens Рабочий дедлайн проверки.
+     * @return string|null Причина остановки или перенос. NULL подтверждает отсутствие остатков.
      */
-    private static function has_zip(int $importid): bool {
+    private static function workspace_issue(stdClass $job, int $deadlinens): ?string {
         global $DB;
 
+        if (hrtime(true) >= $deadlinens) {
+            return 'deferred';
+        }
+        $importid = (int) $job->id;
+        try {
+            $spool = workspace_path::node(workspace_path::job($importid), 'cleanspool', $deadlinens);
+        } catch (moodle_exception $exception) {
+            if ($exception->module !== 'mod_smoothlingua'
+                    || !in_array($exception->errorcode, ['importprofilelimit', 'importio', 'importworkspacemissing'], true)) {
+                throw $exception;
+            }
+            if ($exception->errorcode === 'importprofilelimit') {
+                return 'deferred';
+            }
+            mtrace(get_string('importlogpurgeskipped', 'mod_smoothlingua', $importid));
+            return 'blocked';
+        }
+        if ($spool !== null || $job->newsummary !== null || $job->newsummaryformat !== null) {
+            mtrace(get_string('importlogpurgeskipped', 'mod_smoothlingua', $importid));
+            return 'blocked';
+        }
         $systemid = context_system::instance()->id;
         $DB->mark_tables_for_primary('files', 'files_reference');
-        if (get_file_storage()->get_area_files($systemid, 'mod_smoothlingua', 'importzip', $importid, '', true, 0, 0, 1) === []) {
-            return false;
+        $storage = get_file_storage();
+        if ($storage->get_area_files($systemid, 'mod_smoothlingua', 'importzip', $importid, '', true, 0, 0, 1) !== []) {
+            mtrace(get_string('importlogpurgezipremains', 'mod_smoothlingua', $importid));
+            return 'blocked';
         }
-        mtrace(get_string('importlogpurgezipremains', 'mod_smoothlingua', $importid));
-        return true;
+        if ($storage->get_area_files($systemid, 'mod_smoothlingua', 'importsummary', $importid, '', true, 0, 0, 1) !== []) {
+            mtrace(get_string('importlogpurgeskipped', 'mod_smoothlingua', $importid));
+            return 'blocked';
+        }
+        return hrtime(true) >= $deadlinens ? 'deferred' : null;
     }
 
     /**
@@ -658,15 +698,23 @@ final class retention {
     /**
      * Выбирает следующую стадию и повторно проверяет её связи до начала транзакции.
      *
-     * @param int $importid ID задания под блокировками.
+     * @param stdClass $job Задание под блокировками.
      * @param bool $firstgroup Перед первой записью нужна проверка всех рабочих локаторов.
      * @param int $assetchecks Остаток допуска обращений к File API.
      * @param bool $explicit Сохраняет продвижение явно запрошенного удаления.
+     * @param int $deadlinens Рабочий дедлайн.
      * @return bool|string Завершено задание, завершена дочерняя группа или причина отказа.
      */
-    private static function purge_group(int $importid, bool $firstgroup, int &$assetchecks, bool $explicit): bool|string {
+    private static function purge_group(
+        stdClass $job,
+        bool $firstgroup,
+        int &$assetchecks,
+        bool $explicit,
+        int $deadlinens,
+    ): bool|string {
         global $DB;
 
+        $importid = (int) $job->id;
         self::mark_guard_reads_for_primary();
         if (self::has_deleting_course($importid)) {
             mtrace(get_string('importlogpurgeskipped', 'mod_smoothlingua', $importid));
@@ -675,11 +723,14 @@ final class retention {
         foreach (self::CHILD_ORDER as $table => $order) {
             $records = $DB->get_records($table, ['importid' => $importid], $order, 'id', 0, self::GROUP_SIZE);
             if ($records !== []) {
-                return self::purge_children($importid, $table, array_keys($records), $firstgroup, $assetchecks, $explicit);
+                return self::purge_children(
+                    $importid, $table, array_keys($records), $firstgroup, $assetchecks, $explicit, $deadlinens,
+                );
             }
         }
-        if (self::has_zip($importid)) {
-            return 'blocked';
+        $issue = self::workspace_issue($job, $deadlinens);
+        if ($issue !== null) {
+            return $issue;
         }
         self::commit_group('smoothlingua_import', [$importid]);
         return true;
@@ -694,6 +745,7 @@ final class retention {
      * @param bool $firstgroup Перед первой записью нужна проверка всех рабочих локаторов.
      * @param int $assetchecks Остаток допуска обращений к File API.
      * @param bool $explicit Сохраняет продвижение явно запрошенного удаления.
+     * @param int $deadlinens Рабочий дедлайн.
      * @return false|string Дочерняя группа подтверждена или причина отказа.
      */
     private static function purge_children(
@@ -703,6 +755,7 @@ final class retention {
         bool $firstgroup,
         int &$assetchecks,
         bool $explicit,
+        int $deadlinens,
     ): false|string {
         if (self::has_incoming_reference($importid, $table, $ids)
                 || ($table === 'smoothlingua_imp_lesson' && self::has_unsafe_plan_links($importid, $ids))) {
@@ -715,9 +768,12 @@ final class retention {
                 return $issue;
             }
         }
-        if ($table === 'smoothlingua_imp_piece' && self::has_unsafe_asset_receipts($importid, $ids)) {
+        if ($table === 'smoothlingua_imp_piece' && self::has_unsafe_piece_links($importid, $ids)) {
             mtrace(get_string('importlogpurgeskipped', 'mod_smoothlingua', $importid));
             return 'blocked';
+        }
+        if (hrtime(true) >= $deadlinens) {
+            return 'deferred';
         }
         self::commit_group($table, $ids, $explicit ? $importid : null);
         return false;
@@ -735,6 +791,9 @@ final class retention {
 
         $transaction = $DB->start_delegated_transaction();
         try {
+            if ($table === 'smoothlingua_import') {
+                notice::delete_for_job($ids[0]);
+            }
             if ($table === 'smoothlingua_imp_lesson') {
                 [$in, $params] = $DB->get_in_or_equal($ids, SQL_PARAMS_NAMED, 'publishedplan');
                 $DB->set_field_select(

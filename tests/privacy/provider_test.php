@@ -20,7 +20,9 @@ namespace mod_smoothlingua\privacy;
 
 use core\context\module;
 use core\context\system;
+use core\context\user;
 use core_course\hook\before_course_deleted;
+use core_privacy\local\metadata\collection;
 use core_privacy\local\request\approved_contextlist;
 use core_privacy\local\request\approved_userlist;
 use core_privacy\local\request\userlist;
@@ -29,6 +31,8 @@ use core_privacy\tests\provider_testcase;
 use mod_smoothlingua\local\content\deletion_fence;
 use mod_smoothlingua\local\content\identity;
 use mod_smoothlingua\local\content\staging;
+use mod_smoothlingua\local\content\text_storage;
+use mod_smoothlingua\local\player\preferences;
 use mod_smoothlingua\local\import\retention;
 use PHPUnit\Framework\Attributes\CoversClass;
 use stdClass;
@@ -44,6 +48,35 @@ use stdClass;
 final class provider_test extends provider_testcase {
     /** @var string Компонент, указанный в одобрении. */
     private const string COMPONENT = 'mod_smoothlingua';
+
+    /** Метаданные описывают новые рабочие данные в обеих локалях. */
+    public function test_metadata_describes_lifecycle_data(): void {
+        $entries = [];
+        $metadata = provider::get_metadata(new collection(self::COMPONENT));
+        foreach ($metadata->get_collection() as $item) {
+            $entries[$item->get_name()] = $item;
+        }
+        $fields = [
+            'smoothlingua_responsevalue' => ['textformat'],
+            'smoothlingua_import' => ['newfullname', 'newsummary', 'newsummaryformat', 'coursevisible'],
+            'smoothlingua_imp_notice' => ['importid', 'recipientid', 'eventkind', 'status'],
+            'smoothlingua_player_pref' => ['lessonid', 'userid', 'flag', 'value'],
+            'smoothlingua_reviewnotice' => ['lessonid', 'recipientid', 'attemptid', 'kind', 'status'],
+        ];
+        foreach ($fields as $table => $expected) {
+            self::assertArrayHasKey($table, $entries);
+            $registered = $entries[$table]->get_privacy_fields();
+            foreach ($expected as $field) {
+                self::assertArrayHasKey($field, $registered, "$table.$field");
+                foreach (['en', 'ru'] as $lang) {
+                    self::assertNotSame(
+                        '[[' . $registered[$field] . ']]',
+                        get_string_manager()->get_string($registered[$field], self::COMPONENT, null, $lang),
+                    );
+                }
+            }
+        }
+    }
 
     /** Создаёт опубликованную ревизию без журнала и постоянную ноду из прежней ревизии. */
     private function lesson(stdClass $course, string $sourceid): stdClass {
@@ -172,6 +205,93 @@ final class provider_test extends provider_testcase {
         self::assertSame('pair', $assignment->mode);
         self::assertEquals(115, $assignment->timeassigned);
         self::assertEquals([$other->context->id], provider::get_contexts_for_userid((int) $student->id)->get_contextids());
+    }
+
+    /** Контекст урока принадлежит даже учащемуся, сохранившему только выключенный локальный флаг. */
+    public function test_local_preferences_and_profile_have_independent_privacy_contexts(): void {
+        global $DB;
+
+        $this->resetAfterTest();
+        $this->setAdminUser();
+        $generator = $this->getDataGenerator();
+        $author = $generator->create_user();
+        $peer = $generator->create_user();
+        $main = $this->lesson($generator->create_course(), 'Same source');
+        $other = $this->lesson($generator->create_course(), 'Same source');
+        $authorid = (int) $author->id;
+        $peerid = (int) $peer->id;
+        $flag = 'hidecompleted';
+        $profilekey = 'smoothlingua_' . $flag;
+        set_user_preference($profilekey, '1', $authorid);
+        set_user_preference('smoothlingua_meeting_startminute', '0', $authorid);
+        set_user_preference($profilekey, '0', $peerid);
+        set_user_preference('smoothlingua_hidecompleted_extra', 'keep', $authorid);
+        $scope = ['lessonid' => $main->id, 'userid' => $authorid, 'flag' => $flag];
+        $DB->insert_record('smoothlingua_player_pref', $scope + ['value' => 0]);
+        $DB->insert_record('smoothlingua_player_pref', ['lessonid' => $other->id] + $scope + ['value' => 1]);
+        $DB->insert_record('smoothlingua_player_pref', ['userid' => $peerid] + $scope + ['value' => 1]);
+
+        $profilecontext = user::instance($authorid);
+        self::assertEqualsCanonicalizing(
+            [$main->context->id, $other->context->id, $profilecontext->id],
+            provider::get_contexts_for_userid($authorid)->get_contextids(),
+        );
+        $users = new userlist($main->context, self::COMPONENT);
+        provider::get_users_in_context($users);
+        self::assertEqualsCanonicalizing([$authorid, $peerid], $users->get_userids());
+        $moduleapproval = new approved_contextlist($author, self::COMPONENT, [$main->context->id]);
+        provider::export_user_data($moduleapproval);
+        self::assertTrue(writer::with_context($main->context)->has_any_data());
+        self::assertFalse(writer::with_context($other->context)->has_any_data());
+        provider::export_user_preferences($authorid);
+        $export = writer::with_context(system::instance())->get_user_preferences(self::COMPONENT);
+        self::assertSame('0', $export->smoothlingua_meeting_startminute->value);
+        self::assertSame('1', $export->$profilekey->value);
+        self::assertObjectNotHasProperty('smoothlingua_subtitles', $export);
+
+        self::assertFalse(preferences::effective($main->id, $authorid)[$flag]);
+        provider::delete_data_for_user($moduleapproval);
+        self::assertFalse($DB->record_exists('smoothlingua_player_pref', $scope));
+        self::assertTrue(preferences::effective($main->id, $authorid)[$flag]);
+        provider::delete_data_for_user(new approved_contextlist($author, self::COMPONENT, [$profilecontext->id]));
+        self::assertNull(get_user_preferences($profilekey, null, $authorid));
+        self::assertNull(get_user_preferences('smoothlingua_meeting_startminute', null, $authorid));
+        self::assertSame('keep', get_user_preferences('smoothlingua_hidecompleted_extra', null, $authorid));
+        self::assertSame('0', get_user_preferences($profilekey, null, $peerid));
+        self::assertTrue($DB->record_exists('smoothlingua_player_pref', ['lessonid' => $other->id] + $scope));
+        self::assertTrue($DB->record_exists('smoothlingua_player_pref', ['userid' => $peerid] + $scope));
+    }
+
+    /** Пара для рукописного ответа хранит и экспортирует точное значение нулевого формата. */
+    public function test_export_preserves_the_written_response_pair(): void {
+        global $DB;
+
+        $this->resetAfterTest();
+        $this->setAdminUser();
+        $generator = $this->getDataGenerator();
+        $owner = $generator->create_user();
+        $lesson = $this->lesson($generator->create_course(), 'Written');
+        $written = $this->attempt($lesson, $owner);
+        $checked = $this->attempt($lesson, $owner, 2);
+        $text = "<p>Первая строка</p>\n<p>_Answer_</p>";
+        $DB->update_record('smoothlingua_response', [
+            'id' => $written['smoothlingua_response'], 'timechecked' => null, 'correctunits' => null, 'totalunits' => null,
+        ]);
+        $DB->update_record('smoothlingua_responsevalue', [
+            'id' => $written['smoothlingua_responsevalue'], 'iscorrect' => null,
+            'textvalue' => text_storage::encode($text), 'textformat' => FORMAT_MOODLE,
+        ]);
+        $approval = new approved_contextlist($owner, self::COMPONENT, [$lesson->context->id]);
+        provider::export_user_data($approval);
+        $export = writer::with_context($lesson->context);
+        $path = [get_string('privacy:export:attempts', self::COMPONENT), $lesson->id . '-Written', $lesson->nodeid . '-past'];
+        $answer = $export->get_data([...$path, (string) $written['smoothlingua_attempt']])->responses[0]->values[0];
+        self::assertSame($text, $answer->textvalue);
+        self::assertSame((int) FORMAT_MOODLE, $answer->textformat);
+        $auto = $export->get_data([...$path, (string) $checked['smoothlingua_attempt']])->responses[0]->values[0];
+        self::assertNull($auto->textformat ?? null);
+        provider::delete_data_for_user($approval);
+        $this->assert_history($written, false);
     }
 
     /** Пустой и чужой списки, групповое и полное стирание имеют различный охват. */
@@ -337,6 +457,20 @@ final class provider_test extends provider_testcase {
         $fs = get_file_storage();
         $fs->create_file_from_string($zip + ['itemid' => $active], 'ZIP');
         $fs->create_file_from_string($zip + ['itemid' => $foreign], 'ZIP');
+        foreach ([$active => $actor, $foreign => $other] as $jobid => $author) {
+            $DB->update_record('smoothlingua_import', [
+                'id' => $jobid, 'newfullname' => 'Planned course', 'newsummary' => '@@PLUGINFILE@@/summary.txt',
+                'newsummaryformat' => FORMAT_PLAIN, 'coursevisible' => 0,
+            ]);
+            $fs->create_file_from_string(
+                ['filearea' => 'importsummary', 'filename' => 'summary.txt', 'itemid' => $jobid] + $zip,
+                'summary-by-' . $author->id,
+            );
+            $DB->insert_record('smoothlingua_imp_notice', [
+                'importid' => $jobid, 'recipientid' => $author->id, 'eventkind' => 'needschoice', 'occurrenceid' => 1,
+                'status' => 'pending', 'nextattempt' => 121, 'timecreated' => 120, 'timemodified' => 120, 'attempts' => 0,
+            ]);
+        }
         $approved = new approved_contextlist($actor, self::COMPONENT, [$system->id]);
 
         $lock = deletion_fence::lock_course((int) $course->id, 0, 300);
@@ -360,6 +494,12 @@ final class provider_test extends provider_testcase {
         self::assertTrue($DB->record_exists('smoothlingua_imp_piece', ['id' => $job->activepieceid, 'importid' => $active]));
         self::assertTrue($DB->record_exists('smoothlingua_content', ['id' => $content, 'status' => 'building']));
         self::assertFalse($fs->file_exists($system->id, self::COMPONENT, 'importzip', $active, '/', 'source.zip'));
+        self::assertNull($job->newsummary);
+        self::assertNull($job->newsummaryformat);
+        self::assertFalse($fs->file_exists($system->id, self::COMPONENT, 'importsummary', $active, '/', 'summary.txt'));
+        self::assertTrue($fs->file_exists($system->id, self::COMPONENT, 'importsummary', $foreign, '/', 'summary.txt'));
+        self::assertFalse($DB->record_exists('smoothlingua_imp_notice', ['importid' => $active]));
+        self::assertTrue($DB->record_exists('smoothlingua_imp_notice', ['importid' => $foreign, 'status' => 'pending']));
         $control = $DB->get_record('smoothlingua_import', ['id' => $foreign], '*', MUST_EXIST);
         self::assertEquals($other->id, $control->userid);
         self::assertSame('queued', $control->status);

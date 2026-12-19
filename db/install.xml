@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8" ?>
-<XMLDB PATH="mod/smoothlingua/db" VERSION="20261214" COMMENT="XMLDB file for Moodle mod_smoothlingua"
+<XMLDB PATH="mod/smoothlingua/db" VERSION="20261218" COMMENT="XMLDB file for Moodle mod_smoothlingua"
     xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
     xsi:noNamespaceSchemaLocation="../../../lib/xmldb/xmldb.xsd"
 >
@@ -78,7 +78,24 @@
         <KEY NAME="currentcontentid" TYPE="foreign" FIELDS="currentcontentid" REFTABLE="smoothlingua_content" REFFIELDS="id"/>
       </KEYS>
       <INDEXES>
-        <INDEX NAME="sourcekey" UNIQUE="true" FIELDS="sourcekey"/>
+        <INDEX NAME="course-source" UNIQUE="true" FIELDS="courseid,sourcekey"/>
+      </INDEXES>
+    </TABLE>
+    <TABLE NAME="smoothlingua_player_pref" COMMENT="Personal player overrides for a lesson">
+      <FIELDS>
+        <FIELD NAME="id" TYPE="int" LENGTH="10" NOTNULL="true" SEQUENCE="true"/>
+        <FIELD NAME="lessonid" TYPE="int" LENGTH="10" NOTNULL="true" SEQUENCE="false"/>
+        <FIELD NAME="userid" TYPE="int" LENGTH="10" NOTNULL="true" SEQUENCE="false"/>
+        <FIELD NAME="flag" TYPE="char" LENGTH="16" NOTNULL="true" SEQUENCE="false"/>
+        <FIELD NAME="value" TYPE="int" LENGTH="1" NOTNULL="true" SEQUENCE="false"/>
+      </FIELDS>
+      <KEYS>
+        <KEY NAME="primary" TYPE="primary" FIELDS="id"/>
+        <KEY NAME="lessonid" TYPE="foreign" FIELDS="lessonid" REFTABLE="smoothlingua_lesson" REFFIELDS="id"/>
+        <KEY NAME="userid" TYPE="foreign" FIELDS="userid" REFTABLE="user" REFFIELDS="id"/>
+      </KEYS>
+      <INDEXES>
+        <INDEX NAME="lesson-user-flag" UNIQUE="true" FIELDS="lessonid,userid,flag"/>
       </INDEXES>
     </TABLE>
     <TABLE NAME="smoothlingua_node" COMMENT="Persistent node identities within a lesson">
@@ -521,6 +538,7 @@
         <FIELD NAME="choiceindex" TYPE="int" LENGTH="10" NOTNULL="false" SEQUENCE="false"/>
         <FIELD NAME="placeindex" TYPE="int" LENGTH="10" NOTNULL="false" SEQUENCE="false"/>
         <FIELD NAME="textvalue" TYPE="text" NOTNULL="false" SEQUENCE="false"/>
+        <FIELD NAME="textformat" TYPE="int" LENGTH="2" NOTNULL="false" SEQUENCE="false"/>
         <FIELD NAME="itemlabel" TYPE="text" NOTNULL="false" SEQUENCE="false"/>
         <FIELD NAME="choicelabel" TYPE="text" NOTNULL="false" SEQUENCE="false"/>
         <FIELD NAME="iscorrect" TYPE="int" LENGTH="1" NOTNULL="false" SEQUENCE="false"/>
@@ -540,7 +558,10 @@
         <FIELD NAME="courseid" TYPE="int" LENGTH="10" NOTNULL="false" SEQUENCE="false"/>
         <FIELD NAME="coursetitle" TYPE="text" NOTNULL="false" SEQUENCE="false"/>
         <FIELD NAME="newcategoryid" TYPE="int" LENGTH="10" NOTNULL="false" SEQUENCE="false"/>
+        <FIELD NAME="newfullname" TYPE="char" LENGTH="1333" NOTNULL="false" SEQUENCE="false"/>
         <FIELD NAME="newshortname" TYPE="char" LENGTH="255" NOTNULL="false" SEQUENCE="false"/>
+        <FIELD NAME="newsummary" TYPE="text" NOTNULL="false" SEQUENCE="false"/>
+        <FIELD NAME="newsummaryformat" TYPE="int" LENGTH="2" NOTNULL="false" SEQUENCE="false"/>
         <FIELD NAME="createdcourse" TYPE="int" LENGTH="1" NOTNULL="true" DEFAULT="0" SEQUENCE="false"/>
         <FIELD NAME="coursevisible" TYPE="int" LENGTH="1" NOTNULL="false" SEQUENCE="false"/>
         <FIELD NAME="zipname" TYPE="text" NOTNULL="true" SEQUENCE="false"/>
@@ -579,6 +600,33 @@
         <INDEX NAME="status-finished-id-cleaned" UNIQUE="false" FIELDS="status,timefinished,id,timecleaned"/>
         <INDEX NAME="activepieceid" UNIQUE="false" FIELDS="activepieceid"/>
         <INDEX NAME="choicescopeid" UNIQUE="false" FIELDS="choicescopeid"/>
+      </INDEXES>
+    </TABLE>
+    <TABLE NAME="smoothlingua_imp_notice" COMMENT="Durable receipts for notifications of import outcomes">
+      <FIELDS>
+        <FIELD NAME="id" TYPE="int" LENGTH="10" NOTNULL="true" SEQUENCE="true"/>
+        <FIELD NAME="importid" TYPE="int" LENGTH="10" NOTNULL="true" SEQUENCE="false"/>
+        <FIELD NAME="recipientid" TYPE="int" LENGTH="10" NOTNULL="true" SEQUENCE="false"/>
+        <FIELD NAME="eventkind" TYPE="char" LENGTH="16" NOTNULL="true" SEQUENCE="false"/>
+        <FIELD NAME="occurrenceid" TYPE="int" LENGTH="10" NOTNULL="true" SEQUENCE="false"/>
+        <FIELD NAME="actioncode" TYPE="char" LENGTH="16" NOTNULL="false" SEQUENCE="false"/>
+        <FIELD NAME="status" TYPE="char" LENGTH="12" NOTNULL="true" DEFAULT="pending" SEQUENCE="false"/>
+        <FIELD NAME="notificationid" TYPE="int" LENGTH="10" NOTNULL="false" SEQUENCE="false"/>
+        <FIELD NAME="attempts" TYPE="int" LENGTH="10" NOTNULL="true" DEFAULT="0" SEQUENCE="false"/>
+        <FIELD NAME="nextattempt" TYPE="int" LENGTH="10" NOTNULL="true" SEQUENCE="false"/>
+        <FIELD NAME="timecreated" TYPE="int" LENGTH="10" NOTNULL="true" SEQUENCE="false"/>
+        <FIELD NAME="timemodified" TYPE="int" LENGTH="10" NOTNULL="true" SEQUENCE="false"/>
+        <FIELD NAME="diagnostic" TYPE="char" LENGTH="24" NOTNULL="false" SEQUENCE="false"/>
+      </FIELDS>
+      <KEYS>
+        <KEY NAME="primary" TYPE="primary" FIELDS="id"/>
+        <KEY NAME="importid" TYPE="foreign" FIELDS="importid" REFTABLE="smoothlingua_import" REFFIELDS="id"/>
+        <KEY NAME="recipientid" TYPE="foreign" FIELDS="recipientid" REFTABLE="user" REFFIELDS="id"/>
+      </KEYS>
+      <INDEXES>
+        <INDEX NAME="import-event-occurrence" UNIQUE="true" FIELDS="importid,eventkind,occurrenceid"/>
+        <INDEX NAME="status-nextattempt-id" UNIQUE="false" FIELDS="status,nextattempt,id"/>
+        <INDEX NAME="recipient-import" UNIQUE="false" FIELDS="recipientid,importid"/>
       </INDEXES>
     </TABLE>
     <TABLE NAME="smoothlingua_imp_scope" COMMENT="Planned course sections within an import">
@@ -761,6 +809,38 @@
       <INDEXES>
         <INDEX NAME="work-kind-recipient" UNIQUE="true" FIELDS="workid,kind,recipientid"/>
         <INDEX NAME="kind-state-recipient-queued" UNIQUE="false" FIELDS="kind,state,recipientid,timequeued"/>
+      </INDEXES>
+    </TABLE>
+    <TABLE NAME="smoothlingua_reviewnotice" COMMENT="Durable receipts for review stage completion notifications">
+      <FIELDS>
+        <FIELD NAME="id" TYPE="int" LENGTH="10" NOTNULL="true" SEQUENCE="true"/>
+        <FIELD NAME="courseid" TYPE="int" LENGTH="10" NOTNULL="true" SEQUENCE="false"/>
+        <FIELD NAME="lessonid" TYPE="int" LENGTH="10" NOTNULL="true" SEQUENCE="false"/>
+        <FIELD NAME="workid" TYPE="int" LENGTH="10" NOTNULL="false" SEQUENCE="false"/>
+        <FIELD NAME="attemptid" TYPE="int" LENGTH="10" NOTNULL="true" SEQUENCE="false"/>
+        <FIELD NAME="recipientid" TYPE="int" LENGTH="10" NOTNULL="true" SEQUENCE="false"/>
+        <FIELD NAME="kind" TYPE="char" LENGTH="8" NOTNULL="true" SEQUENCE="false"/>
+        <FIELD NAME="status" TYPE="char" LENGTH="12" NOTNULL="true" DEFAULT="pending" SEQUENCE="false"/>
+        <FIELD NAME="notificationid" TYPE="int" LENGTH="10" NOTNULL="false" SEQUENCE="false"/>
+        <FIELD NAME="attempts" TYPE="int" LENGTH="10" NOTNULL="true" DEFAULT="0" SEQUENCE="false"/>
+        <FIELD NAME="nextattempt" TYPE="int" LENGTH="10" NOTNULL="true" SEQUENCE="false"/>
+        <FIELD NAME="timecreated" TYPE="int" LENGTH="10" NOTNULL="true" SEQUENCE="false"/>
+        <FIELD NAME="timemodified" TYPE="int" LENGTH="10" NOTNULL="true" SEQUENCE="false"/>
+        <FIELD NAME="diagnostic" TYPE="char" LENGTH="24" NOTNULL="false" SEQUENCE="false"/>
+      </FIELDS>
+      <KEYS>
+        <KEY NAME="primary" TYPE="primary" FIELDS="id"/>
+        <KEY NAME="courseid" TYPE="foreign" FIELDS="courseid" REFTABLE="course" REFFIELDS="id"/>
+        <KEY NAME="lessonid" TYPE="foreign" FIELDS="lessonid" REFTABLE="smoothlingua_lesson" REFFIELDS="id"/>
+        <KEY NAME="workid" TYPE="foreign" FIELDS="workid" REFTABLE="smoothlingua_reviewwork" REFFIELDS="id"/>
+        <KEY NAME="attemptid" TYPE="foreign" FIELDS="attemptid" REFTABLE="smoothlingua_attempt" REFFIELDS="id"/>
+        <KEY NAME="recipientid" TYPE="foreign" FIELDS="recipientid" REFTABLE="user" REFFIELDS="id"/>
+      </KEYS>
+      <INDEXES>
+        <INDEX NAME="attempt-recipient-kind" UNIQUE="true" FIELDS="attemptid,recipientid,kind"/>
+        <INDEX NAME="work-recipient-kind-id" UNIQUE="false" FIELDS="workid,recipientid,kind,id"/>
+        <INDEX NAME="status-nextattempt-id" UNIQUE="false" FIELDS="status,nextattempt,id"/>
+        <INDEX NAME="course-lesson-recipient" UNIQUE="false" FIELDS="courseid,lessonid,recipientid"/>
       </INDEXES>
     </TABLE>
     <TABLE NAME="smoothlingua_attemptpart" COMMENT="Ordered fragments of an accepted attempt review snapshot">

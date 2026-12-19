@@ -61,6 +61,7 @@ final class group_assignment_test extends advanced_testcase {
 
     /** Одна ветвь в двух составах имеет независимые формы, попытки и историю. */
     public function test_same_branch_has_independent_submissions_and_receipts(): void {
+        global $DB;
         [$author, $partner, $outsider] = $this->assignment_users(3);
         $nodes = $this->publish_questions();
         $firstgroup = $this->assignment_group([$author, $partner]);
@@ -89,6 +90,9 @@ final class group_assignment_test extends advanced_testcase {
         self::assertFalse($roles[$second]['complete']);
         $this->assert_receipt($author, $firstrequest, $firstattempt);
         self::assertSame($before + 2, $this->completion_tasks($author));
+        $DB->set_field('smoothlingua_attempt', 'timesubmitted', 100, ['id' => $firstattempt]);
+        $DB->set_field('smoothlingua_attempt', 'timesubmitted', 200, ['id' => $secondattempt]);
+        $this->assert_assignment_statistics($author, [2, 1, 100, 200, null]);
 
         $this->assert_history($author, $first, $second, $firstattempt, $secondattempt, $firstrequest['ownerid']);
         $this->setUser($this->teacherid);
@@ -98,19 +102,28 @@ final class group_assignment_test extends advanced_testcase {
         self::assertNotNull(context::history($this->cmid, $firstrequest['ownerid'], $author, $first, 1)['timeclosed']);
         self::assertNotNull(work::read_history_attempt($this->assignment_cm($author), $author, $firstattempt));
         $this->assert_receipt($author, $firstrequest, $firstattempt);
+        $this->assert_assignment_statistics($author, [1, 0, 200, 200, null]);
 
         $this->setUser($outsider);
         self::assertNull(work::read_history_attempt($this->assignment_cm($outsider), $outsider, $firstattempt));
         self::assertSame('error', $this->execute($outsider, $firstrequest)['state']);
+        $cm = $this->assignment_cm($outsider);
+        $stats = snapshot::read($cm, $cm->context, $outsider)->statistics();
+        self::assertFalse($stats['known']);
+        self::assertSame([0, null, null, null], [
+            $stats['completedwork'], $stats['firstsubmitted'], $stats['lastsubmitted'], $stats['finishedsubmitted'],
+        ]);
     }
 
     /** Сдвиг закрывает старый маршрут и старую форму, сохраняя квитанцию и историю. */
     public function test_role_rotation_rejects_new_submission_from_old_view(): void {
+        global $DB;
         [$author, $partner] = $this->assignment_users(2);
         $nodes = $this->publish_questions();
         [$assignment] = $this->bind_groups($nodes['choice'], [$this->assignment_group([$author, $partner])], true);
         $this->submit_first_role($partner, $nodes, $assignment);
         [$receipt, $firstattempt] = $this->submit_first_role($author, $nodes, $assignment);
+        $DB->set_field('smoothlingua_attempt', 'timesubmitted', 100, ['id' => $firstattempt]);
 
         $this->setUser($partner);
         $this->assert_confirmation($partner, $nodes['choice'], $assignment, false);
@@ -128,12 +141,26 @@ final class group_assignment_test extends advanced_testcase {
         self::assertContains($rejected['kind'] ?? null, ['conflict', 'denied']);
         $this->assert_receipt($author, $receipt, $firstattempt);
         $this->assert_rotated_access($author, $nodes, $oldrole, $latest);
+        $this->assert_assignment_statistics($author, [2, 1, 100, 100, null]);
 
         $newrequest = $this->submit_request($author, $nodes, $latest);
         $secondattempt = $this->accepted_attempt($author, $newrequest, $assignment, 2);
+        $DB->set_field('smoothlingua_attempt', 'timesubmitted', 200, ['id' => $secondattempt]);
+        $this->assert_assignment_statistics($author, [2, 2, 100, 200, 200]);
         self::assertCount(2, work::list_history($this->assignment_cm($author), $author, null, 10));
         self::assertNotNull(work::read_history_attempt($this->assignment_cm($author), $author, $firstattempt));
         self::assertNotNull(work::read_history_attempt($this->assignment_cm($author), $author, $secondattempt));
+    }
+
+    /** Сверяет применимые ключи и даты с нативным снимком после ответа команды. */
+    private function assert_assignment_statistics(int $author, array $expected): void {
+        $cm = $this->assignment_cm($author);
+        $stats = snapshot::read($cm, $cm->context, $author)->statistics();
+        self::assertTrue($stats['known']);
+        self::assertSame($expected, [
+            $stats['requiredwork'], $stats['completedwork'], $stats['firstsubmitted'],
+            $stats['lastsubmitted'], $stats['finishedsubmitted'],
+        ]);
     }
 
     /** Архив закрытого состава сохраняет пары и координаты размещений одной принятой работы. */

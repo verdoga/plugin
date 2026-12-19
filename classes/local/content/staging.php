@@ -50,6 +50,10 @@ final class staging {
     ): int {
         global $DB;
 
+        $DB->mark_tables_for_primary(
+            'course', 'smoothlingua_import', 'smoothlingua_imp_lesson', 'smoothlingua_imp_scope',
+            'smoothlingua_lesson', 'smoothlingua_content', 'smoothlingua_coursecfg',
+        );
         $plan = self::load_plan($importlessonid);
         if ($formatversion === '' || strlen($formatversion) > 16 || str_contains($formatversion, "\0")) {
             throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');
@@ -59,7 +63,7 @@ final class staging {
             throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');
         }
         self::validate_revision($plan);
-        $lesson = $DB->get_record('smoothlingua_lesson', ['sourcekey' => $plan->sourcekey]);
+        $lesson = $DB->get_record('smoothlingua_lesson', ['courseid' => $plan->courseid, 'sourcekey' => $plan->sourcekey]);
         if ($lesson !== false) {
             self::check_lesson_identity($lesson, $plan, $sourceid);
         }
@@ -277,7 +281,7 @@ final class staging {
             throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');
         }
         if ((int) $lesson->courseid !== (int) $plan->courseid) {
-            throw new moodle_exception('lessondifferentcourse', 'mod_smoothlingua');
+            throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');
         }
         if ($plan->lessonid !== null && (int) $plan->lessonid !== (int) $lesson->id) {
             throw new moodle_exception('invalidcontentlink', 'mod_smoothlingua');
@@ -316,7 +320,7 @@ final class staging {
      * Резервирует имя ещё отсутствующего урока или диагностирует занятую резервацию.
      *
      * @param stdClass $plan План урока.
-     * @param stdClass|false $lesson Урок, найденный по глобальному ключу.
+     * @param stdClass|false $lesson Урок, найденный по ключу в курсе.
      * @return int Постоянный ID урока.
      */
     private static function reserve_addition(stdClass $plan, stdClass|false $lesson): int {
@@ -348,7 +352,7 @@ final class staging {
      * Проверяет текущую ревизию и наличие чужой резервации той же следующей ревизии.
      *
      * @param stdClass $plan План урока.
-     * @param stdClass|false $lesson Урок, найденный по глобальному ключу.
+     * @param stdClass|false $lesson Урок, найденный по ключу в курсе.
      * @return int Постоянный ID урока.
      */
     private static function reserve_replacement(stdClass $plan, stdClass|false $lesson): int {

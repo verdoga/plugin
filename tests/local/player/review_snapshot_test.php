@@ -201,23 +201,30 @@ final class review_snapshot_test extends advanced_testcase {
         self::assertTrue($DB->record_exists('smoothlingua_attemptpart', ['attemptid' => $accepted['attemptid'], 'partno' => 2]));
     }
 
-    /** @return array<string, array{?string, string, bool}> Начальный текст, сдача и наличие ручного ввода. */
+    /** @return array<string,array{?string,string,?int,bool}> Исходный текст, пара ответа и наличие работы для проверки. */
     public static function mixed_manual_input_cases(): array {
         $initial = "Начало\nВторая строка\n終";
         $differentendings = "Начало\r\nВторая строка\r終";
+        $plain = (int) FORMAT_PLAIN;
         return [
-            'untouched multifill' => [$initial, $initial, false],
-            'line endings differ in submitted text' => [$initial, $differentendings, false],
-            'line endings differ in authored text' => [$differentendings, $initial, false],
-            'cleared multifill' => [$initial, '', false],
-            'question with Unicode separators' => [null, "\u{00A0}\u{2003}", false],
-            'multifill with learner text' => [$initial, $differentendings . "\nМой ответ.", true],
+            'нет изменений' => [$initial, $initial, $plain, false],
+            'переносы отличаются в ответе' => [$initial, $differentendings, $plain, false],
+            'переносы отличаются в материале' => [$differentendings, $initial, $plain, false],
+            'очистка исходного текста' => [$initial, '', $plain, false],
+            'разделители Unicode в question' => [null, "\u{00A0}\u{2003}", null, false],
+            'plain с новым текстом' => [$initial, $differentendings . "\nМой ответ.", $plain, true],
+            'форматированная работа' => [$initial, '<p>Новый абзац</p><ul><li>Пункт</li></ul>', (int) FORMAT_HTML, true],
         ];
     }
 
-    /** Сохранённый ввод не меняется при определении применимости ручной проверки. */
+    /** Формат и содержательность проверяются отдельно от точной сохранённой пары. */
     #[DataProvider('mixed_manual_input_cases')]
-    public function test_mixed_final_requires_substantive_manual_input(?string $initial, string $text, bool $required): void {
+    public function test_mixed_final_requires_substantive_manual_input(
+        ?string $initial,
+        string $text,
+        ?int $format,
+        bool $required,
+    ): void {
         $this->resetAfterTest();
         $this->preventResetByRollback();
         set_config('sendcoursewelcomemessage', ENROL_DO_NOT_SEND_EMAIL, 'enrol_manual');
@@ -229,16 +236,20 @@ final class review_snapshot_test extends advanced_testcase {
         ]));
         $ownerid = $this->publish_mixed_manual_input($initial);
         $this->setUser($student);
-        $request = $this->request($student, $ownerid, [
-            self::answer('checked-input', 'correct'), self::answer('manual-input', $text),
-        ]);
+        set_user_preference('htmleditor', 'textarea');
+        $manual = self::answer('manual-input', $text);
+        if ($format !== null) {
+            $manual['values'][0]['textformat'] = $format;
+        }
+        $request = $this->request($student, $ownerid, [self::answer('checked-input', 'correct'), $manual]);
         $accepted = $this->execute($student, $request);
 
         self::assertSame('accepted', $accepted['state']);
         self::assertSame([1, 1], [$accepted['outcome']['correctunits'], $accepted['outcome']['totalunits']]);
         $attemptid = (int) $accepted['attemptid'];
         self::assertGreaterThan(0, $attemptid);
-        $this->assert_mixed_manual_history($student, $attemptid, $initial, $text);
+        $stored = $format === null ? $text : str_replace(["\r\n", "\r"], "\n", $text);
+        $this->assert_mixed_manual_history($student, $attemptid, $initial, $stored, $format);
         $this->assert_mixed_teacher_route($attemptid, $required);
     }
 
@@ -307,13 +318,23 @@ final class review_snapshot_test extends advanced_testcase {
     }
 
     /** Сверяет исходное поле и точный ответ в отдельном чтении принятой попытки. */
-    private function assert_mixed_manual_history(int $student, int $attemptid, ?string $initial, string $text): void {
+    private function assert_mixed_manual_history(
+        int $student,
+        int $attemptid,
+        ?string $initial,
+        string $text,
+        ?int $format,
+    ): void {
         $history = work::read_history_attempt($this->assignment_cm(), $student, $attemptid);
         self::assertNotNull($history);
         self::assertTrue($history['complete']);
         $answers = array_column($history['answers'], null, 'label');
         self::assertSame('correct', $answers['checked-input']['values'][0]['textvalue']);
-        self::assertSame($text, $answers['manual-input']['values'][0]['textvalue']);
+        $answer = $answers['manual-input']['values'][0];
+        self::assertSame($text, $answer['textvalue']);
+        if ($format !== null) {
+            self::assertSame($format, $answer['textformat']);
+        }
 
         $widgets = [];
         foreach (review_snapshot::display($attemptid) as $record) {

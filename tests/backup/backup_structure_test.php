@@ -258,7 +258,8 @@ final class backup_structure_test extends \advanced_testcase {
             ], $include ? 'lesson/responses/response' : '');
             $this->row('responsevalue', [], [
                 'responseid' => $response, 'sortindex' => 0, 'inputindex' => 1, 'choiceindex' => null, 'placeindex' => null,
-                'textvalue' => $answer, 'itemlabel' => self::MARKER, 'choicelabel' => '', 'iscorrect' => $index,
+                'textvalue' => $answer, 'textformat' => null, 'itemlabel' => self::MARKER,
+                'choicelabel' => '', 'iscorrect' => $index,
             ], $include ? 'lesson/responsevalues/responsevalue' : '');
         }
     }
@@ -382,7 +383,9 @@ final class backup_structure_test extends \advanced_testcase {
         $this->assertSame('smoothlingua', (string) $activity['modulename']);
         $module = $activity->smoothlingua;
         $this->assertCount(1, $module);
-        $this->assert_fields($module, ['archiveversion' => 4, 'state' => 'published', 'historyincluded' => (int) $history, 'reviewepoch' => 1]);
+        $this->assert_fields($module, [
+            'archiveversion' => 5, 'state' => 'published', 'historyincluded' => (int) $history, 'reviewepoch' => 1,
+        ]);
         foreach ($this->rows as $path => $expectedrows) {
             $rows = $module->xpath($path);
             $this->assertCount(count($expectedrows), $rows, $path);

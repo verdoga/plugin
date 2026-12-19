@@ -34,6 +34,7 @@ use mod_smoothlingua\local\review\intake;
 use mod_smoothlingua\local\review\result;
 use mod_smoothlingua\local\speaking\speaking_fixture;
 use mod_smoothlingua\privacy\provider as privacy_provider;
+use mod_smoothlingua\task\dispatch_review_notices;
 use mod_smoothlingua\task\process_review_source;
 use PHPUnit\Framework\Attributes\CoversClass;
 
@@ -74,10 +75,101 @@ final class review_cycle_test extends advanced_testcase {
         $this->assert_cycle_intent($assignment);
         $reviewid = $this->admit_cycle($assignment);
         $this->assert_mixed_detail($reviewid, $assignment, $ids);
+        $this->assert_cycle_notices($reviewid, []);
         $this->confirm_cycle($reviewid, 'First cycle feedback.');
         $this->assert_marks($ids, [1, 0, 0, 1]);
+        $this->assert_cycle_notices($reviewid, [$ids[0] => $speaker, $ids[3] => $writer]);
 
         $this->assert_cycle_replacement($speaker, $writer, $nodes, $assignment, $reviewid, $ids, $speech2);
+    }
+
+    /** Две речевые попытки каждого автора одной версии используют одну квитанцию Core. */
+    public function test_collective_attempts_of_each_author_share_one_core_notification(): void {
+        global $DB;
+        $this->resetAfterTest();
+        $this->preventResetByRollback();
+        $this->create_assignment_activity();
+        $users = $this->assignment_users(2);
+        $nodes = $this->publish_assignment_revision([
+            ['cycle', 'variants', null],
+            ['spoken', 'variant', 'cycle'],
+            ['first-task', 'task', 'spoken', true],
+            ['second-task', 'task', 'spoken', true],
+            ['material', 'variant', 'cycle'],
+            ['reading', 'text', 'material'],
+        ]);
+        $target = $nodes['cycle'];
+        $assignment = $this->make_assignment($target, $users, true);
+        $this->enable_teacher_review();
+        $authors = $this->submit_collective_speech_pass($users, $nodes, $assignment, 1);
+        $this->advance_roles($users, $target, $assignment);
+        $authors += $this->submit_collective_speech_pass($users, $nodes, $assignment, 2);
+        $reviewid = $this->admit_cycle($assignment);
+        $this->assert_cycle_pin($assignment, $target, $users, array_keys($authors));
+        $this->confirm_cycle($reviewid, 'Feedback on the two tasks.');
+        $this->assert_cycle_notices($reviewid, $authors);
+
+        $sink = $this->redirectMessages();
+        \core\cron::setup_user();
+        (new dispatch_review_notices())->execute();
+        (new dispatch_review_notices())->execute();
+        $messages = $sink->get_messages_by_component_and_type('mod_smoothlingua', 'teacherreviewcompleted');
+        self::assertCount(2, $messages);
+        self::assertEqualsCanonicalizing($users, array_map('intval', array_column($messages, 'useridto')));
+        $messagesbyuser = array_column($messages, null, 'useridto');
+        foreach ($authors as $attempt => $author) {
+            $row = $DB->get_record('smoothlingua_reviewnotice', ['attemptid' => $attempt], '*', MUST_EXIST);
+            self::assertSame('handedoff', $row->status);
+            self::assertSame((int) $messagesbyuser[$author]->id, (int) $row->notificationid);
+        }
+        $this->assert_collective_notice_erasure($users, $reviewid, (int) $messagesbyuser[$users[1]]->id);
+    }
+
+    /**
+     * Проверяет сохранение дедупликации второго автора после каскадного удаления версии.
+     *
+     * @param list<int> $users Авторы общего результата.
+     * @param int $reviewid Точная версия.
+     * @param int $notificationid Квитанция Core второго автора.
+     */
+    private function assert_collective_notice_erasure(array $users, int $reviewid, int $notificationid): void {
+        global $DB;
+        $this->setAdminUser();
+        $context = \context_module::instance($this->cmid);
+        privacy_provider::delete_data_for_user(new approved_contextlist(
+            \core_user::get_user($users[0], '*', MUST_EXIST), 'mod_smoothlingua', [$context->id],
+        ));
+        self::assertFalse($DB->record_exists('smoothlingua_reviewwork', ['id' => $reviewid]));
+        self::assertFalse($DB->record_exists('smoothlingua_reviewnotice', ['recipientid' => $users[0]]));
+        $survivors = $DB->get_records('smoothlingua_reviewnotice', ['recipientid' => $users[1]]);
+        self::assertCount(2, $survivors);
+        foreach ($survivors as $row) {
+            self::assertNull($row->workid);
+            self::assertSame('handedoff', $row->status);
+            self::assertSame($notificationid, (int) $row->notificationid);
+            self::assertTrue($DB->record_exists('smoothlingua_attempt', ['id' => $row->attemptid, 'userid' => $users[1]]));
+        }
+    }
+
+    /**
+     * Выполняет все обязательные задачи речевой роли и подтверждает просмотр материала другой роли.
+     *
+     * @return array<int, int> Сданные попытки и их владельцы.
+     */
+    private function submit_collective_speech_pass(array $users, array $nodes, int $assignment, int $pass): array {
+        $authors = [];
+        foreach ($users as $user) {
+            $role = $this->current_role($user, $nodes['cycle'], $assignment, $pass);
+            if ($role['branchnodeid'] !== $nodes['spoken']) {
+                $this->view_material_role($user, $nodes['cycle'], $assignment, $pass);
+                continue;
+            }
+            foreach (['first-task', 'second-task'] as $key) {
+                $done = $this->submit_joint($user, $nodes[$key], $assignment, $pass);
+                $authors[$done['recordid']] = $user;
+            }
+        }
+        return $authors;
     }
 
     /** Сдача фиксирует ключ цикла, когда точный срок зачисления исключает округлённые границы. */
@@ -148,11 +240,15 @@ final class review_cycle_test extends advanced_testcase {
         $stage = $history['stages']['teacher'];
         self::assertSame(['reviewed', 'off', 'already_reviewed'], [$history['state'], $stage['state'], $stage['reason']]);
         $this->assert_prior_coverage($speaker, $current, $origin, $first);
+        $this->assert_cycle_notices($origin, [$first => $speaker, $last => $writer]);
+        $this->assert_cycle_notices($current, []);
 
         $this->erase_teacher_feedback();
         $this->assert_marks([$first, $last, $replaced], [0, 0, 0]);
         $this->assert_inherited_route_reopened($speaker, $first, $origin, $current);
         self::assertSame($current, $this->admit_cycle($assignment));
+        $this->assert_cycle_notices($origin, [$first => $speaker, $last => $writer], 'skipped');
+        $this->assert_cycle_notices($current, []);
     }
 
     /** Новый маршрут не приписывает стёртое доказательство ни одной версии. */
@@ -243,6 +339,9 @@ final class review_cycle_test extends advanced_testcase {
         self::assertNotSame($firstreview, $reviewid);
         $this->assert_author_assignment_result($author, $target, $assignment, $reviewid);
         self::assertFalse($DB->record_exists('smoothlingua_attempt', ['userid' => $author]));
+        $this->confirm_cycle($reviewid, 'Feedback for the final version.');
+        $this->assert_cycle_notices($reviewid, [$replacement => $speaker]);
+        $this->setUser($author);
 
         $this->assert_collective_access_boundaries($author, $outsider, $assignment, $reviewid, $replacement);
         $this->create_assignment_activity();
@@ -551,6 +650,7 @@ final class review_cycle_test extends advanced_testcase {
         $this->assert_mixed_detail($newreview, $assignment, $newids);
         self::assertNull(access::for_source($this->assignment_cm($this->teacherid), $this->teacherid, $newreview, 'teacher', $ids[3]));
         $this->assert_marks($newids, [1, 0, 0, 0]);
+        $this->assert_cycle_notices($newreview, []);
         $this->assert_prior_coverage($speaker, $newreview, $oldreview, $ids[0]);
         $this->assert_independent_replacement_survives_erasure($speaker, $writer, $newreview, $newids);
     }
@@ -567,6 +667,18 @@ final class review_cycle_test extends advanced_testcase {
         self::assertTrue($generator->enrol_user($teacherid, $this->courseid, 'teacher'));
         $this->confirm_cycle($reviewid, 'Replacement feedback.', $teacherid);
         $this->assert_marks($attempts, [1, 0, 0, 1]);
+        $this->assert_cycle_notices($reviewid, [$attempts[3] => $writer]);
+
+        $sink = $this->redirectMessages();
+        (new dispatch_review_notices())->execute();
+        $messages = $sink->get_messages_by_component('mod_smoothlingua');
+        $current = array_filter(
+            $messages,
+            static fn(\stdClass $message): bool => str_ends_with($message->contexturl, '&reviewid=' . $reviewid),
+        );
+        self::assertCount(1, $current);
+        self::assertSame($writer, (int) reset($current)->useridto);
+        self::assertSame('teacherreviewcompleted', reset($current)->eventtype);
 
         $this->erase_teacher_feedback();
         $this->assert_marks($attempts, [0, 0, 0, 1]);
@@ -576,6 +688,25 @@ final class review_cycle_test extends advanced_testcase {
         self::assertSame('reviewed', $new['state']);
         self::assertSame('reviewed', $new['stages']['teacher']['state']);
         self::assertSame(['Replacement feedback.'], array_column($new['stages']['teacher']['confirmations'], 'comment'));
+    }
+
+    /**
+     * Сверяет полное множество попыток и адресатов точной версии.
+     *
+     * @param int $reviewid Версия.
+     * @param array<int, int> $authors Владельцы попыток с новой отметкой.
+     * @param string $status Состояние квитанций.
+     */
+    private function assert_cycle_notices(int $reviewid, array $authors, string $status = 'pending'): void {
+        global $DB;
+        $rows = $DB->get_records('smoothlingua_reviewnotice', ['workid' => $reviewid], 'id');
+        $actual = [];
+        foreach ($rows as $row) {
+            self::assertSame(['teacher', $status, null], [$row->kind, $row->status, $row->notificationid]);
+            $actual[(int) $row->attemptid] = (int) $row->recipientid;
+        }
+        self::assertCount(count($authors), $rows);
+        self::assertEquals($authors, $actual);
     }
 
     /** Историческая отметка от другой версии отображается с её собственным отзывом. */

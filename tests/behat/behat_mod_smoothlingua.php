@@ -98,15 +98,31 @@ final class behat_mod_smoothlingua extends behat_base {
      * @param array<int,int> $scopesections Идентификаторы разделов по sortindex ожидаемых выборов scope.
      */
     public function finish_import(int $jobid, int $courseid, int $userid, array $scopesections = []): void {
-        global $DB;
+        global $DB, $USER;
         $this->fixture_site();
+        $this->check($userid > 0 && (int) $USER->id === $userid, 'The active actor must own the fixture import.');
+        $this->check($courseid > 0 && $DB->record_exists('course', ['id' => $courseid]),
+            "An existing target course is required to finish fixture import $jobid.");
         for ($count = 0; $count < 5000; $count++) {
             $job = $DB->get_record('smoothlingua_import', ['id' => $jobid, 'userid' => $userid], '*', MUST_EXIST);
+            $this->check($job->courseid === null || (int) $job->courseid === $courseid,
+                "Fixture import $jobid is bound to a different course than $courseid.");
             if ($job->status === 'done') {
+                $this->check((int) $job->courseid === $courseid, "Fixture import $jobid completed without the requested course.");
                 $this->check((bool) $job->timecleaned, 'Import cleanup did not finish.');
                 return;
             }
+            if ($job->status === 'awaitingchoice' && $job->pendingaction === 'course') {
+                $accepted = choices::submit($jobid, $userid, (int) $job->choiceversion, [
+                    'type' => 'course',
+                    'courseid' => $courseid,
+                    'visible' => null,
+                ]);
+                $this->check($accepted === 'accepted', "Fixture import $jobid did not accept target course $courseid ($accepted).");
+                continue;
+            }
             if ($job->status === 'awaitingchoice' && in_array($job->pendingaction, ['root', 'scope'], true)) {
+                $this->check((int) $job->courseid === $courseid, "Fixture import $jobid needs a confirmed course before section choices.");
                 $this->choose_import_section($job, $courseid, $userid, $scopesections);
                 continue;
             }
@@ -174,6 +190,9 @@ final class behat_mod_smoothlingua extends behat_base {
         $pages = [];
         $positions = [];
         foreach ($table->getHash() as $row) {
+            if (($row['include'] ?? '') === 'no') {
+                continue;
+            }
             $pageid = ($row['page'] ?? '') ?: 'field';
             $count = $row['count'] ?? '';
             if ($count === '') {
@@ -417,6 +436,311 @@ final class behat_mod_smoothlingua extends behat_base {
         $this->getSession()->visit($url->out(false) . '&' . $query);
     }
 
+    /**
+     * @When /^I save my SmoothLingua profile navigation as "(contents|panel)" through Moodle preferences$/
+     */
+    public function save_navigation_mode(string $mode): void {
+        $preferences = new moodle_url('/user/preferences.php');
+        $playerlink = 'a[href*="/mod/smoothlingua/preferences.php"][href*="section=player"]';
+        $selector = 'select[name="navigationmode"]';
+        $this->getSession()->visit($preferences->out(false));
+        $this->find('css', $playerlink)->click();
+        if ($this->running_javascript()) {
+            $this->find('css', $selector)->selectOption($mode);
+            $this->find('css', 'input[name="submitbutton"], button[name="submitbutton"]')->click();
+        } else {
+            behat_mod_smoothlingua_preferences::submit_browserkit_player_form($this->getSession(), $mode);
+        }
+        $this->spin(
+            fn(): bool => $preferences->compare(new moodle_url($this->getSession()->getCurrentUrl()), URL_MATCH_BASE),
+            exception: new RuntimeException('Moodle did not return to the current user preferences after saving navigation.'),
+        );
+        $this->find('css', $playerlink)->click();
+        $this->check($this->find('css', $selector)->getValue() === $mode, 'The profile did not retain the selected navigation mode.');
+        $this->getSession()->visit($preferences->out(false));
+    }
+
+    /**
+     * @When /^I choose the Moodle plain text editor in my user preferences$/
+     */
+    public function use_plain_editor(): void {
+        $preferences = new moodle_url('/user/preferences.php');
+        $editorlink = 'a[href*="/user/editor.php"]';
+        $selector = 'select[name="preference_htmleditor"]';
+        $this->getSession()->visit($preferences->out(false));
+        $this->find('css', $editorlink)->click();
+        $this->find('css', $selector)->selectOption('textarea');
+        $this->find('css', 'input[name="submitbutton"], button[name="submitbutton"]')->click();
+        $this->spin(
+            fn(): bool => $preferences->compare(new moodle_url($this->getSession()->getCurrentUrl()), URL_MATCH_BASE),
+            exception: new RuntimeException('Moodle did not return to the current user preferences after saving the editor.'),
+        );
+        $this->find('css', $editorlink)->click();
+        $this->check($this->find('css', $selector)->getValue() === 'textarea', 'The profile did not retain the plain text editor.');
+        $this->getSession()->visit($preferences->out(false));
+    }
+
+    /**
+     * @When /^I open the SmoothLingua settings drawer$/
+     */
+    public function open_settings_drawer(): void {
+        $drawer = $this->find('css', '[data-sl-settings]');
+        if (!$drawer->isVisible()) {
+            $toggle = $this->find('css', 'button[data-action="toggle"][data-target="theme_boost-drawers-blocks"]');
+            $this->ensure_node_is_visible($toggle);
+            $toggle->click();
+        }
+        $this->spin(fn(): bool => $drawer->isVisible(), exception: new RuntimeException('The setting block is not visible.'));
+    }
+
+    /**
+     * @When /^I re-open the SmoothLingua drawer using the Moodle controls$/
+     */
+    public function reopen_drawer(): void {
+        $this->open_settings_drawer();
+        $this->find('css', '#theme_boost-drawers-blocks button[data-action="closedrawer"]')->click();
+        $this->spin(fn(): bool => !$this->find('css', '[data-sl-settings]')->isVisible());
+        $this->open_settings_drawer();
+    }
+
+    /**
+     * @Then /^the SmoothLingua navigation mode should be "(contents|panel)"$/
+     */
+    public function navigation_mode(string $mode): void {
+        $page = $this->getSession()->getPage();
+        $root = $this->find('css', '[data-sl-lesson]');
+        $hascontents = $mode === 'contents';
+        $this->check($root->getAttribute('data-sl-navigation-mode') === $mode, 'Incorrect lesson navigation mode.');
+        $this->check(count($page->findAll('css', '[data-sl-nav]')) === (int) $hascontents, 'Incorrect contents count.');
+        $this->check(count($root->findAll('css', '[data-sl-page-select] select[name="jump"]')) === (int) !$hascontents,
+            'Incorrect page selector count.');
+        $this->check($root->findAll('css', '[data-sl-preference], [data-sl-settings], [data-sl-statistics]') === [],
+            'A drawer control was duplicated in the lesson body.');
+    }
+
+    /**
+     * @Then /^the SmoothLingua drawer should list "(contents|panel)" blocks in "(en|ru)"$/
+     */
+    public function drawer_blocks(string $mode, string $language): void {
+        $this->navigation_mode($mode);
+        $this->document_language($language);
+        $expected = $language === 'en' ? ['Contents', 'Statistics', 'Settings'] : ['Содержание', 'Статистика', 'Настройки'];
+        if ($mode === 'panel') {
+            array_shift($expected);
+        }
+        $selectors = '.block_smoothlingua_toc, .block_smoothlingua_statistics, .block_smoothlingua_settings';
+        $blocks = $this->getSession()->getPage()->findAll('css', $selectors);
+        $titles = [];
+        foreach ($blocks as $block) {
+            $title = $block->find('css', 'h2, h3, h4, h5, h6');
+            $this->check($block->isVisible() && $title !== null && $title->isVisible(), 'Missing visible drawer heading.');
+            $titles[] = $title->getText();
+        }
+        $this->check($expected === $titles, 'Incorrect drawer block order or title.');
+    }
+
+    /**
+     * @Then /^the SmoothLingua "(contents|panel)" navigation should show only "([^"]+)" as the current page$/
+     */
+    public function selected_navigation_title(string $mode, string $expected): void {
+        $this->navigation_mode($mode);
+        $page = $this->getSession()->getPage();
+        $selector = $mode === 'contents' ? '[data-sl-nav] a[aria-current="page"]' : '[data-sl-page-select] option[selected]';
+        $current = $page->findAll('css', $selector);
+        $this->check(count($current) === 1 && $current[0]->getText() === $expected, 'Incorrect active navigation title.');
+        $navigation = $this->find('css', $mode === 'contents' ? '[data-sl-nav]' : '[data-sl-page-select]');
+        $this->check(preg_match('/(?:\(Completed\)|\(завершено\)|%|practice pages completed)/u', $navigation->getText()) === 0,
+            'A completion label or progress counter leaked into page navigation.');
+    }
+
+    /**
+     * @Then /^the SmoothLingua document language should be "(en|ru)"$/
+     */
+    public function document_language(string $language): void {
+        $actual = $this->find('css', 'html')->getAttribute('lang');
+        $this->check($actual === $language, 'Incorrect language of the Moodle document: ' . $actual);
+    }
+
+    /**
+     * @When /^I select SmoothLingua page "([^"]+)" in the "(contents|panel)" navigation$/
+     */
+    public function select_lesson_page(string $label, string $mode): void {
+        if ($mode === 'contents') {
+            if ($this->running_javascript()) {
+                $this->open_settings_drawer();
+            }
+            $this->find('named_exact', ['link', $label], false, $this->find('css', '[data-sl-nav]'))->click();
+            return;
+        }
+        $form = $this->find('css', '[data-sl-page-select] form');
+        $this->check($form->getAttribute('method') === 'post' && str_ends_with($form->getAttribute('action') ?? '', '/course/jumpto.php')
+            && $form->find('css', 'input[name="sesskey"]')?->getValue() !== null, 'The page selector must use the Moodle form.');
+        $select = $this->find('css', 'select[name="jump"]', false, $form);
+        $id = $select->getAttribute('id');
+        $this->check($id !== null && $id !== '' && count($form->findAll('css', 'label[for="' . $id . '"]')) === 1,
+            'The page selector needs one linked label.');
+        $before = $this->getSession()->getCurrentUrl();
+        $select->selectOption($label);
+        $this->check($before === $this->getSession()->getCurrentUrl(), 'Selecting a page unexpectedly navigated.');
+        $submit = $this->find('css', 'input[type="submit"]', false, $form);
+        $locale = $this->find('css', 'html')->getAttribute('lang');
+        $this->check($submit->getValue() === ($locale === 'ru' ? 'Показать' : 'Show'), 'Incorrect page selector button name.');
+        $submit->click();
+    }
+
+    /**
+     * @Then /^the SmoothLingua page heading should be "([^"]+)"$/
+     */
+    public function page_heading(string $expected): void {
+        $heading = $this->find('css', '[data-sl-protected] > h3[id][tabindex="-1"]');
+        $this->check($heading->getText() === $expected, 'Incorrect current page heading.');
+        $id = $heading->getAttribute('id');
+        $this->check(count($this->getSession()->getPage()->findAll('css', 'a[href="#' . $id . '"]')) === 1,
+            'The page heading needs one skip link.');
+    }
+
+    /**
+     * @When /^I follow the SmoothLingua footer "(previous|next)"$/
+     */
+    public function follow_lesson_footer(string $direction): void {
+        $rel = $direction === 'previous' ? 'prev' : 'next';
+        $link = $this->find('css', '[data-sl-footer-navigation] nav a[rel="' . $rel . '"]');
+        if ($this->running_javascript()) {
+            $link->focus();
+            $this->execute('behat_general::i_press_named_key', ['', 'enter']);
+        } else {
+            $link->click();
+        }
+    }
+
+    /**
+     * @Then /^the SmoothLingua footer should list these targets:$/
+     */
+    public function footer_targets(TableNode $table): void {
+        $expected = $table->getHash();
+        $footer = $this->find('css', '[data-sl-footer-navigation]');
+        $this->check(count($footer->findAll('css', 'nav')) === (int) ($expected !== []), 'Incorrect footer landmark count.');
+        $links = $footer->findAll('css', 'nav a');
+        $this->check(count($links) === count($expected), 'Incorrect footer link count.');
+        foreach ($links as $index => $link) {
+            $row = $expected[$index];
+            $url = new moodle_url($link->getAttribute('href'));
+            $this->check($link->getAttribute('rel') === $row['rel'] && $link->getText() === $row['label'],
+                'Incorrect footer direction or label.');
+            $this->check($url->get_path() === '/mod/smoothlingua/view.php'
+                && array_diff(array_keys($url->params()), ['id', 'page']) === []
+                && (string) $url->get_param('id') === (string) $this->lessons[$row['activity']]->cmid
+                && $url->get_param('page') === hash('sha256', $row['page']), 'Incorrect footer URL.');
+        }
+    }
+
+    /**
+     * @Given /^the SmoothLingua lesson "([^"]+)" with one page is published in "([^"]+)"$/
+     */
+    public function publish_single_page(string $name, string $course): void {
+        $id = strtolower(str_replace(' ', '-', $name));
+        $page = $this->page($id, $name, [$this->body($id . '-note', 'text', $name . ' material')]);
+        $this->publish($name, $course, $id, $name, [$page]);
+    }
+
+    /**
+     * @Given /^the test user "([^"]+)" has Moodle profile language "(en|ru)"$/
+     */
+    public function fixture_language(string $username, string $language): void {
+        $this->fixture_site();
+        $user = \core\user::get_user_by_username($username, 'id', null, MUST_EXIST);
+        $user->lang = $language;
+        \core\user::update_user($user, false);
+    }
+
+    /**
+     * @When /^I enter the SmoothLingua lesson "([^"]+)" from course format "(topics|singleactivity)"$/
+     */
+    public function enter_from_course(string $name, string $format): void {
+        if ($format === 'topics') {
+            $this->find('named_exact', ['link', $name])->click();
+        }
+        $cmid = $this->find('css', '[data-sl-lesson]')->getAttribute('data-sl-cmid');
+        $this->check($cmid === (string) $this->lessons[$name]->cmid, 'The course opened the wrong lesson.');
+    }
+
+    /**
+     * @Then /^the SmoothLingua primary heading should be "([^"]*)"$/
+     */
+    public function primary_heading(string $expected): void {
+        $headings = $this->getSession()->getPage()->findAll('css', 'h1');
+        $this->check(count($headings) === 1 && $headings[0]->getText() === $expected,
+            'Expected one literal H1 for the published lesson title.');
+    }
+
+    /**
+     * @When /^I follow the "([^"]+)" course breadcrumb$/
+     */
+    public function follow_course_breadcrumb(string $course): void {
+        global $DB;
+        $courseid = $DB->get_field('course', 'id', ['shortname' => $course], MUST_EXIST);
+        $link = $this->find('css', '.breadcrumb a[href*="/course/view.php?id=' . $courseid . '"]');
+        $this->ensure_node_is_visible($link);
+        $link->click();
+    }
+
+    /**
+     * @Given /^the SmoothLingua lesson "([^"]+)" uses the Moodle course format "(topics|social)"$/
+     */
+    public function fixture_course_format(string $name, string $format): void {
+        global $CFG;
+        $this->fixture_site();
+        require_once($CFG->dirroot . '/course/lib.php');
+        update_course((object) ['id' => $this->lessons[$name]->courseid, 'format' => $format]);
+    }
+
+    /**
+     * @Given /^Moodle places SmoothLingua lesson "([^"]+)" before "([^"]+)"$/
+     */
+    public function place_lesson_before(string $name, string $before): void {
+        $this->fixture_site();
+        $lesson = $this->lessons[$name];
+        $destination = $this->lessons[$before];
+        $this->check($lesson->courseid === $destination->courseid, 'Both lessons must belong to the same fixture course.');
+        $actions = \core_courseformat\formatactions::cm($lesson->courseid);
+        $this->check($actions->move_before($lesson->cmid, $destination->cmid), 'Moodle could not move the fixture lesson.');
+    }
+
+    /**
+     * @Given /^Moodle places SmoothLingua lesson "([^"]+)" inside subsection "([^"]+)" after lesson "([^"]+)"$/
+     */
+    public function place_lesson_in_subsection(string $name, string $subsection, string $after): void {
+        $this->fixture_site();
+        $lesson = $this->lessons[$name];
+        $before = $this->lessons[$after];
+        $this->check($lesson->courseid === $before->courseid, 'Both lessons must belong to the same fixture course.');
+        $section = behat_util::get_data_generator()->create_module('subsection', ['course' => $lesson->courseid, 'name' => $subsection]);
+        $subsectioncmid = (int) $section->cmid;
+        $actions = \core_courseformat\formatactions::cm($lesson->courseid);
+        $this->check($actions->move_before($before->cmid, $subsectioncmid), 'Moodle could not place the first lesson.');
+        $target = get_fast_modinfo($lesson->courseid)->get_cm($subsectioncmid)->get_delegated_section_info();
+        $this->check($target !== null && $actions->move_end_section($lesson->cmid, (int) $target->id),
+            'Moodle could not place the next lesson in its subsection.');
+    }
+
+    /**
+     * @When /^the mounted Cedar lesson becomes stale because of "(revoked access|a revised owner)"$/
+     */
+    public function stale_cedar_view(string $reason): void {
+        if ($reason === 'revoked access') {
+            $this->execute('behat_mod_smoothlingua_assignment_player::prohibit_capability', ['view', 'student', 'Cedar fieldwork']);
+            return;
+        }
+        $this->execute('behat_mod_smoothlingua_assignment_player::watch_revision_refresh');
+        $lesson = $this->lessons['Cedar fieldwork'];
+        $doc = $lesson->doc;
+        $task = &$doc['pages'][0]['nodes'][0]['nodes'][1];
+        $this->check($task['id'] === 'sharedjob', 'Unexpected common work fixture.');
+        $task['id'] = 'newshared';
+        $task['data'][0]['value'] = 'Updated common work';
+        $this->publish('Cedar fieldwork', $lesson->shortcourse, $doc['id'], $doc['title'], $doc['pages']);
+    }
+
     /** Возвращает исходный идентификатор ноды только внутри данного урока. */
     private function nodeid(string $name, string $sourceid): int {
         global $DB;
@@ -630,8 +954,10 @@ final class behat_mod_smoothlingua extends behat_base {
         $name = json_encode($title, JSON_THROW_ON_ERROR);
         $values = json_encode($args, JSON_THROW_ON_ERROR);
         return $this->evaluate_script("(function(args) {
-            const toggle = [...document.querySelectorAll('[data-sl-entry=exercise] button')].find(b =>
-                b.textContent.trim() === $name || b.getAttribute('aria-label') === $name);
+            const toggle = [...document.querySelectorAll('[data-sl-entry=exercise] button')].find(button =>
+                button.textContent.trim() === $name || button.getAttribute('aria-label') === $name
+                || (button.hasAttribute('data-sl-disclosure')
+                    && button.querySelector('[data-sl-card-title-text]')?.textContent.trim() === $name));
             if (!toggle) throw Error('Exercise heading missing: ' + $name);
             const el = toggle.closest('[data-sl-entry=exercise]');
             const inputs = [...el.querySelectorAll('input[type=text],textarea')];
@@ -954,12 +1280,50 @@ JS, [$this->subtitleurl]);
         $this->execute_script(<<<'JS'
             const qa = window.slBehat = {requests: [], events: [], notices: [], errors: [], fields: new Set(),
                 edits: new Map(), local: new Map(Object.entries(localStorage)), session: new Map(Object.entries(sessionStorage))};
-            function inspect(method, url, body) {
+            const lesson = document.querySelector('[data-sl-lesson][data-sl-contextid]');
+            const autosave = 'tiny_autosave_update_session';
+
+            function matchesMoodleEditor(method, url, body, credentials) {
+                const config = window.M?.cfg;
+                const route = config?.wwwroot && new URL(config.wwwroot + '/lib/ajax/service.php');
+                const session = url.searchParams.getAll('sesskey');
+                if (!route || url.pathname !== route.pathname || method !== 'POST' || credentials !== 'same-origin'
+                        || !config.sesskey || session.length !== 1 || session[0] !== config.sesskey
+                        || url.searchParams.get('info') !== autosave) {
+                    return false;
+                }
+                let calls;
+                try { calls = JSON.parse(body); } catch { return false; }
+                const call = Array.isArray(calls) && calls.length === 1 ? calls[0] : null;
+                const args = call?.args;
+                if (call?.index !== 0 || call.methodname !== autosave || !args
+                        || Object.keys(args).sort().join(',') !== 'contextid,drafttext,elementid,pagehash,pageinstance'
+                        || typeof args.drafttext !== 'string' || typeof args.elementid !== 'string' || !lesson
+                        || !Number.isSafeInteger(args.contextid) || args.contextid <= 0
+                        || String(args.contextid) !== lesson.dataset.slContextid) {
+                    return false;
+                }
+                const field = document.getElementById(args.elementid);
+                const editor = window.tinyMCE?.get(args.elementid);
+                return Boolean(field?.matches('textarea[data-sl-answer-editor="tiny"][data-sl-logical-field-id]')
+                    && field.closest('[data-sl-lesson]') === lesson && editor?.targetElm === field
+                    && editor.options.get('moodle:contextid') === args.contextid
+                    && editor.options.get('tiny_autosave/plugin:pagehash') === args.pagehash
+                    && editor.options.get('tiny_autosave/plugin:pageinstance') === args.pageinstance);
+            }
+
+            function inspect(method, url, body, credentials = '') {
                 const u = new URL(url, location.href);
                 if (u.origin !== location.origin) return;
                 const text = typeof body === 'string' ? body : body instanceof URLSearchParams ? body.toString() : '';
-                const req = {method: method.toUpperCase(), path: u.pathname, query: u.searchParams.get('info'), body: text};
-                qa.requests.push(req);
+                const verb = method.toUpperCase();
+                const query = u.searchParams.get('info');
+                if (query?.split(',').includes(autosave) || /"methodname"\s*:\s*"tiny_autosave_update_session"/.test(text)) {
+                    qa.requests.push({method: verb, path: u.pathname, query: autosave, body: '',
+                        editorAutosave: matchesMoodleEditor(verb, u, text, credentials)});
+                    return;
+                }
+                qa.requests.push({method: verb, path: u.pathname, query, body: text});
             }
             if (!window.slBehatInstalled) {
                 window.slBehatInstalled = true;
@@ -982,7 +1346,8 @@ JS, [$this->subtitleurl]);
                 window.fetch = function(input, init) {
                     const result = fetchOriginal.apply(this,arguments);
                     try {
-                        window.slBehat.inspect(init?.method || input.method || 'GET',input.url || input,init?.body);
+                        window.slBehat.inspect(init?.method || input.method || 'GET', input.url || input, init?.body,
+                            init?.credentials ?? input.credentials);
                     } catch(error) {
                         window.slBehat.errors.push('Fetch observation: '+error.name);
                     }
@@ -1030,11 +1395,15 @@ JS);
     }
 
     /**
-     * @Then /^the SmoothLingua widget actions should have made no learning writes or persistent drafts$/
+     * Запрещает учебные записи и перенос черновика. По явному шагу учитывает отдельно штатный TinyMCE.
+     *
+     * @param string $editorautosave Суффикс шага для наблюдения за собственным TinyMCE.
+     * @Then /^the SmoothLingua widget actions should have made no learning writes or persistent drafts( except for bound Moodle TinyMCE autosave)?$/
      */
-    public function no_widget_writes(): void {
-        $reason = $this->evaluate_script(<<<'JS'
-            (() => {
+    public function no_widget_writes(string $editorautosave = ''): void {
+        $allow = json_encode($editorautosave !== '', JSON_THROW_ON_ERROR);
+        $script = <<<'JS'
+            ((allowEditorAutosave) => {
                 const q = window.slBehat;
                 if (!q) return 'Missing observation';
                 if(q.errors.length) return q.errors.join(', ');
@@ -1042,6 +1411,10 @@ JS);
                     'core_output_load_template_with_dependencies','core_user_update_user_preferences','core_session_touch']);
                 const drafts = [...new Set([...q.fields, ...q.edits.values()])].filter(Boolean);
                 for (const r of q.requests) {
+                    if (Object.hasOwn(r, 'editorAutosave')) {
+                        if (allowEditorAutosave && r.editorAutosave === true) continue;
+                        return 'Unexpected or unbound Moodle TinyMCE autosave';
+                    }
                     if (drafts.some(value => r.body.includes(value))) return 'Draft in request to ' + r.path;
                     if (['GET','HEAD'].includes(r.method)) continue;
                     if (!r.path.includes('/lib/ajax/service.php')) return r.method + ' ' + r.path;
@@ -1060,8 +1433,9 @@ JS);
                 if ([...document.querySelectorAll('[data-sl-lesson] button[type=submit]')].some(b =>
                     /submit|save answer|grade|check answers/i.test(b.textContent))) return 'Learning submit control in lesson';
                 return '';
-            })()
-JS);
+            })
+JS;
+        $reason = $this->evaluate_script("$script($allow)");
         $this->check($reason === '', 'Unexpected learning action, posted field, or persistent draft: ' . $reason);
     }
 
@@ -1069,14 +1443,18 @@ JS);
      * @Then /^the SmoothLingua protected content, lesson heading and both lesson navigations should be unavailable$/
      */
     public function content_unavailable(): void {
-        $valid = $this->evaluate_script(<<<'JS'
+        $this->spin(fn(): bool => (bool) $this->evaluate_script(<<<'JS'
             (() => {
-                const content = document.querySelector('[role="main"]')?.textContent ?? '';
-                return !document.querySelector('[data-sl-lesson] h2,[data-sl-entry],[data-sl-page-select],.block_smoothlingua_toc nav')
-                    && ['North field work', 'South field work', 'Common field notice'].every(text => !content.includes(text));
+                const exit = document.querySelector('[data-sl-lesson] [data-sl-exit]:not([hidden])');
+                const inaccessible = selector => [...document.querySelectorAll(selector)]
+                    .every(node => node.hidden && node.inert);
+                return !!exit?.getClientRects().length
+                    && ![...document.querySelectorAll('h1')].some(node => node.textContent.includes('Cedar fieldwork'))
+                    && !document.querySelector('[data-sl-entry], [data-sl-page-select], [data-sl-footer-navigation]')
+                    && inaccessible('[data-sl-nav], [data-sl-statistics], [data-sl-settings]')
+                    && !document.querySelector('[role="main"]')?.textContent.includes('Common field notice');
             })()
-JS);
-        $this->check($valid, 'Protected content or navigation remains.');
+JS), exception: new RuntimeException('The protected view did not conceal the lesson and show its exit.'));
     }
 
     /** Открывает только адрес текущего Moodle в существующем браузерном сеансе. */
@@ -1175,6 +1553,53 @@ JS, [$url, $binary]);
             const stock = root.querySelector('.video-js');
             $body
         })($values)");
+    }
+
+    /**
+     * Сверяет раскрытие по исходным ID материала или принятого ключа, включая скрытые оболочки.
+     *
+     * @param TableNode $cards Исходные ID нод и ожидаемые значения aria-expanded.
+     * @Then /^the SmoothLingua authored disclosures should be:$/
+     */
+    public function authored_disclosures(TableNode $cards): void {
+        foreach ($cards->getRows() as [$source, $expanded]) {
+            $identity = json_encode([$source, hash('sha256', $source), $expanded], JSON_THROW_ON_ERROR);
+            $this->spin(fn(): bool => (bool) $this->evaluate_script(<<<JS
+                (([source, locator, expanded]) => {
+                    const lesson = document.querySelector('[data-sl-lesson]');
+                    if (!lesson) return false;
+                    const nodes = [...lesson.querySelectorAll('[data-sl-node-source="' + CSS.escape(source) + '"]')];
+                    const links = [...lesson.querySelectorAll('a[href]')].filter(link => {
+                        const url = new URL(link.href, location.href);
+                        return url.pathname.endsWith('/mod/smoothlingua/card.php') && url.searchParams.get('node') === locator;
+                    });
+                    const owner = nodes[0] ?? links[0]?.closest('[data-sl-entry]');
+                    const buttons = [...(owner?.querySelectorAll('button[data-sl-disclosure]') ?? [])]
+                        .filter(button => button.closest('[data-sl-entry]') === owner);
+                    const id = buttons[0]?.getAttribute('aria-controls');
+                    const panel = id ? document.getElementById(id) : null;
+                    return nodes.length <= 1 && buttons.length === 1
+                        && owner.contains(panel) && buttons[0].getAttribute('aria-expanded') === expanded
+                        && panel.hidden === (expanded === 'false')
+                        && document.querySelectorAll('[id="' + CSS.escape(id) + '"]').length === 1;
+                })($identity)
+                JS), exception: new RuntimeException("Disclosure $source did not reach aria-expanded=$expanded."));
+        }
+    }
+
+    /**
+     * Проверяет штатный запрос ветви по наблюдению браузера вокруг действий ученика.
+     *
+     * @Then /^the browser should have requested a native SmoothLingua work variant$/
+     */
+    public function requested_work_variant(): void {
+        $this->check((bool) $this->evaluate_script(<<<'JS'
+            window.slBehat?.requests.some(request => request.method === 'POST'
+                && request.path.endsWith('/lib/ajax/service.php')
+                && request.body.startsWith('[') && JSON.parse(request.body).some(call =>
+                    call.methodname === 'core_get_fragment' && call.args?.component === 'mod_smoothlingua'
+                    && call.args?.callback === 'work_variant'))
+            JS), 'The branch button did not request a native SmoothLingua work_variant fragment.');
     }
 
     /**

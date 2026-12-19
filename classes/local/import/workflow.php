@@ -111,7 +111,7 @@ final class workflow {
             return [];
         }
         return match ($status) {
-            'queued', 'running', 'retrying', 'awaitingchoice' => ['pause', 'cleanup'],
+            'queued', 'running', 'retrying', 'awaitingchoice' => ['pause'],
             'paused' => ['resume', 'cleanup'],
             'done', 'failed' => ['cleanup'],
             default => [],
@@ -258,7 +258,7 @@ final class workflow {
         global $DB;
 
         if ($job->activepieceid === null && $job->phase === 'planning' && $job->terminaltarget === null
-                && in_array($job->pendingaction, ['course', 'createcourse', 'root', 'scope'], true)
+                && in_array($job->pendingaction, ['course', 'root', 'scope'], true)
                 && ($job->pendingaction !== 'scope' || $DB->record_exists('smoothlingua_imp_scope', [
                     'id' => $job->choicescopeid, 'importid' => $job->id,
                 ]))) {
@@ -284,7 +284,8 @@ final class workflow {
     private static function request_cleanup_locked(stdClass $job, ?stdClass $piece, int $now): void {
         global $DB;
 
-        if ($job->activepieceid === null && (int) $job->timecleaned > 0 && (int) $job->timefinished > 0
+        if ($job->activepieceid === null && $job->pendingaction === null && $job->choicescopeid === null
+                && (int) $job->timecleaned > 0 && (int) $job->timefinished > 0
                 && (self::terminal($job) || ($job->status === 'cleanupblocked' && $job->terminaltarget === 'purged'))) {
             self::finish_job($job, 'purged', $now);
             return;
@@ -632,12 +633,20 @@ final class workflow {
     /**
      * Запрещает дальнейшую публикацию задания перед обезличиванием.
      *
+     * Вызывающий удерживает job lock и общую транзакцию Privacy API.
+     *
      * @param int $importid Идентификатор задания.
-     * @throws \moodle_exception Если блокировка занята и операцию нужно повторить.
+     * @param int $userid Подтверждённый владелец задания.
      */
-    public static function cancel_for_privacy(int $importid): void {
-        if (!self::cancel_job($importid, null, 'importactorunavailable', [])) {
-            throw new \moodle_exception('importdefer_lock', 'mod_smoothlingua');
+    public static function cancel_for_privacy_fenced(int $importid, int $userid): void {
+        global $DB;
+
+        $DB->mark_tables_for_primary(
+            'smoothlingua_import', 'smoothlingua_imp_piece', 'smoothlingua_imp_lesson', 'smoothlingua_imp_scope',
+        );
+        $job = $DB->get_record('smoothlingua_import', ['id' => $importid, 'userid' => $userid]);
+        if ($job !== false && !self::terminal($job)) {
+            self::cancel_locked($job, 'importactorunavailable', []);
         }
     }
 
@@ -655,6 +664,7 @@ final class workflow {
         if ($courseid <= 0) {
             return;
         }
+        $DB->mark_tables_for_primary('smoothlingua_import');
         $afterid = 0;
         $busy = false;
         do {
@@ -771,7 +781,7 @@ final class workflow {
             self::finish_job($job, $job->terminaltarget, $now);
             return;
         }
-        if ($job->terminaltarget !== null || !in_array($job->pendingaction, ['course', 'createcourse', 'root', 'scope'], true)
+        if ($job->terminaltarget !== null || !in_array($job->pendingaction, ['course', 'root', 'scope'], true)
                 || ($job->pendingaction === 'scope' && (int) $job->choicescopeid <= 0)) {
             throw new \coding_exception('Import step has no continuation or valid choice');
         }
@@ -786,6 +796,7 @@ final class workflow {
             'lastchoice' => null,
             'timemodified' => $now,
         ]);
+        notice::record((int) $job->id, 'needschoice', (int) $piece->id, $now);
     }
 
     /**
@@ -1036,6 +1047,11 @@ final class workflow {
         $DB->update_record('smoothlingua_import', [
             'id' => $job->id, 'status' => 'cleanupblocked', 'nextcheck' => null, 'timemodified' => $now,
         ]);
+        match ($job->terminaltarget) {
+            'failed' => notice::record((int) $job->id, 'failed', 0, $now),
+            'done' => notice::record((int) $job->id, 'blockedcleanup', (int) $piece->id, $now),
+            'purged' => notice::record((int) $job->id, 'blockedpurge', 0, $now),
+        };
     }
 
     /**
@@ -1047,9 +1063,17 @@ final class workflow {
     public static function block_purge(int $importid, string $code): void {
         global $DB;
 
-        $DB->update_record('smoothlingua_import', self::job_diagnostic($code, ['subjectid' => $importid]) + [
-            'id' => $importid, 'status' => 'cleanupblocked', 'nextcheck' => null, 'timemodified' => time(),
-        ]);
+        $now = time();
+        $transaction = $DB->start_delegated_transaction();
+        try {
+            $DB->update_record('smoothlingua_import', self::job_diagnostic($code, ['subjectid' => $importid]) + [
+                'id' => $importid, 'status' => 'cleanupblocked', 'nextcheck' => null, 'timemodified' => $now,
+            ]);
+            notice::record($importid, 'blockedpurge', 0, $now);
+        } catch (Throwable $exception) {
+            $transaction->rollback($exception);
+        }
+        $transaction->allow_commit();
     }
 
     /**
@@ -1079,6 +1103,9 @@ final class workflow {
             'timefinished' => $job->timefinished ?? $now,
             'timemodified' => $now,
         ]);
+        if ($target !== 'purged') {
+            notice::record((int) $job->id, $target === 'done' ? 'complete' : 'failed', 0, $now);
+        }
     }
 
     /**
@@ -1265,15 +1292,15 @@ final class workflow {
     }
 
     /**
-     * Владеет блокировкой задания при отмене из Privacy API или события курса.
+     * Владеет блокировкой задания при отмене из события курса.
      *
      * @param int $importid Идентификатор задания.
-     * @param int|null $courseid Ожидаемый курс при отмене из события.
+     * @param int $courseid Ожидаемый курс.
      * @param string $code Код отказа.
      * @param array $params Безопасные диагностические параметры.
      * @return bool Получена ли блокировка.
      */
-    private static function cancel_job(int $importid, ?int $courseid, string $code, array $params): bool {
+    private static function cancel_job(int $importid, int $courseid, string $code, array $params): bool {
         global $DB;
 
         $factory = lock_config::get_lock_factory('mod_smoothlingua_import');
@@ -1286,7 +1313,7 @@ final class workflow {
                 'smoothlingua_import', 'smoothlingua_imp_piece', 'smoothlingua_imp_lesson', 'smoothlingua_imp_scope',
             );
             $job = $DB->get_record('smoothlingua_import', ['id' => $importid]);
-            if ($job !== false && !self::terminal($job) && ($courseid === null || (int) $job->courseid === $courseid)) {
+            if ($job !== false && !self::terminal($job) && (int) $job->courseid === $courseid) {
                 self::cancel_locked($job, $code, $params);
             }
         } finally {

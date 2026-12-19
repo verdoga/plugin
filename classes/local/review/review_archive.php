@@ -54,8 +54,8 @@ final class review_archive {
             'feedback',
         ],
         'responsevalue' => [
-            'responseid', 'sortindex', 'inputindex', 'choiceindex', 'placeindex', 'textvalue', 'itemlabel', 'choicelabel',
-            'iscorrect',
+            'responseid', 'sortindex', 'inputindex', 'choiceindex', 'placeindex', 'textvalue', 'textformat', 'itemlabel',
+            'choicelabel', 'iscorrect',
         ],
     ];
 

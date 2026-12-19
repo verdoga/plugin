@@ -19,6 +19,7 @@ declare(strict_types=1);
 namespace mod_smoothlingua\local\import;
 
 use core\context\system;
+use core\exception\invalid_parameter_exception;
 use core\exception\moodle_exception;
 use core\exception\required_capability_exception;
 use PHPUnit\Framework\Attributes\CoversClass;
@@ -57,7 +58,7 @@ final class status_page_multifill_test extends \advanced_testcase {
             'entryname' => 'lessons/Урок-004.json',
             'field' => 'body',
             'reason' => $reason,
-            'nodesourceid' => "  Узел/🧩\t\0\r\n<em>\"'&</em>  ",
+            'nodesourceid' => "  Узел/🧩\t\0\r\n<em>\"'&</em> &lt;b&gt;  ",
             'bodyindex' => 2,
             'byteoffset' => 0,
             'line' => 1,
@@ -268,6 +269,19 @@ final class status_page_multifill_test extends \advanced_testcase {
             'site configuration only' => ['moodle/site:config'],
             'package import only' => ['mod/smoothlingua:import'],
         ];
+    }
+
+    /** Идентификатор отчёта с нулём или знаком минус не превращается в запрос списка. */
+    #[DataProvider('invalid_report_ids')]
+    public function test_report_requires_a_positive_id(int $id): void {
+        $this->setAdminUser();
+        $this->expectException(invalid_parameter_exception::class);
+        status_page::get($id, (int) get_admin()->id);
+    }
+
+    /** @return array<string, array{int}> Недопустимые целые идентификаторы. */
+    public static function invalid_report_ids(): array {
+        return ['ноль' => [0], 'отрицательное число' => [-1]];
     }
 
     /**

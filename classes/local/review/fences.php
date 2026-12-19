@@ -18,6 +18,7 @@ declare(strict_types=1);
 
 namespace mod_smoothlingua\local\review;
 
+use mod_smoothlingua\local\content\identity;
 use core\lock\lock;
 use core\lock\lock_config;
 use mod_smoothlingua\local\assignment\cycle;
@@ -58,7 +59,7 @@ final class fences {
         try {
             $locks[] = self::require_lock(deletion_fence::lock_course($courseid, 0, 30));
             $publication = lock_config::get_lock_factory('mod_smoothlingua_import');
-            $locks[] = self::require_lock($publication->get_lock('lesson:' . $lessonsourcekey, 0, 30));
+            $locks[] = self::require_lock($publication->get_lock(identity::lesson_lock_key($courseid, $lessonsourcekey), 0, 30));
             if ($assignmentid !== null) {
                 $locks[] = self::require_lock(cycle::lock_assignment($assignmentid));
             }

@@ -17,74 +17,29 @@
 {{!
     @template mod_smoothlingua/lesson_managed_fragment
 
-    Подтверждённый результат чтения управляемого варианта.
-
-    Classes required for JS:
-    * none
-
-    Data attributes required for JS:
-    * data-sl-fragment Оболочка ответа Moodle Fragment API.
-    * data-sl-outcome, data-sl-page, data-sl-block, data-sl-branch Итог и проверенные координаты.
-    * data-sl-canonical-url, data-sl-choices Канонический маршрут и подтверждённые ветви.
-    * data-sl-keep-keys, data-sl-nav-key, data-sl-branch-key Ключи сопоставимости областей.
-    * data-sl-reason Локализованная причина для единственной строки статуса урока.
-    * data-sl-fragment-target, data-sl-fragment-select, data-sl-fragment-nav Области замены.
-
-    Context variables required for this template:
-    * outcome, denied, refresh Итог selected, denied или refresh и соответствующие признаки.
-    * page, block, branch Подтверждённые координаты. Ветвь задана при selected.
-    * canonicalurl, hascanonicalurl Допущенный адрес чтения и признак его наличия.
-    * selectedchoicesjson, keepkeysjson, navkey, branchkey Карты и ключи подтверждённого состояния.
-    * reason Готовый локализованный текст или пустая строка.
-    * target Допущенный контекст lesson_variant или false. При denied панели пусты.
-    * navchanged, selecthtml, navigation Изменение навигации и контексты её двух областей.
+    Конверт чтения ветви или владельца работы. Допущённый результат несёт маркеры CM, просмотра
+    и его проекций. Refresh содержит только маршрут актуального чтения.
 
     Example context (json):
-    {
-        "outcome": "refresh",
-        "denied": false,
-        "refresh": true,
-        "page": "",
-        "block": 10,
-        "branch": "",
-        "canonicalurl": "/mod/smoothlingua/view.php?id=42",
-        "hascanonicalurl": true,
-        "selectedchoicesjson": "{}",
-        "keepkeysjson": "{}",
-        "navkey": "",
-        "branchkey": "",
-        "reason": "This variant could not be opened.",
-        "target": false,
-        "navchanged": false,
-        "selecthtml": "",
-        "navigation": false
-    }
+    {"outcome":"refresh","refresh":true,"cmid":4,"navigationmode":"contents","block":10}
 }}
 {{#workresponse}}
     {{#refreshurl}}
         <div data-sl-work-response data-sl-refresh-url="{{.}}" data-sl-reason="{{reason}}"></div>
     {{/refreshurl}}
     {{#card}}
-        <div data-sl-work-response data-sl-page="{{page}}" data-sl-view-nonce="{{viewnonce}}"
+        <div data-sl-work-response data-sl-cmid="{{cmid}}" data-sl-page="{{page}}" data-sl-view-nonce="{{viewnonce}}"
+            data-sl-player-preferences="{{preferencesjson}}"
             data-sl-keep-keys="{{keepkeysjson}}" data-sl-branch-keys="{{branchkeysjson}}" data-sl-view-keys="{{viewkeysjson}}">
             {{> mod_smoothlingua/lesson_node }}
         </div>
     {{/card}}
-    {{#worknavigation}}
-        <div data-sl-work-navigation>
-            <div data-sl-fragment-select>
-                {{> mod_smoothlingua/lesson_page_select }}
-            </div>
-            <div data-sl-fragment-nav>
-                {{#navigation}}
-                    {{> mod_smoothlingua/lesson_navigation }}
-                {{/navigation}}
-            </div>
-        </div>
-    {{/worknavigation}}
 {{/workresponse}}
 {{^workresponse}}
 <div data-sl-fragment
+    data-sl-cmid="{{cmid}}"
+    data-sl-navigation-mode="{{navigationmode}}"
+    {{^refresh}}data-sl-player-preferences="{{preferencesjson}}"{{/refresh}}
     data-sl-outcome="{{outcome}}"
     data-sl-page="{{page}}"
     data-sl-block="{{block}}"
@@ -123,15 +78,23 @@
             {{/denied}}
         </div>
         {{#navchanged}}
-            <div data-sl-fragment-select>
-                {{> mod_smoothlingua/lesson_page_select }}
-            </div>
-            <div data-sl-fragment-nav>
-                {{#navigation}}
-                    {{> mod_smoothlingua/lesson_navigation }}
-                {{/navigation}}
+            {{#panelmode}}
+                <div data-sl-fragment-select>
+                    {{#navigation}}{{> mod_smoothlingua/lesson_page_select }}{{/navigation}}
+                </div>
+            {{/panelmode}}
+            {{^panelmode}}
+                <div data-sl-fragment-nav>
+                    {{#navigation}}{{> mod_smoothlingua/lesson_navigation }}{{/navigation}}
+                </div>
+            {{/panelmode}}
+            <div data-sl-fragment-footer>
+                {{#footernavigation}}{{> mod_smoothlingua/lesson_footer_navigation }}{{/footernavigation}}
             </div>
         {{/navchanged}}
+        {{#statistics}}
+            <div data-sl-fragment-statistics>{{> mod_smoothlingua/lesson_statistics }}</div>
+        {{/statistics}}
     {{/refresh}}
 </div>
 {{/workresponse}}

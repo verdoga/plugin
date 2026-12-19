@@ -78,6 +78,7 @@ final class review_privacy_test extends provider_testcase {
         $peerkey = $this->confirm_review($peer, $reviewid, 'peer', self::PEER_COMMENT);
         $teacherkey = $this->confirm_review($this->teacherid, $reviewid, 'teacher', self::TEACHER_COMMENT);
         self::assertSame([1, 1], $this->attempt_flags($attemptid));
+        $this->assert_pending_notice_states($reviewid, $author, $attemptid, ['peer' => 'pending', 'teacher' => 'pending']);
         $this->setAdminUser();
         $peeruser = \core_user::get_user($peer, '*', MUST_EXIST);
         $approved = new approved_contextlist($peeruser, self::COMPONENT, [$context->id]);
@@ -85,6 +86,7 @@ final class review_privacy_test extends provider_testcase {
 
         provider::delete_data_for_user($approved);
         self::assertSame([0, 1], $this->attempt_flags($attemptid));
+        $this->assert_pending_notice_states($reviewid, $author, $attemptid, ['peer' => 'skipped', 'teacher' => 'pending']);
         $fresh = $this->decision($reviewid, 'peer');
         self::assertSame('pending', $fresh->state);
         self::assertSame($peer, (int) $fresh->recipientid);
@@ -103,6 +105,25 @@ final class review_privacy_test extends provider_testcase {
         provider::delete_data_for_users(new approved_userlist($context, self::COMPONENT, [$author]));
         self::assertFalse($DB->record_exists('smoothlingua_attempt', ['id' => $attemptid]));
         $this->assert_review_removed($reviewid);
+        self::assertFalse($DB->record_exists('smoothlingua_reviewnotice', ['attemptid' => $attemptid]));
+    }
+
+    /**
+     * Сверяет независимые статусы квитанций при стирании доказательства.
+     *
+     * @param int $work Версия.
+     * @param int $author Владелец.
+     * @param int $attempt Попытка.
+     * @param array<string, string> $expected Статусы по стадии.
+     */
+    private function assert_pending_notice_states(int $work, int $author, int $attempt, array $expected): void {
+        global $DB;
+        $rows = $DB->get_records('smoothlingua_reviewnotice', ['workid' => $work], 'kind,id');
+        self::assertCount(count($expected), $rows);
+        self::assertSame($expected, array_column($rows, 'status', 'kind'));
+        foreach ($rows as $row) {
+            self::assertSame([$author, $attempt, null], [(int) $row->recipientid, (int) $row->attemptid, $row->notificationid]);
+        }
     }
 
     /** Включает обе стадии штатным владельцем конфигурации. */

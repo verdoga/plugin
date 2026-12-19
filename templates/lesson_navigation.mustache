@@ -17,56 +17,17 @@
 {{!
     @template mod_smoothlingua/lesson_navigation
 
-    Оглавление урока в штатной боковой области блоков Moodle.
-
-    Classes required for JS:
-    * none
-
-    Data attributes required for JS:
-    * data-sl-nav Область замены оглавления при обновлении снимка урока.
-    * data-sl-cmid Идентификатор элемента курса для этой области.
-
-    Context variables required for this template:
-    * cmid Идентификатор элемента курса.
-    * pages Список доступных страниц в авторском порядке.
-    * pages.labelhtml Литеральная подпись страницы, экранированная экспортом.
-    * pages.url Канонический URL страницы.
-    * pages.current Признак текущей страницы.
-    * pages.required Признак наличия обязательных заданий на странице.
-    * pages.completed Признак подтверждённого завершения страницы.
-    * courseurl Разрешённый URL оглавления курса из Moodle.
-    * hasrequired Признак наличия страниц с обязательными заданиями.
-    * progresslabel Локализованный счётчик пройденных страниц.
+    Список допущённых страниц текущего урока. labelhtml экранируется в проекции.
 
     Example context (json):
-    {
-        "cmid": 4,
-        "pages": [{
-            "labelhtml": "Practice &amp; review",
-            "url": "/mod/smoothlingua/view.php?id=4&page=practice",
-            "current": true,
-            "required": true,
-            "completed": true
-        }],
-        "courseurl": "/course/view.php?id=2",
-        "hasrequired": true,
-        "done": 1,
-        "total": 1,
-        "progresslabel": "1 of 1 practice pages completed"
-    }
+    {"cmid":4,"pages":[{"labelhtml":"Practice &amp; review","url":"/mod/smoothlingua/view.php?id=4","current":true}]}
 }}
 <nav aria-label="{{#str}}lessonpages, mod_smoothlingua{{/str}}" data-sl-nav="{{cmid}}" data-sl-cmid="{{cmid}}">
     <ul class="list-unstyled mb-0">
         {{#pages}}
             <li class="mb-2 text-break">
-                <a href="{{url}}"{{#current}} class="fw-semibold" aria-current="page"{{/current}}>
-                    {{{labelhtml}}}{{#required}}{{#completed}} ({{#str}}playercompleted, mod_smoothlingua{{/str}}){{/completed}}{{/required}}
-                </a>
+                <a href="{{url}}"{{#current}} class="fw-semibold" aria-current="page"{{/current}}>{{{labelhtml}}}</a>
             </li>
         {{/pages}}
     </ul>
-    {{#hasrequired}}
-        <p class="mb-2 text-break">{{progresslabel}}</p>
-    {{/hasrequired}}
-    <a class="text-break" href="{{courseurl}}">{{#str}}lessongotocontents, mod_smoothlingua{{/str}}</a>
 </nav>

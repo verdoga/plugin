@@ -18,6 +18,7 @@ declare(strict_types=1);
 
 namespace mod_smoothlingua\local\meeting;
 
+use mod_smoothlingua\local\content\identity;
 use core\lock\lock;
 use core\lock\lock_config;
 use mod_smoothlingua\local\assignment\context;
@@ -42,7 +43,7 @@ final class locks {
     /**
      * Захватывает ресурсы уроков, затем назначения по возрастанию.
      *
-     * @param list<string> $lessonsourcekeys Ключи источников.
+     * @param list<string> $lessonsourcekeys Проверенные ресурсы уроков курса.
      * @param list<int> $assignmentids Действующие и сохранённые назначения.
      * @return list<lock> Ресурсы Moodle в порядке захвата.
      */
@@ -55,7 +56,7 @@ final class locks {
         $held = [];
         try {
             foreach ($lessonsourcekeys as $key) {
-                $held[] = self::required($factory->get_lock('lesson:' . $key, self::TIMEOUT, self::LIFETIME));
+                $held[] = self::required($factory->get_lock($key, self::TIMEOUT, self::LIFETIME));
             }
             foreach ($assignmentids as $id) {
                 $held[] = self::required(cycle::lock_assignment($id, self::LIFETIME));
@@ -193,7 +194,7 @@ final class locks {
                 ['nodeid' => $target['nodeid'], 'courseid' => $courseid],
             );
             if ($source !== false) {
-                $lessons[] = $source;
+                $lessons[] = identity::lesson_lock_key($courseid, $source);
             }
             $facts = context::meeting_facts($courseid, $target['cmid'], $target['nodeid'], $target['groupid'], $target['assignmentid']);
             if (isset($facts['current']['assignmentid'])) {

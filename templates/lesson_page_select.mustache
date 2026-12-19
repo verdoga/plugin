@@ -17,34 +17,11 @@
 {{!
     @template mod_smoothlingua/lesson_page_select
 
-    Навигация в основном потоке урока.
-
-    Classes required for JS:
-    * none
-
-    Data attributes required for JS:
-    * none
-
-    Context variables required for this template:
-    * selecthtml Готовый HTML из рендерера core\output\url_select. При пустом списке — пустая строка.
-    * navigation.courseurl Разрешённый URL оглавления курса из Moodle.
-    * navigation.hasrequired Признак наличия страниц с обязательными заданиями.
-    * navigation.progresslabel Локализованный счётчик пройденных страниц.
+    Изолированный слот формы core/url_select. selecthtml пуст при отсутствии допущённых страниц.
 
     Example context (json):
-    {
-        "selecthtml": "",
-        "navigation": {
-            "courseurl": "/course/view.php?id=2",
-            "hasrequired": false,
-            "progresslabel": ""
-        }
-    }
+    {"cmid":4,"selecthtml":""}
 }}
-<div class="d-flex flex-wrap align-items-center gap-2 mb-3">
+<div data-sl-page-select data-sl-cmid="{{cmid}}"{{#selecthtml}} class="mb-3"{{/selecthtml}}>
     {{{selecthtml}}}
-    {{#navigation.hasrequired}}
-        <p class="mb-0 text-break">{{navigation.progresslabel}}</p>
-    {{/navigation.hasrequired}}
-    <a class="text-break" href="{{navigation.courseurl}}">{{#str}}lessongotocontents, mod_smoothlingua{{/str}}</a>
 </div>

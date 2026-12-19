@@ -50,6 +50,12 @@ $observers = [
 ];
 
 $observers[] = [
+    'eventname' => '\core\event\user_deleted',
+    'callback' => '\mod_smoothlingua\observer::user_deleted',
+    'internal' => false,
+];
+
+$observers[] = [
     'eventname' => '\core\event\role_unassigned',
     'callback' => '\mod_smoothlingua\local\review\course_settings::capture_role_removal',
     'internal' => true,

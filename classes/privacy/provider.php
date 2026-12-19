@@ -22,6 +22,7 @@ use core\context;
 use core\context\course;
 use core\context\module;
 use core\context\system;
+use core\context\user;
 use core\lock\lock_config;
 use core_privacy\local\metadata\collection;
 use core_privacy\local\metadata\provider as metadata_provider;
@@ -38,9 +39,14 @@ use mod_smoothlingua\local\assignment\cycle;
 use mod_smoothlingua\local\assignment\reconcile;
 use mod_smoothlingua\local\content\cleanup;
 use mod_smoothlingua\local\content\deletion_fence;
+use mod_smoothlingua\local\content\identity;
 use mod_smoothlingua\local\content\text_storage;
+use mod_smoothlingua\local\import\course_summary;
+use mod_smoothlingua\local\import\notice;
 use mod_smoothlingua\local\import\workflow;
+use mod_smoothlingua\local\player\preferences;
 use mod_smoothlingua\local\player\work;
+use mod_smoothlingua\local\preference\profile;
 use mod_smoothlingua\local\review\review_erasure;
 use moodle_exception;
 use stdClass;
@@ -66,12 +72,6 @@ final class provider implements metadata_provider, request_provider, core_userli
     /** @var int Число наносекунд в секунде для пересчёта монотонного времени. */
     private const int NANOSECONDS_PER_SECOND = 1_000_000_000;
 
-    /** @var array<string, string> Языковые ключи описаний собственных настроек показа. */
-    private const array DISPLAY_PREFERENCES = [
-        'smoothlingua_hidecompleted' => 'privacy:metadata:preference:hidecompleted',
-        'smoothlingua_autoexpand' => 'privacy:metadata:preference:autoexpand',
-    ];
-
     /** @var array<string, list<string>> Персональные поля и связи для их описания Moodle. */
     private const array PERSONAL_FIELDS = [
         'smoothlingua_attempt' => [
@@ -84,7 +84,7 @@ final class provider implements metadata_provider, request_provider, core_userli
         ],
         'smoothlingua_responsevalue' => [
             'responseid', 'sortindex', 'inputindex', 'choiceindex', 'placeindex',
-            'textvalue', 'itemlabel', 'choicelabel', 'iscorrect',
+            'textvalue', 'textformat', 'itemlabel', 'choicelabel', 'iscorrect',
         ],
         'smoothlingua_spwork' => [
             'attemptid', 'chatid', 'aftermessageid', 'proofmessageid', 'throughmessageid',
@@ -103,11 +103,16 @@ final class provider implements metadata_provider, request_provider, core_userli
         ],
         'smoothlingua_speaking' => ['nodeid', 'mode', 'assignedby', 'timeassigned'],
         'smoothlingua_import' => [
-            'userid', 'courseid', 'coursetitle', 'newcategoryid', 'newshortname', 'coursevisible', 'zipname', 'zipbytes',
-            'status', 'errorcode', 'errormessage', 'timecreated', 'timemodified', 'timefinished', 'timecleaned',
-            'draftitemid', 'lastchoice', 'errorparams',
+            'userid', 'courseid', 'coursetitle', 'newcategoryid', 'newfullname', 'newshortname',
+            'newsummary', 'newsummaryformat', 'coursevisible', 'zipname', 'zipbytes', 'status', 'errorcode', 'errormessage',
+            'timecreated', 'timemodified', 'timefinished', 'timecleaned', 'draftitemid', 'lastchoice', 'errorparams',
         ],
         'smoothlingua_imp_piece' => ['importid', 'errorcode', 'errorparams'],
+        'smoothlingua_imp_notice' => [
+            'id', 'importid', 'recipientid', 'eventkind', 'occurrenceid', 'actioncode', 'status', 'notificationid',
+            'attempts', 'nextattempt', 'timecreated', 'timemodified', 'diagnostic',
+        ],
+        'smoothlingua_player_pref' => ['id', 'lessonid', 'userid', 'flag', 'value'],
         'smoothlingua_groupcfg' => ['nodeid', 'targetkind', 'variantmode', 'swaproles', 'reason', 'usermodified', 'timemodified'],
         'smoothlingua_groupbind' => ['cfgid', 'groupid', 'assignmentid', 'reason'],
         'smoothlingua_grpassign' => [
@@ -126,6 +131,10 @@ final class provider implements metadata_provider, request_provider, core_userli
         'smoothlingua_reviewdecision' => [
             'workid', 'kind', 'recipientid', 'reviewerid', 'state', 'comment', 'timeconfirmed', 'queuekey',
             'operationkey', 'timequeued', 'counted',
+        ],
+        'smoothlingua_reviewnotice' => [
+            'id', 'courseid', 'lessonid', 'workid', 'attemptid', 'recipientid', 'kind', 'status', 'notificationid',
+            'attempts', 'nextattempt', 'timecreated', 'timemodified', 'diagnostic',
         ],
         'smoothlingua_peerrule' => ['courseid', 'scopekind', 'scopeid', 'groupid', 'enabled', 'usermodified', 'timemodified'],
         'smoothlingua_meet' => ['courseid', 'groupid', 'proposalid', 'cancelid', 'state', 'timecreated', 'timemodified'],
@@ -173,17 +182,21 @@ final class provider implements metadata_provider, request_provider, core_userli
             }
             $collection->add_database_table($table, $descriptions, $summary);
         }
-        $collection->add_subsystem_link('core_files', ['attemptasset' => 'privacy:metadata:attemptasset'], 'privacy:metadata:core_files');
+        $collection->add_subsystem_link('core_files', [
+            'attemptasset' => 'privacy:metadata:attemptasset',
+            'importzip' => 'privacy:metadata:importzip',
+            'importsummary' => 'privacy:metadata:importsummary',
+        ], 'privacy:metadata:core_files');
         $collection->add_subsystem_link('core_calendar', [], 'privacy:metadata:core_calendar');
         $collection->add_subsystem_link('core_message', [], 'privacy:metadata:core_message');
-        foreach (self::DISPLAY_PREFERENCES as $name => $summary) {
+        foreach (profile::privacy_metadata() as $name => $summary) {
             $collection->add_user_preference($name, $summary);
         }
         return $collection;
     }
 
     /**
-     * Экспортирует сохранённые значения настроек показа, включая пустые и устаревшие строки.
+     * Экспортирует точные сохранённые значения настроек профиля.
      *
      * @param int $userid Идентификатор пользователя, данные которого экспортируются.
      */
@@ -192,8 +205,9 @@ final class provider implements metadata_provider, request_provider, core_userli
             return;
         }
 
-        foreach (self::DISPLAY_PREFERENCES as $name => $summary) {
-            $value = get_user_preferences($name, null, $userid);
+        $stored = self::profile_preferences($userid);
+        foreach (profile::privacy_metadata() as $name => $summary) {
+            $value = $stored[$name] ?? null;
             if ($value !== null) {
                 writer::export_user_preference(
                     self::COMPONENT,
@@ -246,7 +260,9 @@ final class provider implements metadata_provider, request_provider, core_userli
                                      JOIN {smoothlingua_grpassign} a ON a.id = r.assignmentid
                                      JOIN {smoothlingua_groupcfg} cfg ON cfg.id = a.cfgid
                                      JOIN {smoothlingua_node} n ON n.id = cfg.nodeid
-                                    WHERE n.lessonid = l.id AND r.userid = :rosteruser))';
+                                    WHERE n.lessonid = l.id AND r.userid = :rosteruser)
+                        OR EXISTS (SELECT 1 FROM {smoothlingua_player_pref} pref
+                                    WHERE pref.lessonid = l.id AND pref.userid = :prefuser))';
         $contexts->add_from_sql($sql, [
             'contextlevel' => CONTEXT_MODULE,
             'modname' => 'smoothlingua',
@@ -258,6 +274,7 @@ final class provider implements metadata_provider, request_provider, core_userli
             'speakinguser' => $userid,
             'assignmentauthor' => $userid,
             'rosteruser' => $userid,
+            'prefuser' => $userid,
         ]);
         $contexts->add_from_sql(
             'SELECT ctx.id' . self::MODULE_LESSON . ' AND EXISTS (
@@ -275,6 +292,9 @@ final class provider implements metadata_provider, request_provider, core_userli
         if ($DB->record_exists('smoothlingua_import', ['userid' => $userid])) {
             $contexts->add_system_context();
         }
+        if (self::profile_preferences($userid) !== []) {
+            $contexts->add_user_context($userid);
+        }
         meeting::add_contexts($contexts, $userid);
         return $contexts;
     }
@@ -290,6 +310,13 @@ final class provider implements metadata_provider, request_provider, core_userli
         }
         $context = $userlist->get_context();
         $guest = self::guest_id();
+        if ($context instanceof user) {
+            $userid = (int) $context->instanceid;
+            if ($userid > 0 && $userid !== $guest && self::profile_preferences($userid) !== []) {
+                $userlist->add_user($userid);
+            }
+            return;
+        }
         if ($context instanceof system) {
             $userlist->add_from_sql('userid', 'SELECT DISTINCT userid FROM {smoothlingua_import} WHERE userid <> :guest', [
                 'guest' => $guest,
@@ -343,7 +370,10 @@ final class provider implements metadata_provider, request_provider, core_userli
                   JOIN {smoothlingua_grpassign} g ON g.id = r.assignmentid
                   JOIN {smoothlingua_groupcfg} cfg ON cfg.id = g.cfgid
                   JOIN {smoothlingua_node} n ON n.id = cfg.nodeid
-                 WHERE n.lessonid = :rosterlesson AND r.userid <> :rosterguest';
+                 WHERE n.lessonid = :rosterlesson AND r.userid <> :rosterguest
+                 UNION
+                SELECT pref.userid FROM {smoothlingua_player_pref} pref
+                 WHERE pref.lessonid = :preflesson AND pref.userid <> :prefguest';
         $userlist->add_from_sql('userid', $sql, [
             'attemptlesson' => $lesson->id,
             'attemptguest' => $guest,
@@ -359,6 +389,7 @@ final class provider implements metadata_provider, request_provider, core_userli
             'speakingguest' => $guest,
             'settingslesson' => $lesson->id, 'settingsguest' => $guest,
             'rosterlesson' => $lesson->id, 'rosterguest' => $guest,
+            'preflesson' => $lesson->id, 'prefguest' => $guest,
         ]);
         $userlist->add_from_sql(
             'userid',
@@ -396,6 +427,11 @@ final class provider implements metadata_provider, request_provider, core_userli
                 self::export_speaking($context, $lesson, $userid);
                 speaking::export($context, (int) $lesson->id, $userid);
                 self::export_assignments($context, (int) $lesson->id, $userid);
+                $stored = preferences::stored((int) $lesson->id, $userid);
+                if ($stored !== []) {
+                    $heading = get_string('privacy:playerpreferences', self::COMPONENT);
+                    writer::with_context($context)->export_data([$heading], (object) $stored);
+                }
             }
         }
     }
@@ -590,6 +626,7 @@ final class provider implements metadata_provider, request_provider, core_userli
         $values = $DB->get_records('smoothlingua_responsevalue', ['responseid' => $responseid], 'sortindex');
         foreach ($values as $value) {
             $value->textvalue = text_storage::decode($value->textvalue);
+            $value->textformat = $value->textformat === null ? null : (int) $value->textformat;
             $value->itemlabel = text_storage::decode($value->itemlabel);
             $value->choicelabel = text_storage::decode($value->choicelabel);
             $value->iscorrect = $value->iscorrect === null ? null : transform::yesno($value->iscorrect);
@@ -661,6 +698,8 @@ final class provider implements metadata_provider, request_provider, core_userli
             foreach ($jobs as $job) {
                 $job->userid = transform::user((int) $job->userid);
                 $job->coursetitle = text_storage::decode($job->coursetitle);
+                $job->newsummaryformat = $job->newsummaryformat === null ? null : (int) $job->newsummaryformat;
+                $job->coursevisible = $job->coursevisible === null ? null : (int) $job->coursevisible;
                 $job->timecreated = transform::datetime($job->timecreated);
                 $job->timemodified = transform::datetime($job->timemodified);
                 $job->timefinished = self::optional_datetime($job->timefinished);
@@ -668,10 +707,41 @@ final class provider implements metadata_provider, request_provider, core_userli
                 $job->steps = self::import_diagnostics((int) $job->id);
                 $path = [$heading, (string) $job->id];
                 writer::with_context($context)->export_data($path, $job)
-                    ->export_area_files($path, self::COMPONENT, 'importzip', (int) $job->id);
+                    ->export_area_files($path, self::COMPONENT, 'importzip', (int) $job->id)
+                    ->export_area_files($path, self::COMPONENT, 'importsummary', (int) $job->id);
+                self::export_import_notices($context, $path, (int) $job->id, $userid);
             }
         } finally {
             $jobs->close();
+        }
+    }
+
+    /**
+     * Экспортирует квитанции задания, адресованные его подтверждённому инициатору.
+     *
+     * @param system $context Одобренный системный контекст.
+     * @param list<string> $path Путь экспорта задания.
+     * @param int $importid Подтверждённое задание.
+     * @param int $userid Подтверждённый получатель.
+     */
+    private static function export_import_notices(system $context, array $path, int $importid, int $userid): void {
+        global $DB;
+
+        $records = $DB->get_recordset(
+            'smoothlingua_imp_notice',
+            ['importid' => $importid, 'recipientid' => $userid],
+            'id',
+            'id, eventkind, occurrenceid, actioncode, status, notificationid, timecreated, timemodified',
+        );
+        $path[] = get_string('privacy:importnotices', self::COMPONENT);
+        try {
+            foreach ($records as $record) {
+                $record->timecreated = transform::datetime($record->timecreated);
+                $record->timemodified = transform::datetime($record->timemodified);
+                writer::with_context($context)->export_data([...$path, (string) $record->id], $record);
+            }
+        } finally {
+            $records->close();
         }
     }
 
@@ -711,6 +781,15 @@ final class provider implements metadata_provider, request_provider, core_userli
      */
     private static function delete_in_context(context $context, ?array $userids): void {
         if ($userids === []) {
+            return;
+        }
+        if ($context instanceof user) {
+            $userid = (int) $context->instanceid;
+            if ($userid > 0 && $userid !== self::guest_id() && ($userids === null || in_array($userid, $userids, true))) {
+                foreach (array_keys(self::profile_preferences($userid)) as $name) {
+                    unset_user_preference($name, $userid);
+                }
+            }
             return;
         }
         $batches = $userids === null ? [null] : array_chunk($userids, self::BATCH_SIZE);
@@ -755,7 +834,7 @@ final class provider implements metadata_provider, request_provider, core_userli
                 throw new moodle_exception('importdefer_lock', self::COMPONENT);
             }
             $lessonlock = $factory->get_lock(
-                'lesson:' . $lesson->sourcekey,
+                identity::lesson_lock_key((int) $lesson->courseid, $lesson->sourcekey),
                 intdiv($remaining, self::NANOSECONDS_PER_SECOND),
                 DAYSECS,
             );
@@ -811,6 +890,7 @@ final class provider implements metadata_provider, request_provider, core_userli
         $transaction = $DB->start_delegated_transaction();
         try {
             cleanup::require_speaking_scope($lessonid);
+            preferences::delete_for_lesson($lessonid, $userids);
             review_erasure::module_fenced(
                 (int) $lesson->courseid, (int) $context->instanceid, $lessonid, $context, $userids, 'privacy_erased',
             );
@@ -1021,13 +1101,6 @@ final class provider implements metadata_provider, request_provider, core_userli
     private static function anonymise_import(system $context, int $importid, int $userid, int $guest): void {
         global $DB;
 
-        $owner = ['id' => $importid, 'userid' => $userid];
-        $DB->mark_tables_for_primary('smoothlingua_import');
-        if (!$DB->record_exists('smoothlingua_import', $owner)) {
-            return;
-        }
-        workflow::cancel_for_privacy($importid);
-        // workflow уже подтвердил запрет публикации и освободил блокировку.
         $factory = lock_config::get_lock_factory('mod_smoothlingua_import');
         $lock = $factory->get_lock('job:' . $importid, 5, 15);
         if ($lock === false) {
@@ -1035,15 +1108,9 @@ final class provider implements metadata_provider, request_provider, core_userli
         }
         try {
             $DB->mark_tables_for_primary('smoothlingua_import');
-            if (!$DB->record_exists('smoothlingua_import', $owner)) {
-                return;
+            if ($DB->record_exists('smoothlingua_import', ['id' => $importid, 'userid' => $userid])) {
+                self::clear_import_personal_data($context, $importid, $userid, $guest);
             }
-            $storage = get_file_storage();
-            $storage->delete_area_files($context->id, self::COMPONENT, 'importzip', $importid);
-            if (!$storage->is_area_empty($context->id, self::COMPONENT, 'importzip', $importid, false)) {
-                throw new moodle_exception('importio', self::COMPONENT);
-            }
-            self::clear_import_personal_data($importid, $guest);
         } finally {
             $lock->release();
         }
@@ -1052,14 +1119,25 @@ final class provider implements metadata_provider, request_provider, core_userli
     /**
      * Стирает персональные поля задания и порций, сохраняя техническую историю.
      *
+     * @param system $context Системный контекст рабочих файлов.
      * @param int $importid Задание под блокировкой.
+     * @param int $userid Подтверждённый прежний владелец.
      * @param int $guest Обезличенный владелец для обязательного поля userid.
      */
-    private static function clear_import_personal_data(int $importid, int $guest): void {
+    private static function clear_import_personal_data(system $context, int $importid, int $userid, int $guest): void {
         global $DB;
 
         $transaction = $DB->start_delegated_transaction();
         try {
+            workflow::cancel_for_privacy_fenced($importid, $userid);
+            course_summary::clear($importid);
+            $DB->mark_tables_for_primary('files', 'files_reference');
+            $storage = get_file_storage();
+            $storage->delete_area_files($context->id, self::COMPONENT, 'importzip', $importid);
+            if ($storage->get_area_files($context->id, self::COMPONENT, 'importzip', $importid, '', true, 0, 0, 1) !== []) {
+                throw new moodle_exception('importio', self::COMPONENT);
+            }
+            notice::delete_for_job($importid);
             $DB->set_field('smoothlingua_imp_piece', 'errorparams', null, ['importid' => $importid]);
             $DB->update_record('smoothlingua_import', [
                 'id' => $importid,
@@ -1067,7 +1145,13 @@ final class provider implements metadata_provider, request_provider, core_userli
                 'draftitemid' => -$importid,
                 'zipname' => '',
                 'lastchoice' => null,
+                'coursetitle' => null,
+                'newcategoryid' => null,
+                'newfullname' => null,
                 'newshortname' => null,
+                'newsummary' => null,
+                'newsummaryformat' => null,
+                'coursevisible' => null,
                 'errormessage' => null,
                 'errorparams' => null,
             ]);
@@ -1075,6 +1159,16 @@ final class provider implements metadata_provider, request_provider, core_userli
             $transaction->rollback($exception);
         }
         $transaction->allow_commit();
+    }
+
+    /**
+     * Читает точный набор сохранённых настроек профиля SmoothLingua.
+     *
+     * @param int $userid Владелец действительной учётной записи.
+     * @return array<string, string> Значения собственных ключей.
+     */
+    private static function profile_preferences(int $userid): array {
+        return array_intersect_key(get_user_preferences(null, null, $userid), profile::privacy_metadata());
     }
 
     /**

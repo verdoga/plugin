@@ -20,7 +20,10 @@ namespace mod_smoothlingua\local\import;
 
 use core\context\course;
 use core\context\coursecat;
+use core\context_helper;
+use core_course\constants;
 use core_course_category;
+use core_courseformat\base as course_format;
 use invalid_parameter_exception;
 use mod_smoothlingua\local\content\text_storage;
 use moodle_exception;
@@ -35,10 +38,15 @@ use stdClass;
  *
  * @phpstan-type Summary array{id:int,zipname:string,zipbytes:int,courseid:?int,coursetitle:?string,
  *     mode:'add'|'replace'|null,phase:string,status:string,cleanupstate:'requested'|'blocked'|null,
- *     timecreated:int,timemodified:int,timefinished:?int}
+ *     timecreated:int,timemodified:int,timefinished:?int,actions:list<string>}
  * @phpstan-type Option array{id:int,title:string,categorypath:?string,shortname:?string,parenttitle:?string,categoryvisible?:bool}
- * @phpstan-type Pending array{type:'course'|'createcourse'|'root'|'scope',choiceversion:int,planscopeid:?int,
- *     defaultshortname:?string,defaultvisible:?bool,options:list<Option>,afterchoiceid:int,nextafterchoiceid:?int}
+ * @phpstan-type CourseOption array{courseid:int,fullname:string,shortname:string,categorypath:string,
+ *     visible:bool,canchangevisibility:bool,exact:bool}
+ * @phpstan-type Pending array{type:'root'|'scope',choiceversion:int,planscopeid:?int,options:list<Option>,
+ *     afterchoiceid:int,nextafterchoiceid:?int}|array{type:'course',choiceversion:int}
+ *     |array{type:'course',choiceversion:int,defaultfullname:string,defaultshortname:string,defaultcategoryid:?int,
+ *            defaultvisible:bool,options:list<CourseOption>,afterchoiceid:int,nextafterchoiceid:?int,coursesearch:string,
+ *            categories:array<int,string>,manifestfullname:?string,summary:?string,summaryformat:?int}
  * @phpstan-type Diagnostic array{code:string,params:array{operation:?string,entryname:?string,pointer:?string,
  *     field:?string,subjectid:?int,limit:?int,actual:?int,reason:?string,firstindex:?int,secondindex:?int,
  *     nodesourceid:?string,bodyindex:?int,byteoffset:?int,line:?int,column:?int}}
@@ -50,8 +58,12 @@ final class status_page {
     /** @var int Максимальное число строк на странице. */
     private const int MAX_PAGE_SIZE = 100;
 
+    /** @var string Контексты, необходимые для прав на курс и его категорию. */
+    private const string COURSE_CONTEXT_JOINS = 'LEFT JOIN {context} cx ON cx.contextlevel = :courselevel AND cx.instanceid = c.id
+        LEFT JOIN {context} tx ON tx.contextlevel = :categorylevel AND tx.instanceid = ct.id';
+
     /** @var string Поля задания в обзорном списке. */
-    private const string SUMMARY_FIELDS = 'id,zipname,zipbytes,courseid,coursetitle,mode,phase,status,terminaltarget,'
+    private const string SUMMARY_FIELDS = 'id,userid,zipname,zipbytes,courseid,createdcourse,coursetitle,mode,phase,status,terminaltarget,'
         . 'timecreated,timemodified,timefinished';
 
     /** @var array Поля и этапы диагностик, которые принимает интерфейс. */
@@ -80,12 +92,13 @@ final class status_page {
     /** @var array Коды из журнала подготовки, публикации, уборки и ожидания. */
     private const array DIAGNOSTIC_CODES = [
         'activecontentcleanup', 'assetmismatch', 'assetnameinvalid', 'badzip', 'base64invalid',
-        'coursematchunavailable', 'coursetargetchanged', 'coursevisibilitychanged', 'duplicateid', 'identitycollision',
+        'coursematchunavailable', 'coursealreadyvisible', 'coursetargetchanged', 'coursevisibilitychanged', 'duplicateid', 'identitycollision',
         'importactorunavailable', 'importcoursechoicerequired', 'importdefer_budget', 'importdefer_lock', 'importdefer_nativedelete',
         'importdefer_reservation', 'importio', 'importnativedeletetimeout', 'importpermissiondenied', 'importprofilelimit',
         'importpurgeconflict', 'importpurgefailed', 'importretryexhausted', 'importworkspacemissing',
+        'importcourseformatunsupported', 'importsummaryunsafe', 'importsummaryfilesinvalid', 'importtargetunavailable',
         'invalidcontentlink',
-        'invalidmoodlename', 'jsoninvalid', 'jsonschemainvalid', 'lessondifferentcourse', 'lessontargetchanged', 'manifestorder',
+        'invalidmoodlename', 'jsoninvalid', 'jsonschemainvalid', 'lessontargetchanged', 'manifestorder',
         'manifestsectionduplicate', 'metadatamismatch', 'mixedimportmode', 'moodlenameoverflow', 'multifillmarkup',
         'operationinterrupted',
         'placementchanged', 'reservationconflict', 'revisionconflict', 'revisionmismatch', 'zipentrycorrupt',
@@ -104,25 +117,34 @@ final class status_page {
      * @param int $userid Идентификатор зрителя из аутентифицированного вызова.
      * @param int $afterchoiceid Нижняя исключительная граница ID кандидатов.
      * @param int $choicepagesize Число проверяемых кандидатов, до 100.
+     * @param string|null $coursesearch Поиск по названию курса, пустая строка запрашивает совпадения.
      * @return array{summary:Summary,lessons:array{planned:int,prepared:int,published:int},pieces:array{planned:int,done:int},
      *     pending:?Pending,diagnostic:?Diagnostic,cleanupdiagnostic:?Diagnostic,timecleaned:?int,
      *     actions:list<'pause'|'resume'|'cleanup'>}
      */
-    public static function get(int $importid, int $userid, int $afterchoiceid = 0, int $choicepagesize = 25): array {
+    public static function get(
+        int $importid,
+        int $userid,
+        int $afterchoiceid = 0,
+        int $choicepagesize = 25,
+        ?string $coursesearch = null,
+    ): array {
         global $DB;
 
-        $conditions = workflow::access_conditions($userid);
-        if ($importid <= 0) {
-            throw new invalid_parameter_exception();
+        $conditions = self::access_conditions($importid, $userid, $coursesearch !== null);
+        $DB->mark_tables_for_primary('smoothlingua_import', 'context', 'course', 'course_categories');
+        $fields = self::SUMMARY_FIELDS
+            . ',activepieceid,pendingaction,choicescopeid,choiceversion,errorcode,errorparams,timecleaned';
+        if ($coursesearch !== null) {
+            $fields .= ',newfullname,newshortname,newcategoryid,coursevisible,newsummary,newsummaryformat';
         }
-        $job = $DB->get_record('smoothlingua_import', $conditions + ['id' => $importid], self::SUMMARY_FIELDS
-            . ',userid,createdcourse,activepieceid,pendingaction,choicescopeid,choiceversion,'
-            . 'newshortname,coursevisible,errorcode,errorparams,timecleaned');
+        $job = $DB->get_record('smoothlingua_import', $conditions, $fields);
         if ($job === false) {
-            throw new moodle_exception('nopermissions', 'error', '', get_string('smoothlingua:import', 'mod_smoothlingua'));
+            self::deny_access();
         }
 
         $course = $job->courseid === null ? false : (self::live_courses([$job->courseid])[$job->courseid] ?? false);
+        $summary = self::summary($job, $course, $userid);
         $diagnostic = self::diagnostic($job->errorcode, $job->errorparams);
         if ($job->status === 'cleanupblocked' && $job->terminaltarget === 'purged' && $job->activepieceid === null
                 && in_array($job->errorcode, ['importpurgeconflict', 'importpurgefailed'], true)) {
@@ -132,15 +154,58 @@ final class status_page {
             $cleanup = self::cleanup_diagnostic($job);
         }
         return [
-            'summary' => self::summary($job, $course, $userid),
+            'summary' => $summary,
             'lessons' => self::lesson_progress($importid),
             'pieces' => self::piece_progress($importid),
-            'pending' => self::pending($job, $course, $userid, max(0, $afterchoiceid), self::page_size($choicepagesize)),
+            'pending' => self::pending(
+                $job,
+                $course,
+                $userid,
+                max(0, $afterchoiceid),
+                self::page_size($choicepagesize),
+                $coursesearch,
+            ),
             'diagnostic' => $diagnostic,
             'cleanupdiagnostic' => $cleanup === $diagnostic ? null : $cleanup,
             'timecleaned' => $job->timecleaned === null ? null : (int) $job->timecleaned,
-            'actions' => workflow::available_actions($job->status, $job->terminaltarget),
+            'actions' => $summary['actions'],
         ];
+    }
+
+    /**
+     * Проверяет автора перед обработкой формы цели без чтения сведений о задании.
+     *
+     * @param int $importid Идентификатор задания.
+     * @param int $userid Текущий импортёр.
+     */
+    public static function require_owner(int $importid, int $userid): void {
+        global $DB;
+        $conditions = self::access_conditions($importid, $userid, true);
+        $DB->mark_tables_for_primary('smoothlingua_import');
+        if (!$DB->record_exists('smoothlingua_import', $conditions)) {
+            self::deny_access();
+        }
+    }
+
+    /**
+     * Составляет область запроса для отчёта или формы инициатора.
+     *
+     * @param int $importid Идентификатор задания.
+     * @param int $userid Текущий импортёр.
+     * @param bool $owneronly Данные нужны только инициатору.
+     * @return array<string,int> Условия чтения журнала.
+     */
+    private static function access_conditions(int $importid, int $userid, bool $owneronly): array {
+        if ($importid <= 0) {
+            throw new invalid_parameter_exception();
+        }
+        $conditions = workflow::access_conditions($userid);
+        return ['id' => $importid] + ($owneronly ? ['userid' => $userid] : $conditions);
+    }
+
+    /** Возвращает общий отказ для отсутствующего и чужого задания. */
+    private static function deny_access(): never {
+        throw new moodle_exception('nopermissions', 'error', '', get_string('smoothlingua:import', 'mod_smoothlingua'));
     }
 
     /**
@@ -155,6 +220,7 @@ final class status_page {
         global $DB;
 
         $conditions = workflow::access_conditions($userid);
+        $DB->mark_tables_for_primary('smoothlingua_import', 'context', 'course', 'course_categories');
         $page = max(0, $page);
         $perpage = self::page_size($perpage);
         $total = $DB->count_records('smoothlingua_import', $conditions);
@@ -195,13 +261,18 @@ final class status_page {
             return [];
         }
         [$coursein, $params] = $DB->get_in_or_equal($ids, SQL_PARAMS_NAMED, 'courseid');
-        return $DB->get_records_sql(
-            "SELECT c.id, c.fullname, c.category, c.format, c.visible, c.deletioninprogress
+        $contextjoins = self::COURSE_CONTEXT_JOINS;
+        $courses = $DB->get_records_sql(
+            "SELECT c.id, c.fullname, c.category, c.format, c.visible, c.deletioninprogress,
+                    ct.visible AS categoryvisible, cx.id AS coursecontextid, tx.id AS categorycontextid
                FROM {course} c
                JOIN {course_categories} ct ON ct.id = c.category
+               $contextjoins
               WHERE c.id $coursein",
-            $params,
+            $params + ['courselevel' => course::LEVEL, 'categorylevel' => coursecat::LEVEL],
         );
+        self::preload_contexts($courses);
+        return $courses;
     }
 
     /**
@@ -213,13 +284,15 @@ final class status_page {
      * @return Summary Данные для экранированного вывода.
      */
     private static function summary(stdClass $job, stdClass|false $course, int $userid): array {
-        $livecourse = $course !== false && self::course_context($course, $userid) !== null;
+        $livecourse = $course !== false
+            && self::can_project_course($course, $userid, self::may_view_staged_course($job, $userid));
+        $coursetitle = $livecourse ? $course->fullname : ($job->courseid === null ? text_storage::decode($job->coursetitle) : null);
         return [
             'id' => (int) $job->id,
             'zipname' => $job->zipname,
             'zipbytes' => (int) $job->zipbytes,
             'courseid' => $livecourse ? (int) $course->id : null,
-            'coursetitle' => $livecourse ? $course->fullname : text_storage::decode($job->coursetitle),
+            'coursetitle' => $coursetitle,
             'mode' => $job->mode,
             'phase' => $job->phase,
             'status' => $job->status,
@@ -231,7 +304,54 @@ final class status_page {
             'timecreated' => (int) $job->timecreated,
             'timemodified' => (int) $job->timemodified,
             'timefinished' => $job->timefinished === null ? null : (int) $job->timefinished,
+            'actions' => workflow::available_actions($job->status, $job->terminaltarget),
         ];
+    }
+
+    /**
+     * Передаёт общему предикату фактическую категорию из выборки страницы.
+     *
+     * @param stdClass $course Курс и поля его категории.
+     * @param int $userid Идентификатор зрителя.
+     * @param bool $staged Допустим ли показ скрытого курса на время незавершённого импорта.
+     * @return bool Доступна ли зрителю живая цель.
+     */
+    private static function can_project_course(stdClass $course, int $userid, bool $staged = false): bool {
+        if (empty($course->coursecontextid) || empty($course->categorycontextid)) {
+            return false;
+        }
+        $category = (object) ['id' => $course->category, 'visible' => $course->categoryvisible];
+        return choices::can_use_course_in_category($course, $category, $userid, $staged);
+    }
+
+    /**
+     * Разрешает временный показ скрытого курса автору его незавершённого импорта.
+     *
+     * @param stdClass $job Запись задания.
+     * @param int $userid Идентификатор зрителя.
+     * @return bool Допустимо ли исключение из обычной проверки видимости.
+     */
+    private static function may_view_staged_course(stdClass $job, int $userid): bool {
+        return (int) $job->userid === $userid && (bool) $job->createdcourse && $job->timefinished === null
+            && in_array($job->status, ['queued', 'running', 'retrying', 'awaitingchoice', 'paused'], true)
+            && !in_array($job->terminaltarget, ['failed', 'purged'], true);
+    }
+
+    /**
+     * Готовит контексты текущей страницы для штатных проверок Moodle.
+     *
+     * @param array<int,stdClass> $courses Строки выбранных курсов и категорий.
+     * @param array<int,stdClass> $ancestors Категории из путей текущей страницы поиска.
+     */
+    private static function preload_contexts(array $courses, array $ancestors = []): void {
+        $ids = array_unique(array_filter([
+            ...array_column($courses, 'coursecontextid'),
+            ...array_column($courses, 'categorycontextid'),
+            ...array_column($ancestors, 'contextid'),
+        ]));
+        foreach (array_chunk($ids, 500) as $chunk) {
+            context_helper::preload_contexts_by_id($chunk);
+        }
     }
 
     /**
@@ -284,28 +404,33 @@ final class status_page {
      * @param int $userid Идентификатор зрителя.
      * @param int $afterid Нижняя исключительная граница ID кандидатов.
      * @param int $size Число проверяемых кандидатов.
+     * @param string|null $search Поиск на шаге цели, null для карточки.
      * @return Pending|null Метаданные выбора и его текущая страница.
      */
-    private static function pending(stdClass $job, stdClass|false $course, int $userid, int $afterid, int $size): ?array {
+    private static function pending(
+        stdClass $job,
+        stdClass|false $course,
+        int $userid,
+        int $afterid,
+        int $size,
+        ?string $search,
+    ): ?array {
         $type = $job->pendingaction;
         if ($userid !== (int) $job->userid || $job->status !== 'awaitingchoice' || $job->phase !== 'planning'
                 || (int) $job->choiceversion <= 0 || $job->activepieceid !== null || $job->terminaltarget !== null
-                || !in_array($type, ['course', 'createcourse', 'root', 'scope'], true)) {
+                || !in_array($type, ['course', 'root', 'scope'], true)) {
             return null;
         }
-
-        $scopeid = $type === 'scope' && (int) $job->choicescopeid > 0 ? (int) $job->choicescopeid : null;
-        [$options, $nextid] = match ($type) {
-            'course' => self::course_options(text_storage::decode($job->coursetitle), $userid, $afterid, $size),
-            'createcourse' => self::category_options($userid, $afterid, $size),
-            'root', 'scope' => self::section_options($job, $course, $userid, $afterid, $size),
-        };
-        return [
-            'type' => $type,
-            'choiceversion' => (int) $job->choiceversion,
-            'planscopeid' => $scopeid,
-            'defaultshortname' => $type === 'createcourse' ? $job->newshortname : null,
-            'defaultvisible' => $type === 'createcourse' ? (bool) $job->coursevisible : null,
+        $pending = ['type' => $type, 'choiceversion' => (int) $job->choiceversion];
+        if ($type === 'course') {
+            return $search === null ? $pending : $pending + self::course_pending($job, $userid, $afterid, $size, $search);
+        }
+        if ($search !== null) {
+            return null;
+        }
+        [$options, $nextid] = self::section_options($job, $course, $userid, $afterid, $size);
+        return $pending + [
+            'planscopeid' => $type === 'scope' && (int) $job->choicescopeid > 0 ? (int) $job->choicescopeid : null,
             'options' => $options,
             'afterchoiceid' => $afterid,
             'nextafterchoiceid' => $nextid,
@@ -313,119 +438,154 @@ final class status_page {
     }
 
     /**
-     * Проверяет доступ к действительному курсу, учитывая скрытый курс, созданный инициатором импорта.
+     * Собирает только для инициатора данные обеих ветвей формы цели.
      *
-     * @param stdClass $record Нативный курс.
-     * @param int $userid Идентификатор зрителя.
-     * @param bool $created Курс создан этим импортом и нужен инициатору для выбора места.
-     * @return course|null Разрешённый контекст.
+     * @param stdClass $job Задание в ожидании цели.
+     * @param int $userid Инициатор.
+     * @param int $afterid Нижняя граница выборки.
+     * @param int $size Размер выборки.
+     * @param string $search Введённая строка поиска, пустая для совпадений по манифесту.
+     * @return array Поля формы выбора цели.
      */
-    private static function course_context(stdClass $record, int $userid, bool $created = false): ?course {
-        if ((int) $record->id === SITEID || (int) $record->category <= 0 || !empty($record->deletioninprogress)) {
-            return null;
+    private static function course_pending(stdClass $job, int $userid, int $afterid, int $size, string $search): array {
+        $title = text_storage::decode($job->coursetitle);
+        [$options, $nextid] = self::course_options($title, $search, $userid, $afterid, $size);
+        $suggestion = $title ?? '';
+        if ($suggestion !== clean_param($suggestion, PARAM_TEXT) || str_contains($suggestion, "\0")) {
+            $suggestion = '';
         }
-        $context = course::instance((int) $record->id, IGNORE_MISSING);
-        if ($context === false || !has_capability('moodle/course:manageactivities', $context, $userid)) {
-            return null;
-        }
-        $canview = $created || !empty($record->visible) || has_capability('moodle/course:viewhiddencourses', $context, $userid);
-        return $canview ? $context : null;
+        return [
+            'defaultfullname' => $job->newfullname ?? (
+                mb_strlen($suggestion, 'UTF-8') <= constants::FULLNAME_MAXIMUM_LENGTH ? $suggestion : ''
+            ),
+            'defaultshortname' => $job->newshortname ?? (
+                mb_strlen($suggestion, 'UTF-8') <= constants::SHORTNAME_MAXIMUM_LENGTH ? $suggestion : ''
+            ),
+            'defaultcategoryid' => $job->newcategoryid === null ? null : (int) $job->newcategoryid,
+            'defaultvisible' => (bool) $job->coursevisible,
+            'options' => $options,
+            'afterchoiceid' => $afterid,
+            'nextafterchoiceid' => $nextid,
+            'coursesearch' => $search,
+            'categories' => core_course_category::make_categories_list('moodle/course:create'),
+            'manifestfullname' => $title,
+            'summary' => $job->newsummary,
+            'summaryformat' => $job->newsummaryformat === null ? null : (int) $job->newsummaryformat,
+        ];
     }
 
     /**
-     * Читает страницу точных совпадений по полному имени курса.
+     * Читает страницу точных совпадений или результатов поиска по полному и краткому имени.
      *
      * @param string|null $title Исходное имя из манифеста.
+     * @param string $search Строка поиска, пустая для совпадений по манифесту.
      * @param int $userid Идентификатор инициатора.
      * @param int $afterid Нижняя исключительная граница ID.
      * @param int $size Число проверяемых строк.
-     * @return array{list<Option>,?int} Доступные варианты и следующая граница.
+     * @return array{list<CourseOption>,?int} Доступные варианты и следующая граница.
      */
-    private static function course_options(?string $title, int $userid, int $afterid, int $size): array {
+    private static function course_options(?string $title, string $search, int $userid, int $afterid, int $size): array {
         global $DB;
 
-        if ($title === null || (str_contains($title, "\0") && $DB->get_dbfamily() === 'postgres')) {
+        $param = $search === '' ? $title : $search;
+        if ($param === null || str_contains($param, "\0")) {
             return [[], null];
         }
-        $fullname = $DB->sql_equal('c.fullname', ':fullname', true, true);
+        [$condition, $params] = $search === '' ? [
+            $DB->sql_equal('c.fullname', ':fullname', true, true),
+            ['fullname' => $param],
+        ] : [
+            '(' . $DB->sql_like('c.fullname', ':fullname', false) . ' OR ' . $DB->sql_like('c.shortname', ':shortname', false) . ')',
+            array_fill_keys(['fullname', 'shortname'], '%' . $DB->sql_like_escape($param) . '%'),
+        ];
+        $contextjoins = self::COURSE_CONTEXT_JOINS;
         $rows = $DB->get_records_sql(
-            "SELECT c.id, c.fullname, c.shortname, c.category, c.format, c.visible, c.deletioninprogress,
-                    ct.name AS categoryname, ct.path AS categorypath, ct.visible AS categoryvisible
+            "SELECT c.id, c.fullname, c.shortname, c.category, c.visible, c.deletioninprogress,
+                    ct.name AS categoryname, ct.path AS categorypath, ct.visible AS categoryvisible,
+                    cx.id AS coursecontextid, tx.id AS categorycontextid
                FROM {course} c
                JOIN {course_categories} ct ON ct.id = c.category
-              WHERE c.id > :afterid AND c.id <> :siteid AND $fullname
+               $contextjoins
+              WHERE c.id > :afterid AND c.id <> :siteid AND $condition
            ORDER BY c.id ASC",
-            ['afterid' => $afterid, 'siteid' => SITEID, 'fullname' => $title],
+            $params + ['afterid' => $afterid, 'siteid' => SITEID, 'courselevel' => course::LEVEL, 'categorylevel' => coursecat::LEVEL],
             0,
             $size + 1,
         );
-        return self::option_page($rows, $size, static function (stdClass $row) use ($title, $userid): ?array {
-            if ($row->fullname !== $title || $row->format !== 'topics' || self::course_context($row, $userid) === null) {
+        $page = array_slice($rows, 0, $size, true);
+        $ancestors = self::category_ancestors($page);
+        self::preload_contexts($page, $ancestors);
+        return self::option_page($rows, $size, static function (stdClass $row) use ($title, $search, $userid, $ancestors): ?array {
+            $exact = $row->fullname === $title;
+            if ((!$exact && $search === '') || !self::can_project_course($row, $userid)) {
                 return null;
             }
-            $category = (object) [
-                'id' => $row->category,
-                'name' => $row->categoryname,
-                'path' => $row->categorypath,
-                'visible' => $row->categoryvisible,
+            $path = self::category_path($row, $ancestors, $userid);
+            return [
+                'courseid' => (int) $row->id,
+                'fullname' => $row->fullname,
+                'shortname' => $row->shortname,
+                'categorypath' => $path ?? '',
+                'visible' => (bool) $row->visible,
+                'canchangevisibility' => has_capability('moodle/course:visibility', course::instance((int) $row->id), $userid),
+                'exact' => $exact,
             ];
-            return self::option((int) $row->id, $row->fullname, self::category_path($category, $userid), $row->shortname);
         });
     }
 
     /**
-     * Читает страницу категорий, где инициатор может создать курс.
+     * Читает предков категорий только для проверяемых строк страницы.
      *
-     * @param int $userid Идентификатор инициатора.
-     * @param int $afterid Нижняя исключительная граница ID.
-     * @param int $size Число проверяемых строк.
-     * @return array{list<Option>,?int} Доступные варианты и следующая граница.
+     * @param array<int,stdClass> $courses Курсы с путями категорий.
+     * @return array<int,stdClass> Предки с именами, видимостью и ID контекстов.
      */
-    private static function category_options(int $userid, int $afterid, int $size): array {
+    private static function category_ancestors(array $courses): array {
         global $DB;
 
-        $rows = $DB->get_records_select(
-            'course_categories', 'id > :afterid', ['afterid' => $afterid], 'id ASC', 'id,name,path,visible', 0, $size + 1,
-        );
-        return self::option_page($rows, $size, static function (stdClass $row) use ($userid): ?array {
-            $context = coursecat::instance((int) $row->id, IGNORE_MISSING);
-            if ($context === false || !has_capability('moodle/course:create', $context, $userid)) {
-                return null;
+        $ids = [];
+        foreach ($courses as $course) {
+            $path = explode('/', trim($course->categorypath, '/'));
+            array_pop($path);
+            foreach ($path as $id) {
+                $ids[(int) $id] = true;
             }
-            $path = self::category_path($row, $userid);
-            return $path === null ? null : self::option((int) $row->id, $row->name, $path) + [
-                'categoryvisible' => (int) $row->visible === 1,
-            ];
-        });
+        }
+        $ancestors = [];
+        foreach (array_chunk(array_keys($ids), 500) as $chunk) {
+            [$in, $params] = $DB->get_in_or_equal($chunk, SQL_PARAMS_NAMED, 'ancestor');
+            $ancestors += $DB->get_records_sql(
+                "SELECT ct.id, ct.name, ct.visible, ctx.id AS contextid
+                   FROM {course_categories} ct
+              LEFT JOIN {context} ctx ON ctx.contextlevel = :level AND ctx.instanceid = ct.id
+                  WHERE ct.id $in",
+                $params + ['level' => coursecat::LEVEL],
+            );
+        }
+        return $ancestors;
     }
 
     /**
-     * Возвращает полный путь категории, когда разрешено видеть каждое его звено.
+     * Формирует путь для уже разрешённой категории, если виден каждый предок.
      *
-     * @param stdClass $category Нативная категория с ID, именем, путём и видимостью.
+     * @param stdClass $course Курс с именем и путём разрешённой категории.
+     * @param array<int,stdClass> $ancestors Категории из путей страницы.
      * @param int $userid Идентификатор зрителя.
      * @return string|null Полный доступный путь.
      */
-    private static function category_path(stdClass $category, int $userid): ?string {
-        global $DB;
-
-        if (!core_course_category::can_view_category($category, $userid)) {
+    private static function category_path(stdClass $course, array $ancestors, int $userid): ?string {
+        $ids = explode('/', trim($course->categorypath, '/'));
+        if ((int) array_pop($ids) !== (int) $course->category) {
             return null;
         }
-        $ids = explode('/', trim($category->path, '/'));
-        if ((int) array_pop($ids) !== (int) $category->id) {
-            return null;
-        }
-        $ancestors = $ids === [] ? [] : $DB->get_records_list('course_categories', 'id', $ids, '', 'id,name,visible');
         $names = [];
         foreach ($ids as $id) {
             $ancestor = $ancestors[$id] ?? null;
-            if ($ancestor === null || !core_course_category::can_view_category($ancestor, $userid)) {
+            if ($ancestor === null || empty($ancestor->contextid) || !core_course_category::can_view_category($ancestor, $userid)) {
                 return null;
             }
             $names[] = $ancestor->name;
         }
-        $names[] = $category->name;
+        $names[] = $course->categoryname;
         return implode(' / ', $names);
     }
 
@@ -440,15 +600,13 @@ final class status_page {
      * @return array{list<Option>,?int} Доступные варианты и следующая граница.
      */
     private static function section_options(stdClass $job, stdClass|false $record, int $userid, int $afterid, int $size): array {
-        global $DB;
+        global $CFG, $DB;
 
-        if ($record === false || $record->format !== 'topics') {
+        if ($record === false || !self::can_project_course($record, $userid, self::may_view_staged_course($job, $userid))) {
             return [[], null];
         }
-        $context = self::course_context($record, $userid, !empty($job->createdcourse));
-        if ($context === null) {
-            return [[], null];
-        }
+        require_once($CFG->dirroot . '/course/format/lib.php');
+        $context = course::instance((int) $record->id);
         if ($job->pendingaction === 'root') {
             $root = ['importid' => $job->id, 'status' => 'pending', 'kind' => 'root', 'parentid' => null];
             if ($job->choicescopeid !== null) {
@@ -497,12 +655,13 @@ final class status_page {
             $params['title'] = $title;
         }
         $rows = $DB->get_records_select('course_sections', $select, $params, 'id ASC', 'id,name,section,visible', 0, $size + 1);
-        return self::option_page($rows, $size, static function (stdClass $row) use ($title, $context, $userid): ?array {
+        $format = course_get_format((int) $context->instanceid);
+        return self::option_page($rows, $size, static function (stdClass $row) use ($title, $context, $userid, $format): ?array {
             if (($title !== null && $row->name !== $title)
                     || !placement::can_view_section((bool) $row->visible, $context, $userid)) {
                 return null;
             }
-            return self::option((int) $row->id, self::section_title($row));
+            return self::option((int) $row->id, self::section_title($row, $format));
         });
     }
 
@@ -531,7 +690,7 @@ final class status_page {
         }
         $rows = self::subsection_rows((int) $context->instanceid, (int) $parent->id, $title, $afterid, $size);
         $sequence = array_fill_keys(explode(',', (string) $parent->sequence), true);
-        $parenttitle = self::section_title($parent);
+        $parenttitle = self::section_title($parent, course_get_format((int) $context->instanceid));
         $tooption = static function (stdClass $row) use ($title, $context, $sequence, $parenttitle, $userid): ?array {
             if ($row->name !== $title || !isset($sequence[$row->cmid])
                     || !placement::can_view_section((bool) $row->visible, $context, $userid)
@@ -609,14 +768,15 @@ final class status_page {
     /**
      * Даёт нативное имя обычной секции без загрузки modinfo всего курса.
      *
-     * @param stdClass $section Обычный раздел курса Topics.
+     * @param stdClass $section Обычный раздел курса.
+     * @param course_format $format Действующий формат курса.
      * @return string Имя для экранированного вывода.
      */
-    private static function section_title(stdClass $section): string {
+    private static function section_title(stdClass $section, course_format $format): string {
         if ($section->name !== null && $section->name !== '') {
             return $section->name;
         }
-        return get_string((int) $section->section === 0 ? 'section0name' : 'newsection', 'format_topics');
+        return $format->get_default_section_name($section);
     }
 
     /**
@@ -624,8 +784,9 @@ final class status_page {
      *
      * @param array<int,stdClass> $rows Строки по возрастанию ID с возможной строкой продолжения.
      * @param int $size Число проверяемых кандидатов.
-     * @param callable(stdClass):(?Option) $tooption Проверка и преобразование одной строки.
-     * @return array{list<Option>,?int} Доступные варианты и следующая граница.
+     * @template T of Option|CourseOption
+     * @param callable(stdClass):(?T) $tooption Проверка и преобразование одной строки.
+     * @return array{list<T>,?int} Доступные варианты и следующая граница.
      */
     private static function option_page(array $rows, int $size, callable $tooption): array {
         $hasnext = count($rows) > $size;

@@ -22,6 +22,7 @@ use coding_exception;
 use core\context\course as course_context;
 use core\context\coursecat;
 use core\context\system;
+use core\context\user as user_context;
 use core\exception\invalid_parameter_exception;
 use core\lock\lock_config;
 use core_course\constants;
@@ -39,7 +40,10 @@ use Throwable;
  * @package mod_smoothlingua
  * @copyright 2026 SmoothLingua
  * @license https://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
- * @phpstan-type Choice array{type:'course',courseid:int}|array{type:'createcourse',categoryid:int,shortname:string,visible:bool}
+ * @phpstan-type SummaryEditor array{text:string,format:int,itemid:int}
+ * @phpstan-type CreateCourse array{type:'createcourse',categoryid:int,fullname:string,shortname:string,visible:bool,
+ *     summaryeditor:SummaryEditor}
+ * @phpstan-type Choice array{type:'course',courseid:int,visible:?bool}|CreateCourse
  *     |array{type:'root',sectionid:int}|array{type:'scope',planscopeid:int,sectionid:int}
  */
 final class choices {
@@ -53,8 +57,11 @@ final class choices {
      * @return string Принятый выбор, точный повтор, устаревшая форма или закрытое задание.
      */
     public static function submit(int $importid, int $userid, int $choiceversion, array $choice): string {
-        global $DB;
+        global $DB, $USER;
 
+        if ((int) $USER->id !== $userid) {
+            throw new invalid_parameter_exception();
+        }
         self::require_actor($userid);
         $choice = self::canonical_choice($choice);
         if ($importid <= 0) {
@@ -63,16 +70,20 @@ final class choices {
         $factory = lock_config::get_lock_factory('mod_smoothlingua_import');
         $lock = $factory->get_lock('job:' . $importid, 0, 15);
         if ($lock === false) {
+            $DB->mark_tables_for_primary('smoothlingua_import');
+            if (!$DB->record_exists('smoothlingua_import', ['id' => $importid, 'userid' => $userid])) {
+                self::deny_choice();
+            }
             return 'stale';
         }
         try {
             $DB->mark_tables_for_primary(
                 'smoothlingua_import', 'smoothlingua_imp_piece', 'smoothlingua_imp_scope',
-                'course', 'course_categories', 'course_sections', 'course_modules', 'modules', 'subsection',
+                'course', 'course_categories', 'context', 'course_sections', 'course_modules', 'modules', 'subsection',
             );
             $job = $DB->get_record('smoothlingua_import', ['id' => $importid, 'userid' => $userid]);
             if ($job === false) {
-                throw new moodle_exception('nopermissions', 'error', '', get_string('smoothlingua:import', 'mod_smoothlingua'));
+                self::deny_choice();
             }
             return self::submit_locked($job, $choiceversion, $choice);
         } finally {
@@ -80,30 +91,26 @@ final class choices {
         }
     }
 
+    /** Отклоняет чужое или отсутствующее задание одинаковым способом. */
+    private static function deny_choice(): never {
+        throw new moodle_exception('nopermissions', 'error', '', get_string('smoothlingua:import', 'mod_smoothlingua'));
+    }
+
     /**
-     * Назначает единственное доступное точное совпадение или сохраняет вид ожидаемой формы.
+     * Создаёт ожидание явно подтверждённой цели после разбора манифеста.
      *
      * @param int $importid Задание под блокировкой и транзакцией рабочего процесса.
      */
     public static function resolve_course(int $importid): void {
         global $DB;
 
-        $job = $DB->get_record('smoothlingua_import', ['id' => $importid], '*', MUST_EXIST);
-        $userid = (int) $job->userid;
-        self::require_actor($userid);
-        if ($job->courseid !== null) {
-            return;
+        $job = $DB->get_record('smoothlingua_import', ['id' => $importid], 'id,courseid,coursetitle', MUST_EXIST);
+        if ($job->courseid !== null || text_storage::decode($job->coursetitle) === null) {
+            throw new moodle_exception('importworkspacemissing', 'mod_smoothlingua');
         }
-        $title = self::course_title($job, 'coursechoice');
-        $target = self::course_target($title, $userid, 'coursechoice');
-        if (is_int($target)) {
-            self::bind_existing_course($importid, $target);
-            return;
-        }
-        if ($target === 'createcourse') {
-            self::require_native_name($title);
-        }
-        $DB->update_record('smoothlingua_import', ['id' => $importid, 'pendingaction' => $target, 'choicescopeid' => null]);
+        $DB->update_record('smoothlingua_import', [
+            'id' => $importid, 'pendingaction' => 'course', 'choicescopeid' => null,
+        ]);
     }
 
     /**
@@ -119,29 +126,33 @@ final class choices {
     public static function create_course(int $importid): int {
         global $DB;
 
+        $DB->mark_tables_for_primary('smoothlingua_import', 'course', 'course_categories', 'context', 'files', 'files_reference');
         $job = $DB->get_record('smoothlingua_import', ['id' => $importid], '*', MUST_EXIST);
         $userid = (int) $job->userid;
         self::require_actor($userid);
         if ($job->courseid !== null) {
             $courseid = (int) $job->courseid;
-            if ($courseid <= 0 || $courseid === SITEID) {
-                throw new moodle_exception('coursetargetchanged', 'mod_smoothlingua');
+            $course = $DB->get_record('course', ['id' => $courseid], 'id,category,visible,deletioninprogress');
+            if ($course === false || !self::can_use_course($course, $userid, !empty($job->createdcourse))) {
+                throw new moodle_exception('importtargetunavailable', 'mod_smoothlingua');
             }
             return $courseid;
         }
         self::require_creation_decision($job);
-        $title = self::course_title($job, 'createcourse');
-        $target = self::course_target($title, $userid, 'createcourse');
-        if (is_int($target) || $target === 'course') {
-            self::request_course_choice('course', 'fullname');
+        $categoryid = (int) $job->newcategoryid;
+        $category = $DB->get_record('course_categories', ['id' => $categoryid], 'id,visible');
+        if ($category === false || !self::can_create_course($category, $userid, (bool) $job->coursevisible)) {
+            self::request_course_choice('category');
         }
-        self::require_native_name($title);
-        self::require_creation_category((int) $job->newcategoryid, $userid, (bool) $job->coursevisible);
         if ($DB->record_exists('course', ['shortname' => $job->newshortname])) {
-            self::request_course_choice('createcourse', 'shortname');
+            self::request_course_choice('shortname');
         }
-        $courseid = self::create_hidden_topics($title, $job->newshortname, (int) $job->newcategoryid, $userid);
-        $DB->update_record('smoothlingua_import', ['id' => $importid, 'courseid' => $courseid, 'createdcourse' => 1]);
+        $courseid = self::create_hidden_topics($job, coursecat::instance($categoryid));
+        course_summary::clear($importid);
+        $DB->update_record('smoothlingua_import', [
+            'id' => $importid, 'courseid' => $courseid, 'createdcourse' => 1,
+            'newsummary' => null, 'newsummaryformat' => null,
+        ]);
         return $courseid;
     }
 
@@ -151,6 +162,9 @@ final class choices {
      * @param int $userid Проверяемая учётная запись.
      */
     private static function require_actor(int $userid): void {
+        global $DB;
+
+        $DB->mark_tables_for_primary('user');
         $actor = $userid > 0 ? core_user::get_user($userid) : false;
         if ($actor === false) {
             throw new moodle_exception('importactorunavailable', 'mod_smoothlingua');
@@ -174,8 +188,8 @@ final class choices {
     private static function canonical_choice(array $choice): array {
         $type = $choice['type'] ?? null;
         $fields = match ($type) {
-            'course' => ['courseid'],
-            'createcourse' => ['categoryid', 'shortname', 'visible'],
+            'course' => ['courseid', 'visible'],
+            'createcourse' => ['categoryid', 'fullname', 'shortname', 'visible', 'summaryeditor'],
             'root' => ['sectionid'],
             'scope' => ['planscopeid', 'sectionid'],
             default => throw new invalid_parameter_exception(),
@@ -185,10 +199,18 @@ final class choices {
         }
         $canonical = ['type' => $type];
         foreach ($fields as $field) {
-            $value = $choice[$field] ?? null;
+            if (!array_key_exists($field, $choice)) {
+                throw new invalid_parameter_exception();
+            }
+            $value = $choice[$field];
+            if ($field === 'summaryeditor') {
+                $canonical[$field] = self::canonical_editor($value);
+                continue;
+            }
             $valid = match ($field) {
-                'shortname' => self::valid_shortname($value),
-                'visible' => is_bool($value),
+                'fullname' => self::valid_course_name($value, constants::FULLNAME_MAXIMUM_LENGTH),
+                'shortname' => self::valid_course_name($value, constants::SHORTNAME_MAXIMUM_LENGTH),
+                'visible' => is_bool($value) || ($type === 'course' && $value === null),
                 default => is_int($value) && $value > 0,
             };
             if (!$valid) {
@@ -200,15 +222,43 @@ final class choices {
     }
 
     /**
-     * Проверяет короткое имя по ограничениям нативной формы и хранилища.
+     * Проверяет форму редактора без чтения файлов для сравнения повторной подачи.
+     *
+     * @param mixed $editor Нормализованный вход Forms API.
+     * @return SummaryEditor Отправленное решение в фиксированном порядке полей.
+     */
+    private static function canonical_editor(mixed $editor): array {
+        if (!is_array($editor) || count($editor) !== 3 || !is_string($editor['text'] ?? null)
+                || !mb_check_encoding($editor['text'], 'UTF-8') || !is_int($editor['format'] ?? null) || !is_int($editor['itemid'] ?? null) || $editor['itemid'] <= 0) {
+            throw new invalid_parameter_exception();
+        }
+        return ['text' => $editor['text'], 'format' => $editor['format'], 'itemid' => $editor['itemid']];
+    }
+
+    /**
+     * Проверяет имя по ограничениям нативной формы и хранилища.
      *
      * @param mixed $value Значение на входной границе.
-     * @return bool Допустимо ли короткое имя.
+     * @param int $limit Нативный предел символов.
+     * @return bool Допустимо ли имя.
      */
-    private static function valid_shortname(mixed $value): bool {
-        return is_string($value) && strlen($value) <= 4 * constants::SHORTNAME_MAXIMUM_LENGTH
+    private static function valid_course_name(mixed $value, int $limit): bool {
+        return is_string($value) && strlen($value) <= 4 * $limit
             && trim($value) !== '' && !str_contains($value, "\0")
-            && clean_param($value, PARAM_TEXT) === $value && core_text::strlen($value) <= constants::SHORTNAME_MAXIMUM_LENGTH;
+            && clean_param($value, PARAM_TEXT) === $value && core_text::strlen($value) <= $limit;
+    }
+
+    /**
+     * Строит проверяемый отпечаток решения без сохранения описания курса в журнале.
+     *
+     * @param Choice $choice Канонический ответ формы.
+     * @return string Содержимое lastchoice.
+     */
+    private static function encode_choice(array $choice): string {
+        if ($choice['type'] === 'createcourse') {
+            $choice['summaryeditor'] = hash('sha256', json_encode($choice['summaryeditor'], JSON_THROW_ON_ERROR));
+        }
+        return json_encode($choice, JSON_THROW_ON_ERROR);
     }
 
     /**
@@ -223,12 +273,14 @@ final class choices {
         if ($choiceversion <= 0 || (int) $job->choiceversion !== $choiceversion) {
             return 'stale';
         }
-        $answer = json_encode($choice, JSON_THROW_ON_ERROR);
+        $answer = self::encode_choice($choice);
         if ($job->pendingaction === null) {
             return $job->lastchoice === $answer ? 'duplicate' : 'stale';
         }
-        if ($job->status !== 'awaitingchoice' || $job->phase !== 'planning' || $job->pendingaction !== $choice['type']
-                || $job->activepieceid !== null || $job->terminaltarget !== null) {
+        $expected = $choice['type'] === 'createcourse' ? 'course' : $choice['type'];
+        if ($job->status !== 'awaitingchoice' || $job->phase !== 'planning' || $job->pendingaction !== $expected
+                || $job->activepieceid !== null || $job->terminaltarget !== null
+                || ($expected === 'course' && $job->courseid !== null)) {
             return 'stale';
         }
         if (workflow::reject_waiting_choice_format($job)) {
@@ -237,7 +289,7 @@ final class choices {
 
         $sectionupdates = null;
         $updates = match ($choice['type']) {
-            'course' => self::existing_course_choice($job, $choice['courseid']),
+            'course' => self::existing_course_choice($job, $choice['courseid'], $choice['visible']),
             'createcourse' => self::creation_choice($job, $choice),
             'root', 'scope' => [],
         };
@@ -250,33 +302,45 @@ final class choices {
         if ($updates === null) {
             return 'stale';
         }
-        self::commit_choice((int) $job->id, $answer, $updates, $sectionupdates);
+        self::commit_choice((int) $job->id, $choice, $answer, $updates, $sectionupdates);
         return 'accepted';
     }
 
     /**
-     * Проверяет выбранный курс по его точному текущему имени, формату и доступу.
+     * Проверяет живой выбранный курс и разрешение запрошенной видимости.
      *
      * @param stdClass $job Задание импорта.
      * @param int $courseid Выбранный курс.
+     * @param bool|null $visible Запрошенная видимость или сохранение текущей.
      * @return array|null Поля привязки курса либо устаревший выбор.
      */
-    private static function existing_course_choice(stdClass $job, int $courseid): ?array {
+    private static function existing_course_choice(stdClass $job, int $courseid, ?bool $visible): ?array {
         global $DB;
 
-        $course = $DB->get_record('course', ['id' => $courseid], 'id,fullname,category,format,visible,deletioninprogress');
-        if ($course === false || $course->fullname !== text_storage::decode($job->coursetitle)
-                || !self::available_course($course, (int) $job->userid)) {
+        $userid = (int) $job->userid;
+        $course = $DB->get_record('course', ['id' => $courseid], 'id,category,visible,deletioninprogress');
+        if ($course === false || !self::can_use_course($course, $userid)
+                || ($visible !== null && !has_capability('moodle/course:visibility', course_context::instance($courseid), $userid))) {
             return null;
         }
-        return self::existing_course_fields($courseid);
+        return [
+            'courseid' => $courseid,
+            'createdcourse' => 0,
+            'mode' => null,
+            'newcategoryid' => null,
+            'newfullname' => null,
+            'newshortname' => null,
+            'newsummary' => null,
+            'newsummaryformat' => null,
+            'coursevisible' => $visible === null ? null : (int) $visible,
+        ];
     }
 
     /**
      * Проверяет доступ к категории, выбранную видимость и свободное короткое имя.
      *
      * @param stdClass $job Задание импорта.
-     * @param array{type:'createcourse',categoryid:int,shortname:string,visible:bool} $choice Подтверждаемые параметры.
+     * @param CreateCourse $choice Подтверждаемые параметры.
      * @return array|null Поля намерения создать курс либо устаревший выбор.
      */
     private static function creation_choice(stdClass $job, array $choice): ?array {
@@ -284,14 +348,18 @@ final class choices {
 
         $userid = (int) $job->userid;
         $category = $DB->get_record('course_categories', ['id' => $choice['categoryid']], 'id,visible');
-        if ($category === false || !self::can_create_course($category, $userid, $choice['visible'])
-                || $DB->record_exists('course', ['shortname' => $choice['shortname']])) {
+        if ($category === false || !self::can_create_course($category, $userid, $choice['visible'])) {
             return null;
+        }
+        if ($DB->record_exists('course', ['shortname' => $choice['shortname']])) {
+            throw new moodle_exception('shortnametaken', '', '', $choice['shortname']);
         }
         return [
             'courseid' => null,
             'createdcourse' => 0,
+            'mode' => null,
             'newcategoryid' => $choice['categoryid'],
+            'newfullname' => $choice['fullname'],
             'newshortname' => $choice['shortname'],
             'coursevisible' => (int) $choice['visible'],
         ];
@@ -310,7 +378,7 @@ final class choices {
         $courseid = (int) $job->courseid;
         $course = $DB->get_record('course', ['id' => $courseid], 'id,category,format,visible,deletioninprogress');
         $userid = (int) $job->userid;
-        if ($course === false || !self::available_course($course, $userid, !empty($job->createdcourse))) {
+        if ($course === false || !self::can_use_course($course, $userid, !empty($job->createdcourse))) {
             return null;
         }
         $conditions = ['importid' => $job->id, 'status' => 'pending'];
@@ -433,16 +501,29 @@ final class choices {
      * Подтверждает ответ, его последствия и начальный курсор одной транзакцией.
      *
      * @param int $importid Задание под блокировкой.
+     * @param Choice $choice Проверенное решение формы.
      * @param string $answer Канонический ответ для распознавания повтора.
      * @param array $updates Поля выбранного либо планируемого курса.
      * @param array{id:int,sectionid:int,title?:string|null}|null $sectionupdates Поля выбранного места плана.
      */
-    private static function commit_choice(int $importid, string $answer, array $updates, ?array $sectionupdates): void {
+    private static function commit_choice(
+        int $importid,
+        array $choice,
+        string $answer,
+        array $updates,
+        ?array $sectionupdates,
+    ): void {
         global $DB;
 
         $now = time();
         $transaction = $DB->start_delegated_transaction();
         try {
+            if ($choice['type'] === 'createcourse') {
+                $categorycontext = coursecat::instance($choice['categoryid']);
+                $updates += course_summary::store($importid, $choice['summaryeditor'], course_summary::options($categorycontext));
+            } else if ($choice['type'] === 'course') {
+                course_summary::clear($importid);
+            }
             if ($sectionupdates !== null) {
                 $DB->update_record('smoothlingua_imp_scope', $sectionupdates + ['status' => 'resolved']);
             }
@@ -501,101 +582,53 @@ final class choices {
     }
 
     /**
-     * Читает точное имя из плана и проверяет ёмкость нативного поля.
-     *
-     * @param stdClass $job Задание импорта.
-     * @param string $operation Операция для диагностического сообщения.
-     * @return string Исходное имя курса.
-     */
-    private static function course_title(stdClass $job, string $operation): string {
-        $title = text_storage::decode($job->coursetitle);
-        if ($title === null) {
-            throw new moodle_exception('importworkspacemissing', 'mod_smoothlingua');
-        }
-        $length = core_text::strlen($title);
-        if ($length > constants::FULLNAME_MAXIMUM_LENGTH) {
-            throw new moodle_exception('moodlenameoverflow', 'mod_smoothlingua', '', (object) [
-                'operation' => $operation,
-                'entryname' => 'manifest.json',
-                'pointer' => '/course/title',
-                'field' => 'fullname',
-                'limit' => constants::FULLNAME_MAXIMUM_LENGTH,
-                'actual' => $length,
-            ]);
-        }
-        return $title;
-    }
-
-    /**
-     * Проверяет точность имени перед записью нового нативного курса.
-     *
-     * @param string $title Точное имя из плана.
-     */
-    private static function require_native_name(string $title): void {
-        if (trim($title) === '' || str_contains($title, "\0") || clean_param($title, PARAM_TEXT) !== $title) {
-            throw new moodle_exception('invalidmoodlename', 'mod_smoothlingua', '', (object) [
-                'entryname' => 'manifest.json', 'pointer' => '/course/title', 'field' => 'fullname',
-            ]);
-        }
-    }
-
-    /**
-     * Выбирает единственный доступный курс либо нужную форму после точного сравнения.
-     *
-     * @param string $title Исходное название курса.
-     * @param int $userid Инициатор импорта.
-     * @param string $operation Операция для диагностического сообщения.
-     * @return int|string Идентификатор курса либо ожидаемое действие.
-     */
-    private static function course_target(string $title, int $userid, string $operation): int|string {
-        global $DB;
-
-        // PostgreSQL не принимает NUL в нативном текстовом поле или параметре запроса.
-        if (str_contains($title, "\0") && $DB->get_dbfamily() === 'postgres') {
-            return 'createcourse';
-        }
-        $limit = deadline::profile()['maxcoursecandidates'];
-        $fullname = $DB->sql_equal('fullname', ':fullname', true, true);
-        $courses = $DB->get_records_select(
-            'course',
-            "id <> :siteid AND $fullname",
-            ['siteid' => SITEID, 'fullname' => $title],
-            'id ASC',
-            'id,fullname,category,format,visible,deletioninprogress',
-            0,
-            $limit + 1,
-        );
-        if (count($courses) > $limit) {
-            throw new moodle_exception('importprofilelimit', 'mod_smoothlingua', '', (object) [
-                'operation' => $operation, 'field' => 'fullname', 'limit' => $limit,
-            ]);
-        }
-        $exact = array_filter($courses, static fn(stdClass $course): bool => $course->fullname === $title);
-        if ($exact === []) {
-            return 'createcourse';
-        }
-        foreach ($exact as $course) {
-            if (self::available_course($course, $userid)) {
-                return count($exact) === 1 ? (int) $course->id : 'course';
-            }
-        }
-        throw new moodle_exception('coursematchunavailable', 'mod_smoothlingua');
-    }
-
-    /**
-     * Проверяет действующий обычный курс и полномочия в его контексте.
+     * Проверяет курс и заново читает его категорию при подтверждении и исполнении импорта.
      *
      * @param stdClass $course Текущая строка курса.
      * @param int $userid Инициатор импорта.
-     * @param bool $created Создал ли этот импорт скрытый курс.
+     * @param bool $created Допустимо ли показать скрытый курс, созданный этим заданием.
      * @return bool Допустимо ли использовать курс.
      */
-    private static function available_course(stdClass $course, int $userid, bool $created = false): bool {
+    public static function can_use_course(stdClass $course, int $userid, bool $created = false): bool {
         global $DB;
 
+        $categoryid = (int) ($course->category ?? 0);
+        if ($categoryid < 1) {
+            return false;
+        }
+        $DB->mark_tables_for_primary('course_categories', 'context');
+        $category = $DB->get_record('course_categories', ['id' => $categoryid], 'id,visible');
+        return $category !== false && self::can_use_course_in_category($course, $category, $userid, $created);
+    }
+
+    /**
+     * Проверяет доступ к курсу вместе с категорией, уже прочитанной в той же выдаче.
+     *
+     * @param stdClass $course Строка курса с id, category, visible и deletioninprogress.
+     * @param stdClass $category Строка нативной категории с id и visible.
+     * @param int $userid Пользователь, для которого проверяется доступ.
+     * @param bool $created Допустимо ли показать скрытый курс, созданный этим заданием.
+     * @return bool Допустимо ли использовать курс.
+     */
+    public static function can_use_course_in_category(
+        stdClass $course,
+        stdClass $category,
+        int $userid,
+        bool $created = false,
+    ): bool {
+        // У обычного курса Moodle хранит NULL в deletioninprogress до постановки удаления.
+        if (!isset($course->id, $course->category, $course->visible, $category->id, $category->visible)
+                || !property_exists($course, 'deletioninprogress')) {
+            return false;
+        }
         $courseid = (int) $course->id;
-        if ($courseid === SITEID || $course->format !== 'topics' || !empty($course->deletioninprogress)
-                || !$DB->record_exists('course_categories', ['id' => $course->category])) {
+        $categoryid = (int) $category->id;
+        if ($courseid < 1 || $courseid === SITEID || $categoryid < 1 || (int) $course->category !== $categoryid
+                || !empty($course->deletioninprogress)) {
+            return false;
+        }
+        if (coursecat::instance($categoryid, IGNORE_MISSING) === false
+                || !core_course_category::can_view_category($category, $userid)) {
             return false;
         }
         $context = course_context::instance($courseid, IGNORE_MISSING);
@@ -604,53 +637,36 @@ final class choices {
     }
 
     /**
-     * Формирует поля курса при отказе от намерения создавать новый.
-     *
-     * @param int $courseid Выбранный существующий курс.
-     * @return array Поля задания.
-     */
-    private static function existing_course_fields(int $courseid): array {
-        return [
-            'courseid' => $courseid,
-            'createdcourse' => 0,
-            'newcategoryid' => null,
-            'newshortname' => null,
-            'coursevisible' => null,
-        ];
-    }
-
-    /**
-     * Связывает задание с однозначным существующим курсом.
-     *
-     * @param int $importid Задание под блокировкой.
-     * @param int $courseid Подтверждённая цель.
-     */
-    private static function bind_existing_course(int $importid, int $courseid): void {
-        global $DB;
-
-        $DB->update_record('smoothlingua_import', self::existing_course_fields($courseid) + [
-            'id' => $importid, 'pendingaction' => null, 'choicescopeid' => null,
-        ]);
-    }
-
-    /**
-     * Сверяет нативные параметры создания с последним принятым ответом.
+     * Сверяет нативные параметры создания с последним принятым ответом и форматом снимка.
      *
      * @param stdClass $job Задание с подтверждённым намерением создать курс.
      */
     private static function require_creation_decision(stdClass $job): void {
-        if ($job->pendingaction !== null || (int) $job->newcategoryid <= 0 || !self::valid_shortname($job->newshortname)
-                || !in_array($job->coursevisible, [0, 1, '0', '1'], true)) {
-            throw new coding_exception('Missing confirmed import course creation');
+        $formats = [FORMAT_MOODLE, FORMAT_HTML, FORMAT_PLAIN, FORMAT_MARKDOWN];
+        if ($job->pendingaction !== null || (int) $job->newcategoryid <= 0
+                || !in_array($job->coursevisible, [0, 1, '0', '1'], true)
+                || !is_string($job->newsummary)
+                || !in_array($job->newsummaryformat, [...$formats, ...array_map('intval', $formats)], true)) {
+            throw new moodle_exception('importworkspacemissing', 'mod_smoothlingua');
         }
-        $choice = [
+        if (!self::valid_course_name($job->newfullname, constants::FULLNAME_MAXIMUM_LENGTH)) {
+            self::request_course_choice('fullname');
+        }
+        if (!self::valid_course_name($job->newshortname, constants::SHORTNAME_MAXIMUM_LENGTH)) {
+            self::request_course_choice('shortname');
+        }
+        $choice = json_decode($job->lastchoice ?? '', true);
+        $expected = [
             'type' => 'createcourse',
             'categoryid' => (int) $job->newcategoryid,
+            'fullname' => $job->newfullname,
             'shortname' => $job->newshortname,
             'visible' => (bool) $job->coursevisible,
         ];
-        if ($job->lastchoice !== json_encode($choice, JSON_THROW_ON_ERROR)) {
-            throw new coding_exception('Import course parameters differ from the confirmed decision');
+        $editorhash = $choice['summaryeditor'] ?? null;
+        if (!is_string($editorhash) || preg_match('/\A[a-f0-9]{64}\z/', $editorhash) !== 1
+                || $choice !== $expected + ['summaryeditor' => $editorhash]) {
+            throw new moodle_exception('importworkspacemissing', 'mod_smoothlingua');
         }
     }
 
@@ -671,75 +687,94 @@ final class choices {
     }
 
     /**
-     * Проверяет категорию и действующие права заново перед нативным созданием курса.
-     *
-     * @param int $categoryid Подтверждённая категория.
-     * @param int $userid Инициатор импорта.
-     * @param bool $visible Запрошена ли итоговая видимость курса.
-     */
-    private static function require_creation_category(int $categoryid, int $userid, bool $visible): void {
-        global $DB;
-
-        $category = $DB->get_record('course_categories', ['id' => $categoryid], 'id,visible');
-        if ($category === false || ($visible && (int) $category->visible !== 1)) {
-            self::request_course_choice('createcourse', 'category');
-        }
-        if (!self::can_create_course($category, $userid, $visible)) {
-            throw new moodle_exception('importpermissiondenied', 'mod_smoothlingua');
-        }
-    }
-
-    /**
      * Сообщает рабочему процессу о повторном выборе без расхода аварийной попытки.
      *
-     * @param string $action Ожидаемая форма.
      * @param string $field Поле с изменившимся состоянием.
      */
-    private static function request_course_choice(string $action, string $field): never {
-        throw new moodle_exception('importcoursechoicerequired', 'mod_smoothlingua', '', (object) [
-            'pendingaction' => $action,
-            'field' => $field,
-        ]);
+    private static function request_course_choice(string $field): never {
+        throw new moodle_exception('importcoursechoicerequired', 'mod_smoothlingua', '', (object) ['field' => $field]);
     }
 
     /**
-     * Вызывает штатное создание скрытого курса Topics и штатное зачисление создателя.
+     * Вызывает штатное создание скрытого курса, перенос описания и зачисление создателя.
      *
-     * @param string $title Полное подтверждённое имя.
-     * @param string $shortname Короткое подтверждённое имя.
-     * @param int $categoryid Реальная разрешённая категория.
-     * @param int $userid Инициатор, под которым работает Moodle.
+     * @param stdClass $job Подтверждённые параметры и описание.
+     * @param coursecat $categorycontext Контекст проверенной категории.
      * @return int Идентификатор созданного курса.
      */
-    private static function create_hidden_topics(string $title, string $shortname, int $categoryid, int $userid): int {
+    private static function create_hidden_topics(stdClass $job, coursecat $categorycontext): int {
         global $CFG;
 
         require_once($CFG->dirroot . '/course/lib.php');
         if (!in_array('topics', get_sorted_course_formats(true), true)) {
-            throw new moodle_exception('coursematchunavailable', 'mod_smoothlingua');
+            throw new moodle_exception('importcourseformatunsupported', 'mod_smoothlingua');
         }
         $defaults = array_intersect_key((array) get_config('moodlecourse'), array_flip([
-            'showgrades', 'newsitems', 'showreports', 'maxbytes', 'groupmode', 'groupmodeforce', 'showactivitydates',
+            'showgrades', 'showreports', 'maxbytes', 'groupmode', 'groupmodeforce', 'showactivitydates',
             'hiddensections', 'coursedisplay', 'downloadcontent',
         ]));
+        $data = (object) ([
+            'fullname' => $job->newfullname, 'shortname' => $job->newshortname, 'category' => (int) $job->newcategoryid,
+            'format' => 'topics', 'visible' => 0, 'numsections' => 0,
+            // Штатная задача показа начавшихся курсов не выбирает нулевую дату.
+            'startdate' => 0, 'enddate' => 0, 'newsitems' => 0,
+        ] + $defaults);
+        $editoroptions = course_summary::options($categorycontext);
+        $data->summary_editor = course_summary::prepare(
+            (int) $job->id,
+            $job->newsummary,
+            (int) $job->newsummaryformat,
+            $editoroptions,
+        );
         try {
-            $course = \create_course((object) ([
-                'fullname' => $title, 'shortname' => $shortname, 'category' => $categoryid,
-                'format' => 'topics', 'visible' => 0, 'numsections' => 0,
-                // Дата начала 0 сохраняет курс скрытым при включённой задаче показа начавшихся курсов.
-                'startdate' => 0,
-            ] + $defaults));
+            $course = \create_course($data, $editoroptions);
         } catch (moodle_exception $exception) {
             if ($exception->errorcode === 'shortnametaken') {
-                self::request_course_choice('createcourse', 'shortname');
+                self::request_course_choice('shortname');
             }
             throw $exception;
         }
-        $context = course_context::instance((int) $course->id);
+        $courseid = (int) $course->id;
+        self::verify_native_summary($job, $courseid, $data->summary_editor['itemid']);
+        $userid = (int) $job->userid;
+        $context = course_context::instance($courseid);
         $enroluser = is_siteadmin($userid) ? !empty($CFG->enroladminnewcourse) : !is_viewing($context, $userid, 'moodle/role:assign');
         if (!empty($CFG->creatornewroleid) && $enroluser && !is_enrolled($context, $userid, 'moodle/role:assign')) {
-            enrol_try_internal_enrol($course->id, $userid, $CFG->creatornewroleid);
+            enrol_try_internal_enrol($courseid, $userid, $CFG->creatornewroleid);
         }
-        return (int) $course->id;
+        return $courseid;
+    }
+
+    /**
+     * Подтверждает нативное описание и освобождает промежуточный черновик рабочего процесса.
+     *
+     * @param stdClass $job Сохранённое решение об описании.
+     * @param int $courseid Новый курс.
+     * @param int $draftid Временный черновик инициатора.
+     */
+    private static function verify_native_summary(stdClass $job, int $courseid, int $draftid): void {
+        global $DB;
+
+        $course = $DB->get_record('course', ['id' => $courseid], 'id,summary,summaryformat', MUST_EXIST);
+        $context = course_context::instance($courseid);
+        $usercontext = user_context::instance((int) $job->userid);
+        $storage = get_file_storage();
+        $draftfiles = $storage->get_area_files($usercontext->id, 'user', 'draft', $draftid, 'filename', false);
+        $nativefiles = $storage->get_area_files($context->id, 'course', 'summary', 0, 'filename', false);
+        $hashes = static function (array $files): array {
+            $byname = [];
+            foreach ($files as $file) {
+                $byname[$file->get_filepath() . $file->get_filename()] = $file->get_contenthash();
+            }
+            ksort($byname, SORT_STRING);
+            return $byname;
+        };
+        // Проверяем также корневую запись черновика, которую is_area_empty пропускает.
+        if ($course->summary !== $job->newsummary || (int) $course->summaryformat !== (int) $job->newsummaryformat
+                || $hashes($draftfiles) !== $hashes($nativefiles)
+                || !file_clear_draft_area($draftid)
+                || $storage->get_area_files($usercontext->id, 'user', 'draft', $draftid, 'id', true, 0, 0, 1) !== []) {
+            throw new moodle_exception('importsummaryfilesinvalid', 'mod_smoothlingua');
+        }
     }
 }

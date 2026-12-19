@@ -18,6 +18,7 @@ declare(strict_types=1);
 
 namespace mod_smoothlingua\local\assignment;
 
+use mod_smoothlingua\local\content\identity;
 use cm_info;
 use core\lock\lock_config;
 use mod_smoothlingua\event\group_assignment_closed;
@@ -415,7 +416,7 @@ final class reconcile {
         $lesson = false;
         $assignment = false;
         try {
-            $lesson = lock_config::get_lock_factory('mod_smoothlingua_import')->get_lock('lesson:' . $row->sourcekey, 0, 30);
+            $lesson = lock_config::get_lock_factory('mod_smoothlingua_import')->get_lock(identity::lesson_lock_key($courseid, $row->sourcekey), 0, 30);
             if ($lesson === false || ($assignment = cycle::lock_assignment((int) $row->assignmentid)) === false) {
                 throw new moodle_exception('assignmenttechnicalfailure', 'mod_smoothlingua');
             }

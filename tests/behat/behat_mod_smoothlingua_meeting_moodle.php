@@ -40,6 +40,18 @@ final class behat_mod_smoothlingua_meeting_moodle extends behat_base {
     /** @var string|null Выданный адрес формы из пользовательского уведомления. */
     private ?string $invitation = null;
 
+    /** @var int|null Момент непосредственно перед переходом к форме нового интервала. */
+    private ?int $formopenedafter = null;
+
+    /** @var DateTimeImmutable|null Начало суток UTC для явного пользовательского интервала. */
+    private ?DateTimeImmutable $utcday = null;
+
+    /** @var array<string,DateTimeImmutable> Выбранные даты переходов в пределах сценария. */
+    private array $transitions = [];
+
+    /** @var string|null Интервал подтверждённой встречи, прочитанный другим участником в UTC. */
+    private ?string $confirmedinterval = null;
+
     /**
      * Открывает месяц Moodle, содержащий день встречи в тестовом поясе UTC.
      *
@@ -211,26 +223,156 @@ final class behat_mod_smoothlingua_meeting_moodle extends behat_base {
     }
 
     /**
-     * Заполняет видимые локальные компоненты для даты перехода часов в Берлине.
+     * Переходит к настройкам встречи из штатного меню пользователя.
+     *
+     * @param string $preferences Локализованная ссылка штатных предпочтений.
+     * @param string $settings Локализованная ссылка формы встречи.
+     * @When /^I open meeting settings from "([^"]+)" using "([^"]+)"$/
+     */
+    public function open_meeting_settings(string $preferences, string $settings): void {
+        $this->execute('behat_navigation::i_follow_in_the_user_menu', [$preferences]);
+        $current = new moodle_url($this->getSession()->getCurrentUrl());
+        if (!$current->compare(new moodle_url('/user/preferences.php'), URL_MATCH_BASE)) {
+            throw new RuntimeException('The user menu did not reach the Moodle preferences page.');
+        }
+        $this->find('link', $settings)->click();
+        $current = new moodle_url($this->getSession()->getCurrentUrl());
+        if (!$current->compare(new moodle_url('/mod/smoothlingua/preferences.php', ['section' => 'meeting']))) {
+            throw new RuntimeException('The preference link did not reach the default meeting form.');
+        }
+    }
+
+    /**
+     * Запоминает нижнюю границу до запроса формы.
+     *
+     * @When /^I time the opening of a meeting form$/
+     */
+    public function time_form_opening(): void {
+        $this->formopenedafter = time();
+    }
+
+    /**
+     * Сверяет компоненты начала и длительность по полям штатной формы.
+     *
+     * @param string $zone Эффективный часовой пояс Moodle.
+     * @param string $start Ожидаемое местное время либо стандартное время открытия + час.
+     * @param string $duration Ожидаемая длительность в минутах.
+     * @Then /^the new meeting form should use "([^"]+)" with start "(standard|[0-9]{2}:[0-9]{2})" and duration (\d+)$/
+     */
+    public function new_form_interval(string $zone, string $start, string $duration): void {
+        if ($this->formopenedafter === null) {
+            throw new RuntimeException('Capture the time before opening the meeting form.');
+        }
+        $form = $this->find('css', '[role="main"] form.mform');
+        $lastminute = intdiv(time() + HOURSECS, MINSECS);
+        $firstminute = intdiv($this->formopenedafter + HOURSECS, MINSECS);
+        $actual = [];
+        foreach (['year', 'month', 'day', 'hour', 'minute', 'durationmins', 'timezoneid'] as $field) {
+            $actual[$field] = (string) $this->find('css', 'input[name="' . $field . '"]', false, $form)->getValue();
+        }
+        $timezone = new DateTimeZone($zone);
+        for ($minute = $firstminute; $minute <= $lastminute; $minute++) {
+            $date = (new DateTimeImmutable('@' . ($minute * MINSECS)))->setTimezone($timezone);
+            $clock = $start === 'standard' ? $date->format('H:i') : $start;
+            $expected = $this->interval_fields($date, $clock, $duration) + ['timezoneid' => $zone];
+            if ($actual === $expected) {
+                return;
+            }
+        }
+        throw new RuntimeException('The meeting form did not show the expected local defaults: ' . json_encode($actual));
+    }
+
+    /**
+     * Проверяет отсутствие полей интервала в настоящей форме подтверждения.
+     *
+     * @param string $action Фактическая команда формы.
+     * @Then /^the "(attach|accept_time)" meeting confirmation should have no interval controls$/
+     */
+    public function no_interval_fields(string $action): void {
+        $form = $this->find('css', '[role="main"] form.mform');
+        $command = $form->find('css', 'input[type="hidden"][name="action"]');
+        if ($command?->getValue() !== $action) {
+            throw new RuntimeException("The page did not show the confirmation form for '$action'.");
+        }
+        foreach (['year', 'month', 'day', 'hour', 'minute', 'durationmins', 'timezoneid', 'offsetseconds'] as $field) {
+            if ($form->find('css', '[name="' . $field . '"]') !== null) {
+                throw new RuntimeException("Confirmation unexpectedly contains the interval field '$field'.");
+            }
+        }
+    }
+
+    /**
+     * Вводит явный будущий интервал в местных полях независимо от пояса test runner.
+     *
+     * @param string $days Смещение даты в сутках UTC.
+     * @param string $hour Час UTC.
+     * @param string $minute Минута UTC.
+     * @param string $zone Эффективный пояс участника.
+     * @param string $duration Длительность в минутах.
+     * @When /^I enter a meeting (\d+) days from today at "(\d{2}):(\d{2})" UTC in "([^"]+)" for (\d+) minutes$/
+     */
+    public function enter_explicit_interval(string $days, string $hour, string $minute, string $zone, string $duration): void {
+        $this->utcday ??= new DateTimeImmutable('today UTC');
+        $date = $this->utcday->modify("+$days days")->setTime((int) $hour, (int) $minute)->setTimezone(new DateTimeZone($zone));
+        $this->enter_interval_fields($this->interval_fields($date, $date->format('H:i'), $duration));
+    }
+
+    /**
+     * Запоминает интервал из текущей карточки встречи.
+     *
+     * @When /^I remember the displayed meeting interval$/
+     */
+    public function remember_displayed_interval(): void {
+        $this->confirmedinterval = $this->current_utc_interval();
+    }
+
+    /**
+     * Сверяет отображение точного интервала в списке встреч.
+     *
+     * @Then /^the meeting list should retain the displayed meeting interval$/
+     */
+    public function retained_list_interval(): void {
+        $row = $this->find('css', '[role="main"] table tbody tr');
+        $interval = $row->find('css', 'td:first-of-type')?->getText();
+        if ($this->confirmedinterval === null || $interval === null
+                || preg_replace('/\s+/u', ' ', $interval) !== $this->confirmedinterval . ' UTC') {
+            throw new RuntimeException('The meeting list did not retain the confirmed UTC interval.');
+        }
+    }
+
+    /**
+     * Сверяет отображение точного интервала в истории встречи.
+     *
+     * @Then /^the meeting history should retain the displayed meeting interval$/
+     */
+    public function retained_history_interval(): void {
+        $interval = $this->find('css', '[data-meeting-history] article h4')->getText();
+        if ($this->confirmedinterval === null || $interval !== $this->confirmedinterval) {
+            throw new RuntimeException('The meeting history did not retain the confirmed UTC interval.');
+        }
+    }
+
+    /**
+     * Меняет только дату, оставляя подставленное из профиля время начала.
      *
      * @param string $month Март или октябрь.
-     * @When /^I enter the Berlin meeting time on the last Sunday of "(March|October)" next year$/
+     * @When /^I choose the date of the future Berlin "(March|October)" transition$/
      */
     public function enter_berlin_time(string $month): void {
-        foreach ($this->berlin_fields($month) as $label => $value) {
-            $this->execute('behat_forms::i_set_the_field_to', [$label, $value]);
-        }
+        $date = $this->berlin_transition($month);
+        $this->enter_interval_fields(['year' => $date->format('Y'), 'month' => $date->format('n'), 'day' => $date->format('j')]);
     }
 
     /**
      * Сверяет сохранённый ввод после ошибки проверки даты или смещения.
      *
      * @param string $month Март или октябрь.
-     * @Then /^the Berlin meeting form should retain the last Sunday of "(March|October)" next year$/
+     * @Then /^the meeting form should retain the future Berlin "(March|October)" transition$/
      */
     public function retained_berlin_time(string $month): void {
-        foreach ($this->berlin_fields($month) as $label => $value) {
-            $this->execute('behat_forms::the_field_matches_value', [$label, $value]);
+        $date = $this->berlin_transition($month);
+        foreach ($this->interval_fields($date, '02:30', '45') as $name => $value) {
+            $this->execute('behat_forms::the_field_matches_value', [$name, $value]);
         }
     }
 
@@ -243,31 +385,63 @@ final class behat_mod_smoothlingua_meeting_moodle extends behat_base {
      */
     public function offset_choices(string $first, string $second): void {
         $field = $this->find('css', 'select[name="offsetseconds"]');
-        $options = $field->findAll('css', 'option[value]:not([value=""])');
-        $labels = array_map(static fn(NodeElement $option): string => $option->getText(), $options);
-        sort($labels);
-        $expected = [$first, $second];
-        sort($expected);
-        if ($field->getValue() !== '' || $labels !== $expected) {
+        $options = [];
+        foreach ($field->findAll('css', 'option[value]:not([value=""])') as $option) {
+            $options[$option->getAttribute('value')] = $option->getText();
+        }
+        ksort($options);
+        if ($field->getValue() !== '' || $options !== [3600 => $second, 7200 => $first]) {
             throw new RuntimeException('The local time form did not require a choice between the two UTC offsets.');
         }
     }
 
     /**
-     * Сверяет отображение согласуемого времени и пояса зрителя.
+     * Проверяет точное начало, окончание и длительность для участника в UTC.
      *
-     * @param string $start Отображаемое начало.
-     * @param string $end Отображаемое окончание.
-     * @param string $zone Название часового пояса.
-     * @Then /^the current meeting time should show "([^"]+)" to "([^"]+)" in "([^"]+)"$/
+     * @param string $hour Час UTC.
+     * @param string $minute Минута UTC.
+     * @param string $duration Длительность в минутах.
+     * @Then /^the current meeting should show the autumn transition at "(\d{2}):(\d{2})" UTC for (\d+) minutes$/
      */
-    public function local_interval(string $start, string $end, string $zone): void {
-        $interval = $this->find('xpath', '//*[@data-meeting-current]/dl/dt[normalize-space(.)="Meeting time"]/following-sibling::dd[1]');
-        $suffix = '· ' . $zone;
-        $text = preg_replace('/\s+/u', ' ', $interval->getText());
-        if (!preg_match('~' . preg_quote($start, '~') . '.*' . preg_quote($end, '~') . '~i', $text)
-                || !str_ends_with($text, $suffix)) {
-            throw new RuntimeException("The meeting did not show the expected local interval in $zone.");
+    public function autumn_utc_interval(string $hour, string $minute, string $duration): void {
+        $start = $this->autumn_utc_start($hour, $minute);
+        $end = $start + (int) $duration * MINSECS;
+        $expected = get_string('meetinginterval', 'mod_smoothlingua', (object) [
+            'start' => userdate($start, '', 'UTC') . ' ' . date_format_string($start, '%z', 'UTC'),
+            'end' => userdate($end, '', 'UTC') . ' ' . date_format_string($end, '%z', 'UTC'),
+            'minutes' => $duration,
+        ]);
+        if ($this->current_utc_interval() !== $expected) {
+            throw new RuntimeException('The current meeting did not show the expected Berlin transition interval in UTC.');
+        }
+    }
+
+    /**
+     * Открывает день осеннего перехода в штатном календаре Moodle.
+     *
+     * @When /^I open the Moodle calendar for the Berlin autumn transition$/
+     */
+    public function open_autumn_calendar(): void {
+        $date = $this->autumn_utc_start('12', '00');
+        $url = new moodle_url('/calendar/view.php', ['view' => 'day', 'time' => $date]);
+        $this->getSession()->visit($url->out(false));
+    }
+
+    /**
+     * Читает точные границы интервала из видимой карточки календаря Moodle.
+     *
+     * @param string $hour Час UTC.
+     * @param string $minute Минута UTC.
+     * @param string $duration Длительность в минутах.
+     * @Then /^the Moodle calendar should show the autumn transition at "(\d{2}):(\d{2})" UTC for (\d+) minutes$/
+     */
+    public function autumn_calendar_interval(string $hour, string $minute, string $duration): void {
+        $start = $this->autumn_utc_start($hour, $minute);
+        $end = $start + (int) $duration * MINSECS;
+        $nodes = $this->event_body()->findAll('css', '.date[data-timestamp]');
+        $actual = array_map(static fn(NodeElement $node): int => (int) $node->getAttribute('data-timestamp'), $nodes);
+        if ($actual !== [$start, $end]) {
+            throw new RuntimeException('The visible Moodle calendar event did not have the expected UTC start and end.');
         }
     }
 
@@ -395,22 +569,80 @@ final class behat_mod_smoothlingua_meeting_moodle extends behat_base {
     }
 
     /**
-     * Рассчитывает учебную дату последнего воскресенья без изменения серверных часов.
+     * Возвращает ближайшую будущую дату заданного перехода начиная с 2030 года.
      *
      * @param string $month Месяц сезонного перевода часов на английском.
-     * @return array<string,string> Локальные строки формы с исходным вводом ученика.
+     * @return DateTimeImmutable Дата в локальном календаре Берлина.
      */
-    private function berlin_fields(string $month): array {
-        $zone = new DateTimeZone('Europe/Berlin');
-        $year = (int) (new DateTimeImmutable('today', $zone))->format('Y') + 1;
-        $date = new DateTimeImmutable("last Sunday of $month $year", $zone);
+    private function berlin_transition(string $month): DateTimeImmutable {
+        if (!isset($this->transitions[$month])) {
+            $zone = new DateTimeZone('Europe/Berlin');
+            $today = new DateTimeImmutable('today', $zone);
+            $year = max(2030, (int) $today->format('Y'));
+            $date = new DateTimeImmutable("last Sunday of $month $year", $zone);
+            if ($date <= $today) {
+                $year++;
+                $date = new DateTimeImmutable("last Sunday of $month $year", $zone);
+            }
+            $this->transitions[$month] = $date;
+        }
+        return $this->transitions[$month];
+    }
+
+    /**
+     * Привязывает ожидаемое UTC-время к календарной дате осеннего перехода.
+     *
+     * @param string $hour Час UTC.
+     * @param string $minute Минута UTC.
+     * @return int Момент в секундах Unix.
+     */
+    private function autumn_utc_start(string $hour, string $minute): int {
+        $day = $this->berlin_transition('October')->format('Y-m-d');
+        return (new DateTimeImmutable("$day $hour:$minute UTC"))->getTimestamp();
+    }
+
+    /**
+     * Собирает значения полей формы из заданной календарной даты и часов.
+     *
+     * @param DateTimeImmutable $date Дата в нужном местном поясе.
+     * @param string $clock Часы и минуты в формате HH:MM.
+     * @param string $duration Длительность в минутах.
+     * @return array<string,string> Компоненты местного интервала.
+     */
+    private function interval_fields(DateTimeImmutable $date, string $clock, string $duration): array {
+        [$hour, $minute] = explode(':', $clock);
         return [
-            'Local year' => $date->format('Y'),
-            'Local month' => $date->format('n'),
-            'Local day' => $date->format('j'),
-            'Local hour (24-hour clock)' => '2',
-            'Local minute' => '30',
-            'Duration in minutes' => '45',
+            'year' => $date->format('Y'),
+            'month' => $date->format('n'),
+            'day' => $date->format('j'),
+            'hour' => (string) (int) $hour,
+            'minute' => (string) (int) $minute,
+            'durationmins' => $duration,
         ];
+    }
+
+    /**
+     * Заполняет поля существующей формы через штатные шаги Moodle.
+     *
+     * @param array<string,string> $fields Компоненты местного интервала.
+     */
+    private function enter_interval_fields(array $fields): void {
+        foreach ($fields as $name => $value) {
+            $this->execute('behat_forms::i_set_the_field_to', [$name, $value]);
+        }
+    }
+
+    /**
+     * Читает точный интервал с карточки участника в UTC.
+     *
+     * @return string Отображаемое начало, окончание, смещения и длительность.
+     */
+    private function current_utc_interval(): string {
+        $time = $this->find('xpath', '//*[@data-meeting-current]/dl/dt[normalize-space(.)="Meeting time"]/following-sibling::dd[1]');
+        $text = $time->getText();
+        if (!str_ends_with($text, ' · UTC')) {
+            throw new RuntimeException('The active participant did not view the meeting in UTC.');
+        }
+        return substr($text, 0, -strlen(' · UTC'));
     }
 }

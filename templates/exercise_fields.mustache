@@ -24,19 +24,25 @@
 
     Data attributes required for JS:
     * data-sl-field — нативный контрол с локально изменяемым значением.
+    * data-sl-answer-editor, data-sl-logical-field-id, data-sl-text-format — режим и логический адрес редактора.
 
     Context variables required for this template:
     * error, resulttext — локализованные сообщения о структуре и сохранённом результате.
     * parts — список в исходном порядке. У части есть один из ключей question, inline,
       textarea, groups, ordering или material.
-    * question, textarea — id, inputindex, label, value, readonly, mark.
+    * question — id, inputindex, label, value, readonly, mark, heading, headingid, hastitle, titlehtml,
+      cardtype, headingresult.
+    * textarea — label, readonly. Редактируемый ответ содержит id, inputindex, logicalfieldid, editor,
+      textformat, valuehtml и formatlabel. Принятый ответ содержит answerhtml и answerlabelid.
     * inline — segments с исходным text или gap (id, inputindex, value, readonly, mark).
-    * groups — fieldset с legend, name, inputindex, hint, hashint, mark, choices.
+    * groups — fieldset с legend, headingid, name, inputindex, hint, hashint, groupmark, incomplete,
+      description, cardtype и choices.
     * choices — id, choiceindex, label, accessiblelabel, hint, hashint, checked, disabled, checkbox, mark.
     * ordering, material — контексты соответствующих вложенных шаблонов.
     * historyrows — label, details со значением text, отдельная mark и исходный адрес.
     * Авторский текст, имена и значения в тройных слотах уже экранированы через
       htmlspecialchars($plain, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8', true).
+    * answerhtml — принятый ответ после безопасного форматирования written_response::html().
 
     Example context (json):
     {
@@ -49,7 +55,13 @@
                     "label": "Where do you live?",
                     "value": "",
                     "readonly": false,
-                    "mark": null
+                    "mark": null,
+                    "heading": true,
+                    "headingid": "smoothlingua-node-42-10-title",
+                    "hastitle": false,
+                    "titlehtml": "",
+                    "cardtype": false,
+                    "headingresult": null
                 }
             }
         ],
@@ -63,11 +75,20 @@
 {{#parts}}
     {{#question}}
         <div class="mb-3">
-            <label class="form-label" for="{{id}}">{{{label}}}</label>
+            {{#heading}}
+                <h6 class="form-label fs-6 fw-normal lh-base" id="{{headingid}}">
+                    {{#cardtype}}{{> mod_smoothlingua/card_type_icon }}{{/cardtype}}
+                    {{#hastitle}}<span class="me-1" data-sl-card-title-text>{{{titlehtml}}}</span>{{/hastitle}}
+                    <label for="{{id}}"{{^hastitle}} data-sl-card-title-text{{/hastitle}}>{{{label}}}</label>
+                    {{#mark}}<span class="ms-1" id="{{id}}-mark" data-sl-work-mark>{{.}}</span>{{/mark}}
+                    {{#headingresult}}<span class="ms-1">{{.}}</span>{{/headingresult}}
+                </h6>
+            {{/heading}}
+            {{^heading}}<label class="form-label" for="{{id}}">{{{label}}}</label>{{/heading}}
             <input type="text" class="form-control" id="{{id}}" value="{{{value}}}" data-sl-input-index="{{inputindex}}"
                 {{#readonly}}readonly{{/readonly}}{{^readonly}}data-sl-field{{/readonly}}
                 {{#mark}}aria-describedby="{{id}}-mark"{{/mark}}>
-            {{#mark}}<p class="mt-1 mb-0" id="{{id}}-mark" data-sl-work-mark>{{.}}</p>{{/mark}}
+            {{^heading}}{{#mark}}<p class="mt-1 mb-0" id="{{id}}-mark" data-sl-work-mark>{{.}}</p>{{/mark}}{{/heading}}
         </div>
     {{/question}}
     {{#inline}}
@@ -80,20 +101,34 @@
     {{/inline}}
     {{#textarea}}
         <div class="mb-3">
-            <label class="form-label" for="{{id}}">{{{label}}}</label>
-            {{! Ссылка на LF оставляет значение на той же строке шаблона. HTML-парсер пропускает этот LF. }}
-            <textarea class="form-control" id="{{id}}" rows="4" data-sl-input-index="{{inputindex}}"
-                {{#readonly}}readonly{{/readonly}}{{^readonly}}data-sl-field{{/readonly}}
-                {{#mark}}aria-describedby="{{id}}-mark"{{/mark}}>&#10;{{{value}}}</textarea>
-            {{#mark}}<p class="mt-1 mb-0" id="{{id}}-mark" data-sl-work-mark>{{.}}</p>{{/mark}}
+            {{#readonly}}
+                <div role="region" aria-labelledby="{{answerlabelid}}">
+                    <p class="form-label">{{{label}}}</p>
+                    <div class="smoothlingua-saved-response">{{{answerhtml}}}</div>
+                </div>
+            {{/readonly}}
+            {{^readonly}}
+                <label class="form-label" for="{{id}}">{{{label}}}</label>
+                {{! Ссылка на LF сохраняет первый авторский перенос, который HTML-парсер иначе пропустит. }}
+                <textarea class="form-control" id="{{id}}" rows="4" data-sl-field data-sl-input-index="{{inputindex}}"
+                    data-sl-answer-editor="{{editor}}" data-sl-logical-field-id="{{logicalfieldid}}"
+                    data-sl-text-format="{{textformat}}"
+                    {{#formatlabel}}aria-describedby="{{id}}-format"{{/formatlabel}}>&#10;{{{valuehtml}}}</textarea>
+                {{#formatlabel}}<p class="form-text" id="{{id}}-format">{{.}}</p>{{/formatlabel}}
+            {{/readonly}}
         </div>
     {{/textarea}}
     {{#groups}}
         <fieldset class="mb-3" data-sl-input-index="{{inputindex}}"
             {{#description}}aria-describedby="{{.}}"{{/description}}>
-            <legend class="form-label fs-6">{{{legend}}}</legend>
+            <legend class="form-label fs-6">
+                <h6 class="m-0 fs-6 fw-normal lh-base"{{#headingid}} id="{{.}}"{{/headingid}}>
+                    {{#cardtype}}{{> mod_smoothlingua/card_type_icon }}{{/cardtype}}
+                    <span data-sl-card-title-text>{{{legend}}}</span>
+                    {{#groupmark}}<span class="ms-1" data-sl-work-mark>{{.}}</span>{{/groupmark}}
+                </h6>
+            </legend>
             {{#hashint}}<p class="fst-italic mb-2" id="{{name}}-hint">{{{hint}}}</p>{{/hashint}}
-            {{#mark}}<p class="mb-2" id="{{name}}-mark" data-sl-work-mark>{{.}}</p>{{/mark}}
             {{#incomplete}}<p class="mb-2" id="{{name}}-incomplete" data-sl-work-mark>
                 {{#str}}responseincomplete, mod_smoothlingua{{/str}}
             </p>{{/incomplete}}

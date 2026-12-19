@@ -341,6 +341,58 @@ const updateTracks = state => {
 };
 
 /**
+ * Select only the subtitles published for this source, identified by the original track IDs.
+ *
+ * @param {Object} state
+ * @returns {TextTrack[]}
+ */
+const ownedSubtitles = state => Array.from(value(state, 'textTracks') ?? []).filter(track =>
+    track.kind === 'subtitles' && track.id.startsWith(`${state.element.id}-track-`));
+
+/**
+ * Switch text-track modes without changing the media source or its playback position.
+ *
+ * @param {TextTrack[]} tracks
+ * @param {string|null} showingId
+ */
+const showSubtitles = (tracks, showingId) => {
+    for (const track of tracks) {
+        const mode = track.id === showingId ? 'showing' : 'disabled';
+        if (track.mode !== mode) {
+            track.mode = mode;
+        }
+    }
+};
+
+/**
+ * Apply the current default at mount or when the lesson accepts a new preference.
+ *
+ * @param {Object} state
+ */
+const applySubtitles = state => {
+    if (!state.tag || state.attaching || state.disposed) {
+        return;
+    }
+    const firstId = `${state.element.id}-track-1`;
+    const tracks = ownedSubtitles(state);
+    const first = tracks.find(track => track.id === firstId);
+    if (!first) {
+        return;
+    }
+    const original = state.tag.querySelector(selectors.track);
+    const enabled = state.binding.subtitles ?? original?.default ?? first.default ?? false;
+    if (!state.player && original?.id === firstId && original.default !== enabled) {
+        // The browser may still be processing its initial track selection.
+        original.default = enabled;
+    }
+    const showingId = enabled ? firstId : null;
+    showSubtitles(tracks, showingId);
+    if (state.initialSelection !== undefined) {
+        state.initialSelection = showingId;
+    }
+};
+
+/**
  * Finish a restart only after the actual player has sought and begun playback.
  *
  * @param {Object} state
@@ -518,6 +570,11 @@ const onMetadata = state => {
             restartFailed(state, request);
         }
     }
+    if (state.initialSelection !== undefined && value(state, 'readyState') > 0) {
+        // Video.js may preselect by language when metadata first arrives. Keep the actual selected VTT.
+        showSubtitles(ownedSubtitles(state), state.initialSelection);
+        state.initialSelection = undefined;
+    }
     updateTracks(state);
 };
 
@@ -648,15 +705,24 @@ const adoptPlayer = (state, player) => {
         state.volume = Math.round(player.volume() * 100);
         state.muted = player.muted();
         state.trackList = player.textTracks();
-        state.trackListener = () => updateTracks(state);
+        if (player.readyState() === 0 && ownedSubtitles(state).length) {
+            state.initialSelection = null;
+        }
+        state.trackListener = () => {
+            if (state.initialSelection !== undefined) {
+                state.initialSelection = ownedSubtitles(state).find(track => track.mode === 'showing')?.id ?? null;
+            }
+            updateTracks(state);
+        };
         state.trackList?.addEventListener('change', state.trackListener);
+        applySubtitles(state);
         if (player.error()) {
             sourceError(state);
         }
         refreshStarts(state.binding);
         onMetadata(state);
         completeRestart(state);
-    }, true);
+    });
 };
 
 /**
@@ -790,6 +856,7 @@ const registerMaterial = (element, binding) => {
             adoptPlayer(state, player);
         }
     }
+    applySubtitles(state);
     tag.querySelectorAll(selectors.track).forEach(track => {
         if (track.readyState === HTMLTrackElement.ERROR) {
             showTrackError(state, track.src, track.dataset.slTrackError);
@@ -940,12 +1007,13 @@ const onPlayerInput = event => {
  *
  * @param {HTMLElement} root
  * @param {Function} announce
+ * @param {boolean} [subtitles] The effective lesson preference for new players.
  */
-export const bind = (root, announce) => {
+export const bind = (root, announce, subtitles) => {
     if (roots.has(root)) {
         return;
     }
-    const binding = {root, announce, message: 0};
+    const binding = {root, announce, subtitles, message: 0};
     roots.set(root, binding);
     root.addEventListener('click', event => onMaterialClick(binding, event));
     root.addEventListener('keydown', event => {
@@ -980,6 +1048,28 @@ const bindingFor = scope => {
         }
     }
     return undefined;
+};
+
+/**
+ * Apply an accepted change once and retain it for subsequently inserted players.
+ *
+ * @param {HTMLElement} scope
+ * @param {boolean} enabled
+ */
+export const setSubtitles = (scope, enabled) => {
+    const binding = bindingFor(scope);
+    if (!binding || binding.subtitles === enabled) {
+        return;
+    }
+    binding.subtitles = enabled;
+    within(binding.root, selectors.media).forEach(element => {
+        const state = materials.get(element);
+        if (state) {
+            applySubtitles(state);
+        } else {
+            registerMaterial(element, binding);
+        }
+    });
 };
 
 /**

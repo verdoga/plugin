@@ -169,7 +169,7 @@ final class backup_smoothlingua_activity_structure_step extends backup_activity_
         $snapshot = $this->task->get_snapshot();
         $root = [
             'id' => $snapshot->instanceid,
-            'archiveversion' => 4,
+            'archiveversion' => 5,
             'state' => $snapshot->state,
             'historyincluded' => 0,
         ];
@@ -595,7 +595,8 @@ final class backup_smoothlingua_activity_structure_step extends backup_activity_
         $this->add_collection(
             $lesson, 'responsevalues', 'responsevalue', review_archive::FIELDS['responsevalue'], ['textvalue', 'itemlabel', 'choicelabel'],
         )->set_source_sql(
-            "SELECT v.id,v.responseid,v.sortindex,v.inputindex,v.choiceindex,v.placeindex,v.textvalue,v.itemlabel,v.choicelabel,v.iscorrect
+            "SELECT v.id,v.responseid,v.sortindex,v.inputindex,v.choiceindex,v.placeindex,v.textvalue,v.textformat,
+                       v.itemlabel,v.choicelabel,v.iscorrect
                FROM {smoothlingua_responsevalue} v
                JOIN {smoothlingua_response} r ON r.id = v.responseid
                JOIN {smoothlingua_attempt} a ON a.id = r.attemptid

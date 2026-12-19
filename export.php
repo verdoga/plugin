@@ -116,7 +116,7 @@ try {
         $breaktags = 'address|article|aside|blockquote|br|dd|div|dt|figcaption|figure|h[1-6]|hr|li|p|pre|section|td|th|tr';
         $formatted = preg_replace('~(?:\s*</?(?:' . $breaktags . ')(?=[\s/>])[^>]*>)+\s*~i', ' ', $formatted);
         $coursetitle = trim(html_entity_decode(strip_tags($formatted), ENT_QUOTES | ENT_HTML5, 'UTF-8'));
-        $exporttext = text::render($coursetitle, lesson::lesson_title($prepared['metadata']), $cards);
+        $exporttext = text::render($coursetitle, lesson::lesson_title($prepared['metadata']), $cards, $context);
     }
 } catch (Throwable $exception) {
     if ($identity === []

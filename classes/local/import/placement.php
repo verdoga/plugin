@@ -41,7 +41,7 @@ final class placement {
     /** @var int Предельная длина имён course_sections и subsection. */
     private const int NAME_LIMIT = 1333;
 
-    /** @var stdClass Целевой действующий курс в формате topics. */
+    /** @var stdClass Целевой действующий курс. */
     private readonly stdClass $course;
 
     /** @var array<int, array<int, stdClass>> Снимок для поиска по именам, не для подтверждения места. */
@@ -61,19 +61,15 @@ final class placement {
     ) {
         global $DB;
 
+        $DB->mark_tables_for_primary(
+            'course', 'course_categories', 'context', 'course_sections', 'course_modules', 'modules', 'subsection',
+            'smoothlingua_import', 'smoothlingua_imp_scope', 'smoothlingua_imp_lesson', 'smoothlingua_scope',
+        );
         $courseid = (int) $job->courseid;
         $course = $DB->get_record('course', ['id' => $courseid]);
-        if ($courseid <= 0 || $courseid === SITEID || $course === false || $course->format !== 'topics'
-                || !empty($course->deletioninprogress)) {
-            throw new moodle_exception('coursetargetchanged', 'mod_smoothlingua');
+        if ($course === false || !choices::can_use_course($course, (int) $job->userid, !empty($job->createdcourse))) {
+            throw new moodle_exception('importtargetunavailable', 'mod_smoothlingua');
         }
-        $context = context_course::instance($courseid);
-        $userid = (int) $job->userid;
-        $required = ['moodle/course:manageactivities'];
-        if (empty($job->createdcourse) && empty($course->visible)) {
-            $required[] = 'moodle/course:viewhiddencourses';
-        }
-        self::require_capabilities($required, $context, $userid);
         $this->course = $course;
     }
 
@@ -853,10 +849,7 @@ final class placement {
                 || (int) $parentinfo->sectionnum !== (int) $parent->section) {
             $this->changed($parentid);
         }
-        $this->require_module_permission('subsection');
-        if (!permission::can_add_subsection($parentinfo, (int) $this->job->userid)) {
-            $this->permission_denied();
-        }
+        $this->require_subsection_permission($parentinfo);
         $moduleinfo = add_moduleinfo((object) [
             'module' => (int) $DB->get_field('modules', 'id', ['name' => 'subsection'], MUST_EXIST),
             'modulename' => 'subsection', 'course' => (int) $this->course->id, 'section' => (int) $parentinfo->sectionnum,
@@ -950,7 +943,7 @@ final class placement {
             $newcms[$key] = 0;
             if ($section === null) {
                 $this->require_native_name($scope, $parentplan);
-                $this->forecast_creation($parentid, $keys, $newcms);
+                $this->forecast_creation($parentid, $parent, $keys, $newcms);
                 $newsections++;
             }
         }
@@ -961,15 +954,20 @@ final class placement {
      * Добавляет в прогноз CM штатного Subsection или проверяет право создать юнит.
      *
      * @param int|null $parentid Строка родителя в плане.
+     * @param stdClass|null $parent Родитель при наличии живой секции.
      * @param array<int,int> $keys Ключи физических и будущих секций.
      * @param array<int,int> $newcms Счётчики создаваемых CM в секциях.
      */
-    private function forecast_creation(?int $parentid, array $keys, array &$newcms): void {
+    private function forecast_creation(?int $parentid, ?stdClass $parent, array $keys, array &$newcms): void {
         if ($parentid === null) {
             $this->require_unit_permission();
             return;
         }
-        $this->require_module_permission('subsection');
+        $parentinfo = $parent === null ? null : get_fast_modinfo($this->course)->get_section_info_by_id((int) $parent->id);
+        if ($parent !== null && ($parentinfo === null || (int) $parentinfo->sectionnum !== (int) $parent->section)) {
+            $this->changed((int) $parent->id);
+        }
+        $this->require_subsection_permission($parentinfo);
         $newcms[$keys[$parentid]]++;
     }
 
@@ -1219,8 +1217,26 @@ final class placement {
 
     /** Проверяет право создать обычный раздел Moodle. */
     private function require_unit_permission(): void {
+        if (!course_get_format($this->course)->uses_sections()) {
+            $this->unsupported_format();
+        }
         $context = context_course::instance((int) $this->course->id);
         self::require_capabilities(['moodle/course:update'], $context, (int) $this->job->userid);
+    }
+
+    /**
+     * Проверяет поддержку Subsection форматом и допуск его добавления.
+     *
+     * @param \section_info|null $parent Живой родитель либо будущая нативная секция.
+     */
+    private function require_subsection_permission(?\section_info $parent): void {
+        if (!course_get_format($this->course)->supports_components()) {
+            $this->unsupported_format();
+        }
+        $this->require_module_permission('subsection');
+        if ($parent !== null && !permission::can_add_subsection($parent, (int) $this->job->userid)) {
+            $this->permission_denied();
+        }
     }
 
     /**
@@ -1232,6 +1248,9 @@ final class placement {
         global $CFG;
 
         require_once($CFG->dirroot . '/course/lib.php');
+        if (!\core\plugininfo\mod::get_enabled_plugin($modname)) {
+            $this->unsupported_format();
+        }
         if (!course_allowed_module($this->course, $modname, (object) ['id' => (int) $this->job->userid])) {
             $this->permission_denied();
         }
@@ -1276,6 +1295,13 @@ final class placement {
                 'operation' => $operation, 'reason' => $reason, 'limit' => $limit, 'actual' => $actual, 'subjectid' => $subjectid,
             ]);
         }
+    }
+
+    /** Останавливает импорт до записи структуры, которую курс не поддерживает. */
+    private function unsupported_format(): never {
+        throw new moodle_exception('importcourseformatunsupported', 'mod_smoothlingua', '', [
+            'operation' => $this->operation, 'subjectid' => (int) $this->course->id,
+        ]);
     }
 
     /** Сообщает отказ применения конкретного нативного полномочия. */

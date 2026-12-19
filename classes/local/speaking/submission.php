@@ -35,14 +35,94 @@ final class submission {
      * Читает принятые факты по каноническим SpeakingKey плеера.
      *
      * @param list<array> $keys Ключи автора, урока, ноды, пути и прохода.
-     * @return list<array> Полные ключи с полем submitted.
+     * @param bool $withopeningid Приложить ID первой сдачи для точного порядка границ готовности снимка.
+     * @return list<array> Полные ключи с подтверждением, календарными границами и ID последней сдачи.
      */
-    public static function read_accepted(array $keys): array {
-        $results = [];
+    public static function read_accepted(array $keys, bool $withopeningid = false): array {
+        $groups = [];
         foreach ($keys as $key) {
-            if (self::valid_key($key)) {
-                $results[] = $key + ['submitted' => self::accepted_record($key) !== null];
+            if (!self::valid_key($key)) {
+                continue;
             }
+            $binding = implode(':', [$key['courseid'], $key['cmid'], $key['lessonid'], $key['userid']]);
+            $group = self::speech_group($key['nodeid'], $key['assignmentid'], $key['passno']);
+            ksort($key);
+            $groups[$binding][$group][serialize($key)] = $key;
+        }
+        $results = [];
+        foreach ($groups as $group) {
+            $unambiguous = [];
+            foreach ($group as $index => $matches) {
+                if (count($matches) === 1) {
+                    $unambiguous[$index] = reset($matches);
+                }
+            }
+            foreach (array_chunk($unambiguous, 100, true) as $batch) {
+                $batch = self::admitted_roles($batch);
+                $proofs = self::accepted_batch($batch);
+                foreach ($batch as $index => $key) {
+                    $record = $proofs[$index] ?? null;
+                    $fact = $key + [
+                        'submitted' => $record !== null,
+                        'firstsubmitted' => $record === null ? null : (int) $record->firstsubmitted,
+                        'lastsubmitted' => $record === null ? null : (int) $record->lastsubmitted,
+                        'attemptid' => $record === null ? null : (int) $record->id,
+                    ];
+                    if ($withopeningid) {
+                        $fact['firstattemptid'] = $record === null ? null : (int) $record->firstattemptid;
+                    }
+                    $results[] = $fact;
+                }
+            }
+        }
+        return $results;
+    }
+
+    /** Группа SQL внутри фиксированного курса, элемента, урока и автора. */
+    private static function speech_group(int $nodeid, ?int $assignmentid, ?int $passno): string {
+        return $nodeid . ':' . $assignmentid . ':' . $passno;
+    }
+
+    /** Выбирает последние доказательства после агрегации всей действительной истории. */
+    private static function accepted_batch(array $keys): array {
+        global $DB;
+
+        if ($keys === []) {
+            return [];
+        }
+        $params = array_intersect_key(reset($keys), array_flip(['courseid', 'cmid', 'lessonid', 'userid']));
+        $predicates = [];
+        foreach (array_values($keys) as $index => $key) {
+            $params["speechnode$index"] = $key['nodeid'];
+            $params["speechowner$index"] = $key['assignmentid'] ?? $key['userid'];
+            $joint = $key['assignmentid'] !== null;
+            $type = $joint ? 'joint' : 'individual';
+            $passparam = "speechpass$index";
+            $pass = self::proof_scope($joint, $passparam);
+            if ($joint) {
+                $params[$passparam] = $key['passno'];
+            }
+            $predicates[] = "(a.nodeid = :speechnode$index AND c.ownertype = '$type' AND c.ownerid = :speechowner$index AND $pass)";
+        }
+        $allowed = implode(' OR ', $predicates);
+        $from = self::accepted_proofs_sql();
+        $partition = 'PARTITION BY a.nodeid, c.ownertype, c.ownerid, gw.passno';
+        $sql = "SELECT id, nodeid, assignmentid, passno, firstsubmitted, lastsubmitted, firstattemptid
+                  FROM (
+                        SELECT a.id, a.nodeid, gw.assignmentid, gw.passno,
+                               MIN(a.timesubmitted) OVER ($partition) AS firstsubmitted,
+                               FIRST_VALUE(a.id) OVER ($partition ORDER BY a.timesubmitted, a.id) AS firstattemptid,
+                               MAX(a.timesubmitted) OVER ($partition) AS lastsubmitted,
+                               ROW_NUMBER() OVER ($partition ORDER BY a.timesubmitted DESC, a.id DESC) AS rownumber
+                          $from AND ($allowed)
+                       ) history
+                 WHERE rownumber = 1";
+        self::mark_proof_tables();
+        $results = [];
+        foreach ($DB->get_records_sql($sql, $params) as $row) {
+            $assignmentid = $row->assignmentid === null ? null : (int) $row->assignmentid;
+            $passno = $row->passno === null ? null : (int) $row->passno;
+            $results[self::speech_group((int) $row->nodeid, $assignmentid, $passno)] = $row;
         }
         return $results;
     }
@@ -100,7 +180,6 @@ final class submission {
     /** Сверяет точный чат, владельца, проход и включительную границу сохранённого источника. */
     private static function boundary_record(array $key, ?int $attemptid = null, ?int $chatid = null): ?stdClass {
         global $DB;
-        $DB->mark_tables_for_primary('smoothlingua_spwork', 'smoothlingua_spchat', 'smoothlingua_spmsg', 'smoothlingua_spvoice');
         $joint = $key['assignmentid'] !== null;
         if ($joint !== ($key['passno'] !== null) || ($joint && $key['passno'] < 1)) {
             return null;
@@ -110,11 +189,8 @@ final class submission {
             'courseid' => $key['courseid'], 'cmid' => $key['cmid'],
             'ownertype' => $joint ? 'joint' : 'individual', 'ownerid' => $key['assignmentid'] ?? $key['userid'],
         ];
-        $pass = 'gw.id IS NULL AND proof.passno IS NULL';
+        $pass = self::proof_scope($joint, 'passno');
         if ($joint) {
-            $pass = 'gw.assignmentid = c.ownerid AND gw.passno = :passno AND proof.passno = gw.passno AND EXISTS (
-                SELECT 1 FROM {smoothlingua_grppass} p
-                 WHERE p.assignmentid = gw.assignmentid AND p.passno = gw.passno AND p.userid = a.userid)';
             $params['passno'] = $key['passno'];
         }
         $specific = '';
@@ -122,8 +198,18 @@ final class submission {
             $specific = 'AND a.id = :attemptid AND c.id = :chatid';
             $params += compact('attemptid', 'chatid');
         }
+        $from = self::accepted_proofs_sql();
         $sql = "SELECT a.id, sw.chatid, sw.throughmessageid
-                  FROM {smoothlingua_attempt} a
+                 $from AND a.nodeid = :nodeid AND c.ownertype = :ownertype AND c.ownerid = :ownerid
+                   AND $pass $specific
+              ORDER BY a.timesubmitted DESC, a.id DESC";
+        self::mark_proof_tables();
+        return array_values($DB->get_records_sql($sql, $params, 0, 1))[0] ?? null;
+    }
+
+    /** Общий скоуп чтения действительных речевых доказательств. */
+    private static function accepted_proofs_sql(): string {
+        return "FROM {smoothlingua_attempt} a
                   JOIN {smoothlingua_node} n ON n.id = a.nodeid
                   JOIN {smoothlingua_lesson} l ON l.id = n.lessonid
                   JOIN {smoothlingua} s ON s.lessonid = l.id AND s.course = l.courseid
@@ -137,15 +223,31 @@ final class submission {
              LEFT JOIN {smoothlingua_spmsg} baseline ON baseline.id = sw.aftermessageid AND baseline.chatid = c.id
              LEFT JOIN {smoothlingua_spvoice} v ON v.messageid = proof.id
              LEFT JOIN {smoothlingua_grpwork} gw ON gw.attemptid = a.id
-                 WHERE a.nodeid = :nodeid AND a.userid = :userid AND a.iscomplete = 1 AND a.timesubmitted IS NOT NULL
+                 WHERE a.userid = :userid AND a.iscomplete = 1 AND a.timesubmitted > 0
                    AND l.id = :lessonid AND l.courseid = :courseid AND cm.id = :cmid AND cm.deletioninprogress = 0
-                   AND c.ownertype = :ownertype AND c.ownerid = :ownerid
                    AND (proof.kind = 'text' OR (proof.kind = 'voice' AND v.id IS NOT NULL))
                    AND boundary.id > 0 AND proof.id <= boundary.id
-                   AND (sw.aftermessageid IS NULL OR proof.id > baseline.id)
-                   AND $pass $specific
-              ORDER BY a.timesubmitted DESC, a.id DESC";
-        return array_values($DB->get_records_sql($sql, $params, 0, 1))[0] ?? null;
+                   AND (sw.aftermessageid IS NULL OR proof.id > baseline.id)";
+    }
+
+    /** Ограничивает доказательство личным или точным совместным проходом. */
+    private static function proof_scope(bool $joint, string $passparam): string {
+        if (!$joint) {
+            return 'gw.id IS NULL AND proof.passno IS NULL';
+        }
+        return "gw.assignmentid = c.ownerid AND gw.passno = :$passparam AND proof.passno = gw.passno AND EXISTS (
+                    SELECT 1 FROM {smoothlingua_grppass} p
+                     WHERE p.assignmentid = gw.assignmentid AND p.passno = gw.passno AND p.userid = a.userid)";
+    }
+
+    /** Читает результаты последней принятой транзакции. */
+    private static function mark_proof_tables(): void {
+        global $DB;
+
+        $DB->mark_tables_for_primary(
+            'smoothlingua_attempt', 'smoothlingua_grpwork', 'smoothlingua_grppass',
+            'smoothlingua_spwork', 'smoothlingua_spchat', 'smoothlingua_spmsg', 'smoothlingua_spvoice',
+        );
     }
 
     /** Находит последнюю принятую работу автора из закрытого собственного чата. */
@@ -178,36 +280,60 @@ final class submission {
 
     /** Сверяет сохранённое назначение, позицию автора и ветвь данного прохода. */
     private static function matches_joint_role(array $key): bool {
+        return self::admitted_roles([$key], allowclosed: true) !== [];
+    }
+
+    /** Читает допущенные роли всех совместных ключей одной пачки автора. */
+    private static function admitted_roles(array $keys, bool $allowclosed = false): array {
         global $DB;
-        $sql = "SELECT a.id
+
+        $joint = array_filter($keys, static fn(array $key): bool => $key['assignmentid'] !== null);
+        if ($joint === []) {
+            return $keys;
+        }
+        $binding = reset($joint);
+        $params = array_intersect_key($binding, array_flip(['lessonid', 'userid']));
+        $predicates = [];
+        foreach (array_values($joint) as $index => $key) {
+            $params["roleassignment$index"] = $key['assignmentid'];
+            $params["roletarget$index"] = $key['targetnodeid'];
+            $params["rolepass$index"] = $key['passno'];
+            $predicates[] = "(a.id = :roleassignment$index AND cfg.nodeid = :roletarget$index AND p.passno = :rolepass$index)";
+        }
+        $allowed = implode(' OR ', $predicates);
+        $active = $allowclosed ? '' : 'AND a.timeclosed IS NULL';
+        $sql = "SELECT p.id, p.assignmentid, p.passno, cfg.nodeid
                   FROM {smoothlingua_grpassign} a
                   JOIN {smoothlingua_groupcfg} cfg ON cfg.id = a.cfgid
                   JOIN {smoothlingua_node} n ON n.id = cfg.nodeid
                   JOIN {smoothlingua_grppass} p ON p.assignmentid = a.id
-                 WHERE a.id = :assignmentid AND cfg.nodeid = :targetid AND n.lessonid = :lessonid
-                   AND p.userid = :userid AND p.passno = :passno AND p.passno <= a.currentpass AND p.passno <= a.passcount
-                   AND a.mode IN ('pair', 'group')";
-        $params = [
-            'assignmentid' => $key['assignmentid'], 'targetid' => $key['targetnodeid'], 'lessonid' => $key['lessonid'],
-            'userid' => $key['userid'], 'passno' => $key['passno'],
-        ];
-        if (!$DB->record_exists_sql($sql, $params)) {
-            return false;
+                 WHERE n.lessonid = :lessonid AND p.userid = :userid
+                   AND p.passno >= 1 AND p.passno <= a.currentpass AND p.passno <= a.passcount
+                   AND a.mode IN ('pair', 'group') $active AND ($allowed)";
+        $DB->mark_tables_for_primary('smoothlingua_grpassign', 'smoothlingua_grppass', 'smoothlingua_grprole', 'smoothlingua_groupcfg');
+        $passes = [];
+        foreach ($DB->get_records_sql($sql, $params) as $pass) {
+            $passes[$pass->assignmentid][$pass->passno] = (int) $pass->nodeid;
         }
-
-        $positions = $DB->get_records(
-            'smoothlingua_grprole',
-            ['assignmentid' => $key['assignmentid']],
-            '',
-            'roleindex,userid,branchnodeid',
-        );
-        $initial = array_column($positions, 'roleindex', 'userid')[$key['userid']] ?? null;
-        if ($initial === null || (int) $initial < 1 || (int) $initial > count($positions)) {
-            return false;
+        if ($passes === []) {
+            return array_diff_key($keys, $joint);
         }
-        $position = $positions[cycle::role_index((int) $initial, $key['passno'], count($positions))] ?? null;
-        return $position !== null
-            && ($position->branchnodeid === null ? null : (int) $position->branchnodeid) === $key['branchnodeid'];
+        $positions = [];
+        foreach ($DB->get_records_list('smoothlingua_grprole', 'assignmentid', array_keys($passes)) as $row) {
+            $positions[$row->assignmentid][$row->roleindex] = $row;
+        }
+        foreach ($joint as $index => $key) {
+            $roles = $positions[$key['assignmentid']] ?? [];
+            $initial = (int) (array_column($roles, 'roleindex', 'userid')[$key['userid']] ?? 0);
+            $position = $initial >= 1 && $initial <= count($roles)
+                ? ($roles[cycle::role_index($initial, $key['passno'], count($roles))] ?? null)
+                : null;
+            if (($passes[$key['assignmentid']][$key['passno']] ?? null) !== $key['targetnodeid'] || $position === null
+                    || ($position->branchnodeid === null ? null : (int) $position->branchnodeid) !== $key['branchnodeid']) {
+                unset($keys[$index]);
+            }
+        }
+        return $keys;
     }
 
     /**

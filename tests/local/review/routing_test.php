@@ -68,6 +68,7 @@ final class routing_test extends advanced_testcase {
         $attemptid = $this->accepted_text($author, $node);
         $reviewid = $this->open_route($attemptid);
         $this->assert_initial_roster($author, $first, $second, $unassigned, $otherteacher, $attemptid, $reviewid);
+        $this->assert_notice_kinds($reviewid, $attemptid, $author, []);
 
         $firstform = $this->review_form($first, $reviewid, 'peer');
         $firstreceipt = $this->confirm($first, $reviewid, 'peer', "One\r\nTwo", $firstform);
@@ -77,11 +78,37 @@ final class routing_test extends advanced_testcase {
         self::assertSame(0, $this->review_queue($this->teacherid, 'teacher')['total']);
         self::assertSame(0, (int) $DB->get_field('smoothlingua_attempt', 'ispeerreviewed', ['id' => $attemptid]));
 
+        $this->assert_notice_kinds($reviewid, $attemptid, $author, []);
+
         $secondform = $this->review_form($second, $reviewid, 'peer');
         self::assertSame('accepted', $this->confirm($second, $reviewid, 'peer', 'Second reader', $secondform)['status']);
         self::assertSame(1, (int) $DB->get_field('smoothlingua_attempt', 'ispeerreviewed', ['id' => $attemptid]));
+        $this->assert_notice_kinds($reviewid, $attemptid, $author, ['peer']);
+        self::assertSame('replayed', $this->confirm($second, $reviewid, 'peer', 'Second reader', $secondform)['status']);
         $this->assert_shared_teacher_receipt($otherteacher, $reviewid);
         $this->assert_finished_result($author, $attemptid, $reviewid);
+        coverage::reproject($this->cmid, [$attemptid]);
+        intake::reconcile($reviewid, null);
+        $this->assert_notice_kinds($reviewid, $attemptid, $author, ['peer', 'teacher']);
+    }
+
+    /**
+     * Сверяет все квитанции работы с реальными переходами попытки её автора.
+     *
+     * @param int $reviewid Версия работы.
+     * @param int $attemptid Попытка.
+     * @param int $author Владелец попытки.
+     * @param list<string> $kinds Стадии в порядке записи.
+     */
+    private function assert_notice_kinds(int $reviewid, int $attemptid, int $author, array $kinds): void {
+        global $DB;
+        $rows = $DB->get_records('smoothlingua_reviewnotice', ['workid' => $reviewid], 'id');
+        self::assertSame($kinds, array_values(array_column($rows, 'kind')));
+        foreach ($rows as $row) {
+            self::assertSame([$attemptid, $author, 'pending', null], [
+                (int) $row->attemptid, (int) $row->recipientid, $row->status, $row->notificationid,
+            ]);
+        }
     }
 
     /** Снятый допуск закрывает прямые чтения и устаревший вызов до следующей сверки. */

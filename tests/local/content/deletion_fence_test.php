@@ -307,12 +307,22 @@ final class deletion_fence_test extends \advanced_testcase {
         global $DB;
         $courseid = (int) $this->getDataGenerator()->create_course()->id;
         $activity = $this->activity($courseid, '~smoothlingua:b64~Published');
+        $otherid = (int) $this->getDataGenerator()->create_course()->id;
+        $other = $this->activity($otherid, '~smoothlingua:b64~Published');
 
         formatactions::cm($courseid)->delete($activity->cmid);
 
         $this->assertFalse($DB->record_exists('course_modules', ['id' => $activity->cmid]));
-        $this->assertFalse($DB->record_exists('smoothlingua_lesson', ['sourcekey' => $activity->sourcekey]));
+        $this->assertFalse($DB->record_exists('smoothlingua_lesson', [
+            'courseid' => $courseid, 'sourcekey' => $activity->sourcekey,
+        ]));
+        $this->assertTrue($DB->record_exists('smoothlingua_lesson', [
+            'id' => $other->lessonid, 'courseid' => $otherid, 'sourcekey' => $activity->sourcekey,
+            'currentcontentid' => $other->contentid,
+        ]));
+        $this->assertTrue($DB->record_exists('course_modules', ['id' => $other->cmid, 'course' => $otherid]));
         $this->assert_course_available($courseid);
+        $this->assert_course_available($otherid);
     }
 
     /** Откат нативного удаления возвращает урок и допускает свежую попытку с тем же CM. */

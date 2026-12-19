@@ -18,7 +18,10 @@ declare(strict_types=1);
 
 namespace mod_smoothlingua\local\import;
 
+use core\context\course as course_context;
 use core\context\module;
+use core\context\system;
+use core\lock\lock_config;
 use core\task\manager;
 use core_course\task\course_delete_modules;
 use core_courseformat\formatactions;
@@ -164,7 +167,7 @@ final class finalization_test extends \advanced_testcase {
     }
 
     /** Проверяет сдвиг курсора, снятие резерва отдельной фазой и терминальный результат задания. */
-    private function assert_cleanup_completes(stdClass $stage): void {
+    private function assert_cleanup_completes(stdClass $stage, string $status = 'failed'): void {
         global $DB;
 
         $this->run_piece($this->active_piece($stage->jobid));
@@ -188,7 +191,7 @@ final class finalization_test extends \advanced_testcase {
         }
         $job = $DB->get_record('smoothlingua_import', ['id' => $stage->jobid], '*', MUST_EXIST);
         $this->assertNull($job->activepieceid);
-        $this->assertSame('failed', $job->status);
+        $this->assertSame($status, $job->status);
         $this->assertNotNull($job->timecleaned);
         $this->assertNull($DB->get_field('smoothlingua_imp_lesson', 'lessonid', $plan, MUST_EXIST));
         $this->assertFalse($DB->record_exists('smoothlingua_lesson', ['id' => $stage->lessonid]));
@@ -295,6 +298,132 @@ final class finalization_test extends \advanced_testcase {
         $this->assertSame($tasks, $this->deletion_tasks($stage));
         $this->runAdhocTasks(course_delete_modules::class);
         $this->assert_native_absence($stage);
+        $this->assert_cleanup_completes($stage, 'purging');
+    }
+
+    /** После паузы воркер очищает временные материалы и ожидает исчезновения собственного скрытого CM. */
+    public function test_paused_add_removes_its_owned_workspace_and_staging(): void {
+        global $DB;
+        $courseid = (int) $this->getDataGenerator()->create_course(['visible' => 0])->id;
+        $stage = $this->staged_lesson($courseid, 'Paused add');
+        $othercourseid = (int) $this->getDataGenerator()->create_course()->id;
+        $other = $this->staged_lesson($othercourseid, 'Paused add');
+        $asset = $this->unpublished_asset($stage);
+        $otherasset = $this->unpublished_asset($other);
+        $storage = get_file_storage();
+        $files = [];
+        foreach (['importzip' => 'lesson.zip', 'importsummary' => 'attachment.txt'] as $area => $filename) {
+            $fields = [
+                'contextid' => system::instance()->id, 'component' => 'mod_smoothlingua', 'filearea' => $area,
+                'filepath' => '/', 'filename' => $filename,
+            ];
+            $storage->create_file_from_string($fields + ['itemid' => $stage->jobid], 'temporary bytes');
+            $files[] = $storage->create_file_from_string($fields + ['itemid' => $other->jobid], 'temporary bytes');
+        }
+        $files[] = $storage->create_file_from_string([
+            'contextid' => course_context::instance($courseid)->id, 'component' => 'course', 'filearea' => 'summary',
+            'itemid' => 0, 'filepath' => '/', 'filename' => 'attachment.txt',
+        ], 'temporary bytes');
+        $DB->update_record('smoothlingua_import', [
+            'id' => $stage->jobid, 'newsummary' => '<p>@@PLUGINFILE@@/attachment.txt</p>',
+            'newsummaryformat' => FORMAT_HTML, 'coursevisible' => 1,
+        ]);
+        $DB->delete_records('smoothlingua_imp_lesson', ['id' => $stage->afterid]);
+        $stage->afterid = 0;
+        $piece = $this->active_piece($stage->jobid);
+        $DB->update_record('smoothlingua_imp_piece', ['id' => $piece->id, 'phase' => 'cleantree', 'inputoffset' => 0]);
+        $dir = make_upload_directory('mod_smoothlingua/imports/' . $stage->jobid);
+        $this->assertSame(7, file_put_contents($dir . '/package.zip.part', 'partial'));
+        $foreignkey = identity::lesson_lock_key($othercourseid, identity::lesson_key('Paused add'));
+        $lock = lock_config::get_lock_factory('mod_smoothlingua_import')->get_lock($foreignkey, 0, 30);
+        $this->assertNotFalse($lock);
+        try {
+            $this->finish_paused_add($stage);
+            $this->assertDirectoryDoesNotExist($dir);
+        } finally {
+            $lock->release();
+            if (is_file($dir . '/package.zip.part')) {
+                unlink($dir . '/package.zip.part');
+            }
+            if (is_dir($dir)) {
+                rmdir($dir);
+            }
+        }
+        $this->assertFalse($storage->get_file_by_id($asset->get_id()));
+        $this->assertSame($otherasset->get_contenthash(), sha1($storage->get_file_by_id($otherasset->get_id())->get_content()));
+        foreach ($files as $file) {
+            $this->assertSame('temporary bytes', $storage->get_file_by_id($file->get_id())->get_content());
+        }
+        $this->assertTrue($DB->record_exists('course', ['id' => $courseid, 'visible' => 0]));
+        $this->assertTrue($DB->record_exists('course_modules', ['id' => $other->cmid, 'deletioninprogress' => 0]));
+        foreach (['importzip', 'importsummary'] as $area) {
+            $this->assertSame([], $storage->get_area_files(system::instance()->id, 'mod_smoothlingua', $area, $stage->jobid));
+        }
+    }
+
+    /** Собственная неопубликованная ревизия с логической файловой ссылкой в системной области. */
+    private function unpublished_asset(stdClass $stage): \stored_file {
+        global $DB;
+        $contentid = $DB->insert_record('smoothlingua_content', [
+            'lessonid' => $stage->lessonid, 'importlessonid' => $stage->planid, 'version' => 1,
+            'formatversion' => '1.0', 'renderformat' => 'multifill', 'title' => 'Урок', 'linecount' => 1,
+            'sourcecreatedat' => '2025-03-02T03:04:05Z', 'status' => 'building',
+        ]);
+        $pageid = $DB->insert_record('smoothlingua_page', [
+            'contentid' => $contentid, 'sourceid' => 'p', 'sourcekey' => hash('sha256', 'p'), 'sortindex' => 0,
+        ]);
+        $nodeid = $DB->insert_record('smoothlingua_node', [
+            'lessonid' => $stage->lessonid, 'sourceid' => 'n', 'sourcekey' => hash('sha256', 'n'),
+        ]);
+        $placement = $DB->insert_record('smoothlingua_nodecontent', [
+            'nodeid' => $nodeid, 'pageid' => $pageid, 'contentid' => $contentid, 'nodetype' => 'media', 'sortindex' => 0,
+        ]);
+        $dataid = $DB->insert_record('smoothlingua_data', [
+            'nodecontentid' => $placement, 'sortindex' => 0, 'datarole' => 'body', 'datatype' => 'media', 'hint' => '',
+        ]);
+        $bytes = 'staged attachment';
+        $assetid = $DB->insert_record('smoothlingua_asset', [
+            'dataid' => $dataid, 'filename' => 'asset.txt', 'sourcefilename' => 'source.txt',
+            'mimetype' => 'text/plain', 'contenthash' => sha1($bytes), 'filesize' => strlen($bytes),
+        ]);
+        return get_file_storage()->create_file_from_string([
+            'contextid' => system::instance()->id, 'component' => 'mod_smoothlingua',
+            'filearea' => 'importasset', 'itemid' => $assetid, 'filepath' => '/', 'filename' => 'asset.txt',
+        ], $bytes);
+    }
+
+    /** Проводит подтверждённую уборку через нативную очередь и расписание очистки истории. */
+    private function finish_paused_add(stdClass $stage): void {
+        global $DB;
+        $author = (int) get_admin()->id;
+        $old = $this->active_piece($stage->jobid);
+        $this->assertSame('accepted', workflow::pause($stage->jobid, $author));
+        $this->assertSame('accepted', workflow::request_cleanup($stage->jobid, $author));
+        $queued = $this->active_piece($stage->jobid);
+        $this->assertEquals($old->id, $queued->id);
+        $this->assertNotEquals($old->taskid, $queued->taskid);
+        $this->run_piece($old);
+        $this->assertEquals($queued, $this->active_piece($stage->jobid));
+        for ($step = 0; $step < 12; $step++) {
+            $piece = $this->active_piece($stage->jobid);
+            if ($piece->cursorstate === 'native-delete') {
+                break;
+            }
+            $this->run_piece($piece);
+        }
+        $this->assert_receipt($stage, $this->active_piece($stage->jobid));
+        $this->assertFalse($DB->record_exists('smoothlingua_content', ['lessonid' => $stage->lessonid]));
+        $this->runAdhocTasks(course_delete_modules::class);
+        $this->assert_native_absence($stage);
+        $this->assert_cleanup_completes($stage, 'purging');
+        $job = $DB->get_record('smoothlingua_import', ['id' => $stage->jobid], '*', MUST_EXIST);
+        $this->assertNull($job->newsummary);
+        $this->assertNull($job->newsummaryformat);
+        for ($run = 0; $run < 6 && $DB->record_exists('smoothlingua_import', ['id' => $stage->jobid]); $run++) {
+            $DB->set_field('smoothlingua_import', 'nextcheck', time(), ['id' => $stage->jobid]);
+            recovery::run(hrtime(true) + 4_000_000_000);
+        }
+        $this->assertFalse($DB->record_exists('smoothlingua_import', ['id' => $stage->jobid]));
     }
 
     /** Повторное восстановление не меняет заблокированную порцию и её диагностику. */

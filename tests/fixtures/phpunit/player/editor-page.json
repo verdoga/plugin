@@ -1,0 +1,39 @@
+[
+    {
+        "id": "draft",
+        "title": "Draft",
+        "nodes": [
+            {
+                "id": "journal",
+                "type": "task",
+                "flags": {},
+                "data": [
+                    {
+                        "type": "text",
+                        "role": "title",
+                        "value": "Journal",
+                        "answers": [],
+                        "hint": ""
+                    }
+                ],
+                "nodes": [
+                    {
+                        "id": "journal-input",
+                        "type": "multifill",
+                        "flags": {},
+                        "data": [
+                            {
+                                "type": "text",
+                                "role": "body",
+                                "value": "First paragraph\nSecond paragraph",
+                                "answers": [],
+                                "hint": ""
+                            }
+                        ],
+                        "nodes": []
+                    }
+                ]
+            }
+        ]
+    }
+]

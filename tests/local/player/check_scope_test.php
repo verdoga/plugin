@@ -739,24 +739,102 @@ final class check_scope_test extends advanced_testcase {
         self::assertFalse($DB->record_exists('smoothlingua_attempt', ['nodeid' => $staffonly->id]));
     }
 
-    /** Минимальный ввод считается по значениям виджета и отличает удаление авторского текста. */
+    /** Минимальный ввод отличает прежний авторский текст от явно отправленной очистки. */
     public function test_minimum_input_accepts_cleared_author_prefill(): void {
         $this->setUser($this->enrolled('editingteacher'));
+        set_user_preference('htmleditor', 'textarea');
         $pageid = $this->page();
         $field = $this->node($pageid, 'multifill', flags: ['checkable' => 0]);
-        $initial = $field->sourceid;
+        $initial = 'Écrit 一 & &#8212;';
         $this->data($field, 0, 'text', 'body', $initial);
-        $unchanged = $this->request($field);
-        $unchanged['input'] = [$this->answer($field, $initial)];
-        $rejected = submission::execute($this->read(foraction: true), $unchanged);
-        self::assertSame('requesterror', $rejected['kind']);
-        self::assertSame('emptyinput', $rejected['reason']);
+        $omitted = $this->request($field);
+        $rejected = submission::execute($this->read(foraction: true), $omitted);
+        self::assertSame(['requesterror', 'emptyinput'], [$rejected['kind'], $rejected['reason']]);
 
-        $cleared = array_replace($unchanged, ['requestid' => $this->nonce(), 'input' => [$this->answer($field, '')]]);
+        $unchanged = $this->request($field);
+        $unchanged['input'] = [$this->formatted_answer($field, $initial, (int) FORMAT_PLAIN)];
+        $rejected = submission::execute($this->read(foraction: true), $unchanged);
+        self::assertSame(['requesterror', 'emptyinput'], [$rejected['kind'], $rejected['reason']]);
+
+        $equivalent = $this->request($field);
+        $equivalent['input'] = [$this->formatted_answer($field, '<p>Écrit 一 &amp; &amp;#8212;</p>', (int) FORMAT_HTML)];
+        $rejected = submission::execute($this->read(foraction: true), $equivalent);
+        self::assertSame(['requesterror', 'emptyinput'], [$rejected['kind'], $rejected['reason']]);
+
+        $cleared = $this->request($field);
+        $cleared['input'] = [$this->formatted_answer($field, '', (int) FORMAT_PLAIN)];
         $accepted = submission::execute($this->read(foraction: true), $cleared);
         self::assertSame('accepted', $accepted['state']);
         self::assertSame('nocheck', $accepted['outcome']['state']);
         self::assertNull($accepted['attemptid']);
+    }
+
+    /** Форма виджета разрешает числовой формат только адресу свободного multifill. */
+    public function test_format_is_bound_to_the_manual_multifill_address(): void {
+        global $DB;
+        set_user_preference('htmleditor', 'textarea');
+        $pageid = $this->page();
+        $task = $this->node($pageid, 'task');
+        $manual = $this->node($pageid, 'multifill', $task, ['checkable' => 0]);
+        $question = $this->question($pageid, $task);
+        $inline = $this->widget($pageid, 'multifill', $task);
+        $plain = (int) FORMAT_PLAIN;
+        $files = ['contextid' => context_module::instance($this->cmid)->id, 'component' => 'mod_smoothlingua'];
+        $originalfiles = $DB->count_records('files', $files);
+        $answer = $this->formatted_answer($manual, 'My answer', $plain);
+        $extra = $answer;
+        $extra['values'][0]['itemid'] = 12;
+        foreach ([
+            'отсутствующий формат' => $this->answer($manual),
+            'null' => $this->formatted_answer($manual, 'My answer', null),
+            'формат строкой' => $this->formatted_answer($manual, 'My answer', (string) $plain),
+            'неизвестный формат' => $this->formatted_answer($manual, 'My answer', 99),
+            'формат question' => $this->formatted_answer($question, '1', $plain),
+            'формат пропуска multifill' => $this->formatted_answer($inline, '1', $plain),
+            'адрес файла' => $extra,
+        ] as $case => $forged) {
+            $request = $this->request($task);
+            $request['input'] = [$forged];
+            $result = submission::execute($this->read(foraction: true), $request);
+            self::assertSame('error', $result['state'], $case);
+            self::assertSame('requesterror', $result['kind'], $case);
+            self::assertContains($result['reason'], ['invalidrequest', 'invalidinput'], $case);
+            self::assertFalse($DB->record_exists('smoothlingua_attempt', ['nodeid' => $task->id]), $case);
+        }
+
+        $double = $answer;
+        $double['values'][] = $answer['values'][0];
+        $request = $this->request($task);
+        $request['input'] = [$double];
+        $result = submission::execute($this->read(foraction: true), $request);
+        self::assertSame('error', $result['state']);
+        self::assertSame('requesterror', $result['kind']);
+        self::assertSame('duplicateinput', $result['reason']);
+        self::assertFalse($DB->record_exists('smoothlingua_attempt', ['nodeid' => $task->id]));
+
+        self::assertSame($originalfiles, $DB->count_records('files', $files));
+        $valid = $this->request($task);
+        $valid['input'] = [$answer, $this->answer($question), $this->answer($inline)];
+        $accepted = submission::execute($this->read(foraction: true), $valid);
+        self::assertSame('accepted', $accepted['state']);
+        self::assertSame([2, 2], [$accepted['outcome']['correctunits'], $accepted['outcome']['totalunits']]);
+        foreach ([$question, $inline] as $widget) {
+            $responseid = $DB->get_field('smoothlingua_response', 'id', [
+                'attemptid' => $accepted['attemptid'], 'nodeid' => $widget->id,
+            ], MUST_EXIST);
+            $format = $DB->get_field('smoothlingua_responsevalue', 'textformat', ['responseid' => $responseid], MUST_EXIST);
+            self::assertNull($format);
+        }
+    }
+
+    /**
+     * @param stdClass $node Нода для передачи ответа.
+     * @param string $value Исходный текст ответа.
+     * @param int|string|null $format Формат или проверяемое недопустимое значение.
+     * @return array Значение команды с явно заданным форматом.
+     */
+    private function formatted_answer(stdClass $node, string $value, int|string|null $format): array {
+        return ['nodeid' => $node->sourceid, 'values' => [['inputindex' => 1, 'textvalue' => $value, 'textformat' => $format]]];
     }
 
     /** Пустой и непройденный шаг открывают только собственный ключ связанного просмотра. */

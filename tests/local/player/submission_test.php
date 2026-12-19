@@ -438,6 +438,7 @@ final class submission_test extends advanced_testcase {
         self::assertContains('redostep', $failed['actions']);
         self::assertNotContains('nextstep', $failed['actions']);
         self::assertNotContains('submit', $failed['actions']);
+        self::assertCount(0, $this->action_card($request, $failed)->query('//*[@data-sl-work-perfect]'));
         $this->assert_step_keys($request, $firstkey, $taskkey, $lastkey);
         self::assertFalse($DB->record_exists('smoothlingua_attempt', ['nodeid' => $task['nodeid']]));
         self::assertSame(COMPLETION_INCOMPLETE, $this->activity_completion());
@@ -451,6 +452,7 @@ final class submission_test extends advanced_testcase {
         $passed = $this->execute($check);
         $this->assert_checked($passed, 2, 2);
         self::assertContains('nextstep', $passed['actions']);
+        self::assertCount(0, $this->action_card($check, $passed)->query('//*[@data-sl-work-perfect]'));
         $this->assert_step_keys($request, $firstkey, $taskkey, $lastkey);
         self::assertFalse($DB->record_exists('smoothlingua_attempt', ['nodeid' => $task['nodeid']]));
 
@@ -462,6 +464,7 @@ final class submission_test extends advanced_testcase {
         $final['stepid'] = $last['nodeid'];
         $result = $this->execute($final);
         $this->assert_checked($result, 1, 1);
+        $this->assert_saved_perfect_result($this->action_card($final, $result), $task['nodeid'], true);
         $this->assert_step_attempt($final, $result, [$first, $last], [$left, $right, $lastquestion]);
         self::assertSame(COMPLETION_COMPLETE, $this->activity_completion());
         foreach ([$taskkey, $firstkey, $lastkey] as $key) {
@@ -499,14 +502,43 @@ final class submission_test extends advanced_testcase {
         $this->assert_step_attempt($final, $result, [$first, $last], [$left, $right, $lastquestion]);
     }
 
+    /** Идеальный последний шаг не заменяет частичный итог всего владельца. */
+    public function test_perfect_last_step_does_not_replace_partial_owner_result(): void {
+        $task = $this->node('stepped-partial', 'task', flags: ['stepped' => 1]);
+        $first = $this->node('partial-step', 'step', $task);
+        $one = $this->question('one', 'a', $first);
+        $two = $this->question('two', 'b', $first);
+        $three = $this->question('three', 'c', $first);
+        $last = $this->node('perfect-last-step', 'step', $task);
+        $four = $this->question('four', 'd', $last);
+        $request = $this->request($task, [$this->answer($one, 'a'), $this->answer($two, 'b'), $this->answer($three, 'x')]);
+        $request['operation'] = 'check';
+        $request['stepid'] = $first['nodeid'];
+        $advanced = $this->execute($request);
+        $this->assert_checked($advanced, 2, 3);
+        self::assertSame($last['nodeid'], (int) $advanced['stepid']);
+
+        $final = $this->next_request($request, $advanced, 'check', [$this->answer($four, 'd')]);
+        $final['stepid'] = $last['nodeid'];
+        $result = $this->execute($final);
+        $this->assert_checked($result, 1, 1);
+        $dom = $this->action_card($final, $result);
+        $this->assert_saved_perfect_result($dom, $task['nodeid'], false);
+        self::assertCount(1, $dom->query("//*[@data-sl-work-result][contains(., '3 of 4 correct (75.00%)')]"));
+    }
+
     /** Итоговое подтверждение свободного шага принимает только уже сохранённый в просмотре ввод. */
     public function test_final_unchecked_step_rejects_input_before_empty_submit(): void {
         global $DB;
+        set_user_preference('htmleditor', 'textarea');
         $task = $this->node('stepped-free', 'task', flags: ['stepped' => 1]);
         $step = $this->node('free-step', 'step', $task);
-        $widget = $this->question('free-question', null, $step);
+        $widget = $this->node('free-multifill', 'multifill', $step, ['checkable' => 0]);
+        $text = "\nИсходный ответ &#8212; _ 一\n\nПродолжение\n";
+        $answer = $this->answer($widget, $text);
+        $answer['values'][0]['textformat'] = (int) FORMAT_PLAIN;
         $key = $this->author_key($step);
-        $check = $this->request($task, [$this->answer($widget, 'original')]);
+        $check = $this->request($task, [$answer]);
         $check['operation'] = 'check';
         $check['stepid'] = $step['nodeid'];
         $accepted = $this->execute($check);
@@ -518,7 +550,7 @@ final class submission_test extends advanced_testcase {
         $submit = $this->next_request($check, $accepted, 'submit');
         unset($submit['stepid']);
         $invalid = array_replace($submit, [
-            'requestid' => bin2hex(random_bytes(16)), 'input' => [$this->answer($widget, 'replacement')],
+            'requestid' => bin2hex(random_bytes(16)), 'input' => [$answer],
         ]);
         $error = $this->execute($invalid);
         self::assertSame('error', $error['state']);
@@ -533,8 +565,11 @@ final class submission_test extends advanced_testcase {
         $attempt = $this->attempt($result);
         self::assertSame(1, (int) $attempt->iscomplete);
         $response = $this->response($attempt, $widget);
-        $stored = $DB->get_field('smoothlingua_responsevalue', 'textvalue', ['responseid' => $response->id], MUST_EXIST);
-        self::assertSame('original', text_storage::decode($stored));
+        $stored = $DB->get_record('smoothlingua_responsevalue', ['responseid' => $response->id], '*', MUST_EXIST);
+        self::assertSame($text, text_storage::decode($stored->textvalue));
+        self::assertNotNull($stored->textformat);
+        self::assertSame((int) FORMAT_PLAIN, (int) $stored->textformat);
+        self::assertNull($response->timechecked);
         $replay = $this->execute($submit);
         self::assertSame('replayed', $replay['state']);
         self::assertSame($result['attemptid'], $replay['attemptid']);
@@ -598,6 +633,32 @@ final class submission_test extends advanced_testcase {
         $this->assert_conflict('requestconflict', $changed);
         self::assertSame(1, $DB->count_records('smoothlingua_attempt', ['nodeid' => $question['nodeid']]));
         self::assertSame(COMPLETION_COMPLETE, $this->activity_completion());
+    }
+
+    /** Повтор тождественной пары возвращает одну попытку, смена только формата конфликтует. */
+    public function test_replay_binds_the_written_format_including_zero(): void {
+        global $DB;
+
+        set_user_preference('htmleditor', 'textarea');
+        $field = $this->node('formatted-replay', 'multifill', flags: ['checkable' => 0]);
+        $answer = $this->answer($field, 'Текст готового ответа');
+        $answer['values'][0]['textformat'] = (int) FORMAT_MOODLE;
+        $request = $this->request($field, [$answer]);
+
+        $first = $this->execute($request);
+        self::assertSame('accepted', $first['state']);
+        self::assertSame('nocheck', $first['outcome']['state']);
+        $replay = $this->execute($request);
+        self::assertSame(['replayed', $first['attemptid']], [$replay['state'], $replay['attemptid']]);
+
+        $different = $request;
+        $different['input'][0]['values'][0]['textformat'] = (int) FORMAT_PLAIN;
+        $this->assert_conflict('requestconflict', $different);
+        self::assertSame(1, $DB->count_records('smoothlingua_attempt', ['nodeid' => $field['nodeid']]));
+        $response = $this->response($this->attempt($first), $field);
+        $stored = $DB->get_field('smoothlingua_responsevalue', 'textformat', ['responseid' => $response->id], MUST_EXIST);
+        self::assertNotNull($stored);
+        self::assertSame(0, (int) $stored);
     }
 
     /** Свободная ветвь общего владельца наследует только свой подтверждённый baseline просмотра. */
@@ -766,6 +827,104 @@ final class submission_test extends advanced_testcase {
     private function assert_checked_response(array $result, array $question, int $correct): void {
         $response = $this->response($this->attempt($result), $question);
         self::assertSame([$correct, 1], [(int) $response->correctunits, (int) $response->totalunits]);
+    }
+
+    /** Сброс убирает похвалу из открытой карточки, а новый GET восстанавливает последнюю сдачу. */
+    public function test_perfect_result_follows_redo_and_fresh_work(): void {
+        global $DB;
+
+        $owner = $this->node('repeat-scored', 'task');
+        $widget = $this->question('scored-answer', 'yes', $owner);
+        self::assertCount(0, $this->fresh_lesson_dom()->query('//*[@data-sl-work-perfect]'));
+        $request = $this->request($owner, [$this->answer($widget, 'yes')]);
+        $accepted = $this->execute($request);
+        $this->assert_checked($accepted, 1, 1);
+        $this->assert_saved_perfect_result($this->action_card($request, $accepted), $owner['nodeid'], true);
+
+        $rejected = $this->next_request($request, $accepted, 'redo');
+        $rejected['workversion'] = $request['workversion'];
+        $this->assert_conflict('workchanged', $rejected);
+        $this->assert_saved_perfect_result($this->action_card($request, $accepted), $owner['nodeid'], true);
+        $redo = $this->next_request($request, $accepted, 'redo');
+        $reset = $this->execute($redo);
+        self::assertSame('accepted', $reset['state']);
+        $editing = $this->action_card($redo, $reset);
+        self::assertCount(0, $editing->query('//*[@data-sl-work-perfect or @data-sl-work-result]'));
+        self::assertCount(1, $editing->query('//button[@data-sl-work-action="submit"]'));
+        $this->assert_saved_perfect_result($this->fresh_lesson_dom(), $owner['nodeid'], true);
+
+        $new = $this->next_request($redo, $reset, 'submit', [$this->answer($widget, 'no')]);
+        $incorrect = $this->execute($new);
+        $this->assert_checked($incorrect, 0, 1);
+        self::assertNotSame($accepted['attemptid'], $incorrect['attemptid']);
+        $this->assert_saved_perfect_result($this->action_card($new, $incorrect), $owner['nodeid'], false);
+        $row = $this->response($this->attempt($incorrect), $widget);
+        $DB->update_record('smoothlingua_response', ['id' => $row->id, 'correctunits' => 24999, 'totalunits' => 25000]);
+        $reopened = $this->fresh_lesson_dom();
+        $this->assert_saved_perfect_result($reopened, $owner['nodeid'], false);
+        $score = $reopened->query("//*[@data-sl-work-result][contains(., '24999 of 25000 correct (100.00%)')]");
+        self::assertGreaterThan(0, $score->length);
+    }
+
+    /** Закреплённая вкладка с другой попыткой не заимствует итог нового подтверждённого ответа. */
+    public function test_perfect_result_requires_the_attempt_of_the_open_view(): void {
+        global $PAGE;
+
+        $owner = $this->node('anchored-score', 'task');
+        $widget = $this->question('anchored-answer', 'yes', $owner);
+        $incorrect = $this->execute($this->request($owner, [$this->answer($widget, 'no')]));
+        $this->assert_checked($incorrect, 0, 1);
+        $stale = $this->request($owner, []);
+        $redo = $this->request($owner, []);
+        $redo['operation'] = 'redo';
+        $reset = $this->execute($redo);
+        self::assertSame('accepted', $reset['state']);
+        $latest = $this->execute($this->next_request($redo, $reset, 'submit', [$this->answer($widget, 'yes')]));
+        $this->assert_checked($latest, 1, 1);
+        $incorrectid = (int) $incorrect['attemptid'];
+        $latestid = (int) $latest['attemptid'];
+        self::assertGreaterThan(0, $incorrectid);
+        self::assertGreaterThan(0, $latestid);
+        self::assertNotSame($incorrectid, $latestid);
+        $this->assert_saved_perfect_result($this->fresh_lesson_dom(), $owner['nodeid'], true);
+
+        $view = $this->read()->work_variant_page($stale)['nodes'][0];
+        self::assertSame($owner['nodeid'], $view['nodeid']);
+        self::assertSame($incorrectid, $view['workstate']['attemptid']);
+        self::assertNull($view['workstate']['outcome']);
+        $cm = $PAGE->cm;
+        $html = page_view::prepare_work_variant($cm, $cm->context, (int) $this->learner->id, $stale);
+        $this->assert_saved_perfect_result($this->card_dom($html), $owner['nodeid'], false);
+    }
+
+    /** Открывает новый интерактивный снимок тем же путём, что GET страницы. */
+    private function fresh_lesson_dom(): DOMXPath {
+        global $PAGE;
+
+        $userid = (int) $this->learner->id;
+        $cm = $this->review_cm($userid);
+        $PAGE->set_cm($cm, $this->course);
+        $PAGE->set_url('/mod/smoothlingua/view.php', ['id' => $this->cmid]);
+        $route = page_view::parse_request(['pageid' => self::PAGE]);
+        $prepared = page_view::prepare($cm, $cm->context, $userid, $route, openview: true);
+        $output = $PAGE->get_renderer('core');
+        $context = lesson::export($output, $this->cmid, course_get_url($this->course), $prepared, [
+            'hidecompleted' => false, 'autoexpand' => false, 'expandmedia' => false, 'subtitles' => false,
+            'editable' => true, 'navigation' => 'contents',
+        ]);
+        return $this->card_dom($output->render_from_template('mod_smoothlingua/lesson', $context));
+    }
+
+    /** Сопоставляет индикатор с выданной кнопкой того же владельца. */
+    private function assert_saved_perfect_result(DOMXPath $dom, int $owner, bool $expected): void {
+        $button = "//*[@data-sl-work-owner='$owner']//*[@data-sl-work-slot]//button[@data-sl-work-action='redo']";
+        self::assertCount(1, $dom->query($button));
+        self::assertCount((int) $expected, $dom->query('//*[@data-sl-work-perfect]'));
+        if ($expected) {
+            $praise = $dom->query("$button/following-sibling::*[1][@data-sl-work-perfect]");
+            self::assertCount(1, $praise);
+            self::assertSame('Well done!', trim($praise->item(0)->textContent));
+        }
     }
 
     /** Сдача без оценки читается с пустыми метаданными, новая сдача сохраняет явные нулевые счётчики. */
@@ -1016,7 +1175,7 @@ final class submission_test extends advanced_testcase {
 
     /** Сравнивает HTML пробного финала и сброса, права на ключи и новый просмотр. */
     private function assert_preview_redo(array $request, array $preview, array $key): void {
-        $final = $this->preview_card($request, $preview);
+        $final = $this->action_card($request, $preview);
         $card = "//*[@data-sl-work-owner='{$request['ownerid']}']";
         $result = $final->query("$card//*[@data-sl-work-result][1]")->item(0);
         self::assertNotNull($result);
@@ -1034,7 +1193,7 @@ final class submission_test extends advanced_testcase {
         $redo = $this->next_request($request, $preview, 'redo');
         $reset = $this->execute($redo);
         self::assertSame('accepted', $reset['state']);
-        $editing = $this->preview_card($redo, $reset);
+        $editing = $this->action_card($redo, $reset);
         self::assertCount(0, $editing->query("$card//*[@data-sl-work-result or @data-sl-work-mark]"));
         self::assertCount(0, $editing->query("$card//input[starts-with(@value, 'preview wrong ')]"));
         self::assertNull($this->viewed($redo)->card($key['sourceid']));
@@ -1060,16 +1219,20 @@ final class submission_test extends advanced_testcase {
     }
 
     /** Получает ту же отрисованную карточку, которую возвращает проверка задания. */
-    private function preview_card(array $request, array $result): DOMXPath {
+    private function action_card(array $request, array $result): DOMXPath {
         global $PAGE, $USER;
 
         $PAGE->set_cm($this->review_cm((int) $USER->id), $this->course);
         $PAGE->set_url('/mod/smoothlingua/check.php', ['id' => $this->cmid]);
-        $response = page_view::action_response($this->read(), $request, $result);
+        $response = page_view::action_response($this->read(), $request, $result, 'contents');
         self::assertIsString($response['cardhtml']);
+        return $this->card_dom($response['cardhtml']);
+    }
+
+    /** Считывает HTML страницы или карточки как штатный DOM. */
+    private function card_dom(string $html): DOMXPath {
         $document = new DOMDocument();
-        $html = '<meta charset="utf-8">' . $response['cardhtml'];
-        self::assertTrue($document->loadHTML($html, LIBXML_NOERROR | LIBXML_NOWARNING));
+        self::assertTrue($document->loadHTML('<meta charset="utf-8">' . $html, LIBXML_NOERROR | LIBXML_NOWARNING));
         return new DOMXPath($document);
     }
 

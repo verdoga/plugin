@@ -82,14 +82,14 @@
     }
 }}
 {{#hiddenheading}}
-    <span id="{{headingid}}" class="visually-hidden">{{{titlehtml}}}</span>
+    <p id="{{headingid}}" class="mb-2">{{#cardtype}}{{> mod_smoothlingua/card_type_icon }}{{/cardtype}}<span data-sl-card-title-text>{{{titlehtml}}}</span></p>
 {{/hiddenheading}}
 {{#hasheader}}
     <div class="d-flex flex-wrap gap-2 align-items-center">
         {{#hasheading}}
-            {{#h4}}<h4 id="{{headingid}}" class="text-break" tabindex="-1" data-sl-title>{{{titlehtml}}}</h4>{{/h4}}
-            {{#h5}}<h5 id="{{headingid}}" class="text-break" tabindex="-1" data-sl-title>{{{titlehtml}}}</h5>{{/h5}}
-            {{#h6}}<h6 id="{{headingid}}" class="text-break" tabindex="-1" data-sl-title>{{{titlehtml}}}</h6>{{/h6}}
+            {{#h4}}<h4 id="{{headingid}}" class="text-break" tabindex="-1" data-sl-title>{{#cardtype}}{{> mod_smoothlingua/card_type_icon }}{{/cardtype}}<span data-sl-card-title-text>{{{titlehtml}}}</span></h4>{{/h4}}
+            {{#h5}}<h5 id="{{headingid}}" class="text-break" tabindex="-1" data-sl-title>{{#cardtype}}{{> mod_smoothlingua/card_type_icon }}{{/cardtype}}<span data-sl-card-title-text>{{{titlehtml}}}</span></h5>{{/h5}}
+            {{#h6}}<h6 id="{{headingid}}" class="text-break" tabindex="-1" data-sl-title>{{#cardtype}}{{> mod_smoothlingua/card_type_icon }}{{/cardtype}}<span data-sl-card-title-text>{{{titlehtml}}}</span></h6>{{/h6}}
         {{/hasheading}}
         {{{menuhtml}}}
     </div>
@@ -103,7 +103,8 @@
                         <button type="button" class="nav-link text-break{{#selected}} active{{/selected}}"
                             id="{{tabid}}" data-sl-tab data-sl-branch="{{branchid}}" role="tab"
                             aria-controls="{{panelid}}" aria-selected="{{selectedvalue}}" tabindex="{{tabindex}}">
-                            {{{labelhtml}}}
+                            {{#cardtype}}{{> mod_smoothlingua/card_type_icon }}{{/cardtype}}
+                            <span data-sl-card-title-text>{{{labelhtml}}}</span>
                         </button>
                     {{/free}}
                     {{#managed}}
@@ -111,7 +112,8 @@
                             data-sl-tab data-sl-branch="{{branchid}}" aria-controls="{{panelid}}"
                             data-sl-selected="{{selectedvalue}}" data-sl-tabindex="{{tabindex}}"
                             {{#selected}}aria-current="true"{{/selected}}>
-                            {{{labelhtml}}}
+                            {{#cardtype}}{{> mod_smoothlingua/card_type_icon }}{{/cardtype}}
+                            <span data-sl-card-title-text>{{{labelhtml}}}</span>
                         </a>
                     {{/managed}}
                 </li>

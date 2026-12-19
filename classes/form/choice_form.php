@@ -18,7 +18,6 @@ declare(strict_types=1);
 
 namespace mod_smoothlingua\form;
 
-use core\context\coursecat;
 use core_course\constants;
 use core_text;
 use moodleform;
@@ -29,202 +28,340 @@ global $CFG;
 require_once($CFG->libdir . '/formslib.php');
 
 /**
- * Показывает серверные варианты выбора для задания импорта и проверяет форму подтверждения.
+ * Принимает решение о цели или размещении и преобразует его в канонический ответ.
  *
  * @package mod_smoothlingua
  * @copyright 2026 SmoothLingua
  * @license https://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
- * @phpstan-type Option array{id:int,title:string,categorypath:?string,shortname:?string,parenttitle:?string,categoryvisible?:bool}
- * @phpstan-type Pending array{importid:int,type:'course'|'createcourse'|'root'|'scope',choiceversion:int,
- *     planscopeid:?int,defaultshortname:?string,defaultvisible:?bool,options:list<Option>,afterchoiceid:int,
- *     nextafterchoiceid:?int}
  */
 final class choice_form extends moodleform {
-    /** @var array Поля и типы Moodle для каждого вида решения. */
-    private const array CHOICE_FIELDS = [
-        'course' => ['courseid' => PARAM_INT],
-        'createcourse' => ['categoryid' => PARAM_INT, 'shortname' => PARAM_TEXT, 'visible' => PARAM_BOOL],
+    /** @var array<string,array<string,string>> Поля каждого вида решения. */
+    private const array FIELDS = [
+        'course' => ['courseid' => PARAM_INT, 'visible' => PARAM_ALPHANUM],
+        'createcourse' => [
+            'categoryid' => PARAM_INT, 'fullname' => PARAM_TEXT, 'shortname' => PARAM_TEXT,
+            'visible' => PARAM_ALPHANUM, 'summary_editor' => PARAM_RAW,
+        ],
         'root' => ['sectionid' => PARAM_INT],
         'scope' => ['planscopeid' => PARAM_INT, 'sectionid' => PARAM_INT],
     ];
 
+    /** @var array<string,string> Ошибки последней проверки формы. */
+    private array $errors = [];
+
     /**
-     * Строит отображаемую форму либо принимает POST для проверки под блокировкой задания.
+     * Различает две формы выбора цели на одной странице.
+     *
+     * @return string Идентификатор Moodle Forms.
      */
+    protected function get_form_identifier(): string {
+        return parent::get_form_identifier() . ($this->_customdata['marker'] ?? '');
+    }
+
+    /** Объявляет поля отображаемой формы или принимает ранее показанный POST. */
     protected function definition(): void {
-        /** @var Pending|array{importid:int,submission:true} $pending */
         $pending = $this->_customdata;
+        $input = $this->_ajaxformdata ?? $_POST;
+        $type = $pending['type'] ?? $input['type'] ?? '';
+        $types = $pending['types'] ?? array_keys(self::FIELDS);
+        $type = is_string($type) && in_array($type, $types, true) ? $type : '';
         $this->add_hidden('importid', PARAM_INT, $pending['importid']);
         $this->add_hidden('choiceversion', PARAM_INT, $pending['choiceversion'] ?? null);
-        $this->add_hidden('type', PARAM_ALPHA, $pending['type'] ?? null);
+        $this->add_hidden('type', PARAM_ALPHA, $type);
+
         if ($pending['submission'] ?? false) {
-            $this->define_submission();
+            // Допуск ID и версии проверяется службой. Списки Moodle не сохраняют ушедшие из выдачи ID.
+            foreach (self::FIELDS[$type] ?? [] as $field => $param) {
+                if ($field !== 'summary_editor') {
+                    $this->add_hidden($field, $param);
+                }
+            }
             return;
         }
-
-        $type = $pending['type'];
-        if ($type === 'scope') {
-            $this->add_hidden('planscopeid', PARAM_INT, $pending['planscopeid']);
-        }
-        $this->define_options($type, $pending['options']);
-        if ($type === 'createcourse') {
-            $this->define_creation($pending);
-        }
+        match ($type) {
+            'course' => $this->define_existing($pending),
+            'createcourse' => $this->define_creation($pending),
+            'root', 'scope' => $this->define_placement($pending),
+        };
         $label = $type === 'createcourse' ? 'importconfirmcreatecourse' : 'importconfirmchoice';
         $this->add_action_buttons(false, get_string($label, 'mod_smoothlingua'));
     }
 
     /**
-     * Принимает данные предыдущей формы, даже если изменились ожидание или страница кандидатов.
-     */
-    private function define_submission(): void {
-        $input = $this->_ajaxformdata ?? $_POST;
-        $type = $input['type'] ?? null;
-        if (!is_string($type)) {
-            return;
-        }
-        // Select Moodle теряет ID, отсутствующие в новом списке. Актуальность проверяет choices::submit.
-        foreach (self::CHOICE_FIELDS[$type] ?? [] as $field => $paramtype) {
-            $this->add_hidden($field, $paramtype, $field === 'visible' ? 0 : null);
-        }
-    }
-
-    /**
-     * Объявляет скрытое поле и его значение для отображаемой формы.
+     * Объявляет скрытое поле формы.
      *
-     * @param string $name Имя поля.
-     * @param string $paramtype Тип параметра Moodle.
+     * @param string $name Имя.
+     * @param string $type Тип Moodle.
      * @param int|string|null $default Начальное значение.
      */
-    private function add_hidden(string $name, string $paramtype, int|string|null $default): void {
+    private function add_hidden(string $name, string $type, int|string|null $default = null): void {
         $this->_form->addElement('hidden', $name);
-        $this->_form->setType($name, $paramtype);
+        $this->_form->setType($name, $type);
         if ($default !== null) {
             $this->_form->setDefault($name, $default);
         }
     }
 
     /**
-     * Добавляет поле выбора из текущей страницы разрешённых ресурсов.
+     * Выводит доступные курсы с их текущей видимостью.
      *
-     * @param string $type Вид ожидаемого решения.
-     * @param list<Option> $options Серверные варианты в порядке идентификаторов.
+     * @param array $pending Поля текущей страницы результатов.
      */
-    private function define_options(string $type, array $options): void {
-        [$field, $label] = match ($type) {
-            'course' => ['courseid', 'importcourse'],
-            'createcourse' => ['categoryid', 'importcoursecategory'],
-            'root', 'scope' => ['sectionid', 'importsection'],
-        };
+    private function define_existing(array $pending): void {
+        $mform = $this->_form;
         $labels = ['' => get_string('choosedots')];
-        foreach ($options as $option) {
-            $title = $option['title'];
-            $path = $option['categorypath'];
-            $parent = $option['parenttitle'];
-            $labels[$option['id']] = s(match ($type) {
-                'course' => ($path === null ? '' : $path . ' / ') . $title . ' (' . $option['shortname'] . ')',
-                'createcourse' => $path ?? $title,
-                'root', 'scope' => ($parent === null ? '' : $parent . ' / ') . $title . ' (#' . $option['id'] . ')',
-            });
+        $keep = [''];
+        $component = 'mod_smoothlingua';
+        foreach ($pending['options'] as $option) {
+            $path = $option['categorypath'] === '' ? '' : $option['categorypath'] . ' / ';
+            $status = get_string($option['visible'] ? 'importcourseshown' : 'importcoursehidden', $component);
+            $courseid = $option['courseid'];
+            $label = $path . $option['fullname'] . ' (' . $option['shortname'] . ') — ' . $status;
+            if ($option['exact'] && $pending['coursesearch'] !== '') {
+                $label .= ' (' . get_string('importcoursematch', $component) . ')';
+            }
+            $labels[$courseid] = s($label);
+            if (!$option['canchangevisibility']) {
+                $keep[] = (string) $courseid;
+            }
         }
-        $this->_form->addElement('select', $field, get_string($label, 'mod_smoothlingua'), $labels);
+        $this->add_select('courseid', get_string('importtargetcourse', $component), $labels);
+        if (
+            $pending['coursesearch'] === '' && $pending['afterchoiceid'] === 0 && $pending['nextafterchoiceid'] === null
+            && count($pending['options']) === 1
+        ) {
+            $mform->setDefault('courseid', $pending['options'][0]['courseid']);
+        }
+
+        $states = ['keep' => get_string('importvisibilitykeep', $component)];
+        if (count($keep) < count($labels)) {
+            $states += [0 => get_string('hide'), 1 => get_string('show')];
+        }
+        $mform->addElement('select', 'visible', get_string('coursevisibility'), $states);
+        $mform->setType('visible', PARAM_ALPHANUM);
+        $mform->setDefault('visible', 'keep');
+        if (count($states) > 1) {
+            $mform->disabledIf('visible', 'courseid', 'in', $keep);
+        }
+    }
+
+    /**
+     * Выводит редактор для разрешённой категории и нативные параметры нового курса.
+     *
+     * @param array $pending Данные создания курса и опции редактора проверенной категории.
+     */
+    private function define_creation(array $pending): void {
+        $mform = $this->_form;
+        $this->add_hidden('categoryid', PARAM_INT, $pending['categoryid']);
+        foreach (['fullname' => 'fullnamecourse', 'shortname' => 'shortnamecourse'] as $field => $label) {
+            $mform->addElement('text', $field, get_string($label));
+            $mform->setType($field, PARAM_TEXT);
+            $mform->setDefault($field, $pending['default' . $field]);
+            $mform->addRule($field, get_string('required'), 'required', null, 'client');
+        }
+        $states = [0 => get_string('hide')];
+        if ($pending['canshow']) {
+            $states[1] = get_string('show');
+        } else {
+            $mform->addElement('static', 'visibilityrestriction', '', get_string('importvisibilityhiddenonly', 'mod_smoothlingua'));
+        }
+        $mform->addElement('select', 'visible', get_string('coursevisibility'), $states);
+        $mform->setType('visible', PARAM_ALPHANUM);
+        $mform->setDefault('visible', (int) ($pending['canshow'] && $pending['defaultvisible']));
+        $mform->addElement('editor', 'summary_editor', get_string('coursesummary'), null, $pending['editoroptions']);
+        $mform->addHelpButton('summary_editor', 'coursesummary');
+        $mform->setType('summary_editor', PARAM_RAW);
+    }
+
+    /**
+     * Выводит варианты обычного или делегированного раздела.
+     *
+     * @param array $pending Варианты размещения.
+     */
+    private function define_placement(array $pending): void {
+        if ($pending['type'] === 'scope') {
+            $this->add_hidden('planscopeid', PARAM_INT, $pending['planscopeid']);
+        }
+        $labels = ['' => get_string('choosedots')];
+        foreach ($pending['options'] as $option) {
+            $parent = $option['parenttitle'] === null ? '' : $option['parenttitle'] . ' / ';
+            $labels[$option['id']] = s($parent . $option['title'] . ' (#' . $option['id'] . ')');
+        }
+        $this->add_select('sectionid', get_string('importsection', 'mod_smoothlingua'), $labels);
+    }
+
+    /**
+     * Добавляет обязательный выбор ID.
+     *
+     * @param string $field Имя поля.
+     * @param string $label Подпись.
+     * @param array $labels Варианты.
+     */
+    private function add_select(string $field, string $label, array $labels): void {
+        $this->_form->addElement('select', $field, $label, $labels);
         $this->_form->setType($field, PARAM_INT);
         $this->_form->addRule($field, get_string('required'), 'required', null, 'client');
     }
 
     /**
-     * Добавляет имя курса и ограничивает запрос видимости правами выбранной категории.
+     * Проверяет исходные значения до нормализации DTO.
      *
-     * @param Pending $pending Текущее серверное ожидание создания курса.
-     */
-    private function define_creation(array $pending): void {
-        $this->_form->addElement('text', 'shortname', get_string('importcourseshortname', 'mod_smoothlingua'));
-        $this->_form->setType('shortname', PARAM_TEXT);
-        $this->_form->setDefault('shortname', $pending['defaultshortname'] ?? '');
-        $this->_form->addRule('shortname', get_string('required'), 'required', null, 'client');
-
-        $hiddenonly = [];
-        foreach ($pending['options'] as $option) {
-            $context = ($option['categoryvisible'] ?? false) ? coursecat::instance($option['id'], IGNORE_MISSING) : false;
-            if ($context === false || !guess_if_creator_will_have_course_capability('moodle/course:visibility', $context)) {
-                $hiddenonly[] = $option['id'];
-            }
-        }
-        if (count($hiddenonly) === count($pending['options'])) {
-            $this->add_hidden('visible', PARAM_BOOL, 0);
-            return;
-        }
-        $this->_form->addElement('selectyesno', 'visible', get_string('importcoursevisible', 'mod_smoothlingua'));
-        $this->_form->setType('visible', PARAM_BOOL);
-        $this->_form->setDefault('visible', (int) $pending['defaultvisible']);
-        $this->_form->disabledIf('visible', 'categoryid', 'in', ['', ...$hiddenonly]);
-    }
-
-    /**
-     * Проверяет поля запроса до обращения к операции подтверждения.
-     *
-     * @param array $data Значения, очищенные Moodle Forms API.
+     * @param array $data Данные Moodle Forms.
      * @param array $files Файлы формы.
-     * @return array<string,string> Локализованные ошибки полей.
+     * @return array<string,string> Ошибки полей.
      */
     public function validation($data, $files): array {
         $input = $this->_ajaxformdata ?? ($_POST ?: $data);
         $invalid = get_string('invaliddata', 'error');
         $type = $input['type'] ?? null;
-        if (!is_string($type) || !isset(self::CHOICE_FIELDS[$type]) || ($data['type'] ?? null) !== $type) {
-            return ['type' => $invalid];
+        $types = $this->_customdata['types'] ?? array_keys(self::FIELDS);
+        if (!is_string($type) || !in_array($type, $types, true) || ($data['type'] ?? null) !== $type) {
+            return $this->errors = ['type' => $invalid];
         }
+        $fields = ['importid' => PARAM_INT, 'choiceversion' => PARAM_INT] + self::FIELDS[$type];
         $errors = [];
-        $fields = ['importid' => PARAM_INT, 'choiceversion' => PARAM_INT] + self::CHOICE_FIELDS[$type];
-        foreach ($fields as $field => $paramtype) {
-            $value = $data[$field] ?? null;
-            // Отключённое поле видимости не отправляется и означает скрытый курс.
-            $raw = $input[$field] ?? ($field === 'visible' ? 0 : null);
-            $error = match ($paramtype) {
-                PARAM_TEXT => $this->shortname_error($raw, $value),
-                PARAM_BOOL => in_array($raw, [0, 1, '0', '1', false, true], true) ? null : $invalid,
-                PARAM_INT => $this->valid_id($raw, $value) ? null : $invalid,
+        foreach ($fields as $field => $param) {
+            $raw = $input[$field] ?? null;
+            $error = match ($param) {
+                PARAM_INT => self::positive_int($raw) ? null : $invalid,
+                PARAM_TEXT => self::name_error($field, $raw, $data[$field] ?? null),
+                PARAM_ALPHANUM => self::valid_visibility($input, $type) ? null : $invalid,
+                PARAM_RAW => self::editor_input($raw) === null ? $invalid : null,
             };
             if ($error !== null) {
                 $errors[$field] = $error;
             }
         }
-        if (($data['importid'] ?? null) !== $this->_customdata['importid']) {
+        if ((int) ($data['importid'] ?? 0) !== $this->_customdata['importid']) {
             $errors['importid'] = $invalid;
         }
-        return $errors;
+        foreach (['courseid', 'categoryid', 'fullname', 'shortname', 'visible', 'summary_editor', 'planscopeid', 'sectionid'] as $key) {
+            if (array_key_exists($key, $input) && !array_key_exists($key, $fields)) {
+                $errors['type'] = $invalid;
+            }
+        }
+        $foreignfields = ['summary', 'summaryformat', 'summarytrust', 'contextid', 'filearea', 'component', 'itemid'];
+        if (array_intersect($foreignfields, array_keys($input))) {
+            $errors['type'] = $invalid;
+        }
+        return $this->errors = $errors;
     }
 
     /**
-     * Отсекает значения, которые стали положительным ID только после очистки Moodle.
+     * Возвращает проверенные версию и команду, включая явный null для сохранения видимости.
      *
-     * @param mixed $raw Входное значение.
-     * @param mixed $value Значение после обработки формы.
-     * @return bool Корректность идентификатора.
+     * @return array{choiceversion:int,choice:array}|null Нормализованный ответ.
      */
-    private function valid_id(mixed $raw, mixed $value): bool {
-        return (is_int($raw) || is_string($raw)) && (int) $raw > 0 && (string) (int) $raw === (string) $raw
-            && (is_int($value) || is_string($value)) && (string) $value === (string) $raw;
+    public function get_choice(): ?array {
+        $data = $this->get_data();
+        if ($data === null) {
+            return null;
+        }
+        $input = $this->_ajaxformdata ?? $_POST;
+        $values = match ($data->type) {
+            'course' => [
+                'courseid' => (int) $input['courseid'],
+                'visible' => match ((string) ($input['visible'] ?? 'keep')) {
+                    'keep' => null,
+                    '0' => false,
+                    '1' => true,
+                },
+            ],
+            'createcourse' => [
+                'categoryid' => (int) $input['categoryid'],
+                'fullname' => $data->fullname,
+                'shortname' => $data->shortname,
+                'visible' => (string) ($input['visible'] ?? '0') === '1',
+                'summaryeditor' => self::editor_input($input['summary_editor']),
+            ],
+            'root' => ['sectionid' => (int) $input['sectionid']],
+            'scope' => ['planscopeid' => (int) $input['planscopeid'], 'sectionid' => (int) $input['sectionid']],
+        };
+        return ['choiceversion' => (int) $data->choiceversion, 'choice' => ['type' => $data->type] + $values];
     }
 
     /**
-     * Проверяет короткое имя по Unicode-ограничению Moodle.
+     * Возвращает ошибки не принятого Forms API ответа.
      *
-     * @param mixed $raw Входное значение.
-     * @param mixed $value Значение после обработки формы.
-     * @return string|null Причина отказа либо отсутствие ошибки.
+     * @return array<string,string> Ошибки полей.
      */
-    private function shortname_error(mixed $raw, mixed $value): ?string {
-        if (!is_string($value) || $value !== $raw || str_contains($value, "\0")) {
+    public function errors(): array {
+        return $this->errors;
+    }
+
+    /**
+     * Устанавливает ошибки у полей отрисовываемой формы.
+     *
+     * @param array<string,string> $errors Ошибки полей.
+     */
+    public function show_errors(array $errors): void {
+        foreach ($errors as $field => $message) {
+            $this->_form->setElementError($field, $message);
+        }
+    }
+
+    /**
+     * Проверяет форму объекта редактора без просмотра файлов принятого черновика.
+     *
+     * @param mixed $input Неочищенные значения редактора.
+     * @return array{text:string,format:int,itemid:int}|null Поля редактора.
+     */
+    public static function editor_input(mixed $input): ?array {
+        if (!is_array($input) || count($input) !== 3 || !is_string($input['text'] ?? null)
+                || str_contains($input['text'], "\0") || !mb_check_encoding($input['text'], 'UTF-8')
+                || !self::positive_int($input['itemid'] ?? null)) {
+            return null;
+        }
+        $format = $input['format'] ?? null;
+        $formats = [FORMAT_MOODLE, FORMAT_HTML, FORMAT_PLAIN, FORMAT_MARKDOWN];
+        if (!in_array($format, [...$formats, ...array_map('intval', $formats)], true)) {
+            return null;
+        }
+        return ['text' => $input['text'], 'format' => (int) $format, 'itemid' => (int) $input['itemid']];
+    }
+
+    /**
+     * Проверяет точное представление положительного ID.
+     *
+     * @param mixed $value Неочищенное значение.
+     * @return bool Допустимое целое.
+     */
+    private static function positive_int(mixed $value): bool {
+        return (is_int($value) || is_string($value)) && (int) $value > 0
+            && (string) $value === (string) (int) $value;
+    }
+
+    /**
+     * Проверяет токен видимости. Отсутствует у отключённого поля.
+     *
+     * @param array $input Данные POST.
+     * @param string $type Вид выбора.
+     * @return bool Допустимое значение.
+     */
+    private static function valid_visibility(array $input, string $type): bool {
+        $allowed = [0, 1, '0', '1'];
+        if ($type === 'course') {
+            $allowed[] = 'keep';
+        }
+        return !array_key_exists('visible', $input) || in_array($input['visible'], $allowed, true);
+    }
+
+    /**
+     * Применяет ограничения нативных полей имени курса.
+     *
+     * @param string $field Поле полного или краткого имени.
+     * @param mixed $raw Неочищенное имя.
+     * @param mixed $value Имя после Forms API.
+     * @return string|null Ошибка либо допустимое имя.
+     */
+    private static function name_error(string $field, mixed $raw, mixed $value): ?string {
+        if (!is_string($value) || $value !== $raw || str_contains($value, "\0") || !mb_check_encoding($value, 'UTF-8')) {
             return get_string('invaliddata', 'error');
         }
         if (trim($value) === '') {
-            return get_string('required');
+            return get_string($field === 'fullname' ? 'missingfullname' : 'missingshortname');
         }
-        $limit = constants::SHORTNAME_MAXIMUM_LENGTH;
-        if (core_text::strlen($value) > $limit) {
-            return get_string('maximumchars', 'moodle', $limit);
-        }
-        return null;
+        $limit = $field === 'fullname' ? constants::FULLNAME_MAXIMUM_LENGTH : constants::SHORTNAME_MAXIMUM_LENGTH;
+        return core_text::strlen($value) > $limit ? get_string('maximumchars', 'moodle', $limit) : null;
     }
 }

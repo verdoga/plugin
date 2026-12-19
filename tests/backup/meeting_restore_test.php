@@ -22,7 +22,6 @@ use advanced_testcase;
 use backup;
 use backup_controller;
 use core_courseformat\formatactions;
-use mod_smoothlingua\local\content\identity;
 use mod_smoothlingua\local\meeting\lifecycle_fixture;
 use PHPUnit\Framework\Attributes\CoversNothing;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -80,7 +79,7 @@ final class meeting_restore_test extends advanced_testcase {
 
         $this->setAdminUser();
         $archive = $this->backup_course($userinfo);
-        $sourcekey = $this->free_archived_lesson_identity();
+        $identity = $DB->get_record('smoothlingua_lesson', ['id' => $this->lessonid], '*', MUST_EXIST);
         $targetid = (int) $this->getDataGenerator()->create_course(['format' => 'topics'])->id;
         $this->restore_course($archive, $targetid, $meeting);
         foreach ($counts as $table => $count) {
@@ -93,7 +92,11 @@ final class meeting_restore_test extends advanced_testcase {
 
         $lesson = $DB->get_record('smoothlingua', ['course' => $targetid], '*', MUST_EXIST);
         $cm = get_coursemodule_from_instance('smoothlingua', $lesson->id, $targetid, false, MUST_EXIST);
-        self::assertTrue($DB->record_exists('smoothlingua_lesson', ['id' => $lesson->lessonid, 'sourcekey' => $sourcekey]));
+        self::assertNotEquals($identity->id, $lesson->lessonid);
+        self::assertTrue($DB->record_exists('smoothlingua_lesson', [
+            'id' => $lesson->lessonid, 'sourcekey' => $identity->sourcekey, 'courseid' => $targetid,
+        ]));
+        self::assertEquals($identity, $DB->get_record('smoothlingua_lesson', ['id' => $this->lessonid], '*', MUST_EXIST));
         $nodeid = (int) $DB->get_field('smoothlingua_node', 'id', [
             'lessonid' => $lesson->lessonid, 'sourcekey' => hash('sha256', 'speaking'),
         ], MUST_EXIST);
@@ -103,19 +106,6 @@ final class meeting_restore_test extends advanced_testcase {
         if ($userinfo) {
             $this->plan_restored_meeting($targetid, (int) $cm->id, $nodeid, $source, $sourceevents);
         }
-    }
-
-    /** @return string Ключ архива, освобождённый для восстановления на общей тестовой БД. */
-    private function free_archived_lesson_identity(): string {
-        global $DB;
-
-        $archivedkey = $DB->get_field('smoothlingua_lesson', 'sourcekey', ['id' => $this->lessonid], MUST_EXIST);
-        // Имитируем разные сайты Moodle: модель запрещает повтор глобального исходного ID урока.
-        $retainedsource = 'Retained-source-' . $this->lessonid;
-        $DB->update_record('smoothlingua_lesson', [
-            'id' => $this->lessonid, 'sourceid' => $retainedsource, 'sourcekey' => identity::lesson_key($retainedsource),
-        ]);
-        return $archivedkey;
     }
 
     /** Корзина возвращает урок с новым CM, после чего участники заново договариваются о времени. */
